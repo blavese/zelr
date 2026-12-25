@@ -673,13 +673,14 @@ static inline int site_is_youtube(const url_t *u) {
     return site_host_is(u, H);
 }
 
-/* A shared short link and a Short both name the same watch page. Keep
+/* Shared links, Shorts and direct embed links name a watch page. Keep
    playlist and time parameters. Never rewrite another host or a subpath. */
 static inline int yt_watch_address(url_t *u) {
     if (u->secure == URL_FILE || u->port != (u->secure ? 443 : 80)) return 0;
     const char *id = 0;
     if (w_same_fold(u->host, "youtu.be") && u->path[0] == '/') id = u->path + 1;
     else if (site_is_youtube(u) && w_starts_fold(u->path, "/shorts/")) id = u->path + 8;
+    else if (site_is_youtube(u) && w_starts_fold(u->path, "/embed/")) id = u->path + 7;
     if (!id) return 0;
     for (int i = 0; i < 11; i++) {
         char c = id[i];
@@ -700,6 +701,13 @@ static inline int yt_watch_address(url_t *u) {
 }
 
 #define YT_FIELD 512
+
+static inline int yt_is_watch(const url_t *u) {
+    char raw[24], id[16];
+    return site_is_youtube(u) && u->port == (u->secure ? 443 : 80) &&
+           w_starts_fold(u->path, "/watch?") && site_param(u->path, "v", raw, sizeof(raw)) &&
+           w_len(raw) == 11 && site_ident(raw, id, sizeof(id), "-_") == 11;
+}
 
 /* Where a channel's page is, from the object that names it: the address
    YouTube gives it, or failing that /channel/ and its id. Only the characters
@@ -1751,11 +1759,6 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
         if (!live && length > 0) { sp_raw(&p, " &middot; "); yt_duration(&p, length); }
         if (live) sp_raw(&p, " &middot; live");
         sp_raw(&p, "</p>\n");
-        if (w_len(clean) == 11 && (!vid[0] || w_same(vid, clean))) {
-            sp_raw(&p, "<p><a href=\"https://www.youtube.com/embed/");
-            sp_raw(&p, clean);
-            sp_raw(&p, "\">Embedded player</a> <small>Ctrl+U opens the full watch page.</small></p>\n");
-        }
         if (bare)
             sp_raw(&p, "<p><small>What it is was read from the tags YouTube's page has for search "
                        "engines, because its data no longer says.</small></p>\n");

@@ -624,9 +624,17 @@ static void checks(void) {
         at_url("https://youtu.be/CCCCCCCCCC3/other", &shared);
         ok("a subpath is left alone", !yt_watch_address(&shared));
         at_url("https://www.youtube.com/embed/CCCCCCCCCC3", &shared);
-        char player[128];
-        ok("the reader leaves the official player intact",
-           !site_youtube(&shared, YT_WATCH, w_len(YT_WATCH), player, sizeof(player)));
+        ok("direct embeds open the full watch page", yt_watch_address(&shared) && yt_is_watch(&shared)
+           && w_same(shared.path, "/watch?v=CCCCCCCCCC3"));
+        at_url("https://www.youtube.com/embed/a1rcPL52Skg?start=12", &shared);
+        ok("the reported embed keeps its video and start time", yt_watch_address(&shared)
+           && w_same(shared.path, "/watch?v=a1rcPL52Skg&start=12"));
+        at_url("https://www.youtube.com/watch?list=abc&v=CCCCCCCCCC3", &shared);
+        ok("a playlist video starts with its full player", yt_is_watch(&shared));
+        at_url("https://www.youtube.com/results?v=CCCCCCCCCC3", &shared);
+        ok("search pages keep the reader", !yt_is_watch(&shared));
+        at_url("https://other.example/embed/CCCCCCCCCC3", &shared);
+        ok("other sites keep their embeds", !yt_watch_address(&shared) && !yt_is_watch(&shared));
         okn("a watch page is read into a page", n > 0, n);
         ok("headed by its title, escaped", has(page, "<h1>A &lt;b&gt;bold&lt;/b&gt; title</h1>")
            && has(page, "<title>A &lt;b&gt;bold&lt;/b&gt; title - YouTube</title>"));
@@ -636,9 +644,7 @@ static void checks(void) {
         ok("its description, lines kept and escapes undone",
            has(page, "line one<br>line two \xE2\x86\x92 https://example.com/?a=1&amp;b=2"));
         ok("the watch page offers the full player above the preview", has(page, "href=\"#zelr-watch\""));
-        ok("the official player is linked for this video alone",
-           has(page, "href=\"https://www.youtube.com/embed/CCCCCCCCCC3\"")
-           && !has(page, "/embed/DDDDDDDDDD4"));
+        ok("the reader never offers the failing embedded player", !has(page, "/embed/"));
         ok("the videos beside it, from the view model YouTube uses now",
            has(page, "/watch?v=DDDDDDDDDD4") && has(page, "Related &quot;one&quot;")
            && has(page, "Other Maker<br>5K views &middot; 1 year ago"));

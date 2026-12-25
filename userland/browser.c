@@ -4568,6 +4568,7 @@ static void build_noted(const char *note, const char *html, int len, int width,
    next load only: YouTube's or Twitch's application, run as it is. */
 static int site_readers_off;
 static int youtube_reader;
+static int reader_once, watch_click, watch_start;
 
 /* The pictures, as many as have come and how many are still coming,
    between the halves load said. */
@@ -4597,6 +4598,8 @@ static void status_compose(void) {
 
 static void load(const char *address, int width, int keep_scroll) {
     int readers = !site_readers_off;
+    int prefer_reader = reader_once, clicked = watch_click;
+    reader_once = watch_click = watch_start = 0;
     site_readers_off = 0;
     youtube_reader = 0;
     /* What was still coming for the last page is not this one's. */
@@ -4666,7 +4669,13 @@ static void load(const char *address, int width, int keep_scroll) {
         if (url_parse(full, &u)) from_google = 1;
     }
 
-    if (!load_post && readers) yt_watch_address(&u);
+    if (!load_post) {
+        yt_watch_address(&u);
+        if (yt_is_watch(&u) && !prefer_reader) {
+            readers = 0;
+            watch_start = clicked;
+        }
+    }
     url_copy(&here, &u);
     /* A file is read only for a page that is itself one (fetch.h). */
     web_files_ok = here.secure == URL_FILE;
@@ -5672,6 +5681,7 @@ static void open_window(const char *address) {
 static int follow_link(const char *href, const char *joined) {
     if (youtube_reader && w_same(href, "#zelr-watch")) {
         site_readers_off = 1;
+        watch_click = 1;
         return 1;
     }
     if (w_starts_fold(href, "play:")) {
@@ -5684,6 +5694,7 @@ static int follow_link(const char *href, const char *joined) {
         return 1;
     }
     if (!joined || !joined[0]) return 0;
+    watch_click = 1;
     set_address(joined);
     push_history(joined);
     nav_from_here();
@@ -6261,6 +6272,7 @@ int main(int argc, char **argv) {
             if (KEY_CTRL(raw) && (key_ctrl_letter(raw) == 'r' || key_ctrl_letter(raw) == 'u')) {
                 /* One reload with the original site's own scripts. */
                 site_readers_off = key_ctrl_letter(raw) == 'u';
+                reader_once = !site_readers_off;
                 want_load = dirty = 1;
                 continue;
             }
@@ -6438,6 +6450,18 @@ int main(int argc, char **argv) {
         if (jsdom_live() && jsdom_timers() && jsdom_changed()) {
             relayout(view_w - UI_PAD * 2);
             dirty = 1;
+        }
+        /* One play request for a clicked video. Never restart a pause
+           or change the user's mute or volume settings. */
+        if (watch_start && jsdom_live() && yt_is_watch(&here)) {
+            for (int i = 0; i < JD_MEDIA; i++) {
+                jdmedia *d = &jd_media[i];
+                if (!d->el || !d->ms || !d->vw || !jd_connected(d->node)) continue;
+                watch_start = 0;
+                if (d->paused && !d->error && !d->m.ended && d->m.position == 0)
+                    jd_player_command(i, JM_TOGGLE);
+                break;
+            }
         }
 
         /* A video's new frame is drawn, on its own when nothing else
@@ -6915,6 +6939,7 @@ int main(int argc, char **argv) {
         bx += 34 + UI_GAP;
         if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload")) {
             site_readers_off = in.shift;
+            reader_once = !in.shift;
             want_load = 1;
         }
         bx += 62 + UI_GAP;
