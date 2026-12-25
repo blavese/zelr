@@ -6195,7 +6195,9 @@ int main(int argc, char **argv) {
                 dirty = 1;
                 continue;
             }
-            if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'r') {
+            if (KEY_CTRL(raw) && (key_ctrl_letter(raw) == 'r' || key_ctrl_letter(raw) == 'u')) {
+                /* One reload with the original site's own scripts. */
+                site_readers_off = key_ctrl_letter(raw) == 'u';
                 want_load = dirty = 1;
                 continue;
             }
@@ -6848,7 +6850,10 @@ int main(int argc, char **argv) {
             want_load = 1;
         }
         bx += 34 + UI_GAP;
-        if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload")) want_load = 1;
+        if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload")) {
+            site_readers_off = in.shift;
+            want_load = 1;
+        }
         bx += 62 + UI_GAP;
 
         int finding = find_field.focused;

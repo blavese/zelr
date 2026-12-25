@@ -6949,7 +6949,7 @@ static void jd_setup_html(jctx *J) {
     }
     if ((p = jd_iface("HTMLMediaElement"))) {
         jd_reflect(J, p, "src", "src", JR_URL);
-        jd_reflect(J, p, "currentSrc", "src", JR_URL);
+        jd_accessor(J, p, "currentSrc", nat_media_current_src, 0);
         jd_reflect_bools(J, p, "autoplay loop controls");
         jd_reflect(J, p, "defaultMuted", "muted", JR_BOOL);
         jd_reflect_strs(J, p, "preload");

@@ -1724,9 +1724,16 @@ Ctrl+G searches the entire laid-out page. Type a word or phrase, use Enter
 for the next match or Up for the previous one, and Escape to close.
 Ctrl+R reloads the current page.
 
-YouTube short links and Shorts open as watch pages. The official player
-link is experimental. The player loaded but reported that the video was
-unavailable in testing. Go back for the description and preview frames.
+**Development branch.** If a media file fails before metadata arrives,
+the browser tries the next compatible source listed by the page. It keeps
+the volume and mute settings. Video boxes use the page's CSS aspect ratio
+while waiting for the first frame.
+
+YouTube short links and Shorts open as watch pages. Ctrl+U or Shift-click
+Reload opens the site's original page once. Ctrl+R restores the reader.
+YouTube playback remains unavailable in testing. The embedded player
+reported the video unavailable, and the full watch page loaded its player
+but received HTTP 403 when requesting media.
 
 Google's results are made by a program that first decides whether a
 person is asking, which is not something to get round, so a search asked of

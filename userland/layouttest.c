@@ -1629,6 +1629,14 @@ int main(void) {
         const litem *bb = box_of(by_id("b")), *vb = box_of(by_id("v"));
         okn("aspect-ratio makes a box as tall as its width says", bb && vb && bb->h == 100 && vb->h == 90,
             bb ? bb->h : -1);
+        lay("<style>video{aspect-ratio:16/9}#v{width:320px}#h{height:90px}"
+            "#f{width:80px;height:80px}</style><video id=v></video><video id=h></video>"
+            "<video id=f></video>", 640);
+        const litem *wide = image_of(by_id("v")), *tall = image_of(by_id("h")), *fixed = image_of(by_id("f"));
+        okn("video reserves its widescreen box before the first frame",
+            wide && wide->h == 180 && tall && tall->w == 160, wide ? wide->h : -1);
+        okn("explicit video dimensions override the preferred ratio",
+            fixed && fixed->w == 80 && fixed->h == 80, fixed ? fixed->h : -1);
     }
 
     /* --- a basis below the contents ------------------------------------------ */

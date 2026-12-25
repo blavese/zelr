@@ -4194,6 +4194,16 @@ int main(void) {
         media_passes(20);
         oks("and a src that names something that is not MP4 is refused, and says so", page.title >= 0 ? page.arena + page.title : "",
             "done NotSupportedError 4 3");
+        titled("<body><video id=v muted><source src='' ><source id=bad src=/clip.mp4>"
+               "<source src=/skip.webm type=video/webm><source src=/file.mp4 type=video/mp4></video>"
+               "<script>var v=document.getElementById('v'), misses=0;v.volume=0.5;"
+               "document.getElementById('bad').addEventListener('error',function(){misses++});"
+               "v.play().then(function(){document.title=['done',misses,v.videoWidth,v.muted,v.volume,"
+               "v.currentSrc.endsWith('/file.mp4')].join(' ')});"
+               "</script></body>");
+        media_passes(80);
+        oks("a failed source falls through without rejecting play or losing volume",
+            page.title >= 0 ? page.arena + page.title : "", "done 1 176 true 0.5 true");
 
         /* A file named as the src, as most pages name one: asked for by
            ranges, its pictures and its sound in one, played to the end. */
@@ -4250,6 +4260,13 @@ int main(void) {
         oks("PCM WAVE is a file source, not a MediaSource segment",
             titled("<script>document.title=new Audio().canPlayType('audio/wav')+' '+MediaSource.isTypeSupported('audio/wav');</script>"),
             "maybe false");
+        oks("media types accept spaced parameters and skip quoted metadata",
+            titled("<script>document.title=new Audio().canPlayType('video/mp4; note=\"a;b\"; codecs = \"avc1.64001F, mp4a.40.2\"');</script>"),
+            "probably");
+        oks("malformed codecs and unsupported raw AAC cannot claim playback",
+            titled("<script>document.title=['video/mp4; codecs=\"avc1.42001e;bad\"','video/mp4; codecs=avc1.4',"
+                   "'video/mp4; codecs=avc1.42zzzz','audio/aac','video/mp4; codecs=\"avc1.64001f'].some("
+                   "function(t){return MediaSource.isTypeSupported(t)})</script>"), "false");
         if (!inorder) { puts("          seen:"); for (int i = 0; i < media_nseen; i++) { putc(' '); putn(media_seen[i]); } putc('\n'); }
         jsdom_request_with(0);
         jsdom_at("");

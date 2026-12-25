@@ -201,7 +201,9 @@ v.addEventListener('error', function () { location.href = '/file-done?' + encode
 PAUSE_PAGE = """<!doctype html><html><head><title>pause</title><style>
 body{margin:0;background:#101010}
 video{display:block;width:640px;height:352px;margin:8px}
-</style></head><body><video id=v src="/film/long.mp4" autoplay></video><script>
+</style></head><body><video id=v autoplay>
+<source src="/film/missing.mp4" type="video/mp4">
+<source src="/film/long.mp4" type="video/mp4"></video><script>
 var v = document.getElementById('v'), at = [], step = 0, held = '';
 v.addEventListener('playing', function () { if (!step) fetch('/mse-note?pause-playing'); });
 v.addEventListener('timeupdate', function () {
@@ -505,6 +507,9 @@ def main():
     c.add("and while the file's stretches come late (longest wait %d ms, %d ranges)" % (rworst, len(RANGES)),
           len(RANGES) >= 2 and 0 <= rworst < 1000)
     c.add("the file is asked for by ranges, its moov found after its media", len(RANGES) >= 2)
+    c.add("a 404 on the first source falls through to the playable file",
+          ASKED.get("/film/missing.mp4", 0) == 1 and ASKED.get("/film/long.mp4", 0) > 0 and
+          "pause-playing" in NOTES)
     c.add("a file sent on elsewhere is asked for there after its first stretch (asked where it was %d times, %d ranges)"
           % (ASKED.get("/film/moved.mp4", 0), len(RANGES)),
           ASKED.get("/film/moved.mp4", 0) == 1 and len(RANGES) >= 2)

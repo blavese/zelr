@@ -1753,8 +1753,8 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
         if (w_len(clean) == 11 && (!vid[0] || w_same(vid, clean))) {
             sp_raw(&p, "<p><a href=\"https://www.youtube.com/embed/");
             sp_raw(&p, clean);
-            sp_raw(&p, "\">Try YouTube's player</a> <small>Experimental. If playback fails, "
-                       "go back for the description and preview frames.</small></p>\n");
+            sp_raw(&p, "\">Try YouTube's player</a> <small>Experimental. Ctrl+U loads the full "
+                       "watch page here. Ctrl+R restores the reader.</small></p>\n");
         }
         if (bare)
             sp_raw(&p, "<p><small>What it is was read from the tags YouTube's page has for search "

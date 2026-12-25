@@ -54,6 +54,7 @@ typedef struct {
     int     last_progress;
     int     vw, vh;              /* the size last told by resize */
     int     error;               /* MediaError's code, 0 for none */
+    int     source, retry;       /* selected <source> child, or -1 for src */
     jobj   *promises[8];         /* play()s waiting for playing */
     int     npromises;
     int     pic_w, pic_h;        /* the latest frame, lent to the browser */
@@ -61,6 +62,7 @@ typedef struct {
     /* A file named as the src: its address, or the bytes a blob: or data:
        address held (in the region, reached from here). */
     char    url[URL_TEXT];
+    jstr   *selected;            /* currentSrc before network redirects */
     jstr   *bytes;
     /* The stretch under way (the browser's id for it, plus one; 0 for
        none), and where it starts. */
@@ -187,36 +189,61 @@ static jobj *jd_ms_lookup(const char *url) {
    (avc1/avc3 with the baseline, main, extended or high profile) and AAC-LC.
    2 for a type with codecs that are all ours, 1 for MP4 named without
    them, 0 for anything else. */
+static int jd_type_space(char c) { return c == ' ' || c == '\t'; }
+
 static int jd_media_type(const char *t, int len) {
     int i = 0;
-    while (i < len && t[i] == ' ') i++;
+    while (i < len && jd_type_space(t[i])) i++;
     int video = 0;
     if (len - i >= 9 && w_starts_fold(t + i, "video/mp4")) { video = 1; i += 9; }
     else if (len - i >= 9 && w_starts_fold(t + i, "audio/mp4")) i += 9;
-    else if (len - i >= 9 && w_starts_fold(t + i, "audio/aac")) return 2;
     else return 0;
-    while (i < len && t[i] == ' ') i++;
+    while (i < len && jd_type_space(t[i])) i++;
     if (i >= len) return 1;
     if (t[i] != ';') return 0;
     int codecs = 0;
     while (i < len) {
-        while (i < len && (t[i] == ';' || t[i] == ' ')) i++;
+        if (t[i++] != ';') return 0;
+        while (i < len && jd_type_space(t[i])) i++;
         int ns = i;
-        while (i < len && t[i] != '=' && t[i] != ';') i++;
+        while (i < len && t[i] != '=' && t[i] != ';' && !jd_type_space(t[i])) i++;
         int is_codecs = i - ns == 6 && w_starts_fold(t + ns, "codecs");
-        if (i >= len || t[i] != '=') continue;
+        while (i < len && jd_type_space(t[i])) i++;
+        if (i >= len || t[i] != '=') return 0;
         i++;
+        while (i < len && jd_type_space(t[i])) i++;
         int quoted = i < len && t[i] == '"';
         if (quoted) i++;
-        while (i < len && (quoted ? t[i] != '"' : t[i] != ';')) {
-            while (i < len && (t[i] == ' ' || t[i] == ',')) i++;
-            int cs = i;
-            while (i < len && t[i] != ',' && t[i] != '"' && t[i] != ';' && t[i] != ' ') i++;
-            int cl = i - cs;
-            if (!cl || !is_codecs) continue;
+        /* Bound the parameter before reading codecs. A semicolon inside
+           quotes belongs to the value and must not stall the parser. */
+        int at = i;
+        while (i < len && t[i] != (quoted ? '"' : ';')) {
+            if (!quoted && t[i] == '"') return 0;
+            i++;
+        }
+        int end = i;
+        if (quoted) {
+            if (i == len) return 0;
+            i++;
+            while (i < len && jd_type_space(t[i])) i++;
+        }
+        if (!is_codecs) continue;
+        if (codecs || at == end) return 0;
+        while (at < end) {
+            while (at < end && jd_type_space(t[at])) at++;
+            int cs = at;
+            while (at < end && t[at] != ',') at++;
+            int last = at;
+            while (last > cs && jd_type_space(t[last - 1])) last--;
+            int cl = last - cs;
+            if (!cl || (at < end && ++at == end)) return 0;
             const char *c = t + cs;
             int good = 0;
-            if (cl >= 6 && (w_starts_fold(c, "avc1.") || w_starts_fold(c, "avc3."))) {
+            if (cl == 11 && (w_starts_fold(c, "avc1.") || w_starts_fold(c, "avc3."))) {
+                for (int k = 5; k < 11; k++) {
+                    int ch = w_lower(c[k]);
+                    if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return 0;
+                }
                 /* The profile is the first two hex digits: 42 baseline, 4D
                    main, 58 extended, 64 high. */
                 int p = (w_lower(c[5]) << 8) | w_lower(c[6]);
@@ -228,7 +255,6 @@ static int jd_media_type(const char *t, int len) {
             if (!good) return 0;
             codecs++;
         }
-        if (quoted && i < len) i++;
     }
     return codecs ? 2 : 1;
 }
@@ -343,9 +369,18 @@ static double jd_media_now(int s) {
     return t;
 }
 
+static int jd_media_candidate(int first);
+
 static void jd_media_fail(int s, int code, const char *why) {
     jdmedia *d = &jd_media[s];
     if (d->error) return;
+    if (code == 4 && !d->ready && !d->ms && d->source >= 0) {
+        jd_mq_add(0, d->source, "error");
+        if (jd_media_candidate(jd_doc->nodes[d->source].next) >= 0) {
+            d->retry = 1;
+            return;
+        }
+    }
     jd_media_say(why);
     d->error = code;
     d->net = code == 4 ? JM_NET_NO_SOURCE : JM_NET_IDLE;
@@ -773,6 +808,9 @@ static void jd_media_reset_slot(int s, int tell) {
     media_open(&d->m);
     d->ready = JM_NOTHING;
     d->net = JM_NET_EMPTY;
+    d->source = -1;
+    d->selected = 0;
+    d->retry = 0;
     d->seeking = d->waiting = d->ended_told = d->loaded_told = 0;
     d->error = 0;
     d->vw = d->vh = 0;
@@ -784,19 +822,26 @@ static void jd_media_reset_slot(int s, int tell) {
 
 /* The source an element names: its src, or the first <source> child of a
    type it plays (or of no type). */
+static int jd_media_candidate(int first) {
+    for (int c = first; c >= 0; c = jd_doc->nodes[c].next) {
+        if (!jd_is_element(c) || !w_same_fold(dom_tag_name(jd_doc, c), "source")) continue;
+        const char *s = jd_attr(c, "src");
+        if (!s || !*s) continue;
+        const char *ty = jd_attr(c, "type");
+        if (ty && *ty && !jd_file_type(ty)) continue;
+        return c;
+    }
+    return -1;
+}
+
 static const char *jd_media_source(int node) {
     const char *src = jd_attr(node, "src");
     if (src) return src;
-    for (int c = jd_doc->nodes[node].first; c >= 0; c = jd_doc->nodes[c].next) {
-        if (!jd_is_element(c) || !w_same_fold(dom_tag_name(jd_doc, c), "source")) continue;
-        const char *s = jd_attr(c, "src");
-        if (!s) continue;
-        const char *ty = jd_attr(c, "type");
-        if (ty && *ty && !jd_file_type(ty)) continue;
-        return s;
-    }
-    return 0;
+    int c = jd_media_candidate(jd_doc->nodes[node].first);
+    return c < 0 ? 0 : jd_attr(c, "src");
 }
+
+static void jd_media_attach(int s, const char *src);
 
 /* The standard's load algorithm, as far as this goes: let go of what was
    there, find the source, and attach its MediaSource. */
@@ -811,11 +856,21 @@ static void jd_media_load(int node) {
     jval vol = jd_kept(d->el, jd_k_mvol), mu = jd_kept(d->el, jd_k_mmuted);
     if (vol.t == JS_NUM) d->m.volume = vol.num;
     if (mu.t == JS_BOOL) d->m.muted = mu.b;
-    const char *src = jd_media_source(node);
+    const char *src = jd_attr(node, "src");
+    if (!src) {
+        d->source = jd_media_candidate(jd_doc->nodes[node].first);
+        if (d->source >= 0) src = jd_attr(d->source, "src");
+    }
     if (!src || !src[0]) return;
     d->net = JM_NET_LOADING;
     jd_media_tell(s, "loadstart");
+    jd_media_attach(s, src);
+}
+
+static void jd_media_attach(int s, const char *src) {
+    jdmedia *d = &jd_media[s];
     jstr *whole = jd_resolve_str(&jd_J, src);
+    d->selected = whole ? whole : js_str(&jd_J, src);
     const char *addr = whole ? whole->s : src;
     jobj *ms = jd_ms_lookup(addr);
     if (!ms) {
@@ -1142,6 +1197,12 @@ static jval nat_media_quality(jctx *J, jval t, jval *a, int n) {
     return js_from_obj(o);
 }
 
+static jval nat_media_current_src(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    int s = jd_media_of(t);
+    return js_from_str(s >= 0 && jd_media[s].selected ? jd_media[s].selected : js_str(J, ""));
+}
+
 static jval nat_media_src_object(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)t; (void)a; (void)n;
     return js_null();
@@ -1403,11 +1464,35 @@ static int jd_media_pump(void) {
     jd_media_release_card();
     for (int s = 0; s < JD_MEDIA; s++) {
         jdmedia *d = &jd_media[s];
-        if (!d->el || (!d->ms && !d->m.file) || d->error) continue;
+        if (!d->el || d->error) continue;
+        if (d->retry) {
+            /* Advance one candidate per pass, after the child's error
+               handler. Keep the original play promise and volume. */
+            d->retry = 0;
+            int next = jd_media_candidate(jd_doc->nodes[d->source].next);
+            d->source = next;
+            if (next < 0) {
+                jd_media_fail(s, 4, "no playable sources remain");
+                continue;
+            }
+            jd_media_ask_end(d);
+            int muted = d->m.muted;
+            double volume = d->m.volume;
+            media_close(&d->m);
+            media_open(&d->m);
+            d->m.volume = volume;
+            d->m.muted = muted;
+            d->url[0] = 0;
+            d->bytes = 0;
+            jd_media_attach(s, jd_attr(next, "src"));
+            told++;
+            continue;
+        }
+        if (!d->ms && !d->m.file) continue;
         /* A file's next stretch, one a pass: each holds the browser while
            it comes. */
         if (d->m.file && jd_media_file_step(s)) told++;
-        if (d->error) continue;
+        if (d->error || d->retry) continue;
         jd_media_judge(s);
         if (d->ready < JM_METADATA) continue;
         if (jd_media_sound_owner < 0 && jd_media_audible(d)) {

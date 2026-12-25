@@ -2403,9 +2403,15 @@ static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
     }
     int w = st->width, h = st->height;
     if (L->measuring && st->width_pct) w = -1;
-    if (w < 0 && h < 0) { w = iw; h = ih; }
-    else if (w < 0) w = (int)((long long)h * iw / ih);
-    else if (h < 0) h = (int)((long long)w * ih / iw);
+    /* The preferred ratio sizes the box, not the bitmap drawn into it. */
+    int rw = iw, rh = ih;
+    if (st->ratio_w > 0 && st->ratio_h > 0) {
+        rw = st->ratio_w;
+        rh = st->ratio_h;
+    }
+    if (w < 0 && h < 0) w = iw;
+    if (w < 0) w = (int)((long long)h * rw / rh);
+    else if (h < 0) h = (int)((long long)w * rh / rw);
     if (st->max_width >= 0 && w > st->max_width && !(L->measuring && st->width_pct)) {
         h = (int)((long long)h * st->max_width / (w > 0 ? w : 1));
         w = st->max_width;
