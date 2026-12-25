@@ -941,6 +941,28 @@ static int form_of(int el) {
     return -1;
 }
 
+/* Space and a click choose a radio the same way. Choosing it again
+   leaves it checked and does not fire another input or change event. */
+static int activate_choice(int el, int kind) {
+    if (kind == CTL_CHECK) {
+        field_set_checked(el, !field_checked(el));
+        return 1;
+    }
+    if (field_checked(el)) return 0;
+    const char *name = dom_attr(&doc, el, "name");
+    int form = form_of(el);
+    if (name && *name) {
+        for (int i = 0; i < doc.count; i++) {
+            if (lay_control_kind(&doc, i) != CTL_RADIO || !field_checked(i)) continue;
+            if (form_of(i) != form) continue;
+            const char *other = dom_attr(&doc, i, "name");
+            if (other && w_same(other, name)) field_set_checked(i, 0);
+        }
+    }
+    field_set_checked(el, 1);
+    return 1;
+}
+
 static void focus_control(int el) {
     focus_node = el;
     focus_field.focused = 0;
@@ -6076,9 +6098,7 @@ int main(int argc, char **argv) {
                        way instead (jsdom.h, jsdom_submitting). */
                     if (!jsdom_submitting(f)) submit_form(f);
                 } else if (ck == CTL_CHECK || ck == CTL_RADIO) {
-                    if (k == ' ') {
-                        field_set_checked(focus_node,
-                                          !field_checked(focus_node));
+                    if (k == ' ' && activate_choice(focus_node, ck)) {
                         jsdom_toggled(focus_node);
                         relayout(view_w - UI_PAD * 2);    /* as a click does */
                     }
@@ -6537,27 +6557,10 @@ int main(int argc, char **argv) {
                    with a hidden checkbox) follow it, and did not. */
                 int toggled = 0;
 
-                if (ck == CTL_CHECK) {
-                    field_set_checked(node_under, !field_checked(node_under));
+                if (ck == CTL_CHECK || ck == CTL_RADIO) {
+                    toggled = activate_choice(node_under, ck);
                     give_focus(node_under);
-                    jsdom_toggled(node_under);
-                    toggled = 1;
-                } else if (ck == CTL_RADIO) {
-                    /* One of a name at a time, which is the only thing that
-                       makes a radio button different from a checkbox. */
-                    const char *nm = dom_attr(&doc, node_under, "name");
-                    int mine = form_of(node_under);
-                    if (nm && *nm)
-                        for (int i = 0; i < doc.count; i++) {
-                            if (lay_control_kind(&doc, i) != CTL_RADIO) continue;
-                            if (form_of(i) != mine) continue;
-                            const char *o = dom_attr(&doc, i, "name");
-                            if (o && w_same(o, nm)) field_set_checked(i, 0);
-                        }
-                    field_set_checked(node_under, 1);
-                    give_focus(node_under);
-                    jsdom_toggled(node_under);
-                    toggled = 1;
+                    if (toggled) jsdom_toggled(node_under);
                 } else if (ck == CTL_BUTTON) {
                     const char *t = dom_attr(&doc, node_under, "type");
                     /* The page's keyboard goes to the button; the browser

@@ -403,6 +403,25 @@ def main():
                   got is not None and "find=owls" in pairs_of(got[1]))
             if got is not None and "find=owls" not in pairs_of(got[1]):
                 print("      the server was sent %r" % (got,))
+
+            # Select the second radio, press Space on an already selected
+            # radio in another group, then toggle an ordinary checkbox.
+            mon.send("sendkey ctrl-l", settle=0.5)
+            vm.type("http://%s/radios\n" % srv.host)
+            c.add("the keyboard form loads", vm.wait_serial("/radios -- radio keys --", timeout=30))
+            srv.forget()
+            for key in ("tab", "tab", "spc", "tab", "spc", "tab", "spc", "ret"):
+                mon.send("sendkey " + key, settle=0.4)
+            for _ in range(60):
+                if srv.received():
+                    break
+                time.sleep(0.5)
+            sent = srv.received()
+            pairs = pairs_of(sent[0][1]) if sent else set()
+            c.add("Space selects only the new radio in its group",
+                  "pick=new" in pairs and "pick=old" not in pairs)
+            c.add("Space keeps a selected radio checked", "keep=yes" in pairs)
+            c.add("Space still toggles a checkbox", "extra=yes" in pairs)
         finally:
             vm.stop()
             try:

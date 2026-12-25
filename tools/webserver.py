@@ -1596,6 +1596,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(POSTED)
         elif path == "/search-bar":
             self._send(SEARCH_BAR)
+        elif path == "/radios":
+            self._send(b'<html><head><title>radio keys</title></head><body><form action="/said">'
+                       b'<input type="radio" name="pick" value="old" checked>Old '
+                       b'<input type="radio" name="pick" value="new">New '
+                       b'<input type="radio" name="keep" value="yes" checked>Keep '
+                       b'<input type="checkbox" name="extra" value="yes">Extra'
+                       b'</form></body></html>')
         elif path == "/said":
             self._said("get", query)
         elif path == "/second":
