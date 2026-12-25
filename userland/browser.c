@@ -1002,9 +1002,22 @@ static void focus_control(int el) {
  * agree about.
  */
 static int find_item = -1;        /* the run holding the match, or -1 */
+static int find_last = -1;
 
-static char fold_ch(char c) {
-    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+/* Match the spaces between runs that publish_text gives the desktop. */
+static int match_run(int i, const char *p, const char *q) {
+    while (*q) {
+        if (*p) {
+            if (w_lower(*p++) != w_lower(*q++)) return -1;
+        } else {
+            if (*q++ != ' ') return -1;
+            if (!*q) break;
+            do { i++; } while (i < page.nitems && (page.items[i].kind != LK_TEXT || page.items[i].at < 0));
+            if (i >= page.nitems) return -1;
+            p = page.text + page.items[i].at;
+        }
+    }
+    return i;
 }
 
 static void publish_text(void) {
@@ -1035,17 +1048,18 @@ static void find_show(int which, int view_h) {
         if (it->kind != LK_TEXT || it->at < 0) continue;
         const char *t = page.text + it->at;
         for (int k = 0; t[k]; k++) {
-            int j = 0;
-            while (j < qn && t[k + j] && fold_ch(t[k + j]) == fold_ch(q[j])) j++;
-            if (j < qn) continue;
+            int last = match_run(i, t + k, q);
+            if (last < 0) continue;
             if (seen == which) {
                 find_item = i;
+                find_last = last;
                 scroll = it->y - view_h / 3;
                 if (scroll < 0) scroll = 0;
                 return;
             }
             seen++;
-            k += j - 1;
+            if (last != i || qn > w_len(t + k)) break;
+            k += qn - 1;
         }
     }
 }
@@ -3637,7 +3651,7 @@ static void number_into(char *out, int v) {
  * whatever it is. */
 #define DOWNLOADS "/home/downloads"
 
-enum { BODY_PAGE, BODY_FILE, BODY_PICTURE, BODY_VIDEO };
+enum { BODY_PAGE, BODY_FILE, BODY_PICTURE, BODY_VIDEO, BODY_AUDIO };
 
 static int body_kind(const response_t *r) {
     char cd[128];
@@ -3647,7 +3661,9 @@ static int body_kind(const response_t *r) {
     const char *t = r->ctype;
     if (!t[0]) return BODY_PAGE;
     if (w_starts_fold(t, "image/")) return BODY_PICTURE;
-    if (w_starts_fold(t, "video/mp4") || w_starts_fold(t, "audio/mp4")) return BODY_VIDEO;
+    if (w_starts_fold(t, "video/mp4")) return BODY_VIDEO;
+    if (w_starts_fold(t, "audio/mp4") || w_starts_fold(t, "audio/x-m4a") ||
+        w_starts_fold(t, "audio/wav") || w_starts_fold(t, "audio/x-wav")) return BODY_AUDIO;
     if (w_starts_fold(t, "text/") || w_starts_fold(t, "application/json") || w_starts_fold(t, "application/ld+json")
         || w_starts_fold(t, "application/xhtml") || w_starts_fold(t, "application/xml")
         || w_starts_fold(t, "application/rss") || w_starts_fold(t, "application/atom")
@@ -4416,12 +4432,11 @@ static void show_start(int width) {
         "<form action=\"https://lite.duckduckgo.com/lite/\" method=\"get\">"
         "<input type=\"text\" name=\"q\" size=\"44\"> <input type=\"submit\" value=\"search\"></form>"
         "<p><small>or type an address, or words to look for, into the bar above; "
-        "<a href=\"about:history\">history</a></small></p>"
+        "<a href=\"about:history\">history</a>. Ctrl+G finds words on a page. Ctrl+R reloads.</small></p>"
         "<!--bookmarks-->"
         "<h2>sites</h2><ul>"
         "<li><a href=\"https://www.youtube.com/results?search_query=music\">YouTube</a> "
-        "<small>searches, videos and channels, read from YouTube's own data; videos are "
-        "listed with frames from them, not played</small></li>"
+        "<small>search, channels, preview frames and a link to try the official player</small></li>"
         "<li><a href=\"https://www.twitch.tv/\">Twitch</a> "
         "<small>who is live, the categories and the channels, from Twitch's API; a live "
         "channel plays from its page's watch link</small></li>"
@@ -4649,6 +4664,7 @@ static void load(const char *address, int width, int keep_scroll) {
         if (url_parse(full, &u)) from_google = 1;
     }
 
+    if (!load_post && readers) yt_watch_address(&u);
     url_copy(&here, &u);
     /* A file is read only for a page that is itself one (fetch.h). */
     web_files_ok = here.secure == URL_FILE;
@@ -4780,7 +4796,7 @@ static void load(const char *address, int width, int keep_scroll) {
         big = 0;
         return;
     }
-    if (kind == BODY_PICTURE || kind == BODY_VIDEO) {
+    if (kind == BODY_PICTURE || kind == BODY_VIDEO || kind == BODY_AUDIO) {
         /* On a page of its own, asked for again by the page's own picture
            or video; the address escaped for the attribute it goes in. */
         int w = 0;
@@ -4792,19 +4808,24 @@ static void load(const char *address, int width, int keep_scroll) {
         for (const char *p = "</title>"; *p; p++) src[w++] = *p;
         const char *open_ = kind == BODY_PICTURE
             ? "<style>body{margin:0;background:#202124}img{display:block;margin:0 auto;max-width:100%}</style><img src=\""
-            : "<style>body{margin:0;background:#000}video{display:block;width:100%}</style><video autoplay src=\"";
+            : kind == BODY_AUDIO ? "<style>body{background:#192332;color:#edf3fc;padding:32px}</style>"
+              "<h1>Audio</h1><p>Use the controls below. Ctrl+K pauses or resumes. Ctrl+M mutes.</p>"
+              "<audio controls autoplay src=\""
+            : "<style>body{margin:0;background:#000}video{display:block;width:100%}</style><video controls autoplay src=\"";
         for (const char *p = open_; *p && w < SRC_MAX - 64; p++) src[w++] = *p;
         for (const char *p = address; *p && w < SRC_MAX - 64; p++) {
             if (*p == '"') { src[w++] = '%'; src[w++] = '2'; src[w++] = '2'; }
             else if (*p == '<') { src[w++] = '%'; src[w++] = '3'; src[w++] = 'C'; }
+            else if (*p == '&') { for (const char *q = "&amp;"; *q; q++) src[w++] = *q; }
             else src[w++] = *p;
         }
-        for (const char *p = kind == BODY_PICTURE ? "\" alt=\"\">" : "\"></video>"; *p; p++) src[w++] = *p;
+        const char *end = kind == BODY_PICTURE ? "\" alt=\"\">" : kind == BODY_AUDIO ? "\"></audio>" : "\"></video>";
+        for (const char *p = end; *p; p++) src[w++] = *p;
         src[w] = 0;
         int f2, s2;
         build(src, w, width, 1, &f2, &s2);
         if (!keep_scroll) scroll = 0;
-        say(kind == BODY_PICTURE ? "a picture: " : "a video: ", reply.ctype);
+        say(kind == BODY_PICTURE ? "a picture: " : kind == BODY_AUDIO ? "audio: " : "a video: ", reply.ctype);
         if (big) free(big);
         big = 0;
         return;
@@ -4850,7 +4871,7 @@ static void load(const char *address, int width, int keep_scroll) {
 
     if (rc >= 400) say("the server said this page is not there", 0);
     else if (read_site > 0)
-        say("read from the data in YouTube's page: it cannot play the videos", 0);
+        say("read from the data in YouTube's page", 0);
     else if (page_unhidden)
         say("this page hides itself until its own script rebuilds it; "
             "shown as it arrived", 0);
@@ -5408,7 +5429,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             continue;
         }
 
-        if (i == find_item) {
+        if (find_item >= 0 && i >= find_item && i <= find_last && it->kind == LK_TEXT && it->at >= 0) {
             /* Behind the words rather than over them, so they stay
                readable: a find that hides what it found is a find that
                makes somebody scroll back to it. */
@@ -5900,6 +5921,124 @@ static void browser_wait(int win) {
     ui_wait(win);
 }
 
+/* Search only the laid-out words. A phrase may cross a line wrap or a
+   change of style. A match selects the same words a drag would select. */
+static char find_text[128];
+static ui_field find_field = { find_text, sizeof(find_text), 0, 0, 0, 0 };
+static int find_index = -1;
+
+static int find_end(int i, const char *q) {
+    if (page.items[i].kind != LK_TEXT || page.items[i].at < 0) return -1;
+    const char *word = page.text + page.items[i].at;
+    for (; *word; word++) {
+        int last = match_run(i, word, q);
+        if (last >= 0) return last;
+    }
+    return -1;
+}
+
+static void find_word(int direction, int height) {
+    int i = find_index;
+    sel_on = sel_all = 0;
+    find_index = -1;
+    if (!find_text[0]) return;
+    for (int n = 0; n < page.nitems; n++) {
+        i += direction;
+        if (i < 0) i = page.nitems - 1;
+        if (i >= page.nitems) i = 0;
+        int end = find_end(i, find_text);
+        if (end < 0) continue;
+        find_index = i;
+        const litem *a = &page.items[i], *b = &page.items[end];
+        sel_ax = a->x + a->w / 2; sel_ay = a->y + a->h / 2;
+        sel_bx = b->x + b->w / 2; sel_by = b->y + b->h / 2;
+        sel_on = 1;
+        scroll = a->y - height / 3;
+        if (scroll < 0) scroll = 0;
+        return;
+    }
+}
+
+/* Media controls live below the page, so even an audio element with no
+   layout box is reachable. The selected slot lasts only for this page. */
+static int player = -1;
+static int player_key(u32 raw) {
+    if (player < 0 || !KEY_CTRL(raw)) return 0;
+    int key = KEY_CODE(raw);
+    int cmd = key_ctrl_letter(raw) == 'k' ? JM_TOGGLE : key_ctrl_letter(raw) == 'm' ? JM_MUTE :
+              key == KEY_LEFT ? JM_BACK : key == KEY_RIGHT ? JM_FORWARD :
+              key == KEY_UP ? JM_MORE : key == KEY_DOWN ? JM_LESS : -1;
+    if (cmd < 0) return 0;
+    jd_player_command(player, cmd);
+    return 1;
+}
+
+static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h) {
+    jdmedia *d = &jd_media[player];
+    int next = jd_player_next(player);
+    const char *labels[] = { d->paused ? (d->m.ended ? "Replay" : "Play") : "Pause",
+                             d->m.muted ? "Unmute" : "Mute", "-", "+", "-10s", "+10s", "Next" };
+    static const int widths[] = { 68, 78, 34, 34, 54, 54, 56 };
+    int x = 4, y = h - UI_ROW;
+    rect(s, 0, y, w, UI_ROW, t->panel);
+    for (int i = 0; i < 7; i++) {
+        if (i == 6 && next == player) break;
+        int bw = widths[i];
+        if (x + bw >= w) break;
+        int over = ui_hit(in, x, y, bw, UI_ROW);
+        rect(s, x, y + 1, bw, UI_ROW - 2, over ? t->accent : t->raised);
+        face_centred(s, x, y, bw, UI_ROW, labels[i], t->fg, UI_FACE_BODY);
+        if (over && in->released) {
+            in->released = 0;
+            if (i == 6) player = next;
+            else jd_player_command(player, i);
+            return 1;
+        }
+        x += bw + 3;
+    }
+    if (w - x >= 150) {
+        char info[80], value[16];
+        int n = 0;
+        number_into(value, (int)(100 * d->m.volume + 0.5));
+        for (char *p = value; *p; p++) info[n++] = *p;
+        info[n++] = '%';
+        for (int i = 0; i < 2; i++) {
+            double seconds = i ? d->m.duration : jd_media_now(player);
+            if (!(seconds >= 0 && seconds < 3600000)) break;
+            int sec = (int)seconds;
+            info[n++] = ' ';
+            if (i) info[n++] = '/';
+            info[n++] = ' ';
+            number_into(value, sec / 60);
+            for (char *p = value; *p; p++) info[n++] = *p;
+            info[n++] = ':';
+            info[n++] = '0' + sec % 60 / 10;
+            info[n++] = '0' + sec % 10;
+        }
+        info[n] = 0;
+        ui_label(s, t, x + 4, y + (UI_ROW - face_h(UI_FACE_BODY)) / 2,
+                 d->error ? "Cannot play media" : !media_have_sound ? "No sound card" :
+                 d->waiting ? "Buffering..." : info);
+        int left = x + 204, span = w - left - 14;
+        double duration = d->m.duration;
+        if (!d->error && span >= 72 && duration > 0 && duration < 3600000) {
+            double at = jd_media_now(player);
+            int fill = at >= duration ? span : at > 0 ? (int)(span * (at / duration)) : 0;
+            int cy = y + UI_ROW / 2;
+            rect(s, left, cy - 2, span, 4, t->stroke);
+            rect(s, left, cy - 2, fill, 4, t->accent);
+            rect(s, left + fill - 2, cy - 6, 5, 12, t->fg);
+            if (in->released && ui_hit(in, left, y, span + 1, UI_ROW)) {
+                in->released = 0;
+                jval target = js_num(duration * ((double)(in->mx - left) / span));
+                nat_media_set_time(&jd_J, js_from_obj(d->el), &target, 1);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     src = (char *)map(SRC_MAX, PROT_READ | PROT_WRITE);
     cssbuf = (char *)map(CSS_MAX, PROT_READ | PROT_WRITE);
@@ -5935,6 +6074,7 @@ int main(int argc, char **argv) {
     int last_hover = -2;
     int dirty = 1;              /* something changed and a frame is owed */
     int video_due = 0;          /* a video has a new frame (draw_video_frames) */
+    int player_stamp = -1;
 
     /* Started on something, which may equally be an address or a thing to
        look for: `browser an operating system` should search for one. */
@@ -6025,6 +6165,44 @@ int main(int argc, char **argv) {
         for (int ki = 0; ki < in.nkeys; ki++) {
             u32 raw = in.keys[ki];
             u32 k = KEY_CODE(raw);
+            /* Ctrl+F is the desktop's search. Ctrl+G searches the entire
+               page, including words beyond the desktop's 4 KiB sample. */
+            if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'g') {
+                if (focus_node >= 0) give_focus(-1);
+                bar.focused = bar_fresh = 0;
+                suggest_clear();
+                find_field.focused = 1;
+                find_field.len = find_field.cursor = 0;
+                find_item = find_index = -1;
+                find_text[0] = 0;
+                sel_on = menu_open = 0;
+                dirty = 1;
+                continue;
+            }
+            if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'l' && find_field.focused) {
+                find_field.focused = 0;
+                sel_on = 0;
+            }
+            if (find_field.focused) {
+                if (k == 27) { find_field.focused = 0; sel_on = 0; }
+                else if (k == '\n' || k == KEY_DOWN || k == KEY_UP)
+                    find_word(k == KEY_UP || in.shift ? -1 : 1, view_h);
+                else {
+                    ui_field_key(&find_field, raw);
+                    find_index = -1;
+                    find_word(1, view_h);
+                }
+                dirty = 1;
+                continue;
+            }
+            if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'r') {
+                want_load = dirty = 1;
+                continue;
+            }
+            if (!bar.focused && focus_node < 0 && player_key(raw)) {
+                dirty = 1;
+                continue;
+            }
             /* Escape puts the right button's menu away and does nothing
                else: the page and the bar never hear it. */
             if (menu_open && k == 27) {
@@ -6283,6 +6461,16 @@ int main(int argc, char **argv) {
          * the chrome is drawn before the page rather than after it, so that
          * the half a frame anybody can catch is a window with its toolbar and
          * part of a page rather than a page with no window around it. */
+        int slot = jd_player_next(player < 0 ? -1 : player - 1);
+        if (slot != player) { player = slot; dirty = 1; }
+        if (player >= 0) {
+            jdmedia *d = &jd_media[player];
+            double pos = jd_media_now(player);
+            int stamp = (pos >= 0 && pos < 3600000 ? (int)pos : 0) * 256 +
+                        d->paused + 2 * d->m.muted + 4 * d->waiting + 8 * !!d->error +
+                        16 * (int)(d->m.volume * 10);
+            if (player_stamp != stamp) { dirty = 1; player_stamp = stamp; }
+        }
         if (in.mx != last_mx || in.my != last_my) dirty = 1;
         if (in.nkeys || in.pressed || in.released || in.middle_pressed || in.middle_released || in.right_pressed
             || scrolled)
@@ -6323,6 +6511,8 @@ int main(int argc, char **argv) {
             win_commit(win);
 
             load(address, view_w - UI_PAD * 2, 0);
+            player = jd_player_next(-1);
+            find_field.focused = 0;
 
             /* Where it landed, which is not always where it was sent: a
                redirect is a different address and the bar has to say so, or
@@ -6661,18 +6851,27 @@ int main(int argc, char **argv) {
         if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload")) want_load = 1;
         bx += 62 + UI_GAP;
 
-        int go_w = 40;
+        int finding = find_field.focused;
+        int go_w = finding ? 58 : 40;
         int field_w = w - bx - go_w - UI_GAP - UI_PAD;
         if (field_w < 80) field_w = 80;
         sg_bar_x = bx;
         sg_bar_w = field_w;
-        if (ui_field_draw(&s, &in, &t, bx, UI_PAD, field_w, &bar,
+        if (find_field.focused) {
+            ui_field_draw(&s, &in, &t, bx, UI_PAD, field_w, &find_field, "Find on this page");
+        } else if (ui_field_draw(&s, &in, &t, bx, UI_PAD, field_w, &bar,
                           "type an address"))
             bar_fresh = 1;
         if (ui_button_primary(&s, &in, &t, bx + field_w + UI_GAP, UI_PAD,
-                              go_w, "Go")) {
-            push_history(address);
-            want_load = 1;
+                              go_w, finding ? "Next" : "Go")) {
+            if (finding) {
+                find_field.focused = 1;
+                find_word(1, view_h);
+                dirty = 1;
+            } else {
+                push_history(address);
+                want_load = 1;
+            }
         }
 
         /* --- and what it is doing ------------------------------------------ */
@@ -6686,7 +6885,12 @@ int main(int argc, char **argv) {
                     left = hover;
                 }
             }
-            ui_statusbar(&s, &t, w, h, left, title[0] ? title : "zelr");
+            if (find_field.focused)
+                ui_statusbar(&s, &t, w, h, find_text[0] && find_index < 0 ? "No match" : "Find on this page",
+                             "Enter next  /  Up previous  /  Esc close");
+            else if (player >= 0 && over_link < 0) {
+                if (player_bar(&s, &in, &t, w, h)) dirty = 1;
+            } else ui_statusbar(&s, &t, w, h, left, title[0] ? title : "zelr");
         }
 
         /* --- and the page under it ------------------------------------------ */

@@ -594,6 +594,19 @@ static void checks(void) {
     /* --- a video ----------------------------------------------------------------- */
     {
         int n = yt("https://www.youtube.com/watch?v=CCCCCCCCCC3", YT_WATCH);
+        url_t shared;
+        at_url("https://youtu.be/CCCCCCCCCC3?t=42", &shared);
+        ok("a shared video keeps its id and query", yt_watch_address(&shared)
+           && w_same(shared.path, "/watch?v=CCCCCCCCCC3&t=42") && site_is_youtube(&shared));
+        at_url("https://m.youtube.com/shorts/01234567_-a", &shared);
+        ok("shorts open on their watch page", yt_watch_address(&shared)
+           && w_same(shared.path, "/watch?v=01234567_-a"));
+        at_url("https://youtu.be/CCCCCCCCCC3/other", &shared);
+        ok("a subpath is left alone", !yt_watch_address(&shared));
+        at_url("https://www.youtube.com/embed/CCCCCCCCCC3", &shared);
+        char player[128];
+        ok("the reader leaves the official player intact",
+           !site_youtube(&shared, YT_WATCH, w_len(YT_WATCH), player, sizeof(player)));
         okn("a watch page is read into a page", n > 0, n);
         ok("headed by its title, escaped", has(page, "<h1>A &lt;b&gt;bold&lt;/b&gt; title</h1>")
            && has(page, "<title>A &lt;b&gt;bold&lt;/b&gt; title - YouTube</title>"));
@@ -602,7 +615,9 @@ static void checks(void) {
            has(page, "<b><a href=\"/channel/UC3\">Maker</a></b> &middot; 1,234,567 views &middot; 1:02:05"));
         ok("its description, lines kept and escapes undone",
            has(page, "line one<br>line two \xE2\x86\x92 https://example.com/?a=1&amp;b=2"));
-        ok("and that YouTube will not send the video, said", has(page, "refuse to send the video"));
+        ok("the official player is linked for this video alone",
+           has(page, "href=\"https://www.youtube.com/embed/CCCCCCCCCC3\"")
+           && !has(page, "/embed/DDDDDDDDDD4"));
         ok("the videos beside it, from the view model YouTube uses now",
            has(page, "/watch?v=DDDDDDDDDD4") && has(page, "Related &quot;one&quot;")
            && has(page, "Other Maker<br>5K views &middot; 1 year ago"));

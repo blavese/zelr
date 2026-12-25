@@ -100,6 +100,7 @@ rem An ordinary machine: one processor, a SATA disk, a network card. This is
 rem the configuration most likely to just work.
 echo Booting zelr. Close the window to stop it.
 "%QEMU%" -machine q35,%ACCEL% -smp 2 -m 512 -no-reboot ^
+  -device intel-hda -device hda-output ^
   -drive "file=zelr.img,format=raw,if=none,id=d0" ^
   -device ahci,id=ahci -device ide-hd,drive=d0,bus=ahci.0 ^
   -netdev user,id=n0 -device e1000,netdev=n0 ^
@@ -135,6 +136,7 @@ if not exist "build\zelr.iso" (
 )
 echo Booting zelr on UEFI, four processors, NVMe. Close the window to stop it.
 "%QEMU%" -machine q35,%ACCEL% -smp 4 -m 1024 -no-reboot ^
+  -device intel-hda -device hda-output ^
   -drive "if=pflash,format=raw,readonly=on,file=%FW%" ^
   -cdrom build\zelr.iso -boot d ^
   -drive "file=zelr.img,format=raw,if=none,id=nv0" ^
@@ -155,6 +157,7 @@ if not exist "build\zelr.iso" (
 )
 echo Booting the disc image. Close the window to stop it.
 "%QEMU%" -machine q35,%ACCEL% -smp 2 -m 512 -no-reboot -cdrom build\zelr.iso -boot d ^
+  -device intel-hda -device hda-output ^
   -drive "file=zelr.img,format=raw,if=none,id=d0" ^
   -device ahci,id=ahci -device ide-hd,drive=d0,bus=ahci.0 ^
   -netdev user,id=n0 -device e1000,netdev=n0 -serial stdio

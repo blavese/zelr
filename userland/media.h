@@ -72,6 +72,7 @@ typedef struct {
     /* Sound. */
     aac_dec *adec;
     int a_open, a_rate, a_chans;
+    int pcm_bytes;                       /* bytes per PCM sample in a WAVE file, zero for AAC */
     short *queue;
     int qhead, qlen;
     double a_next;                       /* the decoding time of the next audio sample to decode */
@@ -437,6 +438,66 @@ static int media_file_moov(media_t *m, const u8 *p, long long n) {
     return 0;
 }
 
+static u32 media_le16(const u8 *p) { return p[0] | ((u32)p[1] << 8); }
+static u32 media_le32(const u8 *p) { return media_le16(p) | (media_le16(p + 2) << 16); }
+
+/* A PCM WAVE is already indexed by frame number. Group it in blocks that
+   fit the audio queue and reuse the file loader for ranges and seeking.
+   Skip padded metadata chunks before the samples in the first stretch. */
+static int media_wave(media_t *m, const u8 *p, long long n) {
+    if (n < 12 || mp4_u32(p + 8) != MP4_T('W','A','V','E')) return -1;
+    long long limit = 8LL + media_le32(p + 4);
+    if (m->file_size && limit > m->file_size) return -1;
+    int rate = 0, channels = 0, bytes = 0, align = 0;
+    for (long long off = 12; off + 8 <= n && off + 8 <= limit; ) {
+        u32 type = mp4_u32(p + off);
+        long long len = media_le32(p + off + 4);
+        off += 8;
+        if (off + len > limit) return -1;
+        if (type == MP4_T('f','m','t',' ')) {
+            if (len < 16 || off + len > n || media_le16(p + off) != 1) return -1;
+            channels = media_le16(p + off + 2);
+            rate = (int)media_le32(p + off + 4);
+            int bits = media_le16(p + off + 14);
+            if (rate < 8000 || rate > 48000 || (bits != 8 && bits != 16) ||
+                (channels != 1 && channels != 2)) return -1;
+            bytes = bits / 8;
+            align = channels * bytes;
+            if (media_le16(p + off + 12) != (u32)align) return -1;
+        } else if (type == MP4_T('d','a','t','a')) {
+            if (!align || !len || len % align) return -1;
+            long long frames = len / align;
+            if (frames > 200000LL * 1024) return -1;
+            int blocks = (int)((frames + 1023) / 1024);
+            mp4_entry *index = (mp4_entry *)malloc(sizeof(mp4_entry) * (u64)blocks);
+            if (!index) return -1;
+            for (int i = 0; i < blocks; i++) {
+                int start = i * 1024;
+                int count = frames - start < 1024 ? (int)(frames - start) : 1024;
+                index[i].off = off + (long long)start * align;
+                index[i].dts = start;
+                index[i].size = count * align;
+                index[i].cto = 0;
+                index[i].dur = count;
+                index[i].key = 1;
+            }
+            media_source *s = &m->src[0];
+            s->init.n = s->used = s->have_init = 1;
+            s->kind = s->init.t[0].kind = MP4_AUDIO;
+            s->init.t[0].timescale = rate;
+            s->init.t[0].channels = channels;
+            m->pcm_bytes = bytes;
+            m->duration = (double)frames / rate;
+            m->fx[0] = index;
+            m->fn[0] = blocks;
+            m->file_ready = 1;
+            return 0;
+        }
+        off += len + (len & 1);
+    }
+    return -1;
+}
+
 /* Bytes [at, at + n) of the file, and its whole length when the answer said
    (0 when not). -1 with why said when the file is not one this reads. */
 static int media_file_feed(media_t *m, long long at, const u8 *p, long long n, long long total) {
@@ -444,6 +505,9 @@ static int media_file_feed(media_t *m, long long at, const u8 *p, long long n, l
     if (total > 0) m->file_size = total;
     if (!m->file_ready) {
         if (at != m->file_scan) return 0;
+        if (at == 0 && n >= 4 && mp4_u32(p) == MP4_T('R','I','F','F'))
+            return media_wave(m, p, n);
+        if (n < 8) return -1;
         /* Box by box from where the looking had got to. */
         long long off = 0;
         while (off + 8 <= n) {
@@ -547,10 +611,11 @@ static double media_seconds(const media_t *m) {
 static double media_clock(media_t *m) {
     if (!m->playing) return m->position;
     double now = media_seconds(m);
-    if (m->a_open && media_have_sound && m->a_rate) {
+    if (m->a_open && !m->no_sound && media_have_sound && m->a_rate) {
         zelr_sound snd;
         int queued = sound_info(&snd) == 0 ? (int)snd.queued : 0;
-        if (m->qlen > 0 || queued > 0) {
+        /* Two interpolation samples alone can never reach the device. */
+        if (m->qlen > 2 || queued > 0) {
             double t = m->a_end - (double)m->qlen / m->a_rate - (media_dev_rate ? (double)queued / media_dev_rate : 0);
             if (t < m->position) t = m->position;
             m->clock_pos = t;
@@ -567,6 +632,7 @@ static void media_seek(media_t *m, double t) {
     m->clock_pos = t;
     m->clock_at = media_seconds(m);
     m->qlen = 0;
+    m->frac = 0;
     m->a_next = t;
     m->a_end = t;
     m->vnext = t;
@@ -594,6 +660,7 @@ __attribute__((unused)) static void media_pause(media_t *m) {
        to, and what the card still holds is dropped: it is past here. */
     media_drop_sound(m);
     m->qlen = 0;
+    m->frac = 0;
     m->a_next = m->position;
     m->a_end = m->position;
 }
@@ -608,32 +675,47 @@ static void media_sound_step(media_t *m) {
         for (int i = 0; i < s->init.n; i++) if (s->init.t[i].kind == MP4_AUDIO) t = &s->init.t[i];
         if (!t) continue;
         if (!m->a_open) {
-            if (!m->adec) m->adec = (aac_dec *)malloc(sizeof(aac_dec));
             if (!m->queue) m->queue = (short *)malloc((u64)MEDIA_QUEUE * 4);
-            if (!m->adec || !m->queue || !aac_open(m->adec, t->sfi, t->channels ? t->channels : 2)) return;
+            if (!m->queue) return;
+            if (m->pcm_bytes) {
+                m->a_rate = (int)t->timescale;
+                m->a_chans = t->channels;
+            } else {
+                if (!m->adec) m->adec = (aac_dec *)malloc(sizeof(aac_dec));
+                if (!m->adec || !aac_open(m->adec, t->sfi, t->channels ? t->channels : 2)) return;
+                m->a_rate = AAC_RATES[m->adec->rate_idx].rate;
+                m->a_chans = m->adec->channels;
+            }
             m->a_open = 1;
-            m->a_rate = AAC_RATES[m->adec->rate_idx].rate;
-            m->a_chans = m->adec->channels;
             m->step = (u32)(((u64)m->a_rate << 16) / (u32)(media_dev_rate ? media_dev_rate : m->a_rate));
             m->a_end = m->position;
         }
         static short pcm[1024 * AAC_MAX_CH];
         while (m->qlen + 1024 < MEDIA_QUEUE && m->a_end < media_clock(m) + 2.0) {
             media_sample *x = s->head;
-            while (x && (x->kind != MP4_AUDIO || x->pts + 0.001 < m->a_next)) x = x->next;
+            while (x && (x->kind != MP4_AUDIO || (m->pcm_bytes ?
+                   x->pts + x->dur <= m->a_next + 0.000001 : x->pts + 0.001 < m->a_next))) x = x->next;
             if (!x) break;
+            int start = 0, frames = 1024;
+            if (m->pcm_bytes) {
+                frames = x->len / (m->pcm_bytes * m->a_chans);
+                if (frames < 1 || frames > 1024) return;
+                if (x->pts < m->a_next) start = (int)((m->a_next - x->pts) * m->a_rate + 0.5);
+                for (int i = 0; i < frames * m->a_chans; i++)
+                    pcm[i] = m->pcm_bytes == 1 ? (short)(((int)x->data[i] - 128) * 256)
+                                               : (short)media_le16(x->data + 2 * i);
+            }
             m->a_next = x->pts + (x->dur > 0 ? x->dur : 1024.0 / m->a_rate);
-            if (aac_decode(m->adec, x->data, x->len, pcm) != 1024) continue;
+            if (!m->pcm_bytes && aac_decode(m->adec, x->data, x->len, pcm) != 1024) continue;
             if (m->qlen == 0) m->a_end = x->pts;
-            for (int i = 0; i < 1024 && m->qlen < MEDIA_QUEUE; i++) {
+            for (int i = start; i < frames && m->qlen < MEDIA_QUEUE; i++) {
                 int at = (m->qhead + m->qlen) % MEDIA_QUEUE;
-                int v = m->muted ? 0 : (int)(m->volume * 256);
                 short l = pcm[i * m->a_chans], r = m->a_chans > 1 ? pcm[i * m->a_chans + 1] : l;
-                m->queue[at * 2] = (short)((l * v) >> 8);
-                m->queue[at * 2 + 1] = (short)((r * v) >> 8);
+                m->queue[at * 2] = l;
+                m->queue[at * 2 + 1] = r;
                 m->qlen++;
             }
-            m->a_end = x->pts + 1024.0 / m->a_rate;
+            m->a_end = x->pts + (double)frames / m->a_rate;
         }
         break;
     }
@@ -641,6 +723,11 @@ static void media_sound_step(media_t *m) {
     zelr_sound snd;
     if (sound_info(&snd) != 0) return;
     int room = (int)snd.room;
+    /* The decode queue can hold seconds of sound. Apply gain on output
+       and leave at most a quarter second committed to the device. */
+    int ahead = media_dev_rate / 4 - (int)snd.queued;
+    if (room > ahead) room = ahead;
+    int gain = m->muted ? 0 : (int)(m->volume * 65536 + 0.5);
     static short out[4096 * 2];
     while (room > 64 && m->qlen > 2) {
         int made = 0, want = room < 4096 ? room : 4096;
@@ -648,7 +735,8 @@ static void media_sound_step(media_t *m) {
             int i0 = m->qhead, i1 = (m->qhead + 1) % MEDIA_QUEUE, f = (int)(m->frac & 0xFFFF);
             for (int c = 0; c < media_dev_chans; c++) {
                 int cc = c < 2 ? c : 1, a = m->queue[i0 * 2 + cc], b = m->queue[i1 * 2 + cc];
-                out[made * media_dev_chans + c] = (short)(a + (((b - a) * f) >> 16));
+                int sample = a + (int)(((long long)(b - a) * f) >> 16);
+                out[made * media_dev_chans + c] = (short)((sample * gain) >> 16);
             }
             made++;
             m->frac += m->step;

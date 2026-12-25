@@ -235,6 +235,13 @@ static int jd_media_type(const char *t, int len) {
 
 static int jd_media_type_str(jstr *s) { return s ? jd_media_type(s->s, (int)s->len) : 0; }
 
+/* A WAVE file is playable by an element, not appendable to a SourceBuffer. */
+static int jd_file_type(const char *type) {
+    if (w_same_fold(type, "audio/wav") || w_same_fold(type, "audio/x-wav") ||
+        w_same_fold(type, "audio/wave")) return 1;
+    return jd_media_type(type, w_len(type));
+}
+
 /* --- time ranges ---------------------------------------------------------------------------- */
 
 static jval jd_ranges(jctx *J, const double *r, int n) {
@@ -785,7 +792,7 @@ static const char *jd_media_source(int node) {
         const char *s = jd_attr(c, "src");
         if (!s) continue;
         const char *ty = jd_attr(c, "type");
-        if (ty && !jd_media_type(ty, w_len(ty))) continue;
+        if (ty && *ty && !jd_file_type(ty)) continue;
         return s;
     }
     return 0;
@@ -867,7 +874,8 @@ static jval nat_media_load(jctx *J, jval t, jval *a, int n) {
 
 static jval nat_media_can_play(jctx *J, jval t, jval *a, int n) {
     (void)t;
-    int v = jd_media_type_str(jd_arg_str(J, a, n, 0));
+    jstr *type = jd_arg_str(J, a, n, 0);
+    int v = type ? jd_file_type(type->s) : 0;
     return jd_str(v == 2 ? "probably" : v == 1 ? "maybe" : "");
 }
 
@@ -1056,7 +1064,7 @@ static jval nat_media_set_volume(jctx *J, jval t, jval *a, int n) {
     if (J->sig != JS_OK) return js_undef();
     if (!(v >= 0 && v <= 1)) return js_throw_dom(J, "IndexSizeError", "a volume is from 0 to 1");
     jval was = jd_kept(t.obj, jd_k_mvol);
-    if (was.t == JS_NUM && was.num == v) return js_undef();
+    if ((was.t == JS_NUM ? was.num : 1) == v) return js_undef();
     jd_keep(t.obj, jd_k_mvol, js_num(v));
     int s = jd_media_of(t);
     if (s >= 0) { jd_media[s].m.volume = v; jd_media_tell(s, "volumechange"); }
@@ -1334,7 +1342,7 @@ static int jd_media_file_step(int s) {
             w_copy(d->url, sizeof(d->url), rp.url, sizeof(d->url));
         jd_media_ask_end(d);
     }
-    if (r < 0) jd_media_fail(s, d->ready ? 3 : 4, d->m.src[0].why[0] ? d->m.src[0].why : "the file is not MP4 this plays");
+    if (r < 0) jd_media_fail(s, d->ready ? 3 : 4, d->m.src[0].why[0] ? d->m.src[0].why : "unsupported or incomplete media file");
     else {
         int now = ticks();
         if (now - d->last_progress >= 35) { d->last_progress = now; jd_media_tell(s, "progress"); }
@@ -1345,6 +1353,29 @@ static int jd_media_file_step(int s) {
 /* Lends the slot that has the card's sound, so two elements never write
    into it at once. */
 static int jd_media_sound_owner = -1;
+
+static int jd_media_audible(jdmedia *d) {
+    if (!d->el || d->error || !d->m.playing || d->m.muted || d->m.volume <= 0) return 0;
+    for (int k = 0; k < MEDIA_SOURCES; k++)
+        if (d->m.src[k].kind & MP4_AUDIO) return 1;
+    return 0;
+}
+
+/* Silent video uses the wall clock. When the card changes hands, discard
+   what belonged to the old player and start the new one at its own time. */
+static void jd_media_release_card(void) {
+    if (jd_media_sound_owner < 0) return;
+    jdmedia *d = &jd_media[jd_media_sound_owner];
+    if (jd_media_audible(d)) return;
+    media_t *m = &d->m;
+    m->position = media_clock(m);
+    media_drop_sound(m);
+    m->clock_pos = m->position;
+    m->clock_at = media_seconds(m);
+    m->no_sound = 1;
+    m->qlen = m->frac = 0;
+    jd_media_sound_owner = -1;
+}
 
 static int jd_media_pump(void) {
     int told = 0;
@@ -1369,6 +1400,7 @@ static int jd_media_pump(void) {
     jd_mq_n -= count;
     for (int b = 0; b < JD_SBUFS && !jd_spent(); b++)
         if (jd_sb[b].self && jd_sb[b].updating) { jd_sb_work(b); js_drain(&jd_J); told++; }
+    jd_media_release_card();
     for (int s = 0; s < JD_MEDIA; s++) {
         jdmedia *d = &jd_media[s];
         if (!d->el || (!d->ms && !d->m.file) || d->error) continue;
@@ -1378,7 +1410,10 @@ static int jd_media_pump(void) {
         if (d->error) continue;
         jd_media_judge(s);
         if (d->ready < JM_METADATA) continue;
-        if (jd_media_sound_owner < 0 && d->m.playing) jd_media_sound_owner = s;
+        if (jd_media_sound_owner < 0 && jd_media_audible(d)) {
+            jd_media_sound_owner = s;
+            d->m.a_next = d->m.a_end = d->m.position;
+        }
         d->m.no_sound = jd_media_sound_owner != s;
         int fresh = media_step(&d->m);
         if (fresh) {
@@ -1410,7 +1445,7 @@ static int jd_media_pump(void) {
             }
             jd_media_clock(s);
         }
-        if (!d->m.playing && jd_media_sound_owner == s) jd_media_sound_owner = -1;
+        if (jd_media_sound_owner == s) jd_media_release_card();
     }
     return told;
 }
@@ -1428,7 +1463,10 @@ static int jd_media_due(void) {
         if (d->ask) best = 1;
         else if (d->m.file && media_file_want(&d->m, &from, &len)) return 0;
         if (d->m.playing) return 1;
-        if (d->ready >= JM_METADATA && !d->m.frames_shown) best = 2;
+        /* An audio-only element will never have a first picture. */
+        if (d->ready >= JM_METADATA && !d->m.frames_shown && best < 0)
+            for (int k = 0; k < MEDIA_SOURCES; k++)
+                if (d->m.src[k].kind & MP4_VIDEO) best = 2;
     }
     return best;
 }
@@ -1451,6 +1489,46 @@ static void jd_media_reset(void) {
 }
 
 /* --- for the browser ------------------------------------------------------------------------ */
+
+/* A controls element may have no script at all. Keep the buttons and
+   shortcuts on the same path as the page's own controls and events. */
+enum { JM_TOGGLE, JM_MUTE, JM_LESS, JM_MORE, JM_BACK, JM_FORWARD };
+
+static inline int jd_player_next(int after) {
+    if (!jd_open) return -1;
+    for (int i = 1; i <= JD_MEDIA; i++) {
+        int s = (after + i) % JD_MEDIA;
+        jdmedia *d = &jd_media[s];
+        if (d->el && (d->net != JM_NET_EMPTY || d->ms) &&
+            jd_attr(d->node, "controls") && jd_connected(d->node)) return s;
+    }
+    return -1;
+}
+
+static inline void jd_player_command(int slot, int cmd) {
+    if (!jd_open || slot < 0 || slot >= JD_MEDIA) return;
+    jdmedia *d = &jd_media[slot];
+    if (!d->el || d->error) return;
+    jval el = js_from_obj(d->el), arg;
+    if (cmd == JM_TOGGLE) {
+        if (d->paused) nat_media_play(&jd_J, el, 0, 0);
+        else nat_media_pause(&jd_J, el, 0, 0);
+    } else if (cmd == JM_MUTE) {
+        arg = js_bool(!d->m.muted);
+        nat_media_set_muted(&jd_J, el, &arg, 1);
+    } else if (cmd == JM_LESS || cmd == JM_MORE) {
+        int percent = (int)(d->m.volume * 100 + 0.5) + (cmd == JM_LESS ? -10 : 10);
+        arg = js_num(percent < 0 ? 0 : percent > 100 ? 1 : percent / 100.0);
+        nat_media_set_volume(&jd_J, el, &arg, 1);
+        if (cmd == JM_MORE && d->m.muted) {
+            arg = js_bool(0);
+            nat_media_set_muted(&jd_J, el, &arg, 1);
+        }
+    } else if (d->ready >= JM_METADATA && (cmd == JM_BACK || cmd == JM_FORWARD)) {
+        arg = js_num((d->seeking ? d->seek_to : jd_media_now(slot)) + (cmd == JM_BACK ? -10 : 10));
+        nat_media_set_time(&jd_J, el, &arg, 1);
+    }
+}
 
 /* The latest picture of a <video>, three bytes a pixel, or 0 while it has
    none. */

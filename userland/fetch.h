@@ -995,7 +995,7 @@ static inline const char *web_file_type(const char *path) {
         { ".png", "image/png" }, { ".jpg", "image/jpeg" }, { ".jpeg", "image/jpeg" },
         { ".gif", "image/gif" }, { ".webp", "image/webp" }, { ".svg", "image/svg+xml" },
         { ".txt", "text/plain" }, { ".md", "text/plain" }, { ".c", "text/plain" }, { ".h", "text/plain" },
-        { ".mp4", "video/mp4" },
+        { ".mp4", "video/mp4" }, { ".m4a", "audio/mp4" }, { ".wav", "audio/wav" },
     };
     int n = 0;
     while (path[n]) n++;

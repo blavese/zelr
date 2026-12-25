@@ -4214,6 +4214,42 @@ int main(void) {
         inorder = media_nseen == MEDIA_VIDEO_FRAMES;
         for (int i = 0; i < media_nseen && inorder; i++) if (media_seen[i] != i) inorder = 0;
         ok("every picture of it Windows' decoding, in order, asked for in more than one stretch", inorder && media_asks >= 2);
+        titled("<body><video autoplay muted src=/file.mp4></video><audio autoplay src=/file.mp4></audio>"
+               "<button id=swap onclick=\"document.title=String(changes);a.volume=0;v.muted=false;\">swap</button>"
+               "<button id=clear onclick=\"v.src='';a.volume=0.5;\">clear</button>"
+               "<script>var v=document.querySelector('video'), a=document.querySelector('audio'), changes=0;"
+               "a.addEventListener('volumechange',function(){changes++});a.volume=1;</script></body>");
+        media_passes(12);
+        ok("a muted preview leaves the card for an audible player",
+           jd_media_sound_owner == 1 && jd_media[0].m.playing && jd_media[1].m.playing);
+        jsdom_click(dom_by_id(&page, "swap"));
+        oks("setting the default volume to one does not announce a change",
+            page.title >= 0 ? page.arena + page.title : "", "0");
+        media_passes(5);
+        ok("zero volume gives the other player the card", jd_media_sound_owner == 0);
+        jsdom_click(dom_by_id(&page, "clear"));
+        media_passes(5);
+        ok("clearing a playing source returns the card", jd_media_sound_owner == 1);
+        titled("<body><video controls src=/file.mp4></video><audio controls src=/file.mp4></audio></body>");
+        media_passes(8);
+        ok("the controls can reach both players and wrap", jd_player_next(-1)==0 &&
+           jd_player_next(0)==1 && jd_player_next(1)==0);
+        jd_player_command(0, JM_TOGGLE);
+        jd_player_command(0, JM_LESS);
+        jd_player_command(0, JM_MUTE);
+        ok("starting, lowering volume and muting leave the other player paused",
+           !jd_media[0].paused && jd_media[0].m.muted && jd_media[0].m.volume == 0.9 && jd_media[1].paused);
+        jd_player_command(0, JM_MORE);
+        jd_player_command(0, JM_TOGGLE);
+        jd_player_command(0, JM_FORWARD);
+        ok("raising volume unmutes and skipping ahead stops at the duration",
+           jd_media[0].paused && !jd_media[0].m.muted && jd_media[0].m.volume == 1 &&
+           jd_media[0].seek_to > 0 && jd_media[0].seek_to == jd_media[0].m.duration);
+        jd_player_command(0, JM_BACK);
+        ok("skipping back stops at zero", jd_media[0].seek_to == 0);
+        oks("PCM WAVE is a file source, not a MediaSource segment",
+            titled("<script>document.title=new Audio().canPlayType('audio/wav')+' '+MediaSource.isTypeSupported('audio/wav');</script>"),
+            "maybe false");
         if (!inorder) { puts("          seen:"); for (int i = 0; i < media_nseen; i++) { putc(' '); putn(media_seen[i]); } putc('\n'); }
         jsdom_request_with(0);
         jsdom_at("");

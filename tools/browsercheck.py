@@ -272,6 +272,34 @@ def main():
             c.add("and it is on paper rather than on the desktop",
                   count_in(px, w, PAGE, PAPER) > 200000, shot)
 
+            # The page's own find, independent of desktop search.
+            mon.send("sendkey ctrl-g", settle=0.4)
+            vm.type("ITEM")
+            selected = (0xAC, 0xCE, 0xF7)
+            w1, h1, p1, shot1, matched = mon.wait_screen(
+                "br-find", lambda w, h, p: count_in(p, w, PAGE, selected) > 80, timeout=12)
+            c.add("find on page highlights a word regardless of case", matched, shot1)
+            mon.send("sendkey ret", settle=0.5)
+            w2, h2, p2, shot2, advanced = mon.wait_screen(
+                "br-next", lambda w, h, p: count_in(p, w, PAGE, selected) > 80
+                and region(p, w, PAGE) != region(p1, w1, PAGE), timeout=12)
+            c.add("Enter moves to the next match", advanced, shot2)
+            mon.send("sendkey up", settle=0.4)
+            _, _, _, shot3, prev = mon.wait_screen(
+                "br-prev", lambda w, h, p: region(p, w, PAGE) == region(p1, w1, PAGE), timeout=12)
+            c.add("Up returns to the previous match", prev, shot3)
+            mon.send("sendkey ctrl-g", settle=0.4)
+            vm.type("to another")
+            _, _, _, shot4, phrase = mon.wait_screen(
+                "br-phrase", lambda w, h, p: count_in(p, w, PAGE, selected) > 350, timeout=12)
+            c.add("a phrase finds both words", phrase, shot4)
+            mon.send("sendkey esc", settle=0.4)
+            _, _, _, shot5, cleared = mon.wait_screen(
+                "br-escape", lambda w, h, p: region(p, w, PAGE) == first, timeout=12)
+            c.add("Escape leaves the page as it was", cleared, shot5)
+            if "--find-only" in sys.argv:
+                return c.report(keep=keep)
+
             # --- a link, found where it is drawn ---------------------------
             spot = centre_of(px, w, SCREEN_H, LINK, within=PAGE)
             c.add("the one link on it is drawn in the accent",

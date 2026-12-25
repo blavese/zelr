@@ -27,21 +27,24 @@ if [ ! -f "$DISK" ]; then
   echo "creating $DISK (16 MiB)"
   head -c 16777216 /dev/zero > "$DISK"
 fi
-COMMON=(-kernel build/zelr.bin -m 64 -no-reboot
+COMMON=(-kernel build/zelr.bin -no-reboot
         -drive "file=$DISK,format=raw,if=ide,index=0"
         -netdev user,id=n0 -device rtl8139,netdev=n0)
+SOUND=(-device intel-hda -device hda-output)
 case "$1" in
   -i) shift
       python tools/mkiso.py
-      exec "$QEMU" -cdrom build/zelr.iso -boot d -m 64 -no-reboot            -drive "file=$DISK,format=raw,if=ide,index=0"            -netdev user,id=n0 -device rtl8139,netdev=n0 -serial stdio "$@" ;;
+      exec "$QEMU" -cdrom build/zelr.iso -boot d -m 512 -no-reboot \
+          -drive "file=$DISK,format=raw,if=ide,index=0" \
+          -netdev user,id=n0 -device rtl8139,netdev=n0 "${SOUND[@]}" -serial stdio "$@" ;;
   -T) shift
       set +e
-      "$QEMU" "${COMMON[@]}" -append selftest -serial stdio -display none \
+      "$QEMU" "${COMMON[@]}" -m 64 -append selftest -serial stdio -display none \
               -device isa-debug-exit,iobase=0xf4,iosize=0x04 "$@"
       st=$?
       # isa-debug-exit reports (code<<1)|1, so 1 means the kernel exited 0
       [ $st -eq 1 ] && exit 0
       exit $st ;;
-  -t) shift; exec "$QEMU" "${COMMON[@]}" -serial stdio -display none "$@" ;;
-  *)  exec "$QEMU" "${COMMON[@]}" -serial stdio "$@" ;;
+  -t) shift; exec "$QEMU" "${COMMON[@]}" -m 64 -serial stdio -display none "$@" ;;
+  *)  exec "$QEMU" "${COMMON[@]}" -m 512 "${SOUND[@]}" -serial stdio "$@" ;;
 esac

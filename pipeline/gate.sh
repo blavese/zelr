@@ -524,6 +524,7 @@ if [ "$MODE" = "screen" ] || [ "$MODE" = "full" ]; then
   # plays it, and what the element told, the colours in its box and the
   # recording are looked at.
   msetest() { keep timeout 600 python tools/msecheck.py; }
+  wavetest() { keep timeout 180 python tools/wavecheck.py; }
 
   # A machine with no network card joins a wireless network through the
   # shell and gets an address over it: the simulated access point as its
@@ -587,7 +588,7 @@ if [ "$MODE" = "screen" ] || [ "$MODE" = "full" ]; then
   # visited. It was briefly three steps as well, which made it flaky and
   # starved whatever ran beside it -- every poll in there writes a two
   # megabyte screenshot, and three at once is a gigabyte of writes.
-  # All 90 checks can take over ten minutes even on an otherwise idle
+  # These checks can take over ten minutes even on an otherwise idle
   # host. Leave room for the last pages without changing any page timeout.
   browsertest() { keep timeout 1200 python tools/browsercheck.py; }
 
@@ -792,6 +793,7 @@ if [ "$MODE" = "screen" ] || [ "$MODE" = "full" ]; then
   par_start "a stream is heard whole and at its pitch" playtest
   par_start "a stream of fragmented MP4 is heard and seen" playtest_fmp4
   par_start "a page plays a film by media source extensions" msetest
+  par_start "the browser plays stereo PCM and controls its volume" wavetest
   par_start "a machine joins a wireless network and gets an address" wifitest
   par_start "a frame sends the part of the screen that changed" frametest
   par_start "a usb stick mounts, and files copy off it" mounttest

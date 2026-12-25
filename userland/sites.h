@@ -675,6 +675,32 @@ static inline int site_is_youtube(const url_t *u) {
     return site_host_is(u, H);
 }
 
+/* A shared short link and a Short both name the same watch page. Keep
+   playlist and time parameters. Never rewrite another host or a subpath. */
+static inline int yt_watch_address(url_t *u) {
+    if (u->secure == URL_FILE || u->port != (u->secure ? 443 : 80)) return 0;
+    const char *id = 0;
+    if (w_same_fold(u->host, "youtu.be") && u->path[0] == '/') id = u->path + 1;
+    else if (site_is_youtube(u) && w_starts_fold(u->path, "/shorts/")) id = u->path + 8;
+    if (!id) return 0;
+    for (int i = 0; i < 11; i++) {
+        char c = id[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_')) return 0;
+    }
+    if (id[11] && id[11] != '?') return 0;
+    char path[URL_PATH];
+    if (9 + w_len(id) >= URL_PATH) return 0;
+    w_copy(path, URL_PATH, "/watch?v=", 9);
+    w_copy(path + 9, URL_PATH - 9, id, URL_PATH - 9);
+    if (id[11]) path[20] = '&';
+    w_copy(u->path, URL_PATH, path, URL_PATH);
+    w_copy(u->host, URL_HOST, "www.youtube.com", URL_HOST);
+    u->secure = 1;
+    u->port = 443;
+    return 1;
+}
+
 #define YT_FIELD 512
 
 /* Where a channel's page is, from the object that names it: the address
@@ -1614,7 +1640,7 @@ static inline void yt_meta_video(const char *s, int n, char *who, int wcap, char
 /* The page, from YouTube's own. 0 when there is nothing in it to read. */
 static inline int site_youtube(const url_t *u, const char *s, int n, char *out, int cap) {
     site_youtube_feed_for[0] = 0;
-    if (!site_is_youtube(u) || n <= 0) return 0;
+    if (!site_is_youtube(u) || n <= 0 || w_starts_fold(u->path, "/embed/")) return 0;
     /* The data by the names it has had for years, or failing those any
        video's id at all: nothing below depends on what the data is called. */
     if (site_search(s, 0, n, "ytInitialData") < 0
@@ -1723,8 +1749,13 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
         if (num[0]) { sp_raw(&p, " &middot; "); sp_num(&p, site_atoll(num)); sp_raw(&p, " views"); }
         if (!live && length > 0) { sp_raw(&p, " &middot; "); yt_duration(&p, length); }
         if (live) sp_raw(&p, " &middot; live");
-        sp_raw(&p, "</p>\n<p><small>YouTube's servers refuse to send the video itself to this "
-                   "browser.</small></p>\n");
+        sp_raw(&p, "</p>\n");
+        if (w_len(clean) == 11 && (!vid[0] || w_same(vid, clean))) {
+            sp_raw(&p, "<p><a href=\"https://www.youtube.com/embed/");
+            sp_raw(&p, clean);
+            sp_raw(&p, "\">Try YouTube's player</a> <small>Experimental. If playback fails, "
+                       "go back for the description and preview frames.</small></p>\n");
+        }
         if (bare)
             sp_raw(&p, "<p><small>What it is was read from the tags YouTube's page has for search "
                        "engines, because its data no longer says.</small></p>\n");

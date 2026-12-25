@@ -132,6 +132,24 @@ static void on_pes(void *ctx, int type, long long pts, const u8 *p, int n) {
 }
 
 int main(void) {
+    /* 8-bit mono with a padded one-byte metadata chunk. */
+    static u8 wave[] = {
+        'R','I','F','F',50,0,0,0,'W','A','V','E','J','U','N','K',1,0,0,0,7,0,
+        'f','m','t',' ',16,0,0,0,1,0,1,0,64,31,0,0,64,31,0,0,1,0,8,0,
+        'd','a','t','a',4,0,0,0,0,128,255,128
+    };
+    media_open(&med);
+    media_file_open(&med);
+    ok("PCM metadata padding and short final block", feed_file(wave, sizeof(wave)) == 0 &&
+       med.file_ready && med.pcm_bytes == 1 && med.src[0].head &&
+       med.src[0].head->len == 4 && med.src[0].head->data[2] == 255 && med.duration == 0.0005);
+    media_close(&med);
+    media_open(&med);
+    media_file_open(&med);
+    ok("a truncated WAVE is refused", feed_file(wave, sizeof(wave) - 1) < 0);
+    wave[42] = 2;          /* blockAlign in the fmt chunk */
+    ok("the PCM alignment must agree with the channel count", feed_file(wave, sizeof(wave)) < 0);
+    media_close(&med);
     puts("media\n");
     const h264_case *c = &H264_CASES[MEDIA_VIDEO_CASE];
 

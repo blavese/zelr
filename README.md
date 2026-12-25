@@ -87,9 +87,15 @@ runs on the machine zelr boots.
 
 ## running it on Windows
 
-To run 0.232.1, download **zelr.iso** from the
-[release page](https://github.com/blavese/zelr/releases/tag/v0.232.1)
-and boot it as a virtual DVD in QEMU.
+To run 0.232.2, download **zelr.iso** from the
+[release page](https://github.com/blavese/zelr/releases/tag/v0.232.2)
+and boot it as a virtual DVD in QEMU. Give the machine at least 512 MiB
+for browsing and attach Intel HD Audio for sound. From the directory
+where the ISO is saved, with QEMU on the path, run
+
+    qemu-system-x86_64 -m 1024 -cdrom zelr.iso -boot d -nic user,model=rtl8139 -device intel-hda -device hda-output
+
+The graphical boots in `run.sh` and `zelr.bat` include the sound card.
 
 The Windows launcher **zelr.exe** is available with
 [0.232.0](https://github.com/blavese/zelr/releases/tag/v0.232.0).
@@ -1702,8 +1708,26 @@ run on it: hls.js, which reads a stream's playlists and turns its transport
 stream into what the element takes, plays a stream with its sound apart from
 its picture (tried on the host with public test streams). A harness serves
 pages that do both from the host, and checks what the element told, the
-colours in its box and the sound at the card. YouTube does not play, since its
-streams are given to its own player only, with tokens that player makes.
+colours in its box and the sound at the card.
+
+**Media controls.** A page's audio or video element with `controls` gets a
+bar below the page. Click the timeline to seek. Next switches between players. Ctrl+K plays or pauses,
+Ctrl+M mutes, Ctrl+Left and Ctrl+Right move ten seconds, and Ctrl+Up and
+Ctrl+Down change the volume. Use the shortcuts with the cursor outside text
+fields. One player at a time has the sound card. Silent and muted videos
+leave it available. Direct MP4, M4A and WAVE links open with controls unless
+the server marks them as downloads. WAVE playback accepts uncompressed
+8-bit or 16-bit PCM, mono or stereo, at 8–48 kHz.
+
+**Finding text.** Ctrl+F searches the desktop's sample of the page.
+Ctrl+G searches the entire laid-out page. Type a word or phrase, use Enter
+for the next match or Up for the previous one, and Escape to close.
+Ctrl+R reloads the current page.
+
+YouTube short links and Shorts open as watch pages. The official player
+link is experimental. The player loaded but reported that the video was
+unavailable in testing. Go back for the description and preview frames.
+
 Google's results are made by a program that first decides whether a
 person is asking, which is not something to get round, so a search asked of
 Google is asked of DuckDuckGo, and the page says that too.
@@ -1905,7 +1929,7 @@ so the host gets a real exit status.
     865 passed, 0 failed
     SELFTEST_PASS
 
-The sound section is skipped because `run.sh` attaches no sound card (the
+The sound section is skipped because `run.sh -T` attaches no sound card (the
 gate's q35 run gives it one), the
 identity map is checked in four more places when there is more memory to map,
 and the desktop keeps a copy of its wallpaper only when the memory allows it,
