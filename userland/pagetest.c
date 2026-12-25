@@ -1561,6 +1561,21 @@ int main(void) {
                "document.title = d.textContent + ' ' + (s.parentNode === null) + ' ' + d.childNodes.length;"
                "</script></body>"),
         "new true 1");
+    oks("normalize drops empty text and keeps the first nonempty node in each run",
+        titled("<body><script>var f=document.createDocumentFragment(), list=f.childNodes;"
+               "var empty=new Text(''), first=new Text('A'), tail=new Text('B');"
+               "f.append(empty,first,new Text(''),tail,new Comment('gap'),new Text(''),new Text('C'));"
+               "f.normalize(); f.normalize();"
+               "document.title=[list.length,f.firstChild===first,first.data,empty.parentNode===null,"
+               "tail.parentNode===null,list[1].nodeType,f.lastChild.data].join(' ');</script></body>"),
+        "3 true AB true true 8 C");
+    oks("document normalize continues past an empty node at the end of a subtree",
+        titled("<body><div id=d><i></i><b></b></div><script>var d=document.getElementById('d');"
+               "d.firstChild.appendChild(new Text('')); d.lastChild.append('x','y');"
+               "d.appendChild(new Text('')); document.normalize();"
+               "document.title=[d.childNodes.length,d.firstChild.childNodes.length,"
+               "d.lastChild.childNodes.length,d.textContent].join(' ');</script></body>"),
+        "2 0 1 xy");
     oks("innerHTML reads as markup and writes elements a script can find",
         titled("<body><div id=d><b class=x>a &amp; b</b><br></div><script>var d = document.getElementById('d');"
                "var before = d.innerHTML;"

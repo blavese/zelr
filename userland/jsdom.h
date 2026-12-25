@@ -2717,10 +2717,21 @@ static jval nat_is_equal_node(jctx *J, jval t, jval *a, int n) {
 /* Neighbouring text nodes run into one, and empty ones dropped. */
 static jval nat_normalize(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
-    int x = jd_node_of(t);
+    int x = jd_is_doc(t) ? jd_doc->root : jd_node_of(t);
     if (x < 0) return js_undef();
-    for (int i = jd_walk_first(x); i >= 0; i = jd_walk_next(i, x)) {
-        if (jd_doc->nodes[i].kind != DN_TEXT) continue;
+    for (int i = jd_walk_first(x); i >= 0; ) {
+        if (jd_doc->nodes[i].kind != DN_TEXT) {
+            i = jd_walk_next(i, x);
+            continue;
+        }
+        /* Keep the first nonempty text node. Find the way on before
+           unlinking an empty one, which loses its parent and siblings. */
+        if (!*jd_text_of(i)) {
+            int next = jd_walk_next(i, x);
+            jd_remove(i);
+            i = next;
+            continue;
+        }
         int nx;
         while ((nx = jd_doc->nodes[i].next) >= 0 && jd_doc->nodes[nx].kind == DN_TEXT) {
             jtext tx = { 0, 0, 0, 0 };
@@ -2731,6 +2742,7 @@ static jval nat_normalize(jctx *J, jval t, jval *a, int n) {
             free(tx.b);
             jd_remove(nx);
         }
+        i = jd_walk_next(i, x);
     }
     return js_undef();
 }
