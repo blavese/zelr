@@ -5479,6 +5479,7 @@ static jval nat_doc_links(jctx *J, jval t, jval *a, int n) { (void)a; (void)n; r
 static jval nat_doc_scripts(jctx *J, jval t, jval *a, int n) { (void)a; (void)n; return jd_list_value(J, JL_SCRIPTS, 1, jd_inert_of(t), 0); }
 
 static int jd_current_script = -1;
+static int jd_write_tail = -1;       /* last node written by this script */
 
 static jval nat_doc_current_script(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
@@ -5508,14 +5509,19 @@ static jval jd_doc_write(jctx *J, jval *a, int n, int newline) {
     free(tx.b);
     int cs = jd_current_script, p = jd_doc->nodes[cs].parent;
     if (f < 0 || p < 0) return js_undef();
-    /* Before whatever followed the script, which puts a second write after
-       the first. The scripts in it were marked as never to run by the
+    /* The scripts in it were marked as never to run by the
        reading (jd_parse_fragment); these are run when the writer is done. */
     for (int i = from; i < jd_doc->count; i++)
         if (jd_doc->nodes[i].kind == DN_ELEMENT && jd_doc->nodes[i].tag == T_SCRIPT
             && jd_nwritten < JD_WRITTEN)
             jd_written[jd_nwritten++] = i;
-    jd_insert(p, f, jd_doc->nodes[cs].next);
+    /* Insert after the previous write, or after the script if the page
+       moved that node away. An empty write leaves the position alone. */
+    int after = jd_write_tail;
+    if (after < 0 || jd_doc->nodes[after].parent != p) after = cs;
+    int last = jd_doc->nodes[f].last;
+    jd_insert(p, f, jd_doc->nodes[after].next);
+    if (last >= 0) jd_write_tail = last;
     return js_undef();
 }
 
@@ -5878,7 +5884,9 @@ static int jd_script_wanted(int i) {
 /* One script's text, run. 1 when it finished. */
 static int jd_run_text(int node, const char *src, const char *text, u32 len) {
     int was = jd_current_script;
+    int outer_tail = jd_write_tail;
     jd_current_script = node;
+    jd_write_tail = -1;
     jsignal outer = jd_J.sig;
     jval outer_ret = jd_J.ret;
     jd_J.sig = JS_OK;
@@ -5888,6 +5896,7 @@ static int jd_run_text(int node, const char *src, const char *text, u32 len) {
     jd_J.sig = outer;
     jd_J.ret = outer_ret;
     jd_current_script = was;
+    jd_write_tail = outer_tail;
     return good;
 }
 

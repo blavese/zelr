@@ -1945,6 +1945,25 @@ int main(void) {
                "<script>var d = document.getElementById('d');"
                "document.title = d.children[1].id + ' ' + d.lastChild.textContent;</script></body>"),
         "w after");
+    oks("consecutive document.write and writeln calls keep their order before later markup",
+        titled("<body><div id=d><script>"
+               "document.write('<b>A</b><b>B</b>'); document.write('');"
+               "document.writeln('<b>C</b>'); document.write('<b>D</b>');"
+               "</script><b>E</b></div><script>"
+               "var d=document.getElementById('d'), s='';"
+               "for(var i=1;i<d.children.length;i++) s+=d.children[i].textContent;"
+               "document.title=s;</script></body>"),
+        "ABCDE");
+    oks("a nested script has its own document.write position at the end of its parent",
+        titled("<body><div id=n></div><div id=d><script>"
+               "document.write('<i>A</i>'); var nested=document.createElement('script');"
+               "nested.text=\"document.write('<b>B</b>');document.write('<b>C</b>');\";"
+               "document.getElementById('n').appendChild(nested); document.write('<i>D</i>');"
+               "</script><i>E</i></div><script>"
+               "var d=document.getElementById('d'), n=document.getElementById('n');"
+               "document.title=d.children[1].textContent+n.children[1].textContent+n.children[2].textContent"
+               "+d.children[2].textContent+d.children[3].textContent;</script></body>"),
+        "ABCDE");
     {
         /* The order a browser runs a page's scripts in: those the parser
            stops for as it meets them, while the document is loading; then,
