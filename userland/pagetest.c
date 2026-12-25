@@ -3919,6 +3919,21 @@ int main(void) {
         ok("and the collector ran, and gave the drops back", jd_J.gc_runs >= 3 && jd_J.allocated < 40u * 1024 * 1024);
     }
     {
+        /* Grow the list table beyond its first allocation before leaving
+           the page. Both live and static lists own arrays of node numbers. */
+        oks("a page builds live and static lists before closing",
+            titled("<body><b>first</b><script>var live=document.getElementsByTagName('b');"
+                   "var total=live.length; for(var i=0;i<70;i++) total+=document.querySelectorAll('b').length;"
+                   "document.title=String(total);</script></body>"), "71");
+        jsdom_close();
+        ok("closing releases the list table and the script region",
+           !jd_lists && !jd_nlists && !jd_caplists && !jd_J.chunks);
+        oks("the next page starts with its own lists",
+            titled("<body><b>second</b><b>third</b><script>"
+                   "document.title=document.getElementsByTagName('b').length+' '+document.querySelectorAll('b')[0].textContent;"
+                   "</script></body>"), "2 second");
+    }
+    {
         load("<body><script>var src = \"var keep = { a: [1, 2, 3], s: 'ke' + 'pt' };"
              " for (var j = 0; j < 250; j++) { var junk = 'v'.repeat(100000) + j; }"
              " postMessage(keep.s + keep.a.join(''));\";"

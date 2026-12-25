@@ -7410,6 +7410,9 @@ static void jsdom_close(void) {
     jd_nreq = 0;
     jd_scripts_drop();
     if (!jd_open) return;
+    /* The list records live in the script region. Release the separate
+       member arrays while those records are still available. */
+    jd_lists_free();
     js_done(&jd_J);
     jd_open = 0;
     jd_doc = 0;
@@ -7420,7 +7423,6 @@ static void jsdom_close(void) {
     jd_nlisten = jd_caplisten = 0;
     jd_timer = 0;
     jd_ntimer = jd_captimer = 0;
-    jd_lists_free();
     jd_ncustom = 0;
     jd_npending = 0;
 }
