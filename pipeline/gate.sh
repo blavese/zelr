@@ -587,7 +587,9 @@ if [ "$MODE" = "screen" ] || [ "$MODE" = "full" ]; then
   # visited. It was briefly three steps as well, which made it flaky and
   # starved whatever ran beside it -- every poll in there writes a two
   # megabyte screenshot, and three at once is a gigabyte of writes.
-  browsertest() { keep timeout 600 python tools/browsercheck.py; }
+  # All 90 checks can take over ten minutes even on an otherwise idle
+  # host. Leave room for the last pages without changing any page timeout.
+  browsertest() { keep timeout 1200 python tools/browsercheck.py; }
 
   # A page that does its work after it has been read: on a click, on a
   # timer, out of a file of its own, and from an answer it asked the

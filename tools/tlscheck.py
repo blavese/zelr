@@ -73,13 +73,11 @@ SITES = [
     # now (seen 2026-11-14), the same way as the line above.
     ("login.live.com", None, "1.3, p-256"),
 
-    # Servers with nothing newer than TLS 1.2, refused until 0.116.0: signing
-    # with RSA-PSS over x25519, with ECDSA over x25519, and with RSA's older
-    # padding over P-256. The signature and the group are separate code, so
-    # RSA-PSS and P-256 are each still met here.
+    # Of the three sites that required TLS 1.2 in 0.116.0, only imgur
+    # still negotiates it. Both others switched to 1.3 with x25519.
     ("imgur.com", None, "1.2, x25519"),
-    ("genius.com", None, "1.2, x25519"),
-    ("arstechnica.com", None, "1.2, p-256"),
+    ("genius.com", None, "1.3, x25519"),
+    ("arstechnica.com", None, "1.3, x25519"),
 ]
 
 # TLS 1.2 servers whose certificates are wrong on purpose (badssl.com), which
