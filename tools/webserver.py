@@ -1192,7 +1192,7 @@ FORM = b"""<html><head><title>a form</title></head><body>
 #round{background:#00A0FF;border-radius:14px;width:260px}
 </style>
 <h1>Ask something</h1>
-<form action="/said" method="get">
+<form action="/said?old=discard" method="get">
 <input id="q" name="q" size="24" value="">
 <input id="spare" size="6" value="ignored">
 <input id="deep" type="checkbox" name="deep" value="yes">
@@ -1206,7 +1206,7 @@ FORM = b"""<html><head><title>a form</title></head><body>
 POSTED = b"""<html><head><title>a form that posts</title></head><body>
 <style>#q{background:#00A000}#go{background:#E08000}</style>
 <h1>Say something</h1>
-<form action="/said" method="post">
+<form action="/said?route=save&amp;step=2#done" method="post">
 <input id="q" name="q" size="24" value="">
 <input id="go" type="submit" value="Send">
 </form>
@@ -1443,6 +1443,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         body = self.rfile.read(n).decode("latin-1")
         if path == "/said":
+            self.server.post_target = self.path
             self._said("post", body)
         else:
             self._send(b"<html><body><h1>404</h1></body></html>", status=404)

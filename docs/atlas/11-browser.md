@@ -1191,7 +1191,7 @@ Includes (27-38): `zelr.h draw.h ui.h web.h fetch.h dom.h css.h layout.h jsdom.h
 **Forms** (286-445):
 - `url_encode_into(out, cap, *at, v)` (353): unreserved kept, space → `+`, else `%XX`.
 - `form_query(form, out, cap)` (372): every element in **node-index order** whose control kind is not NONE or BUTTON, belongs to `form` (`form_of`), and has a non-empty `name`; checkboxes/radios only when checked (value or `on`); others via `field_value` (so a `<select>` sends its first option's *text*); `name=value` pairs joined by `&`. Buttons never contribute (not even the one clicked).
-- `submit_form(form)` (405): action resolved against `here` (empty ⇒ this page, "what a search box on a site relies on"); `method` `post` (case-insensitive) ⇒ POST; `go_to = url_text(target)` with any existing query removed (426-429); POST ⇒ `post_body = query`; GET ⇒ `go_to + "?" + query`; `want_go = 1` (navigation happens later in the loop).
+- `submit_form(form)` resolves a nonempty action against `base` and uses `here` for an empty action. POST keeps the action's query and sends the fields in `post_body`. GET replaces the query with the fields. Setting `want_go` queues navigation for the main loop. The server in `tools/formcheck.py` checks both the target and the body.
 
 **Status text**: `say(a, b)` (457), `say_more(s)` (464), `why(rc)` (471) human reasons per `WEB_ERR_*`, `why_heading(rc)` (497): `No network address` (DOWN), `That name did not resolve` (RESOLVE), `This connection was refused` (TLS), else `Cannot show this page`.
 

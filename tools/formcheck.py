@@ -260,6 +260,7 @@ def main():
             sent = pairs_of(text)
             c.add("as a GET, because that is what the form asked for",
                   how == "get")
+            c.add("GET replaces the action's old query", "old=discard" not in sent)
             c.add("carrying what was typed, escaped", "q=hello+world" in sent)
             c.add("and the box that was ticked", "deep=yes" in sent)
             c.add("and a hidden field nobody could see", "from=zelr" in sent)
@@ -332,6 +333,8 @@ def main():
             if got is not None:
                 how, text = got
                 c.add("as a POST", how == "post")
+                c.add("POST keeps the action query without its fragment or the typed fields",
+                      getattr(srv.httpd, "post_target", None) == "/said?route=save&step=2")
                 whole = "q=over+the+wire" in pairs_of(text)
                 if not whole:
                     print("      the server was sent %r" % (text,))

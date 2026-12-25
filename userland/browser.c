@@ -1190,10 +1190,12 @@ static void submit_form(int form) {
 
     url_text(&target, go_to, sizeof(go_to));
 
-    /* Whatever query the current address had is the previous answer's, not
-       this form's, and carrying it would send both. */
-    for (int i = 0; go_to[i]; i++)
-        if (go_to[i] == '?') { go_to[i] = 0; break; }
+    /* GET replaces the query with the fields. POST sends them in the body
+       and the action's query still tells the server where they go. */
+    if (!post) {
+        for (int i = 0; go_to[i]; i++)
+            if (go_to[i] == '?') { go_to[i] = 0; break; }
+    }
 
     go_is_post = post;
     post_body[0] = 0;
