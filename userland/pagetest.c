@@ -1624,6 +1624,16 @@ int main(void) {
                "s.selectedIndex = 0;"
                "document.title = r + ' ' + s.value + ' ' + s.options[1].selected;</script></body>"),
         "zelr b 1 2 a false");
+    oks("DOMRect orders the edges while keeping signed fractional sizes",
+        titled("<body><script>var r = new DOMRect(10.5, 4.25, -3.25, -5.5);"
+               "document.title = [r.x, r.y, r.width, r.height, r.left, r.right, r.top, r.bottom].join(' ');"
+               "</script></body>"),
+        "10.5 4.25 -3.25 -5.5 7.25 10.5 -1.25 4.25");
+    oks("DOMRectReadOnly defaults undefined coordinates and omitted sizes to zero",
+        titled("<body><script>var r = new DOMRectReadOnly(undefined, 2, -4);"
+               "document.title = [r.x, r.height, r.left, r.right, r.top, r.bottom].join(' ');"
+               "</script></body>"),
+        "0 0 -4 0 2 2");
     {
         /* getBoundingClientRect from where the layout put the element, in the
            window's terms: the page scrolled by thirty is thirty higher. */

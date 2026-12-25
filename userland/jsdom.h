@@ -3245,7 +3245,7 @@ static jval nat_by_class(jctx *J, jval t, jval *a, int n) {
    boxes it drew for the element and everything in it (browser.c,
    box_of). Before the first layout, and for something not drawn, it is at
    nought and has no size, which is the answer for an element with no box. */
-static jval jd_rect(jctx *J, int x, int y, int w, int h) {
+static jval jd_rect(jctx *J, double x, double y, double w, double h) {
     jobj *r = js_object_with(J, JO_PLAIN, jd_p[JI_DOMRECT]);
     if (!r) return js_null();
     js_set(J, r, "x", js_num(x));
@@ -3271,18 +3271,12 @@ static jval nat_domrect_ctor(jctx *J, jval t, jval *a, int n) {
     (void)t;
     if (J->new_target.t == JS_UNDEF) return js_throw(J, JS_ERR_TYPE, "DOMRect is made with new", J->error_line);
     double v[4] = { 0, 0, 0, 0 };
-    for (int i = 0; i < 4 && i < n; i++) v[i] = js_to_num(J, a[i]);
-    jval r = jd_rect(J, 0, 0, 0, 0);
-    if (r.t != JS_OBJ) return r;
-    js_set(J, r.obj, "x", js_num(v[0]));
-    js_set(J, r.obj, "y", js_num(v[1]));
-    js_set(J, r.obj, "width", js_num(v[2]));
-    js_set(J, r.obj, "height", js_num(v[3]));
-    js_set(J, r.obj, "top", js_num(v[1]));
-    js_set(J, r.obj, "left", js_num(v[0]));
-    js_set(J, r.obj, "right", js_num(v[0] + v[2]));
-    js_set(J, r.obj, "bottom", js_num(v[1] + v[3]));
-    return r;
+    for (int i = 0; i < 4 && i < n; i++) {
+        if (a[i].t == JS_UNDEF) continue;
+        v[i] = js_to_num(J, a[i]);
+        if (J->sig != JS_OK) return js_undef();
+    }
+    return jd_rect(J, v[0], v[1], v[2], v[3]);
 }
 
 static jval nat_bounding_rect(jctx *J, jval t, jval *a, int n) {
