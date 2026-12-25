@@ -44,9 +44,15 @@ def main():
     c = Checks("a download bigger than the browser holds")
     # mkfat's size is in kilobytes, and it wants a file to put on the volume.
     note = IMAGE + ".txt"
-    with open(note, "wb") as f:
-        f.write(b"room for downloads\n")
-    r = subprocess.run([sys.executable, os.path.join(TOOLS, "mkfat.py"), IMAGE, "65536", note + ":home/readme.txt"],
+    # Let the guest make the long names. Every choice the browser tries is
+    # taken, including the last one, which used to be overwritten.
+    with open(note, "w", encoding="ascii", newline="\n") as f:
+        f.write("mkdir /home/downloads\n")
+        for i in range(1, 100):
+            suffix = "" if i == 1 else " (%d)" % i
+            f.write('write "/home/downloads/report%s.bin" original %d\n' % (suffix, i))
+        f.write("notice ready\n")
+    r = subprocess.run([sys.executable, os.path.join(TOOLS, "mkfat.py"), IMAGE, "65536", note + ":home/fill.sh"],
                        cwd=ROOT, capture_output=True, text=True)
     os.remove(note)
     c.add("a 64 MB volume", r.returncode == 0)
@@ -79,7 +85,16 @@ def main():
                 return False
 
             mark = len(vm.serial())
-            keys("/bin/browser http://%s/dl/mid.bin\n" % srv.host)
+            keys("source /home/fill.sh\n")
+            c.add("the guest filled the download names", said_since(mark, "notice: ready", 120))
+            mark = len(vm.serial())
+            keys("/bin/browser http://%s/dl/report.bin\n" % srv.host)
+            c.add("the browser refuses to overwrite the last numbered copy",
+                  said_since(mark, "not saved, no free name: report.bin", 30))
+
+            mark = len(vm.serial())
+            mon.send("sendkey ctrl-l", settle=0.3)
+            keys("http://%s/dl/mid.bin\n" % srv.host)
             c.add("three megabytes are saved and read back",
                   said_since(mark, "saved /home/downloads/mid.bin, %d bytes, read back the same" % (3 << 20), 240))
 
@@ -109,9 +124,16 @@ def main():
             vm.stop()
 
     try:
-        got = Fat16(IMAGE).read_file("/home/downloads/big.bin")
-        gone = Fat16(IMAGE).read_file("/home/downloads/whole.bin")
-        mid = Fat16(IMAGE).read_file("/home/downloads/mid.bin")
+        disk = Fat16(IMAGE)
+        try:
+            c.add("the first and last copies still hold their original bytes",
+                  disk.read_file("/home/downloads/report.bin") == b"original 1\n"
+                  and disk.read_file("/home/downloads/report (99).bin") == b"original 99\n")
+            got = disk.read_file("/home/downloads/big.bin")
+            gone = disk.read_file("/home/downloads/whole.bin")
+            mid = disk.read_file("/home/downloads/mid.bin")
+        finally:
+            disk.f.close()
     except Exception as e:
         print("  could not read the image: %s" % e)
         got, gone, mid = None, b"", None

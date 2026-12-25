@@ -3664,7 +3664,8 @@ static void download_name(const response_t *r, const url_t *u, char *out, int ca
 }
 
 /* A name in the downloads folder nothing there has yet ("name (2).ext"). */
-static void download_path(const char *name, char *path, int cap) {
+#define DOWNLOAD_NO_NAME (-4)
+static int download_path(const char *name, char *path, int cap) {
     mkdir("/home");
     mkdir(DOWNLOADS);
     const char *dot = 0;
@@ -3684,8 +3685,10 @@ static void download_path(const char *name, char *path, int cap) {
         for (const char *p = dot; *p && w < cap - 1; p++) path[w++] = *p;
         path[w] = 0;
         zelr_stat st;
-        if (stat(path, &st) < 0) break;
+        if (stat(path, &st) < 0) return 1;
     }
+    /* Every candidate exists. Never pass the last one to O_TRUNC. */
+    return 0;
 }
 
 /* All of it written, a megabyte a call at most: the call refuses more
@@ -3705,7 +3708,7 @@ static int write_all(int fd, const char *p, int n) {
 
 /* Saved under such a name, and read back; how many bytes went, or -1. */
 static int save_download(const char *body, int len, const char *name, char *path, int cap) {
-    download_path(name, path, cap);
+    if (!download_path(name, path, cap)) return DOWNLOAD_NO_NAME;
     int fd = open(path, O_WRITE | O_CREATE | O_TRUNC);
     if (fd < 0) return -1;
     int ok = write_all(fd, body, len);
@@ -3785,7 +3788,7 @@ static int save_download_rest(url_t *u, const response_t *first, const char *nam
         for (const char *p = clen; *p >= '0' && *p <= '9'; p++) total = total * 10 + (*p - '0');
     }
     if (total <= first->len || total > 0x7FFFFFFF) return -2;
-    download_path(name, path, cap);
+    if (!download_path(name, path, cap)) return DOWNLOAD_NO_NAME;
     int fd = open(path, O_WRITE | O_CREATE | O_TRUNC);
     if (fd < 0) return -1;
     u32 sum = sum_on(1, first->body, first->len);
@@ -3901,6 +3904,7 @@ static void save_page(void) {
     char path[160];
     int got = save_download(out, n, name, path, (int)sizeof(path));
     free(out);
+    if (got == DOWNLOAD_NO_NAME) { say("no free name for ", name); return; }
     if (got < 0) { say("the page could not be written to " DOWNLOADS, 0); return; }
     const char *leaf = path;
     for (const char *p = path; *p; p++) if (*p == '/') leaf = p + 1;
@@ -4696,7 +4700,10 @@ static void load(const char *address, int width, int keep_scroll) {
         download_name(&reply, &here, name, (int)sizeof(name));
         int got = reply.cut ? -3 : reply.truncated ? save_download_rest(&here, &reply, name, path, (int)sizeof(path))
                                                    : save_download(reply.body, reply.len, name, path, (int)sizeof(path));
-        if (got == -2 || got == -3) {
+        if (got == DOWNLOAD_NO_NAME) {
+            show_message("Not saved", "All 99 names are taken. Rename a copy in " DOWNLOADS " and try again.", width);
+            say("not saved, no free name: ", name);
+        } else if (got == -2 || got == -3) {
             show_message("Not saved", got == -2
                          ? "It is more than this can hold at once (8 megabytes), and the server will not send it in "
                            "parts."
@@ -5756,7 +5763,7 @@ static void save_address(const char *addr) {
     int got = r.truncated ? save_download_rest(&u, &r, name, path, (int)sizeof(path))
                           : save_download(r.body, r.len, name, path, (int)sizeof(path));
     if (got < 0) {
-        say("not saved: ", name);
+        say(got == DOWNLOAD_NO_NAME ? "not saved, no free name: " : "not saved: ", name);
         puts("browser menu: not saved: ");
         puts(name);
         putc('\n');
