@@ -3691,19 +3691,39 @@ static jval nat_set_value(jctx *J, jval t, jval *a, int n) {
     return js_undef();
 }
 
+static int jd_form_owner(int x);   /* jsform.h */
+static int jd_is_checked(int x);
+
+/* A script can choose a radio by assigning checked or by calling click().
+   Walk only its own tree: a detached fragment or a shadow root may have
+   another group with the same name and no form. */
+static void jd_set_checked(int x, int on) {
+    jd_attr_set(x, "checked", on ? "1" : "0");
+    if (!on || jd_doc->nodes[x].tag != T_INPUT || !jd_is_checked(x)) return;
+    const char *type = jd_attr(x, "type"), *name = jd_attr(x, "name");
+    if (!type || !w_same_fold(type, "radio") || !name || !*name) return;
+    int form = jd_form_owner(x), root = x;
+    while (jd_doc->nodes[root].parent >= 0) root = jd_doc->nodes[root].parent;
+    for (int i = jd_walk_first(root); i >= 0; i = jd_walk_next(i, root)) {
+        if (i == x || jd_doc->nodes[i].tag != T_INPUT || !jd_is_checked(i)) continue;
+        const char *other = jd_attr(i, "type"), *nm = jd_attr(i, "name");
+        if (other && w_same_fold(other, "radio") && nm && w_same(nm, name) && jd_form_owner(i) == form)
+            jd_attr_set(i, "checked", "0");
+    }
+}
+
 static jval nat_checked(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    const char *v = jd_attr(x, "checked");
-    return js_bool(v && !w_same(v, "0"));
+    return js_bool(jd_is_checked(x));
 }
 
 static jval nat_set_checked(jctx *J, jval t, jval *a, int n) {
     (void)J;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    jd_attr_set(x, "checked", js_to_bool(js_arg(a, n, 0)) ? "1" : "0");
+    jd_set_checked(x, js_to_bool(js_arg(a, n, 0)));
     return js_undef();
 }
 
@@ -5012,10 +5032,9 @@ static int jd_fire_click(int node, int trusted, int x, int y) {
         if (tag == T_INPUT) {
             const char *ty = jd_attr(at, "type");
             if (ty && (w_same_fold(ty, "checkbox") || w_same_fold(ty, "radio"))) {
-                const char *c = jd_attr(at, "checked");
-                int on = !(c && !w_same(c, "0"));
-                if (w_same_fold(ty, "radio")) on = 1;
-                jd_attr_set(at, "checked", on ? "1" : "0");
+                int checked = jd_is_checked(at);
+                if (checked && w_same_fold(ty, "radio")) break;
+                jd_set_checked(at, !checked);
                 jd_fire_simple(at, "input", 1, 0);
                 jd_fire_simple(at, "change", 1, 0);
                 break;

@@ -2026,6 +2026,32 @@ int main(void) {
                "c.click();"
                "document.title = log.join(' ') + ' ' + c.checked;</script></body>"),
         "click:false change true");
+    oks("radio checked assignments respect the form owner and leave checkboxes alone",
+        titled("<body><form id=f><input type=radio name=r id=a checked>"
+               "<input type=checkbox name=r id=c checked></form>"
+               "<input type=radio name=r id=b form=f>"
+               "<form><input type=radio name=r id=d checked></form><script>"
+               "function by(id){return document.getElementById(id)}"
+               "var b=by('b'), changes=0; b.onchange=function(){changes++};"
+               "b.checked=true; var first=[by('a').checked,b.checked,by('c').checked,by('d').checked];"
+               "b.checked=false; document.title=first.concat([b.checked,changes]).join(' ');</script></body>"),
+        "false true true true false 0");
+    oks("radio clicks notify only on a change and keep the group exclusive",
+        titled("<body><input type=radio name=r id=a checked><input type=radio name=r id=b>"
+               "<script>var a=document.getElementById('a'), b=document.getElementById('b'), log=[];"
+               "b.onclick=function(){log.push('click')};"
+               "b.oninput=function(){log.push('input')};"
+               "b.onchange=function(){log.push('change')};"
+               "b.click(); b.click(); document.title=log.join(' ')+' '+a.checked+' '+b.checked;</script></body>"),
+        "click input change click false true");
+    oks("radio selections stay within their tree and unnamed radios are independent",
+        titled("<body><input type=radio id=a name=r checked><input type=radio id=b checked>"
+               "<input type=radio id=c><script>var d=document.createElement('div');"
+               "d.innerHTML='<input type=radio name=r checked><input type=radio name=r>';"
+               "d.lastChild.checked=true; document.getElementById('c').click();"
+               "document.title=[d.firstChild.checked,d.lastChild.checked,document.getElementById('a').checked,"
+               "document.getElementById('b').checked,document.getElementById('c').checked].join(' ');</script></body>"),
+        "false true true true true");
     oks("the old way of making an event still works",
         titled("<body><p id=i>x</p><script>var i = document.getElementById('i'), got = '';"
                "i.addEventListener('old', function(e){ got = e.type + ' ' + e.bubbles; });"
