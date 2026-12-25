@@ -1705,7 +1705,8 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
     if (vd >= 0 || bare)
         sp_raw(&p, "<p><a href=\"#zelr-watch\"><b>Play on YouTube</b></a> "
                    "<small>Experimental. Ctrl+R returns to this reader.</small></p>\n");
-    else sp_raw(&p, "<p><small>YouTube reader. Ctrl+U opens the original site.</small></p>\n");
+    else sp_raw(&p, "<p><small>Read by zelr from the data in YouTube's page. "
+                    "Ctrl+U opens the original site.</small></p>\n");
 
     if (vd >= 0 || bare) {
         char clean[16];
