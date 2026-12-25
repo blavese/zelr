@@ -1643,6 +1643,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(OLIVE, ctype="image/png")
         elif path == "/bgjs":
             self._send(BGJS_PAGE)
+        elif path == "/bg-budget":
+            # One row over the 16 MiB allowance at four bytes per pixel.
+            # The second box asks for its picture after the first one.
+            self._send(b"""<!doctype html><title>budget</title>
+<style>div{width:400px;height:150px;background-size:cover}#first{background-image:url(/bg-large.png)}</style>
+<div id="first"></div><div id="box"></div>
+<script>setTimeout(function(){document.getElementById('box').style.backgroundImage='url(/bg-small.png)'},3000)</script>""")
+        elif path == "/bg-large.png":
+            RECEIVED.append(("bg-large", ""))
+            self._send(_logo(2048, 2049, (129, 63, 150)), ctype="image/png")
+        elif path == "/bg-small.png":
+            RECEIVED.append(("bg-small", ""))
+            self._send(_logo(160, 90, (42, 117, 136)), ctype="image/png")
         elif path == "/sources":
             self._send(SOURCES_PAGE)
         elif path == "/bigsheet":

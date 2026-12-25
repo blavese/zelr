@@ -547,8 +547,11 @@ static int bg_take(bgpic *b, const u8 *body, int len) {
         }
     }
     if (b->ok && !b->svg) {
-        bgpics_bytes += b->dw * b->dh * 4;
-        if (bgpics_bytes > BGPICS_BYTES) { bg_pixels_free(b); b->ok = 0; }
+        /* Only a picture we keep takes room. Charging one we threw away
+           left no room for even the smallest picture after it. */
+        long long bytes = (long long)b->dw * b->dh * 4;
+        if (bytes > BGPICS_BYTES - bgpics_bytes) { bg_pixels_free(b); b->ok = 0; }
+        else bgpics_bytes += (int)bytes;
     }
     return b->ok;
 }

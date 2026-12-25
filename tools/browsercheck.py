@@ -617,9 +617,22 @@ def main():
             c.add("an icon drawn from a sprite in another file is drawn (%d)"
                   % count_in(pxs, ws, PAGE, SPRITE_INK), drew_sprite, shots)
 
+            # A picture that was discarded cannot take room away from the next.
+            small_ink = (42, 117, 136)
+            go(vm, mon, "http://%s/bg-budget" % srv.host,
+               was=spr, name="br-going-budget")
+            _, _, _, _, small = mon.wait_screen(
+                "br-budget", lambda w, h, px: count_in(px, w, PAGE, small_ink) > 30000, timeout=40)
+            budget, px, w, shot = page_settled(mon, "br-budget-settled")
+            requests = [k for k, _ in srv.received() if k in ("bg-large", "bg-small")]
+            c.add("a background too large to keep is left out",
+                  requests == ["bg-large", "bg-small"] and count_in(px, w, PAGE, (129, 63, 150)) == 0, shot)
+            c.add("a smaller background still fits afterwards",
+                  small and count_in(px, w, PAGE, small_ink) > 30000, shot)
+
             # --- a background picture a script sets later -------------------------
             go(vm, mon, "http://%s/bgjs" % srv.host, settle=10.0,
-               was=spr, name="br-going-bgjs")
+               was=budget, name="br-going-bgjs")
             _, _, _, _, drew_bgjs = mon.wait_screen(
                 "br-bgjs", lambda w, h, px: count_in(px, w, PAGE, BGJS_INK) > 30000, timeout=40)
             bgj, pxb, wb, shotb = page_settled(mon, "br-bgjs-settled")
