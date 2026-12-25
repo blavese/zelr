@@ -3707,6 +3707,20 @@ static jval nat_set_checked(jctx *J, jval t, jval *a, int n) {
     return js_undef();
 }
 
+static jval nat_select_type(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    int x = jd_el_of(t);
+    if (x < 0 || jd_doc->nodes[x].tag != T_SELECT) return jd_illegal(J);
+    return jd_str(jd_attr(x, "multiple") ? "select-multiple" : "select-one");
+}
+
+static jval nat_textarea_type(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    int x = jd_el_of(t);
+    if (x < 0 || jd_doc->nodes[x].tag != T_TEXTAREA) return jd_illegal(J);
+    return jd_str("textarea");
+}
+
 static jval nat_selected_index(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int x = jd_el_of(t);
@@ -7096,7 +7110,7 @@ static void jd_setup_html(jctx *J) {
         jd_accessor(J, p, "length", nat_select_length, 0);
         jd_accessor(J, p, "form", nat_form_of, 0);
         jd_accessor(J, p, "labels", nat_labels, 0);
-        jd_accessor(J, p, "type", nat_empty_str, 0);
+        jd_accessor(J, p, "type", nat_select_type, 0);
         jd_method(J, p, "add", nat_select_add, 1);
         jd_method(J, p, "remove", nat_select_remove, 0);
         jd_method(J, p, "checkValidity", nat_true_fn, 0);
@@ -7139,7 +7153,7 @@ static void jd_setup_html(jctx *J) {
         jd_accessor(J, p, "defaultValue", nat_text_content, nat_set_text_content);
         jd_accessor(J, p, "form", nat_form_of, 0);
         jd_accessor(J, p, "labels", nat_labels, 0);
-        jd_accessor(J, p, "type", nat_empty_str, 0);
+        jd_accessor(J, p, "type", nat_textarea_type, 0);
         jd_accessor(J, p, "selectionStart", nat_selection_end, nat_nothing_js);
         jd_accessor(J, p, "selectionEnd", nat_selection_end, nat_nothing_js);
         jd_method(J, p, "select", nat_select_text, 0);

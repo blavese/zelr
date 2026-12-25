@@ -1616,6 +1616,17 @@ int main(void) {
                "document.title = [document.getElementById('gone'), document.querySelector('.g'),"
                " document.getElementsByClassName('g').length, p.isConnected].join(' ');</script></body>"),
         "  0 false");
+    oks("select type follows the presence of multiple, including changes through the property",
+        titled("<body><select id=s multiple=false></select><script>"
+               "var s=document.getElementById('s'), types=[s.type];"
+               "s.multiple=false; types.push(s.type); s.multiple=true; types.push(s.type);"
+               "s.removeAttribute('multiple'); types.push(s.type); document.title=types.join(' ');"
+               "</script></body>"),
+        "select-multiple select-one select-multiple select-one");
+    oks("textarea type stays textarea regardless of the type attribute",
+        titled("<body><script>var t=document.createElement('textarea');"
+               "t.setAttribute('type','text'); document.title=t.type;</script></body>"),
+        "textarea");
     oks("a form's controls are properties of it by name, and a select says what is chosen",
         titled("<body><form id=f><input name=q value=zelr><select id=s><option value=a>A"
                "<option value=b selected>B</select></form><script>var f = document.getElementById('f');"
