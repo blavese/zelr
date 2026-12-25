@@ -4567,6 +4567,7 @@ static void build_noted(const char *note, const char *html, int len, int width,
 /* The site's own page instead of what sites.h reads out of it, for the
    next load only: YouTube's or Twitch's application, run as it is. */
 static int site_readers_off;
+static int youtube_reader;
 
 /* The pictures, as many as have come and how many are still coming,
    between the halves load said. */
@@ -4597,6 +4598,7 @@ static void status_compose(void) {
 static void load(const char *address, int width, int keep_scroll) {
     int readers = !site_readers_off;
     site_readers_off = 0;
+    youtube_reader = 0;
     /* What was still coming for the last page is not this one's. */
     pic_wait_drop();
     pics_said = 0;
@@ -4852,6 +4854,7 @@ static void load(const char *address, int width, int keep_scroll) {
             int fn = site_youtube_feed(site_youtube_feed_for, extra, (int)sizeof(extra));
             if (fn > 0) read_site = site_append(src, read_site, SRC_MAX, extra, fn);
         }
+        youtube_reader = 1;
         build(src, read_site, width, 1, &fetched, &skipped);
     } else if (from_google) {
         build_noted("<p style=\"background:#fff4d6;padding:6px 10px\">Google shows its results "
@@ -5667,6 +5670,10 @@ static void open_window(const char *address) {
    another of them (a site's link cannot forget the history), anything else
    to the address it was joined to. Whether there is a page to load. */
 static int follow_link(const char *href, const char *joined) {
+    if (youtube_reader && w_same(href, "#zelr-watch")) {
+        site_readers_off = 1;
+        return 1;
+    }
     if (w_starts_fold(href, "play:")) {
         if (spawn_arg("/bin/play", href + 5) < 0) puts("browser: the player could not be started\n");
         return 0;
@@ -5907,6 +5914,56 @@ static void announce_page(void) {
     putc('\n');
 }
 
+/* The watch page can spend seconds rebuilding itself in the middle
+   of a short clip. Let the native decoder present buffered frames in
+   between. Yield for input, resizing, new data or a page timer pass. */
+static int watch_until, watch_owner = -1;
+static double watch_end;
+
+static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *frames) {
+    int slot = jd_media_sound_owner;
+    if (!jd_open || slot < 0 || youtube_reader || !site_is_youtube(&here)) return 0;
+    jdmedia *d = &jd_media[slot];
+    media_t *m = &d->m;
+    if (!d->ms || !d->pic || !m->playing || d->seeking || d->paused || d->error || m->ended) return 0;
+    int now = ticks();
+    if (watch_owner != slot) {
+        double r[64];
+        int n = jd_media_buffered(slot, r, 32);
+        double end = 0;
+        for (int i = 0; i < n; i++)
+            if (r[2*i] <= m->position + 0.05 && r[2*i+1] > m->position) end = r[2*i+1];
+        /* If the tail is already here, play through it. Otherwise leave
+           time for the page to append the following segment. */
+        int tail = m->duration > 0 && end >= m->duration - 0.1;
+        watch_end = tail ? m->duration : end - 1.0;
+        watch_until = now + (tail ? 1200 : 200);
+        watch_owner = slot;
+    }
+    if (now >= watch_until || m->position >= watch_end) return 0;
+    if (media_step(m)) {
+        d->pic = m->frame;
+        d->pic_w = m->vw;
+        d->pic_h = m->vh;
+        if (m->vw != d->vw || m->vh != d->vh) {
+            d->vw = m->vw;
+            d->vh = m->vh;
+            jd_media_tell(slot, "resize");
+            jd_media_resized = jd_media_frames_new = 1;
+            return 0;
+        }
+        ui_theme theme = ui_load_theme();
+        if (draw_video_frames(s, win, x, y, w, h, theme.well) <= 0) {
+            jd_media_frames_new = 1;
+            return 0;
+        }
+        (*frames)++;
+    }
+    ui_due(ticks() + 1);
+    ui_wait(win);
+    return 1;
+}
+
 static void browser_wait(int win) {
     /* A tick at the least, even for a timer already due: a page that sets
        a zero timeout from inside one would otherwise have the processor to
@@ -6137,6 +6194,12 @@ int main(int argc, char **argv) {
             if (in.nkeys >= UI_KEYS) break;
         }
         if (closing) break;
+        if (!want_load && !want_width && !dirty && !in.nkeys && !scrolled && !in.down &&
+            !in.released && !in.right_pressed && !in.middle_released && !menu_open &&
+            in.mx == last_mx && in.my == last_my &&
+            watch_turn(win, &s, view_x, view_y, view_w, view_h, &frames_alone))
+            continue;
+        watch_owner = -1;
 
         /* What a script asking about the window is told this pass. */
         jsdom_view(view_w - UI_PAD * 2, view_h, scroll);

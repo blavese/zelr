@@ -146,6 +146,9 @@ v.addEventListener('error', function () { report('element error ' + (v.error && 
 v.src = URL.createObjectURL(ms);
 </script></body></html>"""
 
+# Require the entire query to arrive, including the suffix beyond the
+# old 639-byte path limit. A truncated request gets a 404.
+MOVED = "/film/moved.mp4?sequence=" + "0123456789" * 200 + "&end=1"
 FILE_PAGE = """<!doctype html><html><head><title>file</title><style>
 body{margin:0;background:#101010}
 video{display:block;width:640px;height:352px;margin:8px}
@@ -181,7 +184,7 @@ setInterval(function () {
       slow = t;
       fetching = 0;
     });
-    v.src = '/film/moved.mp4';
+    v.src = '""" + MOVED + """';
   }
 }, 50);
 v.addEventListener('ended', function () {
@@ -255,7 +258,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/pause-done?"):
             PAUSE_REPORTS.append(urllib.parse.unquote(self.path[len("/pause-done?"):]))
             body, ctype = b"<title>pause done</title><p>done</p>", "text/html"
-        elif self.path == "/film/moved.mp4":
+        elif self.path == MOVED:
             # Somewhere else, as archive.org sends a film on to the server
             # that holds it: asked here once, and then there.
             self.send_response(302)
@@ -510,7 +513,7 @@ def main():
     c.add("a 404 on the first source falls through to the playable file",
           ASKED.get("/film/missing.mp4", 0) == 1 and ASKED.get("/film/long.mp4", 0) > 0 and
           "pause-playing" in NOTES)
-    c.add("a file sent on elsewhere is asked for there after its first stretch (asked where it was %d times, %d ranges)"
+    c.add("a long media query arrives intact and the redirect is reused (asked where it was %d times, %d ranges)"
           % (ASKED.get("/film/moved.mp4", 0), len(RANGES)),
           ASKED.get("/film/moved.mp4", 0) == 1 and len(RANGES) >= 2)
     c.add("its colours are seen in the element's box too",

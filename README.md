@@ -87,8 +87,8 @@ runs on the machine zelr boots.
 
 ## running it on Windows
 
-To run 0.232.2, download **zelr.iso** from the
-[release page](https://github.com/blavese/zelr/releases/tag/v0.232.2)
+To run 0.232.3, download **zelr.iso** from the
+[release page](https://github.com/blavese/zelr/releases/tag/v0.232.3)
 and boot it as a virtual DVD in QEMU. Give the machine at least 512 MiB
 for browsing and attach Intel HD Audio for sound. From the directory
 where the ISO is saved, with QEMU on the path, run
@@ -1724,16 +1724,22 @@ Ctrl+G searches the entire laid-out page. Type a word or phrase, use Enter
 for the next match or Up for the previous one, and Escape to close.
 Ctrl+R reloads the current page.
 
-**Development branch.** If a media file fails before metadata arrives,
+**Alternate sources.** If a media file fails before metadata arrives,
 the browser tries the next compatible source listed by the page. It keeps
 the volume and mute settings. Video boxes use the page's CSS aspect ratio
 while waiting for the first frame.
 
-YouTube short links and Shorts open as watch pages. Ctrl+U or Shift-click
-Reload opens the site's original page once. Ctrl+R restores the reader.
-YouTube playback remains unavailable in testing. The embedded player
-reported the video unavailable, and the full watch page loaded its player
-but received HTTP 403 when requesting media.
+**YouTube playback is experimental.** Open a watch page and click
+**Play on YouTube** above the preview. Ctrl+U or Shift-click Reload also
+loads the original page. Ctrl+R restores the reader. Allow time for the
+site's own player to start. For this mode use at least 1 GiB of guest RAM
+and Intel HD Audio as shown above.
+
+The browser now preserves paths and queries up to 4,095 bytes. The old
+639-byte limit cut off long media requests. Playback with sound was tested
+on “Me at the zoo” in QEMU. There can still be pauses, delayed controls,
+layout problems and rejected requests. The separate embedded player can
+report that the video is unavailable.
 
 Google's results are made by a program that first decides whether a
 person is asking, which is not something to get round, so a search asked of

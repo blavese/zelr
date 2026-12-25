@@ -20,10 +20,8 @@
  * said on the page that this is what happened.
  *
  * The video is another matter. A live Twitch channel plays in zelr's own
- * player (play.c), from a watch link on the channel's page; YouTube's servers
- * refuse to send their video to anything but a player they have checked, and
- * this is not one. Each page says which, rather than showing a player that
- * does nothing.
+ * player (play.c), from a watch link on the channel's page. YouTube's watch
+ * link loads the original site so its own player requests the media.
  *
  * Both sites change what they send when they like and say nothing, so each
  * thing read has somewhere further back to fall to before the page comes out
@@ -1703,9 +1701,11 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
     sp_raw(&p, "<form action=\"/results\" method=\"get\"><b>YouTube</b> "
                "<input type=\"text\" name=\"search_query\" size=\"40\" value=\"");
     sp_text(&p, q);
-    sp_raw(&p, "\"> <input type=\"submit\" value=\"search\"></form>\n"
-               "<p><small>Read by zelr from the data in YouTube's page, because the page "
-               "itself is an application this browser cannot run.</small></p>\n");
+    sp_raw(&p, "\"> <input type=\"submit\" value=\"search\"></form>\n");
+    if (vd >= 0 || bare)
+        sp_raw(&p, "<p><a href=\"#zelr-watch\"><b>Play on YouTube</b></a> "
+                   "<small>Experimental. Ctrl+R returns to this reader.</small></p>\n");
+    else sp_raw(&p, "<p><small>YouTube reader. Ctrl+U opens the original site.</small></p>\n");
 
     if (vd >= 0 || bare) {
         char clean[16];
@@ -1753,8 +1753,7 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
         if (w_len(clean) == 11 && (!vid[0] || w_same(vid, clean))) {
             sp_raw(&p, "<p><a href=\"https://www.youtube.com/embed/");
             sp_raw(&p, clean);
-            sp_raw(&p, "\">Try YouTube's player</a> <small>Experimental. Ctrl+U loads the full "
-                       "watch page here. Ctrl+R restores the reader.</small></p>\n");
+            sp_raw(&p, "\">Embedded player</a> <small>Ctrl+U opens the full watch page.</small></p>\n");
         }
         if (bare)
             sp_raw(&p, "<p><small>What it is was read from the tags YouTube's page has for search "

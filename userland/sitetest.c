@@ -470,6 +470,26 @@ static void checks(void) {
            && !next.secure && next.port == 80);
         ok("an explicit port survives", url_join(&base, "//other.example:8080?x=1", &next)
            && !next.secure && next.port == 8080 && w_same(next.path, "/?x=1"));
+        char longurl[URL_PATH + 64];
+        const char *prefix = "https://example.org";
+        int off = w_len(prefix);
+        w_copy(longurl, sizeof(longurl), prefix, off);
+        char *path = longurl + off;
+        path[0] = '/';
+        path[1] = '?';
+        for (int i = 2; i < URL_PATH; i++) path[i] = 'x';
+        path[URL_PATH - 2] = 'z';
+        path[URL_PATH - 1] = '#';
+        path[URL_PATH] = 't';
+        path[URL_PATH + 1] = 0;
+        ok("a full length media query survives without the fragment",
+           url_parse(longurl, &next) && w_len(next.path) == URL_PATH - 1 && next.path[URL_PATH - 2] == 'z'
+           && url_join(&base, path, &next) && next.path[URL_PATH - 2] == 'z');
+        path[URL_PATH - 1] = 'y';
+        ok("overlong addresses are refused rather than sent in part",
+           !url_parse(longurl, &next) && !url_join(&base, path, &next) && !url_join(&base, path + 1, &next));
+        path[1] = 'a';
+        ok("an overlong relative path is refused too", !url_join(&base, path + 1, &next));
     }
 
     /* --- a file on this machine (web.h URL_FILE, fetch.h web_file) ------------ */
@@ -615,6 +635,7 @@ static void checks(void) {
            has(page, "<b><a href=\"/channel/UC3\">Maker</a></b> &middot; 1,234,567 views &middot; 1:02:05"));
         ok("its description, lines kept and escapes undone",
            has(page, "line one<br>line two \xE2\x86\x92 https://example.com/?a=1&amp;b=2"));
+        ok("the watch page offers the full player above the preview", has(page, "href=\"#zelr-watch\""));
         ok("the official player is linked for this video alone",
            has(page, "href=\"https://www.youtube.com/embed/CCCCCCCCCC3\"")
            && !has(page, "/embed/DDDDDDDDDD4"));

@@ -8,7 +8,9 @@
 #include "zelr.h"
 
 #define URL_HOST 128
-#define URL_PATH 640
+/* Includes the query. Refuse an overlong request target instead of
+   silently sending a different address to the server. */
+#define URL_PATH 4096
 #define URL_TEXT (URL_HOST + URL_PATH + 24)
 
 /* What this browser calls itself: in every request it makes (fetch.h) and
@@ -80,8 +82,8 @@ static inline int w_starts_fold(const char *s, const char *prefix) {
  * symbol the linker can reach. Every copy of one of these goes through here
  * for that reason and no other. */
 static inline void url_copy(url_t *dst, const url_t *src) {
-    for (int i = 0; i < URL_HOST; i++) dst->host[i] = src->host[i];
-    for (int i = 0; i < URL_PATH; i++) dst->path[i] = src->path[i];
+    w_copy(dst->host, URL_HOST, src->host, URL_HOST);
+    w_copy(dst->path, URL_PATH, src->path, URL_PATH);
     dst->port = src->port;
     dst->secure = src->secure;
 }
@@ -202,7 +204,7 @@ static inline int url_parse(const char *in, url_t *out) {
         if (*in != '/') out->path[n++] = '/';
         while (*in && *in != '#' && n < URL_PATH - 1) out->path[n++] = *in++;
         out->path[n] = 0;
-        return 1;
+        return !*in || *in == '#';
     }
 
     out->secure = 1;
@@ -212,7 +214,8 @@ static inline int url_parse(const char *in, url_t *out) {
 
     int n = 0;
     while (*in && *in != '/' && *in != '?' && *in != '#') {
-        if (n < URL_HOST - 1) out->host[n++] = *in;
+        if (n >= URL_HOST - 1) return 0;
+        out->host[n++] = *in;
         in++;
     }
     out->host[n] = 0;
@@ -236,7 +239,8 @@ static inline int url_parse(const char *in, url_t *out) {
     n = 0;
     if (*in != '/') out->path[n++] = '/';
     while (*in && *in != '#') {
-        if (n < URL_PATH - 1) out->path[n++] = *in;
+        if (n >= URL_PATH - 1) return 0;
+        out->path[n++] = *in;
         in++;
     }
     if (!n) out->path[n++] = '/';
@@ -294,7 +298,7 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
             n++;
         }
         out->path[n] = 0;
-        return 1;
+        return !href[n] || href[n] == '#';
     }
 
     /* A slash in the old query says nothing about the directory. A link
@@ -307,7 +311,7 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
     if (*href == '?') {
         while (*href && *href != '#' && end < URL_PATH - 1) out->path[end++] = *href++;
         out->path[end] = 0;
-        return 1;
+        return !*href || *href == '#';
     }
 
     char joined[URL_PATH];
@@ -315,6 +319,7 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
     for (int i = 0; i < cut && n < URL_PATH - 1; i++) joined[n++] = out->path[i];
     while (*href && *href != '?' && *href != '#' && n < URL_PATH - 1)
         joined[n++] = *href++;
+    if (*href && *href != '?' && *href != '#') return 0;
     joined[n] = 0;
 
     /* Fold away . and .. so that a link three directories up does not end up
@@ -341,6 +346,7 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
     /* A query can itself contain a URL. Leave its dots and slashes alone. */
     if (*href == '?')
         while (*href && *href != '#' && c < URL_PATH - 1) clean[c++] = *href++;
+    if (*href && *href != '#') return 0;
     clean[c] = 0;
     w_copy(out->path, URL_PATH, clean[0] ? clean : "/", URL_PATH);
     return 1;
