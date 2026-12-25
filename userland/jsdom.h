@@ -1698,9 +1698,19 @@ static int jd_decl_next(const char *st, int *at, jd_decl *d) {
     return 0;
 }
 
+/* Ordinary property names fold to lower case. Custom properties are
+   case-sensitive, including when enumerated or queried for priority. */
+static void jd_decl_name(const char *s, int len, char *out, int cap) {
+    int custom = len >= 2 && s[0] == '-' && s[1] == '-';
+    int i = 0;
+    for (; i < len && i < cap - 1; i++) out[i] = custom ? s[i] : w_lower(s[i]);
+    out[i] = 0;
+}
+
 static int jd_decl_is(const char *st, const jd_decl *d, const char *prop) {
     int n = w_len(prop);
     if (d->nl != n) return 0;
+    if (prop[0] == '-' && prop[1] == '-') return jd_same_n(st + d->ns, prop, n);
     for (int i = 0; i < n; i++) if (w_lower(st[d->ns + i]) != prop[i]) return 0;
     return 1;
 }
@@ -1800,9 +1810,7 @@ static jval nat_style_get(jctx *J, jval t, jval *a, int n) {
     if (!jd_decls_of(t, &src)) return jd_illegal(J);
     char prop[64];
     jstr *s = jd_arg_str(J, a, n, 0);
-    int k = 0;
-    for (; k < (int)s->len && k < 63; k++) prop[k] = s->s[0] == '-' && s->s[1] == '-' ? s->s[k] : w_lower(s->s[k]);
-    prop[k] = 0;
+    jd_decl_name(s->s, (int)s->len, prop, sizeof(prop));
     return jd_style_value(&src, prop, 0);
 }
 
@@ -1811,9 +1819,7 @@ static jval nat_style_priority(jctx *J, jval t, jval *a, int n) {
     if (!jd_decls_of(t, &src)) return jd_illegal(J);
     char prop[64];
     jstr *s = jd_arg_str(J, a, n, 0);
-    int k = 0;
-    for (; k < (int)s->len && k < 63; k++) prop[k] = w_lower(s->s[k]);
-    prop[k] = 0;
+    jd_decl_name(s->s, (int)s->len, prop, sizeof(prop));
     int imp;
     jd_style_value(&src, prop, &imp);
     return jd_str(imp ? "important" : "");
@@ -1824,9 +1830,7 @@ static jval nat_style_set(jctx *J, jval t, jval *a, int n) {
     if (!jd_decls_of(t, &src)) return jd_illegal(J);
     jstr *s = jd_arg_str(J, a, n, 0);
     char prop[64];
-    int k = 0, custom = s->len > 2 && s->s[0] == '-' && s->s[1] == '-';
-    for (; k < (int)s->len && k < 63; k++) prop[k] = custom ? s->s[k] : w_lower(s->s[k]);
-    prop[k] = 0;
+    jd_decl_name(s->s, (int)s->len, prop, sizeof(prop));
     if (!jd_css_known(prop)) return js_undef();
     jstr *v = jd_style_arg(J, js_arg(a, n, 1));
     jstr *pri = n > 2 ? jd_arg_str(J, a, n, 2) : 0;
@@ -1840,9 +1844,7 @@ static jval nat_style_remove(jctx *J, jval t, jval *a, int n) {
     if (!jd_decls_of(t, &src)) return jd_illegal(J);
     jstr *s = jd_arg_str(J, a, n, 0);
     char prop[64];
-    int k = 0, custom = s->len > 2 && s->s[0] == '-' && s->s[1] == '-';
-    for (; k < (int)s->len && k < 63; k++) prop[k] = custom ? s->s[k] : w_lower(s->s[k]);
-    prop[k] = 0;
+    jd_decl_name(s->s, (int)s->len, prop, sizeof(prop));
     jval old = jd_style_value(&src, prop, 0);
     jd_style_write(&src, prop, "", 0);
     return old;
@@ -1883,11 +1885,9 @@ static jval jd_style_nth(const jd_decls *src, int i) {
     int at = 0, k = 0;
     while (st && jd_decl_next(st, &at, &d)) {
         if (k++ != i) continue;
-        char low[64];
-        int m = d.nl < 63 ? d.nl : 63;
-        for (int q = 0; q < m; q++) low[q] = w_lower(st[d.ns + q]);
-        low[m] = 0;
-        return jd_str(low);
+        char prop[64];
+        jd_decl_name(st + d.ns, d.nl, prop, sizeof(prop));
+        return jd_str(prop);
     }
     return jd_str("");
 }

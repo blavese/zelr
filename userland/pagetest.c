@@ -1085,6 +1085,25 @@ int main(void) {
     }
 
     {
+        load("<body><div id=d></div><script>"
+             "var s = document.getElementById('d').style;"
+             "s.setProperty('--Brand', 'red', 'important');"
+             "s.setProperty('--brand', 'blue');"
+             "s.setProperty('COLOR', 'green');"
+             "document.title = [s.item(0), s[1], s.item(2), s.getPropertyValue('Color'),"
+             "s.getPropertyValue('--Brand'), s.getPropertyValue('--brand'),"
+             "s.getPropertyPriority('--Brand'), s.getPropertyPriority('--brand'),"
+             "s.removeProperty('--Brand'), s.getPropertyValue('--brand'), s.length].join('|');"
+             "</script></body>");
+        char err[128];
+        int changed = 0;
+        run_scripts(&page, err, (int)sizeof(err), &changed);
+        oks("custom properties keep their case and ordinary names fold",
+            page.title >= 0 ? page.arena + page.title : "",
+            "--Brand|--brand|color|green|red|blue|important||red|blue|2");
+    }
+
+    {
         load("<body><div id=d><span>a</span><span id=s>b</span></div>"
              "<script>var s = document.getElementById('s');"
              "document.title = s.parentNode.id + ' ' +"
