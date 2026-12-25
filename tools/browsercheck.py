@@ -320,6 +320,20 @@ def main():
             c.add("and the same page sent in chunks renders identically",
                   framed == measured, shotf)
 
+            # Escaping the first line used to overwrite the following text
+            # in the response buffer. Compare against already escaped HTML.
+            go(vm, mon, "http://%s/escaped" % srv.host, was=framed)
+            reference_loaded = vm.wait_serial("/escaped -- ", timeout=30)
+            reference, _, _, shot = page_settled(mon, "br-reference")
+            c.add("the reference text is visible", reference_loaded and len(set(reference)) > 8, shot)
+            go(vm, mon, "http://%s/bare" % srv.host, was=reference)
+            bare, _, _, _ = page_settled(mon, "br-between")
+            go(vm, mon, "http://%s/literal" % srv.host, was=bare)
+            literal_loaded = vm.wait_serial("/literal -- ", timeout=30)
+            literal, _, _, shot = page_settled(mon, "br-literal")
+            c.add("plain text survives expanding ampersands and angle brackets",
+                  literal_loaded and literal == reference and literal != bare, shot)
+
             # --- style sheets ----------------------------------------------
             #
             # The strong form of this question is not "did the page render",
@@ -328,7 +342,7 @@ def main():
             # fails both when the sheets are ignored and when they are
             # applied to the wrong elements.
             go(vm, mon, "http://%s/styled" % srv.host, settle=12.0,
-               was=framed, name="br-going-styled")
+               was=literal, name="br-going-styled")
             styled, pxs, ws, shots = page_settled(mon, "br-styled")
             c.add("a page with style sheets renders",
                   len(set(styled)) > 8, shots)

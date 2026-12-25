@@ -1819,6 +1819,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(LIVE_JS, ctype="application/javascript")
         elif path == "/live.txt":
             self._send(b"teal", ctype="text/plain")
+        elif path in ("/literal", "/escaped"):
+            if path == "/literal":
+                self._send(b"&<" * 32 + b"\n" + b"&<" * 32 + b"\nend of text", ctype="text/plain")
+            else:
+                self._send(b"<style>body{padding:16px}pre{font-size:14px;line-height:1.45}</style><pre>"
+                           + b"&amp;&lt;" * 32 + b"\n" + b"&amp;&lt;" * 32 + b"\nend of text</pre>")
         elif path == "/live-quiet":
             self._send(LIVE_QUIET)
         elif path == "/style.css":

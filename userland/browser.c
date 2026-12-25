@@ -3559,18 +3559,30 @@ static void show_message(const char *heading, const char *body, int width) {
    is, rather than run through a markup reader that would eat the indentation
    and every angle bracket in it. */
 static void show_plain(const char *body, int len, int width) {
-    int n = 0;
-    const char *head = "<style>body{padding:16px}"
-                       "pre{font-size:14px;line-height:1.45}</style><pre>";
-    for (const char *p = head; *p && n < SRC_MAX - 1; p++) src[n++] = *p;
-    for (int i = 0; i < len && n < SRC_MAX - 8; i++) {
-        char c = body[i];
-        if (c == '<') { const char *e = "&lt;"; while (*e) src[n++] = *e++; }
-        else if (c == '&') { const char *e = "&amp;"; while (*e) src[n++] = *e++; }
-        else src[n++] = c;
+    static const char head[] = "<style>body{padding:16px}"
+                               "pre{font-size:14px;line-height:1.45}</style><pre>";
+    static const char tail[] = "</pre>";
+    /* The response usually lives inside src. Pack its fitting prefix at
+       the front, then expand backwards so no escape eats unread text. */
+    int used = 0, n = (int)sizeof(head) - 1;
+    while (used < len) {
+        char c = body[used];
+        int size = c == '<' ? 4 : c == '&' ? 5 : 1;
+        if (n + size > SRC_MAX - (int)sizeof(tail)) break;
+        src[used++] = c;
+        n += size;
     }
-    const char *tail = "</pre>";
-    for (const char *p = tail; *p && n < SRC_MAX - 1; p++) src[n++] = *p;
+    if (used < len) reply.truncated = 1;
+    int w = n;
+    while (used) {
+        char c = src[--used];
+        if (c == '<' || c == '&') {
+            const char *e = c == '<' ? "&lt;" : "&amp;";
+            for (int k = w_len(e); k; ) src[--w] = e[--k];
+        } else src[--w] = c;
+    }
+    for (int i = 0; i < w; i++) src[i] = head[i];
+    for (const char *p = tail; *p; p++) src[n++] = *p;
     src[n] = 0;
     int f, sk;
     build(src, n, width, 0, &f, &sk);
