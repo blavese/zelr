@@ -1192,7 +1192,7 @@ FORM = b"""<html><head><title>a form</title></head><body>
 #round{background:#00A0FF;border-radius:14px;width:260px}
 </style>
 <h1>Ask something</h1>
-<form action="/said" method="get">
+<form action="/said?old=discard" method="get">
 <input id="q" name="q" size="24" value="">
 <input id="spare" size="6" value="ignored">
 <input id="deep" type="checkbox" name="deep" value="yes">
@@ -1206,7 +1206,7 @@ FORM = b"""<html><head><title>a form</title></head><body>
 POSTED = b"""<html><head><title>a form that posts</title></head><body>
 <style>#q{background:#00A000}#go{background:#E08000}</style>
 <h1>Say something</h1>
-<form action="/said" method="post">
+<form action="/said?route=save&amp;step=2#done" method="post">
 <input id="q" name="q" size="24" value="">
 <input id="go" type="submit" value="Send">
 </form>
@@ -1443,6 +1443,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         body = self.rfile.read(n).decode("latin-1")
         if path == "/said":
+            self.server.post_target = self.path
             self._said("post", body)
         else:
             self._send(b"<html><body><h1>404</h1></body></html>", status=404)
@@ -1596,6 +1597,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(POSTED)
         elif path == "/search-bar":
             self._send(SEARCH_BAR)
+        elif path == "/radios":
+            self._send(b'<html><head><title>radio keys</title></head><body><form action="/said">'
+                       b'<input type="radio" name="pick" value="old" checked>Old '
+                       b'<input type="radio" name="pick" value="new">New '
+                       b'<input type="radio" name="keep" value="yes" checked>Keep '
+                       b'<input type="checkbox" name="extra" value="yes">Extra'
+                       b'</form></body></html>')
         elif path == "/said":
             self._said("get", query)
         elif path == "/second":
@@ -1643,6 +1651,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(OLIVE, ctype="image/png")
         elif path == "/bgjs":
             self._send(BGJS_PAGE)
+        elif path == "/bg-budget":
+            # One row over the 16 MiB allowance at four bytes per pixel.
+            # The second box asks for its picture after the first one.
+            self._send(b"""<!doctype html><title>budget</title>
+<style>div{width:400px;height:150px;background-size:cover}#first{background-image:url(/bg-large.png)}</style>
+<div id="first"></div><div id="box"></div>
+<script>setTimeout(function(){document.getElementById('box').style.backgroundImage='url(/bg-small.png)'},3000)</script>""")
+        elif path == "/bg-large.png":
+            RECEIVED.append(("bg-large", ""))
+            self._send(_logo(2048, 2049, (129, 63, 150)), ctype="image/png")
+        elif path == "/bg-small.png":
+            RECEIVED.append(("bg-small", ""))
+            self._send(_logo(160, 90, (42, 117, 136)), ctype="image/png")
         elif path == "/sources":
             self._send(SOURCES_PAGE)
         elif path == "/bigsheet":
@@ -1819,6 +1840,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(LIVE_JS, ctype="application/javascript")
         elif path == "/live.txt":
             self._send(b"teal", ctype="text/plain")
+        elif path in ("/literal", "/escaped"):
+            if path == "/literal":
+                self._send(b"&<" * 32 + b"\n" + b"&<" * 32 + b"\nend of text", ctype="text/plain")
+            else:
+                self._send(b"<style>body{padding:16px}pre{font-size:14px;line-height:1.45}</style><pre>"
+                           + b"&amp;&lt;" * 32 + b"\n" + b"&amp;&lt;" * 32 + b"\nend of text</pre>")
         elif path == "/live-quiet":
             self._send(LIVE_QUIET)
         elif path == "/style.css":

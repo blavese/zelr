@@ -916,15 +916,15 @@ So `zelr` → search, `zelr.com` → address, `10.0.2.2:8000/form` → address, 
 1. skip spaces; `secure = 1` by default; strip `https://` (8), `http://` (7, `secure = 0`) or `//` (2);
 2. host = everything up to `/`, `?`, `#` (stored up to 127 chars; scanning continues past); empty host → return 0;
 3. port: at the first `:` in the host, digits only, accepted if 1..65535 else the scheme default; the host is cut at the `:` regardless (so IPv6 literals and `user:pass@` break);
-4. path: a `/` is prepended only if the next char is not `/` **and not `?`**; copied up to `#` (≤ 639 chars); empty → `/`. Returns 1.
+4. The request path starts with a slash, even for a bare host followed by a query. Copy through the query, stopping at the fragment or 639 bytes.
 
 **`url_join(base, href, out)`** (222) -- link resolution:
 - leading spaces skipped; empty or `#...` → a copy of `base` (so a fragment link re-fetches the same page; there is no in-page anchor navigation);
 - `http://`/`https://` → `url_parse`;
 - `//host/...` → parsed, then `secure = base->secure`; the port is reset to the scheme default unless a `:` appeared in the authority (229-243);
-- any `:` in the first 12 chars before a `/` → return 0 ("a scheme this cannot speak", 245-249): rejects `javascript:`, `mailto:`, `data:`, `tel:`, but also relative references with an early colon;
+- A colon among the first twelve characters before a slash, question mark or hash rejects an unsupported scheme. Colons in queries and fragments are data.
 - `/abs/path` → copied verbatim up to `#` (no dot-segment removal);
-- otherwise: base path up to and including its last `/` (the scan covers the whole `path`, **including the query**), plus `href` up to `#`; then `/./` removed and `/../` pops a segment (276-296); empty → `/`.
+- A query alone replaces the previous query on the same path. Other relative links take the directory before the old query, resolve dot segments, then append the new query unchanged. In both cases the fragment stays out of the request.
 
 ### 3.2 `userland/fetch.h` (760 lines) -- HTTP client
 
@@ -1191,7 +1191,7 @@ Includes (27-38): `zelr.h draw.h ui.h web.h fetch.h dom.h css.h layout.h jsdom.h
 **Forms** (286-445):
 - `url_encode_into(out, cap, *at, v)` (353): unreserved kept, space → `+`, else `%XX`.
 - `form_query(form, out, cap)` (372): every element in **node-index order** whose control kind is not NONE or BUTTON, belongs to `form` (`form_of`), and has a non-empty `name`; checkboxes/radios only when checked (value or `on`); others via `field_value` (so a `<select>` sends its first option's *text*); `name=value` pairs joined by `&`. Buttons never contribute (not even the one clicked).
-- `submit_form(form)` (405): action resolved against `here` (empty ⇒ this page, "what a search box on a site relies on"); `method` `post` (case-insensitive) ⇒ POST; `go_to = url_text(target)` with any existing query removed (426-429); POST ⇒ `post_body = query`; GET ⇒ `go_to + "?" + query`; `want_go = 1` (navigation happens later in the loop).
+- `submit_form(form)` resolves a nonempty action against `base` and uses `here` for an empty action. POST keeps the action's query and sends the fields in `post_body`. GET replaces the query with the fields. Setting `want_go` queues navigation for the main loop. The server in `tools/formcheck.py` checks both the target and the body.
 
 **Status text**: `say(a, b)` (457), `say_more(s)` (464), `why(rc)` (471) human reasons per `WEB_ERR_*`, `why_heading(rc)` (497): `No network address` (DOWN), `That name did not resolve` (RESOLVE), `This connection was refused` (TLS), else `Cannot show this page`.
 
@@ -1589,9 +1589,9 @@ https inside the browser (no TLS test server; `tlscheck.py` uses the kernel `fet
 17. **Stale inline styles** (browser.c:517-553): `inl[]` is reset only for indices `< doc.count` at build time, before scripts run. Nodes created by scripts later (higher indices) read `inl[]` entries left from a previous, larger page -- declaration ranges into the current sheet's arrays, i.e. wrong styles. Style attribute changes made by scripts (`setAttribute('style', …)`) are never re-parsed.
 18. **`<style>` sheets always precede linked sheets** (browser.c:778-779): source order is not document order, so a page's override `<style>` placed after its `<link>` loses equal-specificity ties.
 19. **`show_plain` writes into the buffer it reads** (browser.c:837-853): `reply.body` points into `src` (load() fetched into `src`, 883-885), and the expanded output (a 74-byte header, `<`→`&lt;`, `&`→`&amp;`) is written to `src[0…]`. The writer gains 3-4 bytes per escaped character, so once those gains exceed the slack (header length − 74) it overwrites input not yet read: text/plain or JSON bodies with many `<`/`&` display garbled. (Bounds are respected; no crash.)
-20. **`host?query` produces a request target without `/`** (web.h:205): the `/` is prepended only if the next char is neither `/` nor `?`, so `http://example.com?x=1` requests `GET ?x=1 HTTP/1.1`.
-21. **Query-only and query-bearing relative links resolve wrongly** (web.h:263-274): the "directory" is up to the last `/` anywhere in `path`, query included, and `?page=2` replaces the last path segment rather than just the query: base `/w/index.php?title=A` + `?title=B` ⇒ `/w/?title=B`; base `/a/b?next=/c/d` + `e` ⇒ `/a/b?next=/c/e`. Pagination links (`?page=2`) break unless the path ends in `/`.
-22. **Relative links with an early colon are rejected** (web.h:246-249): any `:` in the first 12 chars before a `/` is taken as a scheme (`?t=10:30`, `a:b.html`).
+20. FIXED. A bare host and query now request `/?x=1`. See the address checks in `userland/sitetest.c`.
+21. FIXED. Pagination keeps the document path. Slashes in the old query cannot change the directory and dots in the new query stay as written.
+22. FIXED for queries and fragments. A colon in the first path segment can still introduce an unsupported scheme.
 23. FIXED in 0.76.0 -- an answer is kept only when it reached the end it promised (`whole`: its length, the last chunk, or the close), and one that stopped short is marked (`r->cut`; the browser says "shown as far as it came", a cut script is not run, a cut sheet is asked for again). wiretest: an answer that stops short says so, and the answers after it are their own. The original finding: **A truncated response keeps its connection** (fetch.h:584, 635-646): when the buffer fills before the body ends (`truncated`), a Content-Length or chunked response is still kept alive; the unread remainder is what the next request on that connection reads first. The retry rule rescues it only when that garbage produces `WEB_ERR_EMPTY` (no status); `WEB_ERR_HEADERS` is returned as is.
 24. **A truncated gzip stream discards everything** (fetch.h:176): only `INF_FULL` keeps the decoded front; `INF_TRUNCATED` (stream cut short) fails the whole fetch with `WEB_ERR_ENCODING`, contrary to the "keep the front of the page" philosophy stated at 170-173.
 25. **Chunked end detection is a tail heuristic** (fetch.h:617-629): it stops when the buffer *ends* with `0\r\n\r\n` -- a chunk whose data ends in `0\r\n` arriving exactly at a read boundary looks like the terminator (truncated page); a bare-LF terminator is never seen (waits ~12 s).

@@ -547,8 +547,11 @@ static int bg_take(bgpic *b, const u8 *body, int len) {
         }
     }
     if (b->ok && !b->svg) {
-        bgpics_bytes += b->dw * b->dh * 4;
-        if (bgpics_bytes > BGPICS_BYTES) { bg_pixels_free(b); b->ok = 0; }
+        /* Only a picture we keep takes room. Charging one we threw away
+           left no room for even the smallest picture after it. */
+        long long bytes = (long long)b->dw * b->dh * 4;
+        if (bytes > BGPICS_BYTES - bgpics_bytes) { bg_pixels_free(b); b->ok = 0; }
+        else bgpics_bytes += (int)bytes;
     }
     return b->ok;
 }
@@ -941,6 +944,28 @@ static int form_of(int el) {
     return -1;
 }
 
+/* Space and a click choose a radio the same way. Choosing it again
+   leaves it checked and does not fire another input or change event. */
+static int activate_choice(int el, int kind) {
+    if (kind == CTL_CHECK) {
+        field_set_checked(el, !field_checked(el));
+        return 1;
+    }
+    if (field_checked(el)) return 0;
+    const char *name = dom_attr(&doc, el, "name");
+    int form = form_of(el);
+    if (name && *name) {
+        for (int i = 0; i < doc.count; i++) {
+            if (lay_control_kind(&doc, i) != CTL_RADIO || !field_checked(i)) continue;
+            if (form_of(i) != form) continue;
+            const char *other = dom_attr(&doc, i, "name");
+            if (other && w_same(other, name)) field_set_checked(i, 0);
+        }
+    }
+    field_set_checked(el, 1);
+    return 1;
+}
+
 static void focus_control(int el) {
     focus_node = el;
     focus_field.focused = 0;
@@ -1190,10 +1215,12 @@ static void submit_form(int form) {
 
     url_text(&target, go_to, sizeof(go_to));
 
-    /* Whatever query the current address had is the previous answer's, not
-       this form's, and carrying it would send both. */
-    for (int i = 0; go_to[i]; i++)
-        if (go_to[i] == '?') { go_to[i] = 0; break; }
+    /* GET replaces the query with the fields. POST sends them in the body
+       and the action's query still tells the server where they go. */
+    if (!post) {
+        for (int i = 0; go_to[i]; i++)
+            if (go_to[i] == '?') { go_to[i] = 0; break; }
+    }
 
     go_is_post = post;
     post_body[0] = 0;
@@ -3559,18 +3586,30 @@ static void show_message(const char *heading, const char *body, int width) {
    is, rather than run through a markup reader that would eat the indentation
    and every angle bracket in it. */
 static void show_plain(const char *body, int len, int width) {
-    int n = 0;
-    const char *head = "<style>body{padding:16px}"
-                       "pre{font-size:14px;line-height:1.45}</style><pre>";
-    for (const char *p = head; *p && n < SRC_MAX - 1; p++) src[n++] = *p;
-    for (int i = 0; i < len && n < SRC_MAX - 8; i++) {
-        char c = body[i];
-        if (c == '<') { const char *e = "&lt;"; while (*e) src[n++] = *e++; }
-        else if (c == '&') { const char *e = "&amp;"; while (*e) src[n++] = *e++; }
-        else src[n++] = c;
+    static const char head[] = "<style>body{padding:16px}"
+                               "pre{font-size:14px;line-height:1.45}</style><pre>";
+    static const char tail[] = "</pre>";
+    /* The response usually lives inside src. Pack its fitting prefix at
+       the front, then expand backwards so no escape eats unread text. */
+    int used = 0, n = (int)sizeof(head) - 1;
+    while (used < len) {
+        char c = body[used];
+        int size = c == '<' ? 4 : c == '&' ? 5 : 1;
+        if (n + size > SRC_MAX - (int)sizeof(tail)) break;
+        src[used++] = c;
+        n += size;
     }
-    const char *tail = "</pre>";
-    for (const char *p = tail; *p && n < SRC_MAX - 1; p++) src[n++] = *p;
+    if (used < len) reply.truncated = 1;
+    int w = n;
+    while (used) {
+        char c = src[--used];
+        if (c == '<' || c == '&') {
+            const char *e = c == '<' ? "&lt;" : "&amp;";
+            for (int k = w_len(e); k; ) src[--w] = e[--k];
+        } else src[--w] = c;
+    }
+    for (int i = 0; i < w; i++) src[i] = head[i];
+    for (const char *p = tail; *p; p++) src[n++] = *p;
     src[n] = 0;
     int f, sk;
     build(src, n, width, 0, &f, &sk);
@@ -3664,7 +3703,8 @@ static void download_name(const response_t *r, const url_t *u, char *out, int ca
 }
 
 /* A name in the downloads folder nothing there has yet ("name (2).ext"). */
-static void download_path(const char *name, char *path, int cap) {
+#define DOWNLOAD_NO_NAME (-4)
+static int download_path(const char *name, char *path, int cap) {
     mkdir("/home");
     mkdir(DOWNLOADS);
     const char *dot = 0;
@@ -3684,8 +3724,10 @@ static void download_path(const char *name, char *path, int cap) {
         for (const char *p = dot; *p && w < cap - 1; p++) path[w++] = *p;
         path[w] = 0;
         zelr_stat st;
-        if (stat(path, &st) < 0) break;
+        if (stat(path, &st) < 0) return 1;
     }
+    /* Every candidate exists. Never pass the last one to O_TRUNC. */
+    return 0;
 }
 
 /* All of it written, a megabyte a call at most: the call refuses more
@@ -3705,7 +3747,7 @@ static int write_all(int fd, const char *p, int n) {
 
 /* Saved under such a name, and read back; how many bytes went, or -1. */
 static int save_download(const char *body, int len, const char *name, char *path, int cap) {
-    download_path(name, path, cap);
+    if (!download_path(name, path, cap)) return DOWNLOAD_NO_NAME;
     int fd = open(path, O_WRITE | O_CREATE | O_TRUNC);
     if (fd < 0) return -1;
     int ok = write_all(fd, body, len);
@@ -3785,7 +3827,7 @@ static int save_download_rest(url_t *u, const response_t *first, const char *nam
         for (const char *p = clen; *p >= '0' && *p <= '9'; p++) total = total * 10 + (*p - '0');
     }
     if (total <= first->len || total > 0x7FFFFFFF) return -2;
-    download_path(name, path, cap);
+    if (!download_path(name, path, cap)) return DOWNLOAD_NO_NAME;
     int fd = open(path, O_WRITE | O_CREATE | O_TRUNC);
     if (fd < 0) return -1;
     u32 sum = sum_on(1, first->body, first->len);
@@ -3901,6 +3943,7 @@ static void save_page(void) {
     char path[160];
     int got = save_download(out, n, name, path, (int)sizeof(path));
     free(out);
+    if (got == DOWNLOAD_NO_NAME) { say("no free name for ", name); return; }
     if (got < 0) { say("the page could not be written to " DOWNLOADS, 0); return; }
     const char *leaf = path;
     for (const char *p = path; *p; p++) if (*p == '/') leaf = p + 1;
@@ -4696,7 +4739,10 @@ static void load(const char *address, int width, int keep_scroll) {
         download_name(&reply, &here, name, (int)sizeof(name));
         int got = reply.cut ? -3 : reply.truncated ? save_download_rest(&here, &reply, name, path, (int)sizeof(path))
                                                    : save_download(reply.body, reply.len, name, path, (int)sizeof(path));
-        if (got == -2 || got == -3) {
+        if (got == DOWNLOAD_NO_NAME) {
+            show_message("Not saved", "All 99 names are taken. Rename a copy in " DOWNLOADS " and try again.", width);
+            say("not saved, no free name: ", name);
+        } else if (got == -2 || got == -3) {
             show_message("Not saved", got == -2
                          ? "It is more than this can hold at once (8 megabytes), and the server will not send it in "
                            "parts."
@@ -5756,7 +5802,7 @@ static void save_address(const char *addr) {
     int got = r.truncated ? save_download_rest(&u, &r, name, path, (int)sizeof(path))
                           : save_download(r.body, r.len, name, path, (int)sizeof(path));
     if (got < 0) {
-        say("not saved: ", name);
+        say(got == DOWNLOAD_NO_NAME ? "not saved, no free name: " : "not saved: ", name);
         puts("browser menu: not saved: ");
         puts(name);
         putc('\n');
@@ -6076,9 +6122,7 @@ int main(int argc, char **argv) {
                        way instead (jsdom.h, jsdom_submitting). */
                     if (!jsdom_submitting(f)) submit_form(f);
                 } else if (ck == CTL_CHECK || ck == CTL_RADIO) {
-                    if (k == ' ') {
-                        field_set_checked(focus_node,
-                                          !field_checked(focus_node));
+                    if (k == ' ' && activate_choice(focus_node, ck)) {
                         jsdom_toggled(focus_node);
                         relayout(view_w - UI_PAD * 2);    /* as a click does */
                     }
@@ -6537,27 +6581,10 @@ int main(int argc, char **argv) {
                    with a hidden checkbox) follow it, and did not. */
                 int toggled = 0;
 
-                if (ck == CTL_CHECK) {
-                    field_set_checked(node_under, !field_checked(node_under));
+                if (ck == CTL_CHECK || ck == CTL_RADIO) {
+                    toggled = activate_choice(node_under, ck);
                     give_focus(node_under);
-                    jsdom_toggled(node_under);
-                    toggled = 1;
-                } else if (ck == CTL_RADIO) {
-                    /* One of a name at a time, which is the only thing that
-                       makes a radio button different from a checkbox. */
-                    const char *nm = dom_attr(&doc, node_under, "name");
-                    int mine = form_of(node_under);
-                    if (nm && *nm)
-                        for (int i = 0; i < doc.count; i++) {
-                            if (lay_control_kind(&doc, i) != CTL_RADIO) continue;
-                            if (form_of(i) != mine) continue;
-                            const char *o = dom_attr(&doc, i, "name");
-                            if (o && w_same(o, nm)) field_set_checked(i, 0);
-                        }
-                    field_set_checked(node_under, 1);
-                    give_focus(node_under);
-                    jsdom_toggled(node_under);
-                    toggled = 1;
+                    if (toggled) jsdom_toggled(node_under);
                 } else if (ck == CTL_BUTTON) {
                     const char *t = dom_attr(&doc, node_under, "type");
                     /* The page's keyboard goes to the button; the browser

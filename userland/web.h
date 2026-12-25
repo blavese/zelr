@@ -234,7 +234,7 @@ static inline int url_parse(const char *in, url_t *out) {
     }
 
     n = 0;
-    if (*in != '/' && *in != '?') out->path[n++] = '/';
+    if (*in != '/') out->path[n++] = '/';
     while (*in && *in != '#') {
         if (n < URL_PATH - 1) out->path[n++] = *in;
         in++;
@@ -269,7 +269,7 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
        encrypted page's links down to http. */
     if (w_starts_fold(href, "//")) {
         int stated = 0;
-        for (const char *p = href + 2; *p && *p != '/' && *p != '?'; p++)
+        for (const char *p = href + 2; *p && *p != '/' && *p != '?' && *p != '#'; p++)
             if (*p == ':') { stated = 1; break; }
         if (!url_parse(href, out)) return 0;
         out->secure = base->secure == URL_FILE ? 1 : base->secure;
@@ -280,7 +280,7 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
     }
 
     /* Anything with a scheme this cannot speak is not a page to go to. */
-    for (int i = 0; href[i] && href[i] != '/' && i < 12; i++) {
+    for (int i = 0; i < 12 && href[i] && href[i] != '/' && href[i] != '?' && href[i] != '#'; i++) {
         if (href[i] != ':') continue;
         return 0;
     }
@@ -297,17 +297,24 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
         return 1;
     }
 
-    /* Relative to the directory the current page is in, which is everything
-       up to and including its last slash. */
-    int cut = 0;
-    for (int i = 0; out->path[i]; i++)
-        if (out->path[i] == '/') cut = i + 1;
+    /* A slash in the old query says nothing about the directory. A link
+       like ?page=2 keeps the whole path and replaces just that query. */
+    int cut = 0, end = 0;
+    while (out->path[end] && out->path[end] != '?') {
+        if (out->path[end] == '/') cut = end + 1;
+        end++;
+    }
+    if (*href == '?') {
+        while (*href && *href != '#' && end < URL_PATH - 1) out->path[end++] = *href++;
+        out->path[end] = 0;
+        return 1;
+    }
 
     char joined[URL_PATH];
     int n = 0;
     for (int i = 0; i < cut && n < URL_PATH - 1; i++) joined[n++] = out->path[i];
-    for (int i = 0; href[i] && href[i] != '#' && n < URL_PATH - 1; i++)
-        joined[n++] = href[i];
+    while (*href && *href != '?' && *href != '#' && n < URL_PATH - 1)
+        joined[n++] = *href++;
     joined[n] = 0;
 
     /* Fold away . and .. so that a link three directories up does not end up
@@ -317,6 +324,7 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
     int i = 0;
     while (joined[i]) {
         if (joined[i] == '/') {
+            if (joined[i + 1] == '.' && !joined[i + 2]) { clean[c++] = '/'; break; }
             if (joined[i + 1] == '.' && joined[i + 2] == '/') { i += 2; continue; }
             if (joined[i + 1] == '.' && joined[i + 2] == '.'
                 && (joined[i + 3] == '/' || !joined[i + 3])) {
@@ -330,6 +338,9 @@ static inline int url_join(const url_t *base, const char *href, url_t *out) {
         if (c < URL_PATH - 1) clean[c++] = joined[i];
         i++;
     }
+    /* A query can itself contain a URL. Leave its dots and slashes alone. */
+    if (*href == '?')
+        while (*href && *href != '#' && c < URL_PATH - 1) clean[c++] = *href++;
     clean[c] = 0;
     w_copy(out->path, URL_PATH, clean[0] ? clean : "/", URL_PATH);
     return 1;

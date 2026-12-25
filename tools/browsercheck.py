@@ -320,6 +320,20 @@ def main():
             c.add("and the same page sent in chunks renders identically",
                   framed == measured, shotf)
 
+            # Escaping the first line used to overwrite the following text
+            # in the response buffer. Compare against already escaped HTML.
+            go(vm, mon, "http://%s/escaped" % srv.host, was=framed)
+            reference_loaded = vm.wait_serial("/escaped -- ", timeout=30)
+            reference, _, _, shot = page_settled(mon, "br-reference")
+            c.add("the reference text is visible", reference_loaded and len(set(reference)) > 8, shot)
+            go(vm, mon, "http://%s/bare" % srv.host, was=reference)
+            bare, _, _, _ = page_settled(mon, "br-between")
+            go(vm, mon, "http://%s/literal" % srv.host, was=bare)
+            literal_loaded = vm.wait_serial("/literal -- ", timeout=30)
+            literal, _, _, shot = page_settled(mon, "br-literal")
+            c.add("plain text survives expanding ampersands and angle brackets",
+                  literal_loaded and literal == reference and literal != bare, shot)
+
             # --- style sheets ----------------------------------------------
             #
             # The strong form of this question is not "did the page render",
@@ -328,7 +342,7 @@ def main():
             # fails both when the sheets are ignored and when they are
             # applied to the wrong elements.
             go(vm, mon, "http://%s/styled" % srv.host, settle=12.0,
-               was=framed, name="br-going-styled")
+               was=literal, name="br-going-styled")
             styled, pxs, ws, shots = page_settled(mon, "br-styled")
             c.add("a page with style sheets renders",
                   len(set(styled)) > 8, shots)
@@ -617,9 +631,22 @@ def main():
             c.add("an icon drawn from a sprite in another file is drawn (%d)"
                   % count_in(pxs, ws, PAGE, SPRITE_INK), drew_sprite, shots)
 
+            # A picture that was discarded cannot take room away from the next.
+            small_ink = (42, 117, 136)
+            go(vm, mon, "http://%s/bg-budget" % srv.host,
+               was=spr, name="br-going-budget")
+            _, _, _, _, small = mon.wait_screen(
+                "br-budget", lambda w, h, px: count_in(px, w, PAGE, small_ink) > 30000, timeout=40)
+            budget, px, w, shot = page_settled(mon, "br-budget-settled")
+            requests = [k for k, _ in srv.received() if k in ("bg-large", "bg-small")]
+            c.add("a background too large to keep is left out",
+                  requests == ["bg-large", "bg-small"] and count_in(px, w, PAGE, (129, 63, 150)) == 0, shot)
+            c.add("a smaller background still fits afterwards",
+                  small and count_in(px, w, PAGE, small_ink) > 30000, shot)
+
             # --- a background picture a script sets later -------------------------
             go(vm, mon, "http://%s/bgjs" % srv.host, settle=10.0,
-               was=spr, name="br-going-bgjs")
+               was=budget, name="br-going-bgjs")
             _, _, _, _, drew_bgjs = mon.wait_screen(
                 "br-bgjs", lambda w, h, px: count_in(px, w, PAGE, BGJS_INK) > 30000, timeout=40)
             bgj, pxb, wb, shotb = page_settled(mon, "br-bgjs-settled")

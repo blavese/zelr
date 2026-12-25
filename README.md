@@ -87,9 +87,13 @@ runs on the machine zelr boots.
 
 ## running it on Windows
 
-Download **zelr.exe** from the
-[latest release](https://github.com/blavese/zelr/releases/latest) and run it.
-The kernel is inside that file; nothing needs to be built.
+To run 0.232.1, download **zelr.iso** from the
+[release page](https://github.com/blavese/zelr/releases/tag/v0.232.1)
+and boot it as a virtual DVD in QEMU.
+
+The Windows launcher **zelr.exe** is available with
+[0.232.0](https://github.com/blavese/zelr/releases/tag/v0.232.0).
+It runs the older kernel bundled inside that file.
 
 The launcher checks for QEMU, the emulator zelr boots on, and offers to install
 it from Microsoft's package manager if it is missing. Then press Start and a

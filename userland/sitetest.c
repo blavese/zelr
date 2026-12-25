@@ -442,6 +442,36 @@ static int twqm(const char *address, char *query, int cap, char *name, int ncap)
 static void checks(void) {
     char out[256];
 
+    /* The slashes in a query are data, even when they look like a path. */
+    {
+        url_t base, next;
+        char text[URL_TEXT];
+        url_parse("https://example.com?x=1#top", &base);
+        url_text(&base, text, sizeof(text));
+        ok("a query on a bare host has a root path", w_same(text, "https://example.com/?x=1"));
+        url_parse("https://example.com/list/items?old=/a/b", &base);
+        ok("a new query stays on this page", url_join(&base, "?page=2#top", &next)
+           && w_same(next.path, "/list/items?page=2"));
+        ok("an empty query replaces the old one", url_join(&base, "?", &next)
+           && w_same(next.path, "/list/items?"));
+        ok("the old query cannot change the directory", url_join(&base, "next", &next)
+           && w_same(next.path, "/list/next"));
+        ok("a query can hold a whole address", url_join(&base, "go?to=https://example.org/a/../b", &next)
+           && w_same(next.path, "/list/go?to=https://example.org/a/../b"));
+        ok("fold dots only before the query", url_join(&base, "../go?to=/a/../b#end", &next)
+           && w_same(next.path, "/go?to=/a/../b"));
+        ok("a colon in the fragment is not a scheme", url_join(&base, "next#t:2", &next)
+           && w_same(next.path, "/list/next"));
+        ok("unsupported schemes stay unsupported", !url_join(&base, "mailto:a@example.com", &next));
+        ok("a dot before a query names the directory", url_join(&base, ".?x=1", &next)
+           && w_same(next.path, "/list/?x=1"));
+        url_parse("http://example.com/", &base);
+        ok("a fragment does not supply a port", url_join(&base, "//other.example#t:2", &next)
+           && !next.secure && next.port == 80);
+        ok("an explicit port survives", url_join(&base, "//other.example:8080?x=1", &next)
+           && !next.secure && next.port == 8080 && w_same(next.path, "/?x=1"));
+    }
+
     /* --- a file on this machine (web.h URL_FILE, fetch.h web_file) ------------ */
     {
         url_t f, j, w;

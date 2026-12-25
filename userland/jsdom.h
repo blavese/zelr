@@ -1698,9 +1698,19 @@ static int jd_decl_next(const char *st, int *at, jd_decl *d) {
     return 0;
 }
 
+/* Ordinary property names fold to lower case. Custom properties are
+   case-sensitive, including when enumerated or queried for priority. */
+static void jd_decl_name(const char *s, int len, char *out, int cap) {
+    int custom = len >= 2 && s[0] == '-' && s[1] == '-';
+    int i = 0;
+    for (; i < len && i < cap - 1; i++) out[i] = custom ? s[i] : w_lower(s[i]);
+    out[i] = 0;
+}
+
 static int jd_decl_is(const char *st, const jd_decl *d, const char *prop) {
     int n = w_len(prop);
     if (d->nl != n) return 0;
+    if (prop[0] == '-' && prop[1] == '-') return jd_same_n(st + d->ns, prop, n);
     for (int i = 0; i < n; i++) if (w_lower(st[d->ns + i]) != prop[i]) return 0;
     return 1;
 }
@@ -1800,9 +1810,7 @@ static jval nat_style_get(jctx *J, jval t, jval *a, int n) {
     if (!jd_decls_of(t, &src)) return jd_illegal(J);
     char prop[64];
     jstr *s = jd_arg_str(J, a, n, 0);
-    int k = 0;
-    for (; k < (int)s->len && k < 63; k++) prop[k] = s->s[0] == '-' && s->s[1] == '-' ? s->s[k] : w_lower(s->s[k]);
-    prop[k] = 0;
+    jd_decl_name(s->s, (int)s->len, prop, sizeof(prop));
     return jd_style_value(&src, prop, 0);
 }
 
@@ -1811,9 +1819,7 @@ static jval nat_style_priority(jctx *J, jval t, jval *a, int n) {
     if (!jd_decls_of(t, &src)) return jd_illegal(J);
     char prop[64];
     jstr *s = jd_arg_str(J, a, n, 0);
-    int k = 0;
-    for (; k < (int)s->len && k < 63; k++) prop[k] = w_lower(s->s[k]);
-    prop[k] = 0;
+    jd_decl_name(s->s, (int)s->len, prop, sizeof(prop));
     int imp;
     jd_style_value(&src, prop, &imp);
     return jd_str(imp ? "important" : "");
@@ -1824,9 +1830,7 @@ static jval nat_style_set(jctx *J, jval t, jval *a, int n) {
     if (!jd_decls_of(t, &src)) return jd_illegal(J);
     jstr *s = jd_arg_str(J, a, n, 0);
     char prop[64];
-    int k = 0, custom = s->len > 2 && s->s[0] == '-' && s->s[1] == '-';
-    for (; k < (int)s->len && k < 63; k++) prop[k] = custom ? s->s[k] : w_lower(s->s[k]);
-    prop[k] = 0;
+    jd_decl_name(s->s, (int)s->len, prop, sizeof(prop));
     if (!jd_css_known(prop)) return js_undef();
     jstr *v = jd_style_arg(J, js_arg(a, n, 1));
     jstr *pri = n > 2 ? jd_arg_str(J, a, n, 2) : 0;
@@ -1840,9 +1844,7 @@ static jval nat_style_remove(jctx *J, jval t, jval *a, int n) {
     if (!jd_decls_of(t, &src)) return jd_illegal(J);
     jstr *s = jd_arg_str(J, a, n, 0);
     char prop[64];
-    int k = 0, custom = s->len > 2 && s->s[0] == '-' && s->s[1] == '-';
-    for (; k < (int)s->len && k < 63; k++) prop[k] = custom ? s->s[k] : w_lower(s->s[k]);
-    prop[k] = 0;
+    jd_decl_name(s->s, (int)s->len, prop, sizeof(prop));
     jval old = jd_style_value(&src, prop, 0);
     jd_style_write(&src, prop, "", 0);
     return old;
@@ -1883,11 +1885,9 @@ static jval jd_style_nth(const jd_decls *src, int i) {
     int at = 0, k = 0;
     while (st && jd_decl_next(st, &at, &d)) {
         if (k++ != i) continue;
-        char low[64];
-        int m = d.nl < 63 ? d.nl : 63;
-        for (int q = 0; q < m; q++) low[q] = w_lower(st[d.ns + q]);
-        low[m] = 0;
-        return jd_str(low);
+        char prop[64];
+        jd_decl_name(st + d.ns, d.nl, prop, sizeof(prop));
+        return jd_str(prop);
     }
     return jd_str("");
 }
@@ -2717,10 +2717,21 @@ static jval nat_is_equal_node(jctx *J, jval t, jval *a, int n) {
 /* Neighbouring text nodes run into one, and empty ones dropped. */
 static jval nat_normalize(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
-    int x = jd_node_of(t);
+    int x = jd_is_doc(t) ? jd_doc->root : jd_node_of(t);
     if (x < 0) return js_undef();
-    for (int i = jd_walk_first(x); i >= 0; i = jd_walk_next(i, x)) {
-        if (jd_doc->nodes[i].kind != DN_TEXT) continue;
+    for (int i = jd_walk_first(x); i >= 0; ) {
+        if (jd_doc->nodes[i].kind != DN_TEXT) {
+            i = jd_walk_next(i, x);
+            continue;
+        }
+        /* Keep the first nonempty text node. Find the way on before
+           unlinking an empty one, which loses its parent and siblings. */
+        if (!*jd_text_of(i)) {
+            int next = jd_walk_next(i, x);
+            jd_remove(i);
+            i = next;
+            continue;
+        }
         int nx;
         while ((nx = jd_doc->nodes[i].next) >= 0 && jd_doc->nodes[nx].kind == DN_TEXT) {
             jtext tx = { 0, 0, 0, 0 };
@@ -2731,6 +2742,7 @@ static jval nat_normalize(jctx *J, jval t, jval *a, int n) {
             free(tx.b);
             jd_remove(nx);
         }
+        i = jd_walk_next(i, x);
     }
     return js_undef();
 }
@@ -3245,7 +3257,7 @@ static jval nat_by_class(jctx *J, jval t, jval *a, int n) {
    boxes it drew for the element and everything in it (browser.c,
    box_of). Before the first layout, and for something not drawn, it is at
    nought and has no size, which is the answer for an element with no box. */
-static jval jd_rect(jctx *J, int x, int y, int w, int h) {
+static jval jd_rect(jctx *J, double x, double y, double w, double h) {
     jobj *r = js_object_with(J, JO_PLAIN, jd_p[JI_DOMRECT]);
     if (!r) return js_null();
     js_set(J, r, "x", js_num(x));
@@ -3271,18 +3283,12 @@ static jval nat_domrect_ctor(jctx *J, jval t, jval *a, int n) {
     (void)t;
     if (J->new_target.t == JS_UNDEF) return js_throw(J, JS_ERR_TYPE, "DOMRect is made with new", J->error_line);
     double v[4] = { 0, 0, 0, 0 };
-    for (int i = 0; i < 4 && i < n; i++) v[i] = js_to_num(J, a[i]);
-    jval r = jd_rect(J, 0, 0, 0, 0);
-    if (r.t != JS_OBJ) return r;
-    js_set(J, r.obj, "x", js_num(v[0]));
-    js_set(J, r.obj, "y", js_num(v[1]));
-    js_set(J, r.obj, "width", js_num(v[2]));
-    js_set(J, r.obj, "height", js_num(v[3]));
-    js_set(J, r.obj, "top", js_num(v[1]));
-    js_set(J, r.obj, "left", js_num(v[0]));
-    js_set(J, r.obj, "right", js_num(v[0] + v[2]));
-    js_set(J, r.obj, "bottom", js_num(v[1] + v[3]));
-    return r;
+    for (int i = 0; i < 4 && i < n; i++) {
+        if (a[i].t == JS_UNDEF) continue;
+        v[i] = js_to_num(J, a[i]);
+        if (J->sig != JS_OK) return js_undef();
+    }
+    return jd_rect(J, v[0], v[1], v[2], v[3]);
 }
 
 static jval nat_bounding_rect(jctx *J, jval t, jval *a, int n) {
@@ -3691,19 +3697,39 @@ static jval nat_set_value(jctx *J, jval t, jval *a, int n) {
     return js_undef();
 }
 
+static int jd_form_owner(int x);   /* jsform.h */
+static int jd_is_checked(int x);
+
+/* A script can choose a radio by assigning checked or by calling click().
+   Walk only its own tree: a detached fragment or a shadow root may have
+   another group with the same name and no form. */
+static void jd_set_checked(int x, int on) {
+    jd_attr_set(x, "checked", on ? "1" : "0");
+    if (!on || jd_doc->nodes[x].tag != T_INPUT || !jd_is_checked(x)) return;
+    const char *type = jd_attr(x, "type"), *name = jd_attr(x, "name");
+    if (!type || !w_same_fold(type, "radio") || !name || !*name) return;
+    int form = jd_form_owner(x), root = x;
+    while (jd_doc->nodes[root].parent >= 0) root = jd_doc->nodes[root].parent;
+    for (int i = jd_walk_first(root); i >= 0; i = jd_walk_next(i, root)) {
+        if (i == x || jd_doc->nodes[i].tag != T_INPUT || !jd_is_checked(i)) continue;
+        const char *other = jd_attr(i, "type"), *nm = jd_attr(i, "name");
+        if (other && w_same_fold(other, "radio") && nm && w_same(nm, name) && jd_form_owner(i) == form)
+            jd_attr_set(i, "checked", "0");
+    }
+}
+
 static jval nat_checked(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    const char *v = jd_attr(x, "checked");
-    return js_bool(v && !w_same(v, "0"));
+    return js_bool(jd_is_checked(x));
 }
 
 static jval nat_set_checked(jctx *J, jval t, jval *a, int n) {
     (void)J;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    jd_attr_set(x, "checked", js_to_bool(js_arg(a, n, 0)) ? "1" : "0");
+    jd_set_checked(x, js_to_bool(js_arg(a, n, 0)));
     return js_undef();
 }
 
@@ -5026,10 +5052,9 @@ static int jd_fire_click(int node, int trusted, int x, int y) {
         if (tag == T_INPUT) {
             const char *ty = jd_attr(at, "type");
             if (ty && (w_same_fold(ty, "checkbox") || w_same_fold(ty, "radio"))) {
-                const char *c = jd_attr(at, "checked");
-                int on = !(c && !w_same(c, "0"));
-                if (w_same_fold(ty, "radio")) on = 1;
-                jd_attr_set(at, "checked", on ? "1" : "0");
+                int checked = jd_is_checked(at);
+                if (checked && w_same_fold(ty, "radio")) break;
+                jd_set_checked(at, !checked);
                 jd_fire_simple(at, "input", 1, 0);
                 jd_fire_simple(at, "change", 1, 0);
                 break;
@@ -5493,6 +5518,7 @@ static jval nat_doc_links(jctx *J, jval t, jval *a, int n) { (void)a; (void)n; r
 static jval nat_doc_scripts(jctx *J, jval t, jval *a, int n) { (void)a; (void)n; return jd_list_value(J, JL_SCRIPTS, 1, jd_inert_of(t), 0); }
 
 static int jd_current_script = -1;
+static int jd_write_tail = -1;       /* last node written by this script */
 
 static jval nat_doc_current_script(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
@@ -5522,14 +5548,19 @@ static jval jd_doc_write(jctx *J, jval *a, int n, int newline) {
     free(tx.b);
     int cs = jd_current_script, p = jd_doc->nodes[cs].parent;
     if (f < 0 || p < 0) return js_undef();
-    /* Before whatever followed the script, which puts a second write after
-       the first. The scripts in it were marked as never to run by the
+    /* The scripts in it were marked as never to run by the
        reading (jd_parse_fragment); these are run when the writer is done. */
     for (int i = from; i < jd_doc->count; i++)
         if (jd_doc->nodes[i].kind == DN_ELEMENT && jd_doc->nodes[i].tag == T_SCRIPT
             && jd_nwritten < JD_WRITTEN)
             jd_written[jd_nwritten++] = i;
-    jd_insert(p, f, jd_doc->nodes[cs].next);
+    /* Insert after the previous write, or after the script if the page
+       moved that node away. An empty write leaves the position alone. */
+    int after = jd_write_tail;
+    if (after < 0 || jd_doc->nodes[after].parent != p) after = cs;
+    int last = jd_doc->nodes[f].last;
+    jd_insert(p, f, jd_doc->nodes[after].next);
+    if (last >= 0) jd_write_tail = last;
     return js_undef();
 }
 
@@ -5892,7 +5923,9 @@ static int jd_script_wanted(int i) {
 /* One script's text, run. 1 when it finished. */
 static int jd_run_text(int node, const char *src, const char *text, u32 len) {
     int was = jd_current_script;
+    int outer_tail = jd_write_tail;
     jd_current_script = node;
+    jd_write_tail = -1;
     jsignal outer = jd_J.sig;
     jval outer_ret = jd_J.ret;
     jd_J.sig = JS_OK;
@@ -5902,6 +5935,7 @@ static int jd_run_text(int node, const char *src, const char *text, u32 len) {
     jd_J.sig = outer;
     jd_J.ret = outer_ret;
     jd_current_script = was;
+    jd_write_tail = outer_tail;
     return good;
 }
 
@@ -7424,6 +7458,9 @@ static void jsdom_close(void) {
     jd_nreq = 0;
     jd_scripts_drop();
     if (!jd_open) return;
+    /* The list records live in the script region. Release the separate
+       member arrays while those records are still available. */
+    jd_lists_free();
     js_done(&jd_J);
     jd_open = 0;
     jd_doc = 0;
@@ -7434,7 +7471,6 @@ static void jsdom_close(void) {
     jd_nlisten = jd_caplisten = 0;
     jd_timer = 0;
     jd_ntimer = jd_captimer = 0;
-    jd_lists_free();
     jd_ncustom = 0;
     jd_npending = 0;
 }

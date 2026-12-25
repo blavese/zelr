@@ -1085,6 +1085,25 @@ int main(void) {
     }
 
     {
+        load("<body><div id=d></div><script>"
+             "var s = document.getElementById('d').style;"
+             "s.setProperty('--Brand', 'red', 'important');"
+             "s.setProperty('--brand', 'blue');"
+             "s.setProperty('COLOR', 'green');"
+             "document.title = [s.item(0), s[1], s.item(2), s.getPropertyValue('Color'),"
+             "s.getPropertyValue('--Brand'), s.getPropertyValue('--brand'),"
+             "s.getPropertyPriority('--Brand'), s.getPropertyPriority('--brand'),"
+             "s.removeProperty('--Brand'), s.getPropertyValue('--brand'), s.length].join('|');"
+             "</script></body>");
+        char err[128];
+        int changed = 0;
+        run_scripts(&page, err, (int)sizeof(err), &changed);
+        oks("custom properties keep their case and ordinary names fold",
+            page.title >= 0 ? page.arena + page.title : "",
+            "--Brand|--brand|color|green|red|blue|important||red|blue|2");
+    }
+
+    {
         load("<body><div id=d><span>a</span><span id=s>b</span></div>"
              "<script>var s = document.getElementById('s');"
              "document.title = s.parentNode.id + ' ' +"
@@ -1561,6 +1580,21 @@ int main(void) {
                "document.title = d.textContent + ' ' + (s.parentNode === null) + ' ' + d.childNodes.length;"
                "</script></body>"),
         "new true 1");
+    oks("normalize drops empty text and keeps the first nonempty node in each run",
+        titled("<body><script>var f=document.createDocumentFragment(), list=f.childNodes;"
+               "var empty=new Text(''), first=new Text('A'), tail=new Text('B');"
+               "f.append(empty,first,new Text(''),tail,new Comment('gap'),new Text(''),new Text('C'));"
+               "f.normalize(); f.normalize();"
+               "document.title=[list.length,f.firstChild===first,first.data,empty.parentNode===null,"
+               "tail.parentNode===null,list[1].nodeType,f.lastChild.data].join(' ');</script></body>"),
+        "3 true AB true true 8 C");
+    oks("document normalize continues past an empty node at the end of a subtree",
+        titled("<body><div id=d><i></i><b></b></div><script>var d=document.getElementById('d');"
+               "d.firstChild.appendChild(new Text('')); d.lastChild.append('x','y');"
+               "d.appendChild(new Text('')); document.normalize();"
+               "document.title=[d.childNodes.length,d.firstChild.childNodes.length,"
+               "d.lastChild.childNodes.length,d.textContent].join(' ');</script></body>"),
+        "2 0 1 xy");
     oks("innerHTML reads as markup and writes elements a script can find",
         titled("<body><div id=d><b class=x>a &amp; b</b><br></div><script>var d = document.getElementById('d');"
                "var before = d.innerHTML;"
@@ -1635,6 +1669,16 @@ int main(void) {
                "s.selectedIndex = 0;"
                "document.title = r + ' ' + s.value + ' ' + s.options[1].selected;</script></body>"),
         "zelr b 1 2 a false");
+    oks("DOMRect orders the edges while keeping signed fractional sizes",
+        titled("<body><script>var r = new DOMRect(10.5, 4.25, -3.25, -5.5);"
+               "document.title = [r.x, r.y, r.width, r.height, r.left, r.right, r.top, r.bottom].join(' ');"
+               "</script></body>"),
+        "10.5 4.25 -3.25 -5.5 7.25 10.5 -1.25 4.25");
+    oks("DOMRectReadOnly defaults undefined coordinates and omitted sizes to zero",
+        titled("<body><script>var r = new DOMRectReadOnly(undefined, 2, -4);"
+               "document.title = [r.x, r.height, r.left, r.right, r.top, r.bottom].join(' ');"
+               "</script></body>"),
+        "0 0 -4 0 2 2");
     {
         /* getBoundingClientRect from where the layout put the element, in the
            window's terms: the page scrolled by thirty is thirty higher. */
@@ -1956,6 +2000,25 @@ int main(void) {
                "<script>var d = document.getElementById('d');"
                "document.title = d.children[1].id + ' ' + d.lastChild.textContent;</script></body>"),
         "w after");
+    oks("consecutive document.write and writeln calls keep their order before later markup",
+        titled("<body><div id=d><script>"
+               "document.write('<b>A</b><b>B</b>'); document.write('');"
+               "document.writeln('<b>C</b>'); document.write('<b>D</b>');"
+               "</script><b>E</b></div><script>"
+               "var d=document.getElementById('d'), s='';"
+               "for(var i=1;i<d.children.length;i++) s+=d.children[i].textContent;"
+               "document.title=s;</script></body>"),
+        "ABCDE");
+    oks("a nested script has its own document.write position at the end of its parent",
+        titled("<body><div id=n></div><div id=d><script>"
+               "document.write('<i>A</i>'); var nested=document.createElement('script');"
+               "nested.text=\"document.write('<b>B</b>');document.write('<b>C</b>');\";"
+               "document.getElementById('n').appendChild(nested); document.write('<i>D</i>');"
+               "</script><i>E</i></div><script>"
+               "var d=document.getElementById('d'), n=document.getElementById('n');"
+               "document.title=d.children[1].textContent+n.children[1].textContent+n.children[2].textContent"
+               "+d.children[2].textContent+d.children[3].textContent;</script></body>"),
+        "ABCDE");
     {
         /* The order a browser runs a page's scripts in: those the parser
            stops for as it meets them, while the document is loading; then,
@@ -2037,6 +2100,32 @@ int main(void) {
                "c.click();"
                "document.title = log.join(' ') + ' ' + c.checked;</script></body>"),
         "click:false change true");
+    oks("radio checked assignments respect the form owner and leave checkboxes alone",
+        titled("<body><form id=f><input type=radio name=r id=a checked>"
+               "<input type=checkbox name=r id=c checked></form>"
+               "<input type=radio name=r id=b form=f>"
+               "<form><input type=radio name=r id=d checked></form><script>"
+               "function by(id){return document.getElementById(id)}"
+               "var b=by('b'), changes=0; b.onchange=function(){changes++};"
+               "b.checked=true; var first=[by('a').checked,b.checked,by('c').checked,by('d').checked];"
+               "b.checked=false; document.title=first.concat([b.checked,changes]).join(' ');</script></body>"),
+        "false true true true false 0");
+    oks("radio clicks notify only on a change and keep the group exclusive",
+        titled("<body><input type=radio name=r id=a checked><input type=radio name=r id=b>"
+               "<script>var a=document.getElementById('a'), b=document.getElementById('b'), log=[];"
+               "b.onclick=function(){log.push('click')};"
+               "b.oninput=function(){log.push('input')};"
+               "b.onchange=function(){log.push('change')};"
+               "b.click(); b.click(); document.title=log.join(' ')+' '+a.checked+' '+b.checked;</script></body>"),
+        "click input change click false true");
+    oks("radio selections stay within their tree and unnamed radios are independent",
+        titled("<body><input type=radio id=a name=r checked><input type=radio id=b checked>"
+               "<input type=radio id=c><script>var d=document.createElement('div');"
+               "d.innerHTML='<input type=radio name=r checked><input type=radio name=r>';"
+               "d.lastChild.checked=true; document.getElementById('c').click();"
+               "document.title=[d.firstChild.checked,d.lastChild.checked,document.getElementById('a').checked,"
+               "document.getElementById('b').checked,document.getElementById('c').checked].join(' ');</script></body>"),
+        "false true true true true");
     oks("the old way of making an event still works",
         titled("<body><p id=i>x</p><script>var i = document.getElementById('i'), got = '';"
                "i.addEventListener('old', function(e){ got = e.type + ' ' + e.bubbles; });"
@@ -3928,6 +4017,21 @@ int main(void) {
         oks("a page that makes 80 megabytes and drops them keeps its listeners, timers, observers and live lists",
             page.title >= 0 ? page.arena + page.title : "", "ping pong, changed 1, timer ab, bs 1");
         ok("and the collector ran, and gave the drops back", jd_J.gc_runs >= 3 && jd_J.allocated < 40u * 1024 * 1024);
+    }
+    {
+        /* Grow the list table beyond its first allocation before leaving
+           the page. Both live and static lists own arrays of node numbers. */
+        oks("a page builds live and static lists before closing",
+            titled("<body><b>first</b><script>var live=document.getElementsByTagName('b');"
+                   "var total=live.length; for(var i=0;i<70;i++) total+=document.querySelectorAll('b').length;"
+                   "document.title=String(total);</script></body>"), "71");
+        jsdom_close();
+        ok("closing releases the list table and the script region",
+           !jd_lists && !jd_nlists && !jd_caplists && !jd_J.chunks);
+        oks("the next page starts with its own lists",
+            titled("<body><b>second</b><b>third</b><script>"
+                   "document.title=document.getElementsByTagName('b').length+' '+document.querySelectorAll('b')[0].textContent;"
+                   "</script></body>"), "2 second");
     }
     {
         load("<body><script>var src = \"var keep = { a: [1, 2, 3], s: 'ke' + 'pt' };"
