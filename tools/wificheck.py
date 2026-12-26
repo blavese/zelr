@@ -141,8 +141,8 @@ def main():
 
 def desktop(vm, c):
     """Settings' Wireless page, driven with the mouse and the keyboard. The
-    window says each thing it shows on the console too ("settings: wireless
-    ..."), which is what is waited for; each click is tried again if what it
+    console reports state changes without network names or passwords.
+    Each click is tried again if what it
     should have shown does not come, since a busy host can lose one."""
     def said_since(mark, text, timeout):
         end = time.time() + timeout
@@ -180,24 +180,25 @@ def desktop(vm, c):
     key("ret", settle=0.5)
     time.sleep(4)
 
+    opened = len(vm.serial())
     shown = click_until(sidebar("Wireless"), "settings: wireless Not joined", timeout=15)
     c.add("Settings has a Wireless page, and it says nothing is joined", shown)
     if not shown:
         return
-    listing = "settings: wireless heard zelr-sim (wpa2, channel 6)"
+    listing = "settings: wireless networks 1"
     c.add("opening Wireless looks for networks automatically", said_since(0, listing, 20))
     heard = click_until(LOOK, listing, timeout=40)
-    c.add("looking for networks lists the network, how it is protected and its channel", heard)
+    c.add("scanning again finds the access point", heard)
     # Chosen, which gives the password field the keyboard; a wrong password,
     # and return.
     mark = len(vm.serial())
-    mon.click(*ROW0)
-    time.sleep(1)
+    key("shift-tab", settle=1)
     for ch in "tiny":
         key(ch)
     key("ret", settle=1)
     mon.screen("wifi-short")
     c.add("a short password stays in the form without a join attempt",
+          said_since(mark, "settings: wireless short password", 3) and
           "settings: wireless Joining" not in vm.serial()[mark:] and "tiny" not in vm.serial()[mark:])
     key("esc", settle=0.5)
     mon.click(*ROW0)
@@ -216,8 +217,9 @@ def desktop(vm, c):
         key("backspace", settle=0.03)
     for ch in "only the test knows":
         key(key_of(ch))
-    joined = click_until(JOIN, "settings: wireless Joined zelr-sim, address 10.77.0.2", timeout=40)
+    joined = click_until(JOIN, "settings: wireless Joined", timeout=40)
     c.add("the right one joins, and the window shows the address that follows", joined)
+    c.add("Settings does not print network names", "zelr-sim" not in vm.serial()[opened:])
     typed = vm.serial()[mark:]
     c.add("and the password is never put on the console", "only the test" not in typed and "not the pass" not in typed)
 

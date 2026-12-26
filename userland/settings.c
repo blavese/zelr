@@ -987,8 +987,7 @@ static int page_file(surface *s, ui_input *in, ui_theme *t,
  * the page is drawn, which is four times a second while it is open. The
  * address comes by itself once joined (net.c), and is read from /sys/net.
  *
- * What it says it also puts on the console, a line each time it changes:
- * that is how the harness (wificheck.py) knows what the window showed. */
+ * The test harness reads state changes and completed scan counts only. */
 
 #define WIFI_ROWS 6
 
@@ -1004,7 +1003,7 @@ static char wifi_pick[WIFI_NAME_MAX];      /* the network chosen from the list *
 static char wifi_pass[WIFI_PASS_MAX];
 static ui_field wifi_field = { wifi_pass, WIFI_PASS_MAX, 0, 0, 0, 1 };
 static char wifi_said[160];
-static char wifi_list_said[200];       /* the networks, as last said */
+static int wifi_count_said;
 
 /* The rest of the line a /sys file starts with this word. */
 static void sys_value(const char *buf, const char *key, char *out, int cap) {
@@ -1086,9 +1085,17 @@ static void wifi_clear_password(void) {
     wifi_field.len = wifi_field.cursor = wifi_field.focused = 0;
 }
 
+static void wifi_choose(const wifi_net *net) {
+    wifi_clear_password();
+    strcpy(wifi_pick, net->name);
+    strcpy(wifi_security, net->prot);
+    wifi_field.focused = !strcmp(net->prot, "wpa2");
+}
+
 static void wifi_join_picked(int open) {
     if (!wifi_pick[0]) return;
     if (!open && wifi_field.len < 8) {
+        if (!wifi_short) puts("settings: wireless short password\n");
         wifi_field.focused = wifi_short = 1;
         return;
     }
@@ -1156,7 +1163,8 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
     for (const char *p = tail; *p && at < (int)sizeof(line) - 1; p++) line[at++] = *p;
     if (is_joined) for (const char *p = addr; *p && at < (int)sizeof(line) - 1; p++) line[at++] = *p;
     line[at] = 0;
-    wifi_say(line);
+    /* Never echo nearby or joined SSIDs to the serial console. */
+    wifi_say(is_joined ? "Joined" : joining ? "Joining" : line);
     ui_label(s, t, x, y, line);
     int card_w = face_w(card, UI_FACE_BODY);
     if (face_w(line, UI_FACE_BODY) + card_w + 12 < w)
@@ -1183,9 +1191,36 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
     if (w >= 490 && ui_button(s, in, t, x+w-124, y-UI_BTN_H-UI_GAP*2, 124, "Network")) page = 14;
     y = ui_section(s, t, x, y, w, "Nearby networks");
     int top = y;
-    char list[200];
-    int ln = 0;
-    list[0] = 0;
+    /* Process the remaining keys only for the final selection. Never
+       carry a password or queued Enter across a change of network. */
+    int start = 0;
+    for (int k = 0; k < in->nkeys && !joining && !looking && !is_joined; k++) {
+        if (in->keys[k] == 27) {
+            wifi_clear_password();
+            wifi_pick[0] = 0;
+            start = k + 1;
+        } else if (in->keys[k] == '\t' && nn) {
+            int i = 0;
+            while (i < nn && strcmp(nets[i].name, wifi_pick)) i++;
+            int back = in->key_shift[k];
+            if (i == nn) i = back ? nn - 1 : 0;
+            else i = (i + (back ? nn - 1 : 1)) % nn;
+            first = i / WIFI_ROWS * WIFI_ROWS;
+            wifi_choose(&nets[i]);
+            start = k + 1;
+        }
+    }
+    if (looking) wifi_count_said = 0;
+    else if (nn != wifi_count_said) {
+        wifi_count_said = nn;
+        if (nn) {
+            char count[12];
+            count[put_num(count, 0, nn)] = 0;
+            puts("settings: wireless networks ");
+            puts(count);
+            puts("\n");
+        }
+    }
     for (int i = first; i < nn && i < first + WIFI_ROWS; i++) {
         char right[40];
         int r = 0;
@@ -1194,10 +1229,6 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
         for (const char *p = ", channel "; *p; p++) right[r++] = *p;
         r = put_num(right, r, nets[i].channel);
         right[r] = 0;
-        const char *bits[5] = { ln ? "; " : "", nets[i].name, " (", right, ")" };
-        for (int k = 0; k < 5; k++)
-            for (const char *p = bits[k]; *p && ln < (int)sizeof(list) - 1; p++) list[ln++] = *p;
-        list[ln] = 0;
         int picked = !strcmp(nets[i].name, wifi_pick);
         char label[WIFI_NAME_MAX+4];
         strcpy(label, nets[i].name);
@@ -1211,24 +1242,18 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
             strcpy(label+cut, "...");
         }
         if (ui_row(s, in, t, x, y, w, label, right, picked) == 1 && !picked && !looking && !joining && !is_joined) {
-            copy_into(wifi_pick, WIFI_NAME_MAX, nets[i].name, WIFI_NAME_MAX);
-            strcpy(wifi_security, nets[i].prot);
-            wifi_clear_password();
-            wifi_field.focused = !strcmp(nets[i].prot, "wpa2");
+            wifi_choose(&nets[i]);
+            start = in->nkeys;
         }
         y += UI_ROW + 2;
     }
     if (!nn) ui_dim_label(s, t, x + UI_PAD, y + 4, looking ? "Listening on every channel in turn." : "None heard yet.");
-    if (strcmp(list, wifi_list_said)) {
-        strcpy(wifi_list_said, list);
-        if (nn) { puts("settings: wireless heard "); puts(list); puts("\n"); }
-    }
     y = top + WIFI_ROWS * (UI_ROW + 2) + UI_GAP;
 
     y = ui_section(s, t, x, y, w, "Join");
     if (!wifi_pick[0]) {
         ui_dim_label(s, t, x, y, is_joined ? "Leave to switch networks." :
-                     looking ? "Wait for the scan to finish." : "Choose a network above.");
+                     looking ? "Wait for the scan to finish." : nn ? "Click a network or use Tab and Shift+Tab." : "Scan to find a network.");
         return y + 30;
     }
     const char *security = 0;
@@ -1256,12 +1281,7 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
     if (!open) {
         /* Typed into the real buffer, shown as stars, and never copied
            (the field is secret). */
-        for (int k = 0; k < in->nkeys; k++) {
-            if (in->keys[k] == 27) {
-                wifi_clear_password();
-                wifi_pick[0] = 0;
-                return y + UI_BTN_H + UI_GAP;
-            }
+        for (int k = start; k < in->nkeys; k++) {
             if (in->keys[k] == '\n' && wifi_field.focused) { wifi_join_picked(0); break; }
             ui_field_key(&wifi_field, in->keys[k]);
             if (wifi_field.len >= 8) wifi_short = 0;
@@ -1271,7 +1291,8 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
         if (w < 220) y += UI_BTN_H + UI_GAP;
         else fx = x + fw + 10;
     }
-    if (ui_button_primary(s, in, t, fx, y, 100, "Join")) wifi_join_picked(open);
+    int confirm = open && !start && in->nkeys == 1 && in->keys[0] == '\n';
+    if (ui_button_primary(s, in, t, fx, y, 100, "Join") || confirm) wifi_join_picked(open);
     if (fx+202 <= x+w && ui_button(s, in, t, fx+110, y, 92, "Cancel")) {
         wifi_clear_password();
         wifi_pick[0] = 0;
@@ -1347,14 +1368,20 @@ static int page_sound(surface *s, ui_input *in, ui_theme *t, int x, int y, int w
     if (k) {
         y = row(s, in, t, x, y, w, "volume");
         int v = k->value;
-        if (ui_button(s, in, t, x, y, 110, v ? "Mute" : "Unmute")) {
-            if (v) { saved = v; v = 0; }
-            else v = saved ? saved : k->def;
+        int mute = ui_button(s, in, t, x, y, 110, v ? "Mute" : "Unmute");
+        int down = ui_button(s, in, t, x + 120, y, 70, "-5");
+        int up = ui_button(s, in, t, x + 200, y, 70, "+5");
+        if (w >= 490) ui_dim_label(s, t, x+284, y+6, "Left / Right   M to mute");
+        for (int i = -1; i < in->nkeys; i++) {
+            u32 key = i >= 0 ? in->keys[i] : mute ? 'm' : down ? KEY_LEFT : up ? KEY_RIGHT : 0;
+            if (key == 'm' || key == 'M') {
+                if (v) { saved = v; v = 0; }
+                else v = saved ? saved : k->def;
+            } else if (key == KEY_LEFT) v -= 5;
+            else if (key == KEY_RIGHT) v += 5;
+            if (v < k->lo) v = k->lo;
+            if (v > k->hi) v = k->hi;
         }
-        if (ui_button(s, in, t, x + 120, y, 70, "-5")) v -= 5;
-        if (ui_button(s, in, t, x + 200, y, 70, "+5")) v += 5;
-        if (v < k->lo) v = k->lo;
-        if (v > k->hi) v = k->hi;
         if (v != k->value) { k->value = v; touch(); result = 0; }
         y += UI_BTN_H + 18;
     }
@@ -2057,7 +2084,7 @@ int main(int argc, char **argv) {
             offset = max_offset = 0;
             if (page != 8) search.focused = 0;
             if (page != 5) width_field.focused = height_field.focused = 0;
-            if (page != 7) { wifi_clear_password(); wifi_checked = 0; }
+            if (page != 7) { wifi_clear_password(); wifi_pick[0] = 0; wifi_checked = wifi_count_said = 0; }
             if (old_page == 12) {
                 memset(lock_pass, 0, sizeof(lock_pass));
                 lock_field.len = lock_field.cursor = lock_field.focused = 0;
@@ -2094,7 +2121,7 @@ int main(int argc, char **argv) {
         /* Links between Network and Wireless navigate during painting.
            Recompute the scroll range using the destination on the next frame. */
         if (page != painted_page) {
-            if (painted_page == 7) { wifi_clear_password(); wifi_checked = 0; }
+            if (painted_page == 7) { wifi_clear_password(); wifi_pick[0] = 0; wifi_checked = wifi_count_said = 0; }
             offset = max_offset = last_visible = 0;
             ui_due(ticks() + 1);
         } else max_offset = page == 6 || page == 8 ? 0 : y + offset + UI_ROW + UI_PAD - h;

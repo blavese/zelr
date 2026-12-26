@@ -27,18 +27,26 @@ def main():
 
             click(205, 454)
             time.sleep(1)
-            mon.screen("speaker-output")
+            def volume(name):
+                width, _, pixels, _ = mon.screen("speaker-" + name)
+                return b"".join(pixels[(width*y+503)*3:(width*y+844)*3]
+                                for y in range(150, 177))
+
+            original = volume("output")
             click(364, 298)
             time.sleep(1)
             click(502, 298)
             time.sleep(1)
-            click(354, 156)
-            time.sleep(1)
+            mon.send("sendkey m", settle=1)
             click(364, 298)
             time.sleep(1)
-            mon.screen("speaker-muted")
+            assert volume("muted") != original
             click(354, 156)
             time.sleep(1)
+            mon.send("sendkey left", settle=0.6)
+            assert volume("lower") != original
+            mon.send("sendkey right", settle=0.6)
+            assert volume("restored") == original
             click(205, 482)
             time.sleep(1)
             mon.screen("speaker-network")

@@ -262,6 +262,7 @@ In Settings > Colours you can switch from Glass to Modern or Built.
 Press Ctrl+G in Settings to search for a control.
 
 **Sound.** Settings > Sound lets you test each speaker separately.
+Press Left or Right to adjust volume by five points and M to toggle mute.
 Use Speaker balance to favour one side. Set it to 50 for equal levels,
 0 for left only or 100 for right only. Mono audio combines the channels
 before applying balance, so you can listen through one earbud. Swap left
@@ -2036,7 +2037,10 @@ is the machine's network as a card would be, behind the same device the
 stack sends through. The shell's `wifi` scans, joins and leaves, and so does
 Settings' Wireless page -- the networks heard, one chosen, its password,
 join -- and the address follows a join by itself, as it does a cable at
-startup. A harness boots a machine with no network card and the simulated
+startup. Use Tab or Shift+Tab to cycle through nearby networks, then
+type the password and press Enter. Escape, changing the selection and
+leaving Wireless clear the password. Settings keeps network names off
+the serial console. A harness boots a machine with no network card and the simulated
 access point as its radio, joins with the shell and then with Settings,
 gets an address over the air and pings. No card's driver uses it yet.
 
