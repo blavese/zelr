@@ -2295,6 +2295,48 @@ int main(void) {
         oks("another host cannot overwrite the original partition", isolated, "player=one");
         ck_top[0] = 0;
         ck_forget_all();
+        url_t sub;
+        url_parse("https://shop.example.org/cart/add?return=/account/details", &jar_at);
+        url_parse("https://cdn.shop.example.org/cart", &sub);
+        ck_take_one(&jar_at, "pref=root; Path=/");
+        ck_take_one(&jar_at, "pref=cart");
+        ck_take_one(&jar_at, "shared=yes; Domain=.SHOP.example.org; Path=/");
+        ck_take_one(&jar_at, "other=no; Domain=elsewhere.org");
+        ck_take_one(&jar_at, "top=no; Domain=org");
+        ck_header(&sub, isolated, sizeof(isolated));
+        oks("subdomains see explicit domain cookies only", isolated, "shared=yes");
+        url_parse("https://shop.example.org/cart?q=1", &jar_at);
+        ck_header(&jar_at, isolated, sizeof(isolated));
+        oks("directory defaults ignore query slashes, specific paths first", isolated,
+            "pref=cart; pref=root; shared=yes");
+        url_parse("https://shop.example.org/cartoon", &jar_at);
+        ck_header(&jar_at, isolated, sizeof(isolated));
+        oks("a longer directory name is a distinct path", isolated, "pref=root; shared=yes");
+        ck_take_one(&jar_at, "shared=host; Path=/");
+        ck_header(&sub, isolated, sizeof(isolated));
+        oks("replacing a domain cookie can narrow it to the host", isolated, "");
+        ck_forget_all();
+        ck_take_one(&jar_at, "__Host-auth=one; Secure; Path=/");
+        ck_take_one(&jar_at, "__Host-auth=two; Secure; Domain=shop.example.org; Path=/");
+        ck_take_one(&jar_at, "__Host-auth=three; Secure");
+        ck_take_one(&jar_at, "__Secure-token=plain");
+        ck_take_line(&jar_at, "  __Host-auth=plain; Path=/", 1);
+        ck_take_one(&jar_at, "bad name=invalid");
+        ck_take_one(&jar_at, "bad=line\r\nbreak");
+        url_parse("http://shop.example.org/", &sub);
+        ck_take_one(&sub, "plain=bad; Secure");
+        ck_header(&sub, isolated, sizeof(isolated));
+        oks("secure cookies stay off plain HTTP", isolated, "");
+        ck_header(&jar_at, isolated, sizeof(isolated));
+        oks("protected prefixes require their scope and secure transport", isolated, "__Host-auth=one");
+        ck_forget_all();
+        ck_take_one(&jar_at, "id=secure; Secure");
+        ck_take_one(&sub, "id=gone; Max-Age=0");
+        ck_header(&jar_at, isolated, sizeof(isolated));
+        oks("an insecure response cannot delete a secure cookie", isolated, "id=secure");
+        ck_forget_all();
+        ck_header(&jar_at, isolated, sizeof(isolated));
+        oks("forgetting site data empties the cookie jar", isolated, "");
         /* The server's cookies, one of them HttpOnly, then the page's go at
            them. */
         ck_forget_all();

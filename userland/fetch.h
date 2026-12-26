@@ -217,6 +217,7 @@ typedef struct {
     char partition[URL_HOST];
     char path[CK_PATH];
     int  secure;
+    int  host_only;              /* no Domain attribute, exact host only */
     int  httponly;               /* sent to the server, never shown to a script */
     int  used;
 } cookie_t;
@@ -224,7 +225,7 @@ typedef struct {
 static cookie_t ck_jar[CK_MAX];
 
 static inline void ck_forget_all(void) {
-    for (int i = 0; i < CK_MAX; i++) ck_jar[i].used = 0;
+    memset(ck_jar, 0, sizeof(ck_jar));
 }
 
 /* host ends with domain, on a label boundary. "example.com" is a cookie for
@@ -253,13 +254,38 @@ static inline int ck_path_ok(const char *path, const char *cpath) {
     int c = w_len(cpath);
     for (int i = 0; i < c; i++)
         if (path[i] != cpath[i]) return 0;
-    return path[c] == 0 || path[c] == '/' || cpath[c - 1] == '/';
+    return path[c] == 0 || path[c] == '/' || path[c] == '?' || path[c] == '#' || cpath[c - 1] == '/';
 }
 
 static inline int ck_same(const cookie_t *k, const char *name,
                           const char *domain, const char *path) {
-    return w_same(k->name, name) && w_same(k->domain, domain)
+    return w_same(k->name, name) && w_same_fold(k->domain, domain)
         && w_same(k->path, path);
+}
+
+/* Cookie paths exclude query strings. The default is the containing
+   directory, with no trailing slash except at the root. */
+static inline int ck_default_path(const char *request, char *path) {
+    int last = 0;
+    for (int i = 0; request[i] && request[i] != '?' && request[i] != '#'; i++)
+        if (request[i] == '/') last = i;
+    if (last >= CK_PATH) return 0;
+    if (last == 0) { path[0] = '/'; path[1] = 0; }
+    else { for (int i = 0; i < last; i++) path[i] = request[i]; path[last] = 0; }
+    return 1;
+}
+
+/* Without a public suffix list we can still reject single-label parents
+   and prevent treating part of a numeric address as a parent domain. */
+static inline int ck_parent(const char *host, const char *domain) {
+    if (!ck_domain_ok(host, domain)) return 0;
+    if (w_same_fold(host, domain)) return 1;
+    int dot = 0, text = 0;
+    for (int i = 0; domain[i]; i++) {
+        if (domain[i] == '.') dot = 1;
+        else if (domain[i] < '0' || domain[i] > '9') text = 1;
+    }
+    return dot && text;
 }
 
 /* One Set-Cookie line, from the server, or the same syntax written to
@@ -271,29 +297,36 @@ static inline int ck_same(const cookie_t *k, const char *name,
 static inline void ck_take_line(const url_t *u, const char *line, int from_script) {
     char name[CK_NAME], value[CK_VALUE];
     char domain[CK_DOMAIN], path[CK_PATH];
-    int secure = 0, drop = 0, httponly = 0;
+    int secure = 0, drop = 0, httponly = 0, host_only = 1, explicit_path = 0;
+    if (!u->host[0]) return;
+    for (int j = 0; line[j]; j++)
+        if ((unsigned char)line[j] < 32 || line[j] == 127) return;
 
     int i = 0;
     int n = 0;
+    while (line[i] == ' ') i++;
     while (line[i] && line[i] != '=' && line[i] != ';') {
-        if (n < CK_NAME - 1) name[n++] = line[i];
+        if (n >= CK_NAME - 1) return;
+        name[n++] = line[i];
         i++;
     }
     name[n] = 0;
     while (n > 0 && name[n - 1] == ' ') name[--n] = 0;
     if (!name[0] || line[i] != '=') return;
+    for (int j = 0; j < n; j++) if (name[j] == ' ') return;
     i++;
 
     n = 0;
     while (line[i] && line[i] != ';') {
-        if (n < CK_VALUE - 1) value[n++] = line[i];
+        if (n >= CK_VALUE - 1) return;
+        value[n++] = line[i];
         i++;
     }
     value[n] = 0;
     while (n > 0 && value[n - 1] == ' ') value[--n] = 0;
 
     w_copy(domain, sizeof(domain), u->host, sizeof(domain));
-    w_copy(path, sizeof(path), "/", sizeof(path));
+    path[0] = 0;
 
     while (line[i] == ';') {
         i++;
@@ -305,17 +338,22 @@ static inline void ck_take_line(const url_t *u, const char *line, int from_scrip
             if (n < (int)sizeof(key) - 1) key[n++] = line[i];
             i++;
         }
+        while (n && key[n-1] == ' ') n--;
         key[n] = 0;
 
         char val[160];
+        int too_long = 0;
         n = 0;
         if (line[i] == '=') {
             i++;
+            while (line[i] == ' ') i++;
             while (line[i] && line[i] != ';') {
                 if (n < (int)sizeof(val) - 1) val[n++] = line[i];
+                else too_long = 1;
                 i++;
             }
         }
+        while (n && val[n-1] == ' ') n--;
         val[n] = 0;
 
         if (w_same_fold(key, "secure")) secure = 1;
@@ -323,10 +361,13 @@ static inline void ck_take_line(const url_t *u, const char *line, int from_scrip
         else if (w_same_fold(key, "domain")) {
             const char *d = val[0] == '.' ? val + 1 : val;
             /* A server may only widen a cookie to a domain it is inside. */
-            if (ck_domain_ok(u->host, d))
-                w_copy(domain, sizeof(domain), d, sizeof(domain));
+            if (too_long || !ck_parent(u->host, d)) return;
+            host_only = 0;
+            w_copy(domain, sizeof(domain), d, sizeof(domain));
         } else if (w_same_fold(key, "path")) {
-            if (val[0] == '/') w_copy(path, sizeof(path), val, sizeof(path));
+            if (too_long) return;
+            explicit_path = val[0] == '/';
+            if (explicit_path) w_copy(path, sizeof(path), val, sizeof(path));
         } else if (w_same_fold(key, "max-age")) {
             if (val[0] == '0' || val[0] == '-') drop = 1;
         } else if (w_same_fold(key, "expires")) {
@@ -338,19 +379,22 @@ static inline void ck_take_line(const url_t *u, const char *line, int from_scrip
         }
     }
 
-    /* A script may not write an HttpOnly cookie, nor a secure one from a
-       page that did not arrive encrypted. */
-    if (from_script && (httponly || (secure && !u->secure))) return;
+    if (!explicit_path && !ck_default_path(u->path, path)) return;
+    if ((from_script && httponly) || (secure && !u->secure)) return;
+    if (w_starts_fold(name, "__Secure-") && !secure) return;
+    if (w_starts_fold(name, "__Host-") &&
+        (!secure || !host_only || !explicit_path || !w_same(path, "/"))) return;
 
     int free_slot = -1;
     for (int k = 0; k < CK_MAX; k++) {
         if (!ck_jar[k].used) { if (free_slot < 0) free_slot = k; continue; }
         if (w_same_fold(ck_jar[k].partition, ck_partition(u)) && ck_same(&ck_jar[k], name, domain, path)) {
-            if (from_script && ck_jar[k].httponly) return;
+            if ((from_script && ck_jar[k].httponly) || (!u->secure && ck_jar[k].secure)) return;
             if (drop) ck_jar[k].used = 0;
             else {
                 w_copy(ck_jar[k].value, CK_VALUE, value, CK_VALUE);
                 ck_jar[k].secure = secure;
+                ck_jar[k].host_only = host_only;
                 ck_jar[k].httponly = httponly;
             }
             return;
@@ -365,6 +409,7 @@ static inline void ck_take_line(const url_t *u, const char *line, int from_scrip
     w_copy(k->domain, CK_DOMAIN, domain, CK_DOMAIN);
     w_copy(k->path, CK_PATH, path, CK_PATH);
     k->secure = secure;
+    k->host_only = host_only;
     k->httponly = httponly;
     k->used = 1;
 }
@@ -386,18 +431,28 @@ static inline void ck_take(const url_t *u, const char *head, int hlen) {
    page's script reading document.cookie is shown, which is the same less
    every HttpOnly cookie (for_script). */
 static inline int ck_cookies_for(const url_t *u, char *out, int cap, int for_script) {
-    int w = 0;
-    out[0] = 0;
+    int w = 0, count = 0;
+    cookie_t *matches[CK_MAX];
+    if (cap <= 0) return 0;
     for (int i = 0; i < CK_MAX; i++) {
         cookie_t *k = &ck_jar[i];
         if (!k->used || !w_same_fold(k->partition, ck_partition(u))) continue;
         if (for_script && k->httponly) continue;
         if (k->secure && !u->secure) continue;
-        if (!ck_domain_ok(u->host, k->domain)) continue;
+        if (k->host_only ? !w_same_fold(u->host, k->domain) : !ck_domain_ok(u->host, k->domain)) continue;
         if (!ck_path_ok(u->path, k->path)) continue;
-
-        int need = w_len(k->name) + w_len(k->value) + 4;
-        if (w + need >= cap) break;
+        /* More specific paths first, preserving order for equal lengths. */
+        int pos = count++, len = w_len(k->path);
+        while (pos && w_len(matches[pos-1]->path) < len) {
+            matches[pos] = matches[pos-1];
+            pos--;
+        }
+        matches[pos] = k;
+    }
+    for (int i = 0; i < count; i++) {
+        cookie_t *k = matches[i];
+        int need = w_len(k->name) + w_len(k->value) + 1 + (w ? 2 : 0);
+        if (w + need >= cap) continue;
         if (w) { out[w++] = ';'; out[w++] = ' '; }
         for (const char *p = k->name; *p; p++) out[w++] = *p;
         out[w++] = '=';

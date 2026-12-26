@@ -1769,8 +1769,13 @@ switching.
 Ctrl+Shift+P opens a private tab. Private tabs share temporary cookies until
 the last one closes. Private visits stay out of history and closed-tab
 recovery. Bookmarks and downloaded files remain. Websites and network
-operators can still see traffic. Open `about:settings` to pause history
-or adjust cross-site cookie protection for this window.
+operators can still see traffic. Press Ctrl+, or open `about:settings` to pause history
+or adjust cross-site cookie protection for this window. Clear site data
+asks for confirmation, then clears cookies, local storage and session
+storage for the current group of tabs (regular or private). This may sign
+you out. History, bookmarks and the other group stay intact. Cookie
+protection separates embedded cookies by top-level host. It does not
+prevent fingerprinting or provide a full public suffix list.
 
 **YouTube playback is experimental.** Click a video title or thumbnail to
 load the full watch page directly. Zelr prioritizes the player script and

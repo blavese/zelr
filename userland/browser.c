@@ -4674,14 +4674,43 @@ static void status_compose(void) {
     say_more(status_tail);
 }
 
+static void tab_dispose_store(jstore *store) {
+    while (store->n) jd_store_drop(store, store->n-1);
+    if (store->items) free(store->items);
+    *store = (jstore){0};
+}
+
+/* Regular and private tabs have separate jars and local storage. Leave
+   the inactive profile untouched, including its suspended sessions. */
+static void clear_site_data(void) {
+    ck_forget_all();
+    tab_dispose_store(&jd_stores[0]);
+    tab_dispose_store(&jd_stores[1]);
+    for (int i = 0; i < tab_count; i++)
+        if (tabs[i].priv == private_tab) tab_dispose_store(&tabs[i].session);
+}
+
+enum { DATA_IDLE, DATA_CONFIRM, DATA_CLEARED };
+static int data_action;
+
 static void browser_settings(int width) {
-    char buf[2400];
+    char buf[3200];
     int n = 0;
     const char *parts[] = {
         "<title>Browser settings</title><style>body{padding:24px;max-width:680px;background:#f3f5fc;color:#202941}"
         "div{padding:16px;margin:12px 0;background:white;border-radius:14px;box-shadow:0 3px 8px #13214418}"
         "a{color:#3454ae}h1{font-size:26px}</style><h1>Browser settings</h1>",
-        "<div><b>Cross-site cookie protection</b><p>Keep embedded sites' cookies separate on each host. "
+        "<div><b>", private_tab ? "Private tabs" : "Regular tabs",
+        "</b> &nbsp; &middot; &nbsp; This window<p>",
+        data_action == DATA_CONFIRM ?
+            "Clear cookies, local storage and session storage for these tabs? This can sign you out and erase unsaved site data.</p>"
+            "<a style='color:#ba3145' href='about:settings?confirm'>Clear now</a> &nbsp; "
+            "<a style='color:#426ab2' href='about:settings?cancel'>Cancel</a>" :
+        data_action == DATA_CLEARED ?
+            "<span style='color:#167856'>Site data cleared.</span> History and bookmarks are unchanged.</p>" :
+            "Remove cookies and website storage. History and bookmarks stay in place.</p>"
+            "<a style='color:#5341b3' href='about:settings?clear'>Clear site data...</a>",
+        "</div><div><b>Cross-site cookie protection</b><p>Keep embedded sites' cookies separate on each host. "
         "Switch off if a sign-in or embedded player needs shared cookies.</p><a href='about:settings?cookies'>",
         ck_partitioned ? "On - turn off" : "Off - turn on",
         "</a></div><div><b>Browsing history</b><p>Private tabs never add pages to history.</p>"
@@ -4696,7 +4725,7 @@ static void browser_settings(int width) {
         "<a href='about:settings?private'>New private tab</a> (Ctrl+Shift+P)"
         "<p>Private tabs share temporary cookies until the last private tab closes. "
         "Bookmarks and saved files remain. Sites and your network can still see visits.</p></div>"
-        "<p>Preferences apply to this browser window.</p>"
+        "<p>Preferences apply to this browser window. Press Ctrl+, to open Settings.</p>"
     };
     for (int i = 0; i < (int)(sizeof(parts)/sizeof(parts[0])); i++)
         for (const char *p = parts[i]; *p && n < (int)sizeof(buf)-1; p++) buf[n++] = *p;
@@ -4726,6 +4755,7 @@ static void load(const char *address, int width, int keep_scroll) {
         web_files_ok = 0;
     }
     if (w_same_fold(address, OPTIONS_ADDRESS)) { browser_settings(width); return; }
+    data_action = DATA_IDLE;
     if (w_starts_fold(address, HISTORY_ADDRESS)) {
         if (w_starts_fold(address, HISTORY_ADDRESS "?forget")) {
             hs_forget();
@@ -6029,6 +6059,14 @@ static int follow_link(const char *href, const char *joined) {
     }
     if (w_starts_fold(href, "about:") && hist_at >= 0 && w_starts_fold(hist[hist_at].text, "about:")) {
         if (w_same_fold(hist[hist_at].text, OPTIONS_ADDRESS)) {
+            if (w_same(href, OPTIONS_ADDRESS "?clear")) { data_action = DATA_CONFIRM; return 1; }
+            if (data_action == DATA_CONFIRM && w_same(href, OPTIONS_ADDRESS "?confirm")) {
+                clear_site_data();
+                data_action = DATA_CLEARED;
+                return 1;
+            }
+            data_action = DATA_IDLE;
+            if (w_same(href, OPTIONS_ADDRESS "?cancel")) return 1;
             if (w_same(href, OPTIONS_ADDRESS "?cookies")) { ck_partitioned = !ck_partitioned; return 1; }
             if (w_same(href, OPTIONS_ADDRESS "?visits")) { remember_visits = !remember_visits;
                 memset(&closed_page, 0, sizeof(closed_page));
@@ -6269,12 +6307,6 @@ static void announce_page(void) {
     putc('\n');
 }
 
-static void tab_dispose_store(jstore *store) {
-    while (store->n) jd_store_drop(store, store->n-1);
-    if (store->items) free(store->items);
-    *store = (jstore){0};
-}
-
 /* Keep one live renderer. A suspended tab owns only navigation entries,
    its session storage and a title. Never replay POST bodies on activation. */
 static int tab_activate(int request) {
@@ -6321,6 +6353,7 @@ static int tab_activate(int request) {
         tabs[tab_count] = (browser_tab){0};
         request = tab_index < tab_count ? tab_index : tab_count-1;
     }
+    data_action = DATA_IDLE;
     tab_index = request;
     browser_tab *next = &tabs[tab_index];
     if (private_tab != next->priv) {
@@ -6915,6 +6948,14 @@ int main(int argc, char **argv) {
             u32 k = KEY_CODE(raw);
             if (KEY_CTRL(raw)) {
                 int letter = key_ctrl_letter(raw);
+                if (k == ',') {
+                    suggest_clear();
+                    data_action = DATA_IDLE;
+                    set_address(OPTIONS_ADDRESS);
+                    push_history(address);
+                    want_load = 1;
+                    break;
+                }
                 if (letter == 't' && in.key_shift[ki]) tab_request = TAB_REOPEN;
                 else if (k == '9') tab_request = tab_count - 1;
                 else if (k >= '1' && k <= '8' && (int)(k - '1') < tab_count) tab_request = k - '1';
@@ -7774,6 +7815,7 @@ int main(int argc, char **argv) {
             bx += 30 + UI_GAP;
             if (ui_button(&s, &in, &t, bx + field_w + UI_GAP, UI_PAD, 80, "Settings")) {
                 suggest_clear();
+                data_action = DATA_IDLE;
                 set_address(OPTIONS_ADDRESS);
                 push_history(address);
                 want_load = 1;
