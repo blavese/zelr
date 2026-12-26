@@ -125,6 +125,7 @@ typedef struct {
        the desktop's settings live in and the control is on the panel, not
        because it has anything to do with how things look. */
     int  volume;
+    int  balance, mono, swap_audio;
 
     /* The screen size to ask for. Zero for whatever the machine gave us,
        which is the only answer on one whose firmware set the mode. */

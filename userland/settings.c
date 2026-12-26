@@ -1183,6 +1183,35 @@ static const char *speaker_test(zelr_sound *dev, int channel) {
     return "Test sent to the output device.";
 }
 
+/* A short peak hold keeps test tones visible after the click. Idle
+   output needs no extra wakeups beyond the Settings refresh. */
+static void output_meter(surface *s, ui_theme *t, int x, int y, int w,
+                         const char *devices, int active, int muted) {
+    static int held[2], until[2];
+    char pair[32], level[12];
+    sys_value(devices, "peaks", pair, sizeof(pair));
+    int pos = 0, n = strlen(pair), now = ticks();
+    if (w < 90) return;
+    for (int i = 0; i < 2; i++) {
+        pos = word(pair, pos, n, level, sizeof(level));
+        int peak = num(level);
+        if (peak > 32768) peak = 32768;
+        if (muted) held[i] = 0;
+        else if (peak >= held[i] || now >= until[i]) {
+            held[i] = peak;
+            until[i] = now + 40;
+        }
+        ui_dim_label(s, t, x, y-5, i ? "R" : "L");
+        round_rect(s, x+20, y, w-20, 8, 4, t->line);
+        int fill = (w-20)*held[i]/32768;
+        if (fill > 0) round_rect(s, x+20, y, fill, 8, fill < 8 ? fill/2 : 4,
+                                 held[i] > 32000 ? 0xd57723 : 0x1da77a);
+        if (held[i]) ui_due(until[i]);
+        y += 21;
+    }
+    if (active && !muted) ui_due(now+8);
+}
+
 static int page_sound(surface *s, ui_input *in, ui_theme *t, int x, int y, int w) {
     static int saved;
     static const char *result;
@@ -1216,6 +1245,7 @@ static int page_sound(surface *s, ui_input *in, ui_theme *t, int x, int y, int w
     sys_value(buf, "sound", name, sizeof(name));
     for (int i = 0; name[i]; i++) if (name[i] == ',') name[i] = 0;
     ui_label(s, t, x, y, name);
+    if (dev.channels == 2) output_meter(s, t, x+286, y+4, w-286, buf, dev.queued, k && !k->value);
     int at = put_num(format, 0, dev.rate);
     strcpy(format + at, dev.channels == 2 ? " Hz, stereo" : " Hz, mono");
     ui_dim_label(s, t, x, y + 24, format);
@@ -1223,9 +1253,37 @@ static int page_sound(surface *s, ui_input *in, ui_theme *t, int x, int y, int w
     int ch = -1;
     if (ui_button(s, in, t, x, y, 128, dev.channels == 2 ? "Test left" : "Test output")) ch = 0;
     if (dev.channels == 2 && ui_button(s, in, t, x + 138, y, 128, "Test right")) ch = 1;
-    if (ch >= 0) result = k && !k->value ? "Unmute before testing." : speaker_test(&dev, ch);
-    ui_dim_label(s, t, x, y + 46, result ? result : "Each button plays a short tone.");
-    return y + 80;
+    knob *pan = K("balance"), *mono = K("mono"), *swap = K("swap_audio");
+    if (ch >= 0) {
+        int side = ch ^ (swap && swap->value);
+        if (k && !k->value) result = "Unmute before testing.";
+        else if (pan && !(mono && mono->value) && pan->value == (side ? 0 : 100))
+            result = "Balance silences that speaker. Centre it to test.";
+        else result = speaker_test(&dev, ch);
+    }
+    ui_dim_label(s, t, x, y + 46, result ? result : "Test tones follow the output settings below.");
+    y += 74;
+    if (dev.channels != 2 || !pan || !mono || !swap) return y;
+    y = ui_section(s, t, x, y, w, "Channel controls");
+    int old_pan = pan->value, old_mono = mono->value, old_swap = swap->value;
+    y = row(s, in, t, x, y, w, "balance");
+    ui_dim_label(s, t, x, y+4, "0 is left, 50 is centred, 100 is right.");
+    y += 30;
+    y = row(s, in, t, x, y, w, "mono");
+    y = row(s, in, t, x, y, w, "swap_audio");
+    ui_dim_label(s, t, x, y+4, mono->value ?
+        "Mono sends the same mix to both sides." : "Swap if your speakers are wired in reverse.");
+    y += 32;
+    if (ui_button(s, in, t, x, y, 118, "Centre")) pan->value = 50;
+    if (ui_button(s, in, t, x+128, y, 140, "Reset stereo")) {
+        pan->value = 50;
+        mono->value = swap->value = 0;
+    }
+    if (old_pan != pan->value || old_mono != mono->value || old_swap != swap->value) {
+        touch();
+        result = 0;
+    }
+    return y + UI_BTN_H + 8;
 }
 
 static int page_network(surface *s, ui_input *in, ui_theme *t, int x, int y, int w) {

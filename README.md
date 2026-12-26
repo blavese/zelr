@@ -246,10 +246,20 @@ file does not hold.
 **Personalize the desktop.** Drag shortcuts across the wallpaper. Right-click
 a launcher entry or a running app on the dock to toggle its pin. Drag a pin
 onto another to reorder the row. Ctrl+click an app to start another copy.
-Settings >
-Colours lets you switch from Glass to Modern or Built. Press Ctrl+G in
-Settings to search for a control. Sound lets you test each speaker separately.
-Network shows your adapter, IP address, router and DNS server. Select Wireless
+In Settings > Colours you can switch from Glass to Modern or Built.
+Press Ctrl+G in Settings to search for a control.
+
+**Sound.** Settings > Sound lets you test each speaker separately.
+Use Speaker balance to favour one side. Set it to 50 for equal levels,
+0 for left only or 100 for right only. Mono audio combines the channels
+before applying balance, so you can listen through one earbud. Swap left
+and right corrects reversed speakers. Reset stereo restores equal levels
+and the original channel order without changing volume. The controls
+apply to all apps and the test tones. The L and R meters show peaks in
+the outgoing audio. If the bars move but the speakers stay silent, check
+the output device and the VM's host audio settings.
+
+**Network.** Settings > Network shows your adapter, IP address, router and DNS server. Select Wireless
 to scan for nearby networks with a supported radio.
 
 **Time zone.** On a fresh system, Settings > Time uses the time zone supplied

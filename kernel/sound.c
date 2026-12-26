@@ -80,7 +80,14 @@ static u32 last_pos;
 /* Everything written goes through this. Seventy rather than a hundred
    because a machine that comes up at full volume is a machine somebody
    turns down once and resents twice. */
-static u32 volume = 70;
+static u32 volume = 70, balance = 50;
+static bool mono_output, swap_output;
+
+void sound_set_output(u32 percent, bool mono, bool swap) {
+    balance = percent > 100 ? 100 : percent;
+    mono_output = mono;
+    swap_output = swap;
+}
 
 u32 sound_volume(void) { return volume; }
 u64 sound_played(void) { return played; }
@@ -89,14 +96,23 @@ u64 sound_played(void) { return played; }
 void sound_set_volume(u32 percent) {
     if (percent > 100) percent = 100;
     volume = percent;
+    /* Silence already queued samples without discarding the playback
+       time that a browser uses to synchronise its video. */
+    if (!percent && ready) memset(ring, 0, ring_bytes);
 }
 
-/* The copy into the ring, quieter. At full volume it is the memcpy it was. */
-static void copy_at(i16 *dst, const i16 *src, u32 samples) {
-    if (volume >= 100) { memcpy(dst, src, (u64)samples * 2); return; }
-    if (!volume)       { memset(dst, 0, (u64)samples * 2); return; }
-    for (u32 i = 0; i < samples; i++)
-        dst[i] = (i16)(((i32)src[i] * (i32)volume) / 100);
+static void copy_at(i16 *dst, const i16 *src, u32 frames) {
+    u32 level = volume;
+    if (!level) { memset(dst, 0, (u64)frames * 4); return; }
+    if (!mono_output && !swap_output && balance == 50) {
+        if (level == 100) { memcpy(dst, src, (u64)frames * 4); return; }
+        for (u32 i = 0; i < frames*2; i++)
+            dst[i] = (i16)(((i32)src[i] * (i32)level) / 100);
+        return;
+    }
+    sound_mix mix = sound_levels(level, balance, mono_output, swap_output);
+    for (u32 i = 0; i < frames; i++)
+        sound_pair(dst + 2*i, src + 2*i, mix);
 }
 
 bool sound_present(void)  { return ready; }
@@ -175,6 +191,9 @@ static void advance(void) {
 
     u32 pos = snd_position();
     if (pos >= ring_bytes) pos %= ring_bytes;
+    /* A position halfway through a stereo frame must never become
+       the first byte of a new write, even after an underrun. */
+    pos -= pos % frame_bytes;
     /* Only worth asking while the answer can still change anything: once the
        clock has taken over, last_pos is derived from it and no longer has
        anything to say about the register. */
@@ -192,7 +211,7 @@ static void advance(void) {
            the stream is running. Never allowed to go backwards. */
         u64 since = timer_ticks() - clock_from_tick;
         u64 want = clock_from_played +
-                   since * (u64)snd_rate() * (u64)frame_bytes / (u64)timer_hz();
+                   (since * (u64)snd_rate() / (u64)timer_hz()) * frame_bytes;
         if (want > played) played = want;
         last_pos = (u32)(played % ring_bytes);
     } else {
@@ -264,8 +283,34 @@ u32 sound_queued(void) {
     return (u32)((written - played) / frame_bytes);
 }
 
+/* Only sample when requested. Take a consistent cursor snapshot and
+   let playback continue during the scan. A concurrent clear may lower a
+   displayed peak, but no audio is consumed or delayed by the meter. */
+void sound_peaks(u32 *left, u32 *right) {
+    *left = *right = 0;
+    if (!ready || !volume) return;
+    bool were_on = interrupts_enabled();
+    if (were_on) cli();
+    u32 cursor = (u32)(played % ring_bytes) / frame_bytes;
+    u32 count = (u32)((written - played) / frame_bytes);
+    if (were_on) sti();
+    u32 limit = snd_rate() / 10;
+    if (count > limit) count = limit;
+    u32 l = 0, r = 0;
+    while (count--) {
+        i32 a = ring[2*cursor], b = ring[2*cursor+1];
+        if (a < 0) a = -a;
+        if (b < 0) b = -b;
+        if ((u32)a > l) l = a;
+        if ((u32)b > r) r = b;
+        if (++cursor == RING_FRAMES) cursor = 0;
+    }
+    *left = l;
+    *right = r;
+}
+
 u32 sound_write(const i16 *frames, u32 count) {
-    if (!ready || !frames || !count) return 0;
+    if (!ready || !frames || !count || count > 0xffffffffu / frame_bytes) return 0;
 
     const u8 *src = (const u8 *)frames;
     u32 want = count * frame_bytes;
@@ -285,9 +330,12 @@ u32 sound_write(const i16 *frames, u32 count) {
 
         /* How much of the buffer is not either queued already or too close to
            what is being read right now. */
+        bool were_on = interrupts_enabled();
+        if (were_on) cli();
         u64 queued = written - played;
         u64 room = (u64)ring_bytes - queued - (u64)GUARD_FRAMES * frame_bytes;
         if ((i64)room <= 0) {
+            if (were_on) sti();
             if (played != seen) {
                 seen = played;
                 stalled = 0;
@@ -310,7 +358,8 @@ u32 sound_write(const i16 *frames, u32 count) {
            timer, so it can land in the middle of this copy, and if it were
            to see the old mark it would zero the bytes being written. */
         written += run;
-        copy_at((i16 *)((u8 *)ring + at), (const i16 *)(src + done), run / 2);
+        if (were_on) sti();
+        copy_at((i16 *)((u8 *)ring + at), (const i16 *)(src + done), run / frame_bytes);
         done += run;
 
         if (zeroed < written) zeroed = written;
@@ -415,6 +464,7 @@ bool sound_init(void) {
 
     played = written = zeroed = 0;
     last_pos = snd_position() % ring_bytes;
+    last_pos -= last_pos % frame_bytes;
     pos_moves = false;
     clocked = false;
     started_at = timer_ticks();

@@ -212,11 +212,14 @@ static u32 render_devices(char *b, u32 cap) {
     /* Where the play position comes from, which is worth reporting rather
        than hiding: some controllers read the buffer perfectly well and never
        say how far through it they are, and the kernel keeps time for them. */
-    if (sound_present())
+    if (sound_present()) {
         put(&o, "sound     %s, %d Hz, %d channels, position %s\n",
             sound_describe(), sound_rate(), sound_channels(),
             sound_clocked() ? "timed here" : "from the controller");
-    else
+        u32 left, right;
+        sound_peaks(&left, &right);
+        put(&o, "peaks     %d %d\n", left, right);
+    } else
         put(&o, "sound     none\n");
 
     if (netdev_up()) {

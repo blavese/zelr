@@ -144,6 +144,9 @@ static const theme_knob KNOBS[] = {
 
     /* --- the machine --------------------------------------------------- */
     { "volume",       "Volume",              K(volume),        0,   0, 100,  70 },
+    { "balance",      "Speaker balance",     K(balance),       0,   0, 100,  50 },
+    { "mono",         "Mono audio",          K(mono),          1,   0,   1,   0 },
+    { "swap_audio",   "Swap left and right", K(swap_audio),    1,   0,   1,   0 },
     { "width",        "Screen width",        K(want_w),        0,   0, 4096,  0 },
     { "height",       "Screen height",       K(want_h),        0,   0, 4096,  0 },
 };
@@ -369,6 +372,8 @@ void theme_init(void) {
     current.light = true;
     theme_apply_preset(1);
     theme_defaults();
+    sound_set_volume(current.volume);
+    sound_set_output(current.balance, current.mono, current.swap_audio);
     derive();
     read_since_defaults = false;
     theme_reload();
@@ -502,6 +507,9 @@ bool theme_reload(void) {
        Settings' Everything page or the shell's write moved the dock's slider
        and not the speaker, until the desktop was next entered. */
     if (current.volume != before.volume) sound_set_volume((u32)current.volume);
+    if (current.balance != before.balance || current.mono != before.mono ||
+        current.swap_audio != before.swap_audio)
+        sound_set_output(current.balance, current.mono, current.swap_audio);
 
     return memcmp(&before, &current, sizeof(theme_t)) != 0;
 }

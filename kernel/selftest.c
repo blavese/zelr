@@ -3142,6 +3142,21 @@ static void test_vmfit(void) {
 
 static void test_theme(void) {
     u32 heard_before = sound_volume();
+    i16 input[2] = {-32768, 32767}, output[2];
+    sound_pair(output, input, sound_levels(100, 50, false, false));
+    ok("centred audio preserves both signed extremes", output[0] == -32768 && output[1] == 32767);
+    sound_pair(output, input, sound_levels(100, 0, false, true));
+    ok("speaker balance follows channel reversal", output[0] == 32767 && output[1] == 0);
+    sound_pair(output, input, sound_levels(100, 50, true, false));
+    ok("opposite signals cancel in mono", !output[0] && !output[1]);
+    input[1] = -32768;
+    sound_pair(output, input, sound_levels(50, 75, true, true));
+    ok("mono averages before volume and balance without overflow",
+       output[0] == -8192 && output[1] == -16384);
+    sound_pair(output, input, sound_levels(200, 200, false, false));
+    ok("excess output gain and balance are bounded", !output[0] && output[1] == -32768);
+    sound_pair(output, input, sound_levels(0, 25, true, true));
+    ok("zero volume is silent with every option on", !output[0] && !output[1]);
     vfs_delete(THEME_FILE);
     theme_init();
 
@@ -3264,6 +3279,7 @@ static void test_theme(void) {
     }
 
     vfs_delete(THEME_FILE);
+    sound_set_output(50, false, false);
     sound_set_volume(heard_before);          /* the loop above left it at nothing */
 }
 
