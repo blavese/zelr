@@ -1736,7 +1736,17 @@ escaped before it goes into the page, since it came from somebody else.
 Press Space or K to pause and resume, M to mute, and Up or Down to change
 the player's volume. The sound card may still have about a third of a
 second queued. Pausing a live stream stops requests. If the broadcaster
-removes the old segments, playback resumes near the live edge.
+removes the old segments, playback resumes near the live edge. To skip
+the backlog yourself, click **Go live** or press End. This also works
+while paused. The player refreshes the playlist and starts from the
+newest pair of segments.
+
+The player follows up to five redirects for each HLS request. It resolves
+relative links from the final playlist address, accepts signed addresses
+up to 16,383 bytes and reads chunked segments with HTTP trailers. Run
+`python tools/playcheck.py --redirects --fmp4` for the local redirect
+fixture or `python tools/playcontrols.py --moving` for a sliding live
+window.
 
 For a finished HLS playlist, click the timeline or press 0 through 9 to
 jump in tenths of the recording. Left and Right move one segment. Home

@@ -7,7 +7,7 @@
  * again every target duration or so and grows at the end.
  *
  * With it, the fetching such a stream needs, which the browser's (fetch.h)
- * does not do: addresses of any length (Twitch's carries its whole access
+ * does not do: addresses up to 16 KiB (Twitch's carries its whole access
  * token, well past url_t's path), and a connection kept to each host, since
  * the playlists come from one host and the segments from another and every
  * new TLS connection is a handshake the stream would have to wait out. The
@@ -16,7 +16,7 @@
 #include "alloc.h"
 #include "web.h"
 
-#define HLS_URI   2048
+#define HLS_URI   16384
 #define HLS_CONNS 2
 
 /* --- addresses ---------------------------------------------------------------------------- */
@@ -29,39 +29,77 @@ static int hls_split(const char *url, hls_where *w) {
     if (w_starts_fold(p, "https://")) p += 8;
     else if (w_starts_fold(p, "http://")) { w->secure = 0; p += 7; }
     else return 0;
+    for (const char *q = p; *q; q++)
+        if ((u8)*q <= 32 || *q == 127 || *q == '\\' || *q == '#') return 0;
     int n = 0;
-    while (*p && *p != '/' && *p != '?' && n < URL_HOST - 1) w->host[n++] = *p++;
+    while (*p && *p != '/' && *p != '?' && *p != ':') {
+        if (n >= URL_HOST-1 || *p == '@') return 0;
+        w->host[n++] = *p++;
+    }
+    if (!n) return 0;
     w->host[n] = 0;
     w->port = w->secure ? 443 : 80;
-    for (int i = 0; w->host[i]; i++)
-        if (w->host[i] == ':') {
-            int v = 0;
-            for (int j = i + 1; w->host[j] >= '0' && w->host[j] <= '9'; j++) v = v * 10 + (w->host[j] - '0');
-            if (v > 0 && v < 65536) w->port = v;
-            w->host[i] = 0;
-            break;
+    if (*p == ':') {
+        p++;
+        int port = 0;
+        while (*p >= '0' && *p <= '9') {
+            port = port*10 + (*p++ - '0');
+            if (port > 65535) return 0;
         }
+        if (!port || (*p && *p != '/' && *p != '?')) return 0;
+        w->port = port;
+    }
     w->path = *p ? p : "/";
-    return n > 0;
+    return 1;
 }
 
-/* An address relative to a playlist's, made whole. */
-static void hls_join(const char *base, const char *ref, char *out, int cap) {
-    if (w_starts_fold(ref, "https://") || w_starts_fold(ref, "http://")) { w_copy(out, cap, ref, cap); return; }
-    int n = 0, cut = 0;
-    if (ref[0] == '/') {
-        const char *p = base;
-        int slashes = 0;
-        for (; *p && n < cap - 1; p++) {
-            if (*p == '/' && ++slashes == 3) break;
-            out[n++] = *p;
-        }
+/* Signed playlist URLs can exceed the browser address field. Preserve the
+   query verbatim and reject overflow instead of sending a partial token. */
+static int hls_join(const char *base, const char *ref, char *out, int cap) {
+    int n = 0, end = 0;
+    while (ref[end] && ref[end] != '#') end++;
+    if (!end) return 0;
+    if (w_starts_fold(ref, "https://") || w_starts_fold(ref, "http://")) {
+        n = 0;
+    } else if (ref[0] == '/' && ref[1] == '/') {
+        n = w_starts_fold(base, "https://") ? 6 : 5;
     } else {
-        for (int i = 0; base[i] && base[i] != '?' && i < cap - 1; i++) { out[i] = base[i]; if (base[i] == '/') cut = i + 1; }
-        n = cut;
+        int host = w_starts_fold(base, "https://") ? 8 : 7;
+        while (base[host] && base[host] != '/' && base[host] != '?') host++;
+        int path = host, dir = host;
+        while (base[path] && base[path] != '?') {
+            if (base[path] == '/') dir = path+1;
+            path++;
+        }
+        n = ref[0] == '/' ? host : ref[0] == '?' ? path : dir;
+        if (ref[0] != '/' && ref[0] != '?') {
+            /* Consume leading dot segments without walking above the host. */
+            while (w_starts_fold(ref, "./") || w_starts_fold(ref, "../")) {
+                if (ref[1] == '.') {
+                    if (n > host+1) {
+                        n--;
+                        while (n > host && base[n-1] != '/') n--;
+                    }
+                    ref++; end--;
+                }
+                ref += 2; end -= 2;
+            }
+            if (dir == host) {
+                if (host+1+end >= cap) return 0;
+                memcpy(out, base, host);
+                out[host] = '/';
+                memcpy(out+host+1, ref, end);
+                out[host+1+end] = 0;
+                return 1;
+            }
+        }
     }
-    for (const char *p = ref; *p && n < cap - 1; p++) out[n++] = *p;
-    out[n] = 0;
+    if (n+end >= cap) return 0;
+    memcpy(out, base, n);
+    memcpy(out+n, ref, end);
+    out[n+end] = 0;
+    hls_where parsed;
+    return hls_split(out, &parsed);
 }
 
 /* --- fetching ----------------------------------------------------------------------------- */
@@ -143,7 +181,9 @@ static int hls_hex(char c) {
 /* GET, with a kept connection when there is one. The body into out (up to
    cap); its length, or a negative number. Once more on a fresh connection
    when a kept one turns out closed. */
-static int hls_get_once(const char *url, char *out, int cap, int *status, int fresh) {
+static int hls_get_once(const char *url, char *out, int cap, int *status, int fresh, char *location) {
+    location[0] = 0;
+    *status = 0;
     hls_where w;
     if (!hls_split(url, &w)) return -1;
     int ci = hls_connect(&w, fresh);
@@ -152,15 +192,20 @@ static int hls_get_once(const char *url, char *out, int cap, int *status, int fr
     static char req[HLS_URI + 512];
     int n = 0;
     n = wh_add(req, sizeof(req), n, "GET ");
+    if (n >= 0 && w.path[0] == '?') n = wh_add(req, sizeof(req), n, "/");
     if (n >= 0) n = wh_add(req, sizeof(req), n, w.path);
     if (n >= 0) n = wh_add(req, sizeof(req), n, " HTTP/1.1\r\nHost: ");
     if (n >= 0) n = wh_add(req, sizeof(req), n, w.host);
+    if (n >= 0 && w.port != (w.secure ? 443 : 80)) {
+        n = wh_add(req, sizeof(req), n, ":");
+        if (n >= 0) n = wh_add_num(req, sizeof(req), n, w.port);
+    }
     if (n >= 0) n = wh_add(req, sizeof(req), n, "\r\nUser-Agent: " WEB_USER_AGENT "\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n");
     if (n < 0) return -1;
     if (!hls_send_all(c->sock, req, n)) { disconnect(c->sock); c->sock = 0; return -3; }
 
     /* The head, up to its blank line. */
-    static char head[16384];
+    static char head[HLS_URI + 8192];
     int have = 0, end = -1;
     while (end < 0 && have < (int)sizeof(head) - 1) {
         int k = recv(c->sock, head + have, (int)sizeof(head) - 1 - have);
@@ -172,85 +217,145 @@ static int hls_get_once(const char *url, char *out, int cap, int *status, int fr
     if (end < 0) { disconnect(c->sock); c->sock = 0; return -4; }
     head[have] = 0;
     *status = 0;
+    if (end < 12 || !w_starts_fold(head, "HTTP/1.")) goto incomplete;
     for (int i = 9; i < 12 && head[i] >= '0' && head[i] <= '9'; i++) *status = *status * 10 + (head[i] - '0');
     long length = -1;
     int chunked = 0, closing = 0;
     for (int i = 0; i < end; i++) {
         if (i && head[i - 1] != '\n') continue;
-        if (w_starts_fold(head + i, "content-length:")) {
+        if (w_starts_fold(head+i, "location:")) {
+            const char *p = head+i+9;
+            while (*p == ' ' || *p == '\t') p++;
+            int size = 0;
+            while (p[size] && p[size] != '\r' && p[size] != '\n') size++;
+            while (size && (p[size-1] == ' ' || p[size-1] == '\t')) size--;
+            if (size < HLS_URI) {
+                memcpy(location, p, size);
+                location[size] = 0;
+            }
+        } else if (w_starts_fold(head + i, "content-length:")) {
             const char *p = head + i + 15;
             while (*p == ' ') p++;
             length = 0;
-            while (*p >= '0' && *p <= '9') length = length * 10 + (*p++ - '0');
+            while (*p >= '0' && *p <= '9') {
+                if (length > cap) break;
+                length = length * 10 + (*p++ - '0');
+            }
         } else if (w_starts_fold(head + i, "transfer-encoding:") && hls_line_has(head + i, "chunked")) chunked = 1;
         else if (w_starts_fold(head + i, "connection:") && w_starts_fold(head + i + 11 + (head[i + 11] == ' '), "close")) closing = 1;
     }
-    /* What came with the head is the start of the body. */
-    int got = 0;
-    for (int i = end; i < have && got < cap; i++) out[got++] = head[i];
+    if (*status != 200) {
+        /* A redirect may have a body of its own. Do not leave it on the
+           connection that will serve the next playlist or media segment. */
+        disconnect(c->sock);
+        c->sock = 0;
+        return 0;
+    }
+    int got = have-end;
     if (chunked) {
-        /* Chunks, each a hex size and a line, gathered into out. */
-        static char raw[1 << 20];
-        int rn = got, rpos = 0, body = 0;
-        for (int i = 0; i < got; i++) raw[i] = out[i];
+        /* Read chunk framing and trailers across arbitrary TCP boundaries.
+           Refill only when empty. Keep a single small scratch block. */
+        static char raw[32768];
+        int rn = got, pos = 0;
+        memcpy(raw, head+end, got);
+        got = 0;
+        int trailer = 0, framing = 0;
         for (;;) {
-            int line = -1;
+            int size = 0, digits = 0, extension = 0, len = 0, cr = 0;
             for (;;) {
-                for (int i = rpos; i + 1 < rn; i++) if (raw[i] == '\r' && raw[i + 1] == '\n') { line = i; break; }
-                if (line >= 0) break;
-                if (rn >= (int)sizeof(raw)) { disconnect(c->sock); c->sock = 0; return -5; }
-                int before = rn;
-                rn = hls_fill(c->sock, raw, rn, rn + 1, (int)sizeof(raw));
-                if (rn == before) { disconnect(c->sock); c->sock = 0; return -5; }
-            }
-            long size = 0;
-            for (int i = rpos; i < line && hls_hex(raw[i]) >= 0; i++) size = size * 16 + hls_hex(raw[i]);
-            rpos = line + 2;
-            if (size == 0) break;
-            while (size > 0) {
-                if (rpos >= rn) {
-                    /* Room: what has been taken out goes. */
-                    rn = 0; rpos = 0;
-                    rn = hls_fill(c->sock, raw, 0, size + 2 < (long)sizeof(raw) ? (int)size + 2 : (int)sizeof(raw), (int)sizeof(raw));
-                    if (rn == 0) { disconnect(c->sock); c->sock = 0; return -5; }
+                if (pos == rn) {
+                    pos = 0;
+                    rn = hls_fill(c->sock, raw, 0, 1, sizeof(raw));
+                    if (!rn) goto incomplete;
                 }
-                int take = rn - rpos < size ? rn - rpos : (int)size;
-                for (int i = 0; i < take && body < cap; i++) out[body++] = raw[rpos + i];
-                rpos += take;
-                size -= take;
+                char ch = raw[pos++];
+                if (++framing > 1048576 || len > 8192) goto incomplete;
+                if (cr) {
+                    if (ch != '\n') goto incomplete;
+                    break;
+                }
+                if (ch == '\r') { cr = 1; continue; }
+                len++;
+                if (trailer || extension) continue;
+                if (ch == ';' || ch == ' ' || ch == '\t') { extension = 1; continue; }
+                int d = hls_hex(ch);
+                if (d < 0 || size > cap/16) goto incomplete;
+                size = size*16+d;
+                digits++;
             }
-            /* The CRLF after a chunk's data. */
-            while (rn - rpos < 2) {
-                int before = rn;
-                rn = hls_fill(c->sock, raw, rn, rn + 2, (int)sizeof(raw));
-                if (rn == before) break;
+            if (trailer) {
+                if (!len) break;
+                continue;
             }
-            rpos += 2;
+            if (!digits || size > cap-got) goto incomplete;
+            if (!size) { trailer = 1; continue; }
+            while (size) {
+                if (pos == rn) {
+                    pos = 0;
+                    rn = hls_fill(c->sock, raw, 0, 1, sizeof(raw));
+                    if (!rn) goto incomplete;
+                }
+                int take = rn-pos < size ? rn-pos : size;
+                memcpy(out+got, raw+pos, take);
+                pos += take; got += take; size -= take;
+            }
+            for (int k = 0; k < 2; k++) {
+                if (pos == rn) {
+                    pos = 0;
+                    rn = hls_fill(c->sock, raw, 0, 1, sizeof(raw));
+                    if (!rn) goto incomplete;
+                }
+                if (raw[pos++] != (k ? '\n' : '\r')) goto incomplete;
+            }
         }
-        /* The empty line after the last chunk. */
-        got = body;
     } else if (length >= 0) {
         if (length > cap) { disconnect(c->sock); c->sock = 0; return -6; }
+        if (got > length) goto incomplete;
+        memcpy(out, head+end, got);
         got = hls_fill(c->sock, out, got, (int)length, cap);
         if (got < length) { disconnect(c->sock); c->sock = 0; return -5; }
     } else {
+        if (got > cap) goto incomplete;
+        memcpy(out, head+end, got);
         got = hls_fill(c->sock, out, got, cap, cap);          /* until it closes */
         closing = 1;
     }
     if (closing) { disconnect(c->sock); c->sock = 0; }
     return got;
+incomplete:
+    disconnect(c->sock);
+    c->sock = 0;
+    return -5;
+}
+
+/* Resolve child references against the final playlist address. Never
+   forward a secure request through a cleartext redirect. */
+static int hls_fetch(const char *url, char *out, int cap, int *status, char *final) {
+    static char hops[2][HLS_URI], location[HLS_URI];
+    for (int i = 0; i <= 5; i++) {
+        int got = hls_get_once(url, out, cap, status, 0, location);
+        if (got == -3) got = hls_get_once(url, out, cap, status, 1, location);
+        if (got < 0) return got;
+        if (*status != 301 && *status != 302 && *status != 303 && *status != 307 && *status != 308) {
+            if (*status == 200 && final && final != url) w_copy(final, HLS_URI, url, HLS_URI);
+            return got;
+        }
+        char *next = hops[i&1];
+        if (!hls_join(url, location, next, HLS_URI) || w_same(url, next) ||
+            (w_starts_fold(url, "https://") && !w_starts_fold(next, "https://"))) return -7;
+        url = next;
+    }
+    return -7;
 }
 
 static int hls_get(const char *url, char *out, int cap, int *status) {
-    int got = hls_get_once(url, out, cap, status, 0);
-    if (got == -3) got = hls_get_once(url, out, cap, status, 1);
-    return got;
+    return hls_fetch(url, out, cap, status, 0);
 }
 
 /* --- playlists ---------------------------------------------------------------------------- */
 
 typedef struct { char uri[HLS_URI]; int bandwidth, width, height, fps; char name[48]; char codecs[64]; } hls_variant;
-/* Keep offsets into the playlist rather than a complete 2 KiB URI for
+/* Keep offsets into the playlist rather than a complete URI for
    every segment. A changing EXT-X-MAP belongs to the following segments. */
 #define HLS_SEGMENTS 16384
 typedef struct { int uri, map, start_ms; } hls_segment;
@@ -284,11 +389,18 @@ static int hls_attr(const char *line, const char *key, char *out, int cap) {
         while (*v && *v != '=') v++;
         if (!*v) return 0;
         v++;
-        int o = 0;
-        const char *e;
-        if (*v == '"') { e = v + 1; while (*e && *e != '"') e++; if (match && p[kl] == '=') { for (const char *q = v + 1; q < e && o < cap - 1; q++) out[o++] = *q; out[o] = 0; return 1; } if (*e) e++; }
-        else { e = v; while (*e && *e != ',') e++; if (match && p[kl] == '=') { for (const char *q = v; q < e && o < cap - 1; q++) out[o++] = *q; out[o] = 0; return 1; } }
-        p = e;
+        int quoted = *v == '"';
+        if (quoted) v++;
+        const char *e = v;
+        while (*e && *e != (quoted ? '"' : ',')) e++;
+        if (quoted && !*e) return 0;
+        if (match && p[kl] == '=') {
+            if (e-v >= cap) return 0;
+            memcpy(out, v, e-v);
+            out[e-v] = 0;
+            return 1;
+        }
+        p = e + quoted;
         while (*p && *p != ',') p++;
         if (!*p) return 0;
     }
@@ -326,8 +438,7 @@ static int hls_master(const char *base, const char *s, int n, hls_variant *out, 
             hls_attr(line, "VIDEO", x->name, sizeof(x->name));
             pending = 1;
         } else if (pending && line[0] && line[0] != '#') {
-            hls_join(base, line, out[count].uri, HLS_URI);
-            count++;
+            if (hls_join(base, line, out[count].uri, HLS_URI)) count++;
             pending = 0;
         }
     }
@@ -341,6 +452,7 @@ static int hls_media(hls_playlist *list, const char *s, int n) {
     list->count = list->ended = list->duration_ms = 0;
     list->first = 0;
     list->len = n;
+    if (n < 8 || !w_starts_fold(s, "#EXTM3U") || (s[7] != '\r' && s[7] != '\n')) return 0;
     while (at < n) {
         int offset = at;
         if (!hls_line(s, n, &at, line, sizeof(line))) break;
@@ -391,13 +503,13 @@ static int hls_resolve(const char *base, const char *s, const hls_playlist *list
     if (index < 0 || index >= list->count) return 0;
     int at = list->segs[index].uri;
     if (!hls_line(s, list->len, &at, line, sizeof(line))) return 0;
-    hls_join(base, line, uri, HLS_URI);
+    if (!hls_join(base, line, uri, HLS_URI)) return 0;
     map[0] = 0;
     at = list->segs[index].map;
     if (at >= 0) {
         if (!hls_line(s, list->len, &at, line, sizeof(line)) ||
             !hls_attr(line, "URI", ref, sizeof(ref)) || !ref[0]) return 0;
-        hls_join(base, ref, map, HLS_URI);
+        if (!hls_join(base, ref, map, HLS_URI)) return 0;
     }
     return 1;
 }

@@ -61,7 +61,7 @@ static char title[96] = "";
 static int dirty = 1;
 static hls_playlist list;
 static long long next_seq = -1;
-static int paused, muted, volume = 100, playing, requested = -1;
+static int paused, muted, volume = 100, playing, live_request, requested = -1;
 static int ahead_ms, position_ms;
 static long long video_base = -1;
 static int video_tick, pause_tick;
@@ -418,7 +418,7 @@ static int take_segment(const char *url, const char *hls_map) {
     ts_feed(&t, (const u8 *)segbuf, n);
     ts_flush(&t);
     ts_free(&t);
-    return 1;
+    return t.nstreams > 0;
 }
 
 /* --- finding the stream ---------------------------------------------------------------- */
@@ -505,7 +505,7 @@ static int seekable(void) {
     return list.ended && list.count && list.duration_ms > 0;
 }
 
-static void restart_at(int index) {
+static void reset_pipeline(void) {
     au_clear();
     h264_close(&vdec);
     h264_open(&vdec);
@@ -514,11 +514,15 @@ static void restart_at(int index) {
     video_base = audio_end = last_au_pts = -1;
     decode_ticks = decoded_span = video_failed = video_done = frames_bad = 0;
     drain_tick = -1;
-    next_seq = list.first + index;
-    position_ms = list.segs[index].start_ms;
     ahead_ms = 0;
     paused = 0;
     playing = dirty = 1;
+}
+
+static void restart_at(int index) {
+    reset_pipeline();
+    next_seq = list.first + index;
+    position_ms = list.segs[index].start_ms;
     puts("play: seek to segment ");
     putn(index);
     putc('\n');
@@ -544,6 +548,8 @@ static void control(int key) {
         if (volume > 100) volume = 100;
         if (volume < 0) volume = 0;
         muted = 0;
+    } else if (key == KEY_END && playing && !list.ended) {
+        live_request = 1;
     } else if (seekable()) {
         int at = requested >= 0 ? requested : hls_at(&list, position_ms);
         if (key == KEY_RIGHT && at+1 < list.count) requested = at+1;
@@ -562,6 +568,8 @@ static void click_bar(int x, int width) {
     else if (x >= 80 && x < 158) control('m');
     else if (x >= 162 && x < 194) control('-');
     else if (x >= 198 && x < 230) control('+');
+    else if (width >= TRACK_X+96 && !list.ended && x >= TRACK_X && x < TRACK_X+80)
+        control(KEY_END);
     else if (width >= TRACK_X+96 && x >= TRACK_X && x < width-8 && seekable())
         requested = hls_at(&list, (long long)(x-TRACK_X)*list.duration_ms/(width-8-TRACK_X));
 }
@@ -613,7 +621,10 @@ static void draw_bar(int win) {
         int progress = (int)((long long)span*position_ms/list.duration_ms);
         rect(&s, TRACK_X, h-10, span, 5, t.stroke);
         rect(&s, TRACK_X, h-10, progress, 5, t.accent);
-    } else n = wh_add(line, sizeof(line), n, "Live");
+    } else if (!list.ended) {
+        button(&s, &t, TRACK_X, 80, "Go live");
+        if (w < TRACK_X+152) return;
+    }
     if (w >= 560) {
         n = wh_add(line, sizeof(line), n, "   ");
         if (!have_sound) n = wh_add(line, sizeof(line), n, "No audio device");
@@ -623,7 +634,7 @@ static void draw_bar(int win) {
             n = wh_add(line, sizeof(line), n, " s ahead");
         }
     }
-    if (n >= 0) face_draw(&s, TRACK_X, h-BAR+4, line, t.fg, UI_FACE_BODY);
+    if (n >= 0) face_draw(&s, list.ended ? TRACK_X : TRACK_X+88, h-BAR+4, line, t.fg, UI_FACE_BODY);
 }
 
 int main(int argc, char **argv) {
@@ -674,12 +685,12 @@ int main(int argc, char **argv) {
 
     /* The master playlist, or a media one given directly, which is then
        already read: a finished one is never asked for twice. */
-    static char media[HLS_URI];
+    static char media[HLS_URI], playlist_base[HLS_URI];
     int st = 0;
-    int n = hls_get(master, textbuf, (1 << 20) - 1, &st);
+    int n = hls_fetch(master, textbuf, (1 << 20) - 1, &st, playlist_base);
     if (n > 0 && st == 200) {
         textbuf[n] = 0;
-        nvariants = hls_master(master, textbuf, n, variants, 16);
+        nvariants = hls_master(playlist_base, textbuf, n, variants, 16);
         if (nvariants > 0) {
             rank_variants();
             int k = norder ? order[0] : audio_variant >= 0 ? audio_variant : 0;
@@ -708,6 +719,15 @@ int main(int argc, char **argv) {
             if (ev.type == WIN_EV_MOUSE && (ev.buttons & WIN_BTN_DOWN) &&
                 (ev.buttons & WIN_BTN_LEFT) && ev.y >= win_height(win)-BAR)
                 click_bar(ev.x, win_width(win));
+        }
+        if (live_request) {
+            /* The saved segment numbers can be stale after a long pause.
+               Force an immediate refresh and join the newest pair. */
+            reset_pipeline();
+            list.count = live_request = retry_at = fails = 0;
+            next_seq = -1;
+            last_list = -1000;
+            say("returning to live");
         }
         if (requested >= 0 && seekable()) {
             restart_at(requested);
@@ -762,7 +782,7 @@ int main(int argc, char **argv) {
             int left = list.count && next_seq >= list.first && next_seq < list.first+list.count;
             if (!list.ended && !left && ahead_ms < AHEAD_MS && ticks() - last_list >= 100) {
                 last_list = ticks();
-                int ln = hls_get(media, textbuf, (1 << 20) - 1, &st);
+                int ln = hls_fetch(media, textbuf, (1 << 20) - 1, &st, playlist_base);
                 if (ln > 0 && st == 200) {
                     textbuf[ln] = 0;
                     if (!hls_media(&list, textbuf, ln)) {
@@ -784,7 +804,7 @@ int main(int argc, char **argv) {
             if (left && ahead_ms < AHEAD_MS && ticks() >= retry_at) {
                 static char uri[HLS_URI], map_uri[HLS_URI];
                 int index = (int)(next_seq-list.first);
-                if (hls_resolve(media, textbuf, &list, index, uri, map_uri) &&
+                if (hls_resolve(playlist_base, textbuf, &list, index, uri, map_uri) &&
                     take_segment(uri, map_uri)) {
                     next_seq++;
                     fails = 0;

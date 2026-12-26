@@ -28,7 +28,7 @@ What going wrong would look or sound like:
   the end of the list mishandled     less than six seconds, or no end said
   the colours or the frames wrong    the four colours not seen, in pairs
 
-  python tools/playcheck.py [--fmp4 | --video-only] [--long]
+  python tools/playcheck.py [--fmp4 | --video-only] [--long] [--redirects]
 """
 from array import array
 import http.server
@@ -59,6 +59,8 @@ AUDIO = ["-audiodev", "wav,id=a0,path=" + WAV.replace("\\", "/"),
          "-device", "hda-output,audiodev=a0"]
 
 ASKED = {}
+REDIRECTS = "--redirects" in sys.argv
+SIGNED = "/edge/list.m3u8?token=" + "a%2Bb" * 900 + "&tail=ok"
 
 
 def header_array(name, header):
@@ -292,6 +294,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         ASKED[self.path] = ASKED.get(self.path, 0) + 1
+        if REDIRECTS and self.path != "/watch.html":
+            host = "10.0.2.2:%d" % self.server.server_address[1]
+            if self.headers.get("Host") != host:
+                return self.send_error(400)
+            hops = {"/live/index.m3u8": (302, "../entry/master.m3u8"),
+                    SIGNED: (307, "//%s/media/list.m3u8" % host),
+                    "/media/list.m3u8": (303, "?ready=1#omit"),
+                    "/media/init.mp4": (301, "../live/init.mp4")}
+            if self.path.startswith("/media/seg"):
+                hops[self.path] = (308, self.path.replace("/media/", "/live/"))
+            if self.path in hops:
+                code, target = hops[self.path]
+                self.send_response(code)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/entry/master.m3u8":
+                body = ('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=120000,RESOLUTION=320x180,'
+                        'CODECS="avc1.42E01E,mp4a.40.2"\n..%s\n' % SIGNED).encode()
+            elif self.path == "/media/list.m3u8?ready=1":
+                body = playlist(Handler.seconds)
+            else:
+                body = None
+            if body:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         m = re.fullmatch(r"/live/seg(\d+)\.(ts|m4s)", self.path)
         if self.path == "/watch.html":
             # All of the page is the link, so a click anywhere on it lands.
@@ -315,6 +347,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        if REDIRECTS and m:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Trailer", "X-Test")
+            self.end_headers()
+            for part in (body[:23], body[23:]):
+                self.wfile.write(("%x;ext=1\r\n" % len(part)).encode() + part + b"\r")
+                time.sleep(0.02)
+                self.wfile.write(b"\n")
+            self.wfile.write(b"0\r\n")
+            time.sleep(0.04)
+            self.wfile.write(b"X-Test: complete\r\n\r\n")
+            return
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -502,6 +546,10 @@ def main():
           "could not be decoded" not in said and "could not be fetched" not in said)
     c.add("the playlist is read once, since it says it is finished",
           ASKED.get("/live/index.m3u8") == 1)
+    if REDIRECTS:
+        c.add("master and long signed rendition reach the redirected playlist",
+              all(ASKED.get(path) == 1 for path in ("/entry/master.m3u8", SIGNED,
+                  "/media/list.m3u8", "/media/list.m3u8?ready=1")))
     ext = "m4s" if FMP4 else "ts"
     c.add("and each segment fetched once, from the first",
           all(ASKED.get("/live/seg%d.%s" % (i, ext)) == 1 for i in range(SEGMENTS)))
