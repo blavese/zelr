@@ -156,6 +156,8 @@ typedef struct {
     hist_t *entries;
     int count, at, priv, pending, zoom;
     char name[96];
+    char *draft;       /* unsubmitted address, never part of history */
+    int cursor;
     jstore session;
 } browser_tab;
 static hist_t first_history[HIST_MAX];
@@ -4834,7 +4836,7 @@ static void show_start(int width) {
         "<a style='color:#24686a' href='https://en.wikipedia.org/'>Wikipedia</a>"
         "<a style='color:#9c4d21' href='https://news.ycombinator.com/'>Hacker News</a></div>";
     static const char tail[] =
-        "<p><small>Ctrl+L edits the address. Ctrl+T opens a tab. Ctrl+Shift+P opens a private tab.</small></p>"
+        "<p><small>Ctrl+L edits the address. Ctrl+T opens a tab. Ctrl+Shift+P opens a private tab. Ctrl+Shift+A searches open tabs.</small></p>"
         "</body></html>";
     /* Reserve space for the closing markup even if escaping a large
        bookmarks file fills the variable part of the page. */
@@ -6685,13 +6687,13 @@ enum { MA_LINK_OPEN, MA_LINK_WINDOW, MA_LINK_COPY, MA_LINK_SAVE, MA_LINK_TAB,
        MA_PIC_OPEN, MA_PIC_COPY, MA_PIC_SAVE,
        MA_BACK, MA_FORWARD, MA_RELOAD, MA_PAGE_SAVE, MA_PAGE_COPY,
        MA_SEL_COPY, MA_SEL_LOOKUP, MA_NEW, MA_PRIVATE, MA_DUPLICATE,
-       MA_REOPEN, MA_SWITCH, MA_CLOSE, MA_COUNT };
+       MA_REOPEN, MA_SWITCH, MA_CLOSE, MA_SEARCH_TABS, MA_COUNT };
 static const char *const MENU_LABEL[MA_COUNT] = {
     "open the link", "open it in a new window", "copy the link's address", "save what it links to", "open in a new tab",
     "open the picture", "copy the picture's address", "save the picture",
     "back", "forward", "reload", "save the page", "copy the page's address",
     "copy", "look it up", "New regular tab", "New private tab", "Duplicate tab",
-    "Reopen closed tab", "Switch to tab", "Close tab",
+    "Reopen closed tab", "Switch to tab", "Close tab", "Search open tabs",
 };
 static int menu_tab;
 static int  menu_open, menu_x, menu_y, menu_n, menu_w;
@@ -6752,6 +6754,7 @@ static void tab_menu(int target, int x, int y) {
         }
         menu_add(MA_RELOAD);
         menu_add(MA_CLOSE);
+        menu_add(MA_SEARCH_TABS);
     }
     menu_show(x, y);
 }
@@ -6862,8 +6865,11 @@ static void save_address(const char *addr) {
 }
 
 /* A row chosen. Whether there is a page to load. */
+static void switch_open(void);
+
 static int menu_do(int act) {
     switch (act) {
+    case MA_SEARCH_TABS: switch_open(); return 0;
     case MA_NEW:         tab_request = TAB_NEW; return 0;
     case MA_PRIVATE:     tab_request = TAB_PRIVATE; return 0;
     case MA_DUPLICATE:   tab_request = TAB_DUPLICATE; return 0;
@@ -6940,13 +6946,24 @@ static void tab_queue(int link, const char *address) {
 
 /* An inactive tab owns its history and session. Never touch the live
    renderer when closing a neighbour or rearranging the strip. */
+static void tab_clear_draft(browser_tab *tab) {
+    if (!tab->draft) return;
+    memset(tab->draft, 0, w_len(tab->draft));
+    free(tab->draft);
+    tab->draft = 0;
+}
+
 static void tab_remove(int index) {
     browser_tab *gone = &tabs[index];
     if (gone->priv) private_count--;
     else recent_save(gone);
+    tab_clear_draft(gone);
     tab_dispose_store(&gone->session);
     if (gone->entries == first_history) memset(first_history, 0, sizeof(first_history));
-    else free(gone->entries);
+    else {
+        if (gone->priv) memset(gone->entries, 0, sizeof(first_history));
+        free(gone->entries);
+    }
     tab_count--;
     for (int i = index; i < tab_count; i++) memcpy(&tabs[i], &tabs[i+1], sizeof(browser_tab));
     tabs[tab_count] = (browser_tab){0};
@@ -7025,6 +7042,19 @@ static int tab_activate(int request) {
     old->at = hist_at;
     old->priv = private_tab;
     old->zoom = root_px;
+    tab_clear_draft(old);
+    if (request != TAB_CLOSE && bar.focused && !bar_fresh && hist_at >= 0 &&
+        !w_same(address, hist[hist_at].text)) {
+        int bytes = w_len(address)+1;
+        old->draft = malloc(bytes);
+        if (!old->draft) {
+            if (entries) free(entries);
+            say("Not enough memory to keep this draft", 0);
+            return 0;
+        }
+        memcpy(old->draft, address, bytes);
+        old->cursor = bar.cursor;
+    }
     w_copy(old->name, sizeof(old->name), title, sizeof(old->name));
     pic_wait_drop();
     jsdom_close();
@@ -7047,6 +7077,13 @@ static int tab_activate(int request) {
     } else if (request == TAB_CLOSE) {
         tab_remove(tab_index);
         request = tab_index < tab_count ? tab_index : tab_count-1;
+        /* Avoid exposing a private page just because it is next to a
+           regular tab that closed. Prefer a neighbour in the same group. */
+        for (int d = 0; d < tab_count; d++) {
+            int right = tab_index+d, left = tab_index-1-d;
+            if (right < tab_count && tabs[right].priv == private_tab) { request = right; break; }
+            if (left >= 0 && tabs[left].priv == private_tab) { request = left; break; }
+        }
     }
     data_action = DATA_IDLE;
     tab_index = request;
@@ -7179,6 +7216,117 @@ static void tab_strip(surface *s, ui_input *in, ui_theme *t, int w) {
         }
         if (over && tab_held >= 0 && i != tab_held && !tab_close_hit)
             rect(s, x+(i > tab_held ? width-5 : 0), y+3, 3, TAB_H-8, t->accent);
+    }
+}
+
+/* Search open tabs without reloading any candidates. Keep both the query
+   and the results out of history, diagnostics and the page's key handlers.
+   A regular tab must never disclose a private title or address. */
+static char switch_text[128];
+static ui_field switch_field = { switch_text, sizeof(switch_text), 0, 0, 0, 0 };
+static int switch_rows[TAB_MAX], switch_n, switch_at, switch_top;
+enum { SWITCH_ROW = 42, SWITCH_HEAD = 76 };
+
+static const char *switch_address(int i) {
+    if (i == tab_index) return hist_at >= 0 ? hist[hist_at].text : "";
+    browser_tab *b = &tabs[i];
+    return b->entries && b->at >= 0 && b->at < b->count ? b->entries[b->at].text : "";
+}
+
+static void switch_filter(void) {
+    switch_at = switch_top = switch_n = 0;
+    for (int step = 1; step <= tab_count; step++) {
+        int i = (tab_index+step)%tab_count;
+        if (i != tab_index && tabs[i].priv != private_tab) continue;
+        const char *a = switch_address(i), *name = i == tab_index ? title : tabs[i].name;
+        int matched = 1;
+        for (const char *p = switch_text; *p; ) {
+            while (*p == ' ') p++;
+            const char *end = p;
+            while (*end && *end != ' ') end++;
+            if (end > p && !sg_holds(a, w_len(a), p, end-p) && !sg_holds(name, w_len(name), p, end-p)) {
+                matched = 0;
+                break;
+            }
+            p = end;
+        }
+        if (matched) switch_rows[switch_n++] = i;
+    }
+}
+
+static void switch_hide(void) {
+    switch_field.focused = switch_field.cursor = switch_field.len = 0;
+    memset(switch_text, 0, sizeof(switch_text));
+    switch_n = switch_at = switch_top = 0;
+}
+
+static void switch_open(void) {
+    menu_open = 0;
+    picker = jump_slot = scrub = tab_held = tab_middle = -1;
+    switch_hide();
+    switch_field.focused = 1;
+    switch_filter();
+}
+
+static void switch_panel(surface *s, ui_input *in, const ui_theme *t) {
+    int w = s->w > 544 ? 520 : s->w-16;
+    int x = (s->w-w)/2, y = 10;
+    int rows = (s->h-SWITCH_HEAD-28)/SWITCH_ROW;
+    if (rows < 1) rows = 1;
+    if (rows > tab_count) rows = tab_count;
+    if (switch_at >= switch_top+rows) switch_top = switch_at-rows+1;
+    if (switch_at < switch_top) switch_top = switch_at;
+    int shown = switch_n > rows ? rows : switch_n;
+    if (switch_top+shown > switch_n) switch_top = switch_n-shown;
+    int h = SWITCH_HEAD+(shown ? shown : 1)*SWITCH_ROW+8;
+    if (!t) {
+        if (in->released) {
+            int dy = in->my-y-SWITCH_HEAD;
+            if (ui_hit(in, x, y, w, h) && dy >= 0 && dy < shown*SWITCH_ROW) {
+                tab_request = switch_rows[switch_top+dy/SWITCH_ROW];
+                switch_hide();
+            } else if (!ui_hit(in, x, y, w, h)) switch_hide();
+        }
+        return;
+    }
+    ui_round_outline(s, x, y, w, h, 12, t->panel, t->stroke);
+    face_draw_clip(s, x+14, y+10, x+10, x+w-12,
+                   private_tab ? "Search private tabs" : "Search open tabs", t->fg, UI_FACE_BOLD);
+    if (w >= 320) face_draw(s, x+w-102, y+11, "Esc to close", t->dim, UI_FACE_SMALL);
+    ui_input idle = {0};
+    ui_field_draw(s, &idle, t, x+10, y+34, w-20, &switch_field, "Title or address");
+    if (!shown) face_centred(s, x, y+SWITCH_HEAD, w, SWITCH_ROW, "No matching tabs", t->dim, UI_FACE_BODY);
+    for (int j = 0; j < shown; j++) {
+        int row = switch_top+j, i = switch_rows[row], ry = y+SWITCH_HEAD+j*SWITCH_ROW;
+        int chosen = row == switch_at;
+        if (chosen || ui_hit(in, x+6, ry, w-12, SWITCH_ROW))
+            round_rect(s, x+6, ry, w-12, SWITCH_ROW, 7, chosen ? t->accent : t->soft);
+        u32 fg = chosen ? t->accent_fg : t->fg;
+        char number[2] = {(char)('1'+i), 0};
+        face_centred(s, x+10, ry, 28, SWITCH_ROW, number, fg, UI_FACE_BOLD);
+        const char *name = i == tab_index ? title : tabs[i].name;
+        face_draw_clip(s, x+42, ry+4, x+42, x+w-14, *name ? name : "Untitled", fg, UI_FACE_BODY);
+        face_draw_clip(s, x+42, ry+23, x+42, x+w-14, switch_address(i),
+                       chosen ? fg : t->dim, UI_FACE_SMALL);
+        if (i == tab_index) rect(s, x+10, ry+12, 3, 18, fg);
+    }
+}
+
+static void switch_key(u32 raw, int shift) {
+    u32 k = KEY_CODE(raw);
+    if (k == 27 || (KEY_CTRL(raw) && shift && key_ctrl_letter(raw) == 'a')) switch_hide();
+    else if (k == '\n') {
+        if (switch_n) {
+            tab_request = switch_rows[switch_at];
+            switch_hide();
+        }
+    } else if (k == KEY_UP || k == KEY_DOWN || k == '\t') {
+        int back = k == KEY_UP || (k == '\t' && shift);
+        if (switch_n) switch_at = (switch_at+(back ? switch_n-1 : 1))%switch_n;
+    } else {
+        int before = switch_field.len;
+        ui_field_key(&switch_field, raw);
+        if (switch_field.len != before) switch_filter();
     }
 }
 
@@ -7721,6 +7869,20 @@ int main(int argc, char **argv) {
                 in.pressed = in.released = 0;
             }
         }
+        if (switch_field.focused) {
+            if (want_load) switch_hide();
+            else {
+                if (scrolled && switch_n) {
+                    switch_at -= scrolled;
+                    if (switch_at < 0) switch_at = 0;
+                    if (switch_at >= switch_n) switch_at = switch_n-1;
+                }
+                if (scrolled || in.released || in.pressed) dirty = 1;
+                switch_panel(&s, &in, 0);
+                scrolled = in.pressed = in.released = in.right_pressed = 0;
+                in.middle_pressed = in.middle_released = 0;
+            }
+        }
         if (tab_pointer(&in, w)) {
             dirty = 1;
             view_y = TOOLBAR_H+3;
@@ -7732,7 +7894,7 @@ int main(int argc, char **argv) {
            a full page script and layout pass. Handle the native controls
            here, before timers, and dispatch page events on the next pass. */
         if (in.pressed || want_load || player != jump_slot || bar.focused || find_field.focused) jump_slot = -1;
-        int cinema = tab_request < 0 && theater && watch_picture() && !menu_open && !bar.focused &&
+        int cinema = !switch_field.focused && tab_request < 0 && theater && watch_picture() && !menu_open && !bar.focused &&
                      !find_field.focused && !want_width && !want_load && !dirty;
         if (cinema && (in.pressed || in.down || in.released) &&
             (scrub >= 0 || in.my >= h - UI_ROW)) {
@@ -7746,7 +7908,7 @@ int main(int argc, char **argv) {
             }
             win_commit_rect(win, 0, h - UI_ROW, w, UI_ROW);
         }
-        if (tab_request < 0 && !want_load && !want_width && !dirty && !in.nkeys && !scrolled &&
+        if (!switch_field.focused && tab_request < 0 && !want_load && !want_width && !dirty && !in.nkeys && !scrolled &&
             (!in.down || (cinema && scrub >= 0)) &&
             !in.released && !in.right_pressed && !in.middle_released && !menu_open &&
             (cinema || (in.mx == last_mx && in.my == last_my)) &&
@@ -7792,6 +7954,16 @@ int main(int argc, char **argv) {
         for (int ki = 0; ki < in.nkeys; ki++) {
             u32 raw = in.keys[ki];
             u32 k = KEY_CODE(raw);
+            if (switch_field.focused && KEY_CTRL(raw) && key_ctrl_letter(raw) == 'l') {
+                switch_hide();
+                dirty = 1;
+            }
+            if (switch_field.focused) {
+                switch_key(raw, in.key_shift[ki]);
+                dirty = 1;
+                if (tab_request >= 0) break;
+                continue;
+            }
             if (picker >= 0) {
                 dirty = 1;
                 if (KEY_CTRL(raw) || k == '\t' || picker != focus_node) picker = -1;
@@ -7810,6 +7982,16 @@ int main(int argc, char **argv) {
                     push_history(address);
                     want_load = 1;
                     break;
+                }
+                if (letter == 'a' && in.key_shift[ki]) {
+                    switch_open();
+                    dirty = 1;
+                    continue;
+                }
+                if (in.key_shift[ki] && (k == KEY_PAGE_UP || k == KEY_PAGE_DOWN)) {
+                    tab_move(tab_index, (tab_index + (k == KEY_PAGE_UP ? tab_count-1 : 1))%tab_count);
+                    dirty = 1;
+                    continue;
                 }
                 if (letter == 't' && in.key_shift[ki]) tab_request = TAB_REOPEN;
                 else if (letter == 'k' && in.key_shift[ki]) tab_request = TAB_DUPLICATE;
@@ -8202,6 +8384,7 @@ int main(int argc, char **argv) {
         }
 
         if (tab_request >= 0) {
+            switch_hide();
             int changed = tab_activate(tab_request);
             tab_request = -1;
             tab_url[0] = tab_label[0] = 0;
@@ -8261,7 +8444,7 @@ int main(int argc, char **argv) {
         last_my = in.my;
         last_scroll = scroll;
 
-        if (picker >= 0 && video_due) dirty = 1;
+        if ((picker >= 0 || switch_field.focused) && video_due) dirty = 1;
         if (!dirty && video_due && !want_load) {
             ui_theme vt = ui_load_theme();
             int alone = draw_video_frames(&s, win, view_x, view_y, view_w, view_h, vt.well);
@@ -8332,6 +8515,15 @@ int main(int argc, char **argv) {
             /* Said once its pictures are in too (announce_page), which is
                what anything reading the console takes this line to mean. */
             announce_resume = tab_resume;
+            browser_tab *resumed = &tabs[tab_index];
+            if (tab_resume && resumed->draft) {
+                if (focus_node >= 0) give_focus(-1);
+                set_address(resumed->draft);
+                bar.cursor = resumed->cursor > bar.len ? bar.len : resumed->cursor;
+                bar.focused = 1;
+                bar_fresh = 0;
+                tab_clear_draft(resumed);
+            }
             tab_resume = 0;
             if (tab_focus) {
                 if (focus_node >= 0) give_focus(-1);
@@ -8828,6 +9020,7 @@ int main(int argc, char **argv) {
             ui_menu(&s, &in, &t, mx, my, menu_w, menu_rows, menu_n);
         }
 
+        if (switch_field.focused) switch_panel(&s, &in, &t);
         win_commit(win);
         if (tab_request >= 0 || want_load) { dirty = 1; continue; }
         browser_wait(win);

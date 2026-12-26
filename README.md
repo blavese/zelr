@@ -1893,10 +1893,21 @@ Drag tabs to reorder them. Middle-click a tab or use its close button to
 close it, including a background tab. Ctrl+Tab and Ctrl+Page Down advance.
 Ctrl+Shift+Tab and Ctrl+Page Up go back. Ctrl+1 through Ctrl+8 select by
 position and Ctrl+9 selects the last tab. Ctrl+W closes the active tab.
-Right-click a tab or the + button for tab actions.
+Right-click a tab or the + button for tab actions. Ctrl+Shift+Page Up and
+Ctrl+Shift+Page Down move the active tab left and right.
+
+Ctrl+Shift+A searches open tabs. You can also right-click the active tab
+and choose **Search open tabs**. Type words from the title or address,
+choose a match with the arrow keys or Tab, and press Enter. You can also
+click a result. Escape returns to the page. Regular and private tabs have
+separate results. The search stays inside the browser window. Closing a
+tab switches to a neighbour in the same group when one is available.
+
+An unfinished address or search in the address bar stays with its tab,
+including the insertion point. Closing a tab discards that draft.
 Ctrl+Shift+K duplicates the current tab, including its Back and Forward
-lists, scroll positions, text zoom and private mode. Form data and session
-storage stay with the original tab. Ctrl+Shift+T restores up to eight
+lists, scroll positions, text zoom and private mode. Session storage stays
+with the original tab. The duplicate gets the committed address. Ctrl+Shift+T restores up to eight
 recently closed regular tabs, newest first, with their navigation and zoom.
 Clearing or pausing history empties this recovery list. Only the active tab runs. Returning to a tab
 reloads it without adding a second visit to history. Save unfinished work
