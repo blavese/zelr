@@ -1621,7 +1621,11 @@ and linear gradients; a picture's clear parts show what is behind it, and a
 picture can be fitted into its box and rounded at its corners.
 Custom properties (`--brand` and `var(--brand, fallback)`, inherited from
 `:root`), `calc()`, `min()`, `max()` and `clamp()` are worked out, which is how
-most sites written this decade give every colour and size. Up to ninety-six
+most sites written this decade give every colour and size. Two-colour
+CSS `color-mix()` expressions support sRGB, linear sRGB and OKLab, including
+nested mixes and percentage weights. Translucent text uses the background
+of the element where it appears, including when the text colour comes
+from a parent. Up to ninety-six
 style sheets are read, each address once, with their `@import`s. What a page
 puts in `::before` and `::after` is drawn as a box of its own -- its words,
 an attribute's value, a block or a float with its own style -- though a

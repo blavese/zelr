@@ -270,13 +270,13 @@ typedef struct {
     unsigned char bg_mask, bg_fit, bg_rep, bg_swp, bg_shp, bg_ppx, bg_ppy;
     short bg_sw, bg_sh, bg_px, bg_py;
 
-    /* Text in a colour that cannot be seen: laid out, not drawn. Inherited. */
-    unsigned char ink_none;
-    /* The parent's colour and ink_none, for color: inherit and unset, which
+    /* Preserve straight text colour until the background has cascaded. */
+    unsigned char ink_alpha;
+    /* The parent's colour and opacity, for color: inherit and unset, which
        must undo a rule that came before them (the browser's link colour);
        and the parent's background, what is behind a box whose own background
        a later rule takes away (the browser's button grey). */
-    unsigned char ink_none_up;
+    unsigned char ink_alpha_up;
     u32 color_up, background_up;
 
     /* A transform's translation: pixels, plus a percentage of the box's own
@@ -592,8 +592,13 @@ static inline int css_srgb_byte(float x) {
 /* The sine and cosine of an angle in degrees, by a series after the angle is
    brought within a quarter turn. */
 static inline void css_sincos(float deg, float *sn, float *cs) {
-    while (deg < 0) deg += 360;
-    while (deg >= 360) deg -= 360;
+    /* Repeated subtraction stops making progress at large magnitudes. */
+    if (!(deg >= -1e9f && deg <= 1e9f)) deg = 0;
+    if (deg < 0 || deg >= 360) {
+        int whole = (int)deg;
+        deg = (float)(whole % 360) + (deg - (float)whole);
+        if (deg < 0) deg += 360;
+    }
     int quarter = (int)(deg / 90);
     float t = (deg - quarter * 90) * 3.14159265f / 180;
     float t2 = t * t;
@@ -603,6 +608,15 @@ static inline void css_sincos(float deg, float *sn, float *cs) {
     else if (quarter == 1) { *sn = cv; *cs = -sv; }
     else if (quarter == 2) { *sn = -sv; *cs = -cv; }
     else { *sn = -cv; *cs = sv; }
+}
+
+/* Inverse of the cube-root LMS transform shared by OKLab and colour mixes. */
+static inline u32 css_from_lms(float l_, float m_, float s_) {
+    float l = l_ * l_ * l_, m = m_ * m_ * m_, q = s_ * s_ * s_;
+    float r = 4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * q;
+    float g = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * q;
+    float b = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * q;
+    return (u32)((css_srgb_byte(r) << 16) | (css_srgb_byte(g) << 8) | css_srgb_byte(b));
 }
 
 /* oklab(L a b / alpha) or oklch(L C h / alpha) as RGB: L a number or a
@@ -650,11 +664,7 @@ static inline int css_oklab(const char *s, int polar, u32 *out, int *alpha) {
     float l_ = L + 0.3963377774f * A + 0.2158037573f * B;
     float m_ = L - 0.1055613458f * A - 0.0638541728f * B;
     float s_ = L - 0.0894841775f * A - 1.2914855480f * B;
-    float l = l_ * l_ * l_, m = m_ * m_ * m_, q = s_ * s_ * s_;
-    float r = 4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * q;
-    float g = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * q;
-    float b = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * q;
-    *out = (u32)((css_srgb_byte(r) << 16) | (css_srgb_byte(g) << 8) | css_srgb_byte(b));
+    *out = css_from_lms(l_, m_, s_);
     int a = (int)(v[3] * 255 + 0.5f);
     *alpha = a < 0 ? 0 : a > 255 ? 255 : a;
     return 1;
@@ -728,22 +738,37 @@ static inline int css_colorfn(const char *s, u32 *out, int *alpha) {
     return 1;
 }
 
-static inline int css_color(const char *s, u32 *out) {
+static inline u32 css_over(u32 rgb, int alpha, u32 bg) {
+    if (alpha == 255) return rgb;
+    u32 over = 0;
+    for (int shift = 0; shift <= 16; shift += 8) {
+        u32 front = (rgb >> shift) & 255, back = (bg >> shift) & 255;
+        over |= ((front * alpha + back * (255 - alpha)) / 255) << shift;
+    }
+    return over;
+}
+
+static inline u32 css_ink(const cstyle *st) {
+    return css_over(st->color, st->ink_alpha, st->background);
+}
+
+/* Keep straight RGB and opacity for surfaces that can composite, and
+   supply an opaque colour over white to the other drawing paths. */
+static inline int css_rgba_result(u32 rgb, int alpha, u32 *out) {
+    css_last_raw = rgb;
+    css_last_alpha = alpha;
+    *out = css_over(rgb, alpha, 0xffffff);
+    return 1;
+}
+
+static inline int css_plain_color(const char *s, u32 *out) {
     while (*s == ' ') s++;
     css_last_alpha = 255;
     if (w_starts_fold(s, "oklab(") || w_starts_fold(s, "oklch(") || w_starts_fold(s, "color(")) {
         u32 rgb;
         int a;
         if (!((s[0] | 32) == 'c' ? css_colorfn(s, &rgb, &a) : css_oklab(s, (s[4] | 32) == 'h', &rgb, &a))) return 0;
-        css_last_alpha = a;
-        css_last_raw = rgb;
-        int r = (int)((rgb >> 16) & 255), g = (int)((rgb >> 8) & 255), b = (int)(rgb & 255);
-        /* Over white, because nothing below composites. */
-        r = (r * a + 255 * (255 - a)) / 255;
-        g = (g * a + 255 * (255 - a)) / 255;
-        b = (b * a + 255 * (255 - a)) / 255;
-        *out = (u32)((r << 16) | (g << 8) | b);
-        return 1;
+        return css_rgba_result(rgb, a, out);
     }
     if (w_starts_fold(s, "hsl")) {
         while (*s && *s != '(') s++;
@@ -770,14 +795,7 @@ static inline int css_color(const char *s, u32 *out) {
         if (n < 3) return 0;
         css_last_alpha = c[3] < 0 ? 0 : (c[3] > 255 ? 255 : c[3]);
         u32 rgb = css_hsl(c[0], c[1], c[2]);
-        css_last_raw = rgb;
-        int a = css_last_alpha;
-        int r = (int)((rgb >> 16) & 255), g = (int)((rgb >> 8) & 255), b = (int)(rgb & 255);
-        r = (r * a + 255 * (255 - a)) / 255;
-        g = (g * a + 255 * (255 - a)) / 255;
-        b = (b * a + 255 * (255 - a)) / 255;
-        *out = (u32)((r << 16) | (g << 8) | b);
-        return 1;
+        return css_rgba_result(rgb, css_last_alpha, out);
     }
     if (w_same_fold(s, "transparent")) { *out = 0xFFFFFF; css_last_alpha = 0; css_last_raw = 0; return 1; }
     if (*s == '#') {
@@ -801,14 +819,7 @@ static inline int css_color(const char *s, u32 *out) {
         } else {
             return 0;
         }
-        /* Over white, as rgba() is, because nothing below composites. */
-        css_last_raw = (u32)((r << 16) | (g << 8) | b);
-        int a = css_last_alpha;
-        r = (r * a + 255 * (255 - a)) / 255;
-        g = (g * a + 255 * (255 - a)) / 255;
-        b = (b * a + 255 * (255 - a)) / 255;
-        *out = (u32)((r << 16) | (g << 8) | b);
-        return 1;
+        return css_rgba_result((u32)((r << 16) | (g << 8) | b), css_last_alpha, out);
     }
     if (w_starts_fold(s, "rgb")) {
         while (*s && *s != '(') s++;
@@ -839,13 +850,7 @@ static inline int css_color(const char *s, u32 *out) {
         int a = c[3] < 0 ? 0 : (c[3] > 255 ? 255 : c[3]);
         css_last_alpha = a;
         for (int k = 0; k < 3; k++) c[k] = c[k] < 0 ? 0 : c[k] > 255 ? 255 : c[k];
-        css_last_raw = (u32)((c[0] << 16) | (c[1] << 8) | c[2]);
-        /* Over white, because nothing below composites. */
-        int r = (c[0] * a + 255 * (255 - a)) / 255;
-        int g = (c[1] * a + 255 * (255 - a)) / 255;
-        int b = (c[2] * a + 255 * (255 - a)) / 255;
-        *out = (u32)((r << 16) | (g << 8) | b);
-        return 1;
+        return css_rgba_result((u32)((c[0] << 16) | (c[1] << 8) | c[2]), a, out);
     }
     for (int i = 0; CSS_NAMES[i].name; i++)
         if (w_same_fold(s, CSS_NAMES[i].name)) { *out = css_last_raw = CSS_NAMES[i].rgb; return 1; }
@@ -1713,6 +1718,126 @@ static inline int css_parts(const char *v, int vlen, int *st, int *ln, int max) 
     return n;
 }
 
+enum css_mix_space { MIX_NONE, MIX_SRGB, MIX_LINEAR, MIX_OKLAB };
+
+static int css_mix_space_of(const char *p, int n) {
+    int st[3], ln[3];
+    if (css_parts(p, n, st, ln, 3) != 2 || !css_named(p + st[0], ln[0], "in")) return MIX_NONE;
+    if (css_named(p + st[1], ln[1], "srgb")) return MIX_SRGB;
+    if (css_named(p + st[1], ln[1], "srgb-linear")) return MIX_LINEAR;
+    if (css_named(p + st[1], ln[1], "oklab")) return MIX_OKLAB;
+    return MIX_NONE;
+}
+
+/* The last transform to OKLab is a linear combination of these three
+   cube roots, so interpolation commutes with it. */
+static void css_mix_channels(u32 rgb, int space, float v[3]) {
+    for (int i = 0; i < 3; i++) {
+        float x = (float)((rgb >> (16 - 8 * i)) & 255);
+        v[i] = space == MIX_SRGB ? x : css_srgb_linear(x / 255);
+    }
+    if (space == MIX_OKLAB) {
+        float r = v[0], g = v[1], b = v[2];
+        v[0] = css_root(.41222147f*r + .53633254f*g + .05144599f*b, 3);
+        v[1] = css_root(.21190350f*r + .68069955f*g + .10739696f*b, 3);
+        v[2] = css_root(.08830246f*r + .28171884f*g + .62997870f*b, 3);
+    }
+}
+
+static int css_mix_weight(const char *p, int n, float *weight) {
+    if (n < 2 || p[n-1] != '%') return 0;
+    int i = 0, digits = 0;
+    float v = 0, scale = 1;
+    if (p[i] == '+') i++;
+    while (i < n-1 && p[i] >= '0' && p[i] <= '9') {
+        v = v*10 + (p[i++] - '0');
+        if (v > 100) return 0;
+        digits++;
+    }
+    if (i < n-1 && p[i] == '.') {
+        i++;
+        if (i == n-1) return 0;
+        while (i < n-1 && p[i] >= '0' && p[i] <= '9') {
+            scale *= .1f;
+            v += scale * (p[i++] - '0');
+            digits++;
+        }
+    }
+    if (!digits || i != n-1 || v > 100) return 0;
+    *weight = v;
+    return 1;
+}
+
+/* Split only top-level commas, including when one input is itself a mix.
+   Bound both token size and recursion before copying either operand. */
+static int css_color_at(const char *s, u32 *out, u32 current, int depth) {
+    while (css_space(*s)) s++;
+    if (!w_starts_fold(s, "color-mix(")) {
+        if (w_same_fold(s, "currentcolor")) return css_rgba_result(current, 255, out);
+        return css_plain_color(s, out);
+    }
+    if (depth >= 6) return 0;
+    int cuts[3], n = 0, level = 0;
+    for (int i = 10; i < 512 && s[i]; i++) {
+        if (s[i] == '(') level++;
+        else if (s[i] == ')' && level) level--;
+        else if (!level && (s[i] == ',' || s[i] == ')')) {
+            if (n == 2 && s[i] == ',') return 0;
+            cuts[n++] = i;
+            if (s[i] == ')') break;
+        }
+    }
+    if (n != 3) return 0;
+    const char *end = s + cuts[2] + 1;
+    while (css_space(*end)) end++;
+    if (*end) return 0;
+    int space = css_mix_space_of(s + 10, cuts[0] - 10);
+    if (!space) return 0;
+    float weight[2] = {-1, -1};
+    int alpha[2];
+    u32 rgb[2];
+    for (int k = 0; k < 2; k++) {
+        const char *p = s + cuts[k] + 1;
+        int st[3], ln[3], color = 0;
+        int count = css_parts(p, cuts[k+1] - cuts[k] - 1, st, ln, 3);
+        if (count != 1 && count != 2) return 0;
+        if (count == 2) {
+            if (css_mix_weight(p + st[0], ln[0], &weight[k])) color = 1;
+            else if (!css_mix_weight(p + st[1], ln[1], &weight[k])) return 0;
+        }
+        char token[512];
+        memcpy(token, p + st[color], ln[color]);
+        token[ln[color]] = 0;
+        u32 ignored;
+        if (!css_color_at(token, &ignored, current, depth + 1)) return 0;
+        alpha[k] = css_last_alpha;
+        rgb[k] = css_last_raw;
+    }
+    if (weight[0] < 0) weight[0] = weight[1] < 0 ? 50 : 100 - weight[1];
+    if (weight[1] < 0) weight[1] = 100 - weight[0];
+    float total = weight[0] + weight[1];
+    if (total <= 0) return 0;
+    float a = weight[0] * alpha[0], b = weight[1] * alpha[1];
+    if (a + b <= 0) return css_rgba_result(0, 0, out);
+    int opacity = (int)((a + b) / (total < 100 ? 100 : total) + .5f);
+    if (!a || !b || rgb[0] == rgb[1]) return css_rgba_result(a ? rgb[0] : rgb[1], opacity, out);
+    float left[3], right[3];
+    css_mix_channels(rgb[0], space, left);
+    css_mix_channels(rgb[1], space, right);
+    u32 mixed = 0;
+    for (int i = 0; i < 3; i++) {
+        left[i] = (left[i] * a + right[i] * b) / (a + b);
+        if (space != MIX_OKLAB)
+            mixed = (mixed << 8) | (space == MIX_SRGB ? (int)(left[i] + .5f) : css_srgb_byte(left[i]));
+    }
+    if (space == MIX_OKLAB) mixed = css_from_lms(left[0], left[1], left[2]);
+    return css_rgba_result(mixed, opacity, out);
+}
+
+static inline int css_color(const char *s, u32 *out) {
+    return css_color_at(s, out, 0, 0);
+}
+
 /* The font shorthand: style and weight, then the size, a line height after
    a slash, and the families, each handed to put as a property and its text.
    A bare number is a weight, never a size, which must have a unit or be a
@@ -1935,8 +2060,14 @@ static inline void css_declare_body(csheet *s, const char *name, int nlen,
         int st[12], ln[12];
         int np = css_parts(v, vlen, st, ln, 12);
         int found = -1;
-        for (int i = 0; i < np; i++)
-            if (css_color(v + st[i], &c)) { found = i; break; }
+        for (int i = 0; i < np; i++) {
+            char token[512];
+            if (ln[i] >= (int)sizeof(token)) continue;
+            memcpy(token, v + st[i], ln[i]);
+            token[ln[i]] = 0;
+            if (css_color(token, &c)) { found = i; break; }
+            if (w_starts_fold(token, "color-mix(")) return;
+        }
         if (found < 0) {
             /* No colour named is transparent, as the shorthand resets it:
                button{background:none} left the browser's grey on every reset
@@ -2207,11 +2338,21 @@ static inline int css_supports(const char *p, int n) {
     int no = 0;
     for (int k = 0; k < n; k++) {
         if (css_named(p + k, (k + 4 <= n ? 4 : n - k), "grid")) no = 1;
-        /* Nor color-mix(), nor a gradient interpolated in a colour space:
-           Tailwind writes every colour with an opacity both ways, a plain
-           #rrggbbaa first and color-mix() under @supports, and the second,
-           which is not read, put out the first. */
-        if (k + 10 <= n && css_named(p + k, 9, "color-mix") && p[k + 9] == '(') no = 1;
+        if (k + 10 <= n && css_named(p + k, 9, "color-mix") && p[k + 9] == '(') {
+            int end = k + 10, nesting = 1;
+            while (end < n && end - k < 511 && nesting) {
+                if (p[end] == '(') nesting++;
+                if (p[end] == ')') nesting--;
+                end++;
+            }
+            if (nesting) { no = 1; break; }
+            char token[512];
+            memcpy(token, p + k, end - k);
+            token[end - k] = 0;
+            u32 ignored;
+            if (!css_color(token, &ignored)) no = 1;
+            k = end - 1;
+        }
         if (k + 12 <= n && css_named(p + k, 8, "gradient") && p[k + 8] == '(' && css_named(p + k + 9, 2, "in")
             && p[k + 11] == ' ') no = 1;
         if (css_named(p + k, (k + 9 <= n ? 9 : n - k), "container")) no = 1;
@@ -3158,7 +3299,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->bg_sw = st->bg_sh = -1;
     st->bg_px = st->bg_py = 0;
     st->bg_ppx = st->bg_ppy = 1;
-    st->ink_none = st->ink_none_up = 0;
+    st->ink_alpha = st->ink_alpha_up = 255;
     st->color_up = st->color;
     st->background_up = st->background;
     st->tx_px = st->ty_px = st->tx_pct = st->ty_pct = 0;
@@ -3220,7 +3361,7 @@ static inline void css_inherit(cstyle *child, const cstyle *parent) {
     child->spacing = parent->spacing;
     child->collapse = parent->collapse;
     child->vars = parent->vars;
-    child->ink_none = child->ink_none_up = parent->ink_none;
+    child->ink_alpha = child->ink_alpha_up = parent->ink_alpha;
     child->color_up = parent->color;
     child->background_up = parent->background;
     child->ttrans = parent->ttrans;
@@ -3604,16 +3745,18 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                painted currentcolor, was blue boxes. */
             if (w_same_fold(v, "inherit") || w_same_fold(v, "unset")) {
                 st->color = st->color_up;
-                st->ink_none = st->ink_none_up;
+                st->ink_alpha = st->ink_alpha_up;
                 break;
             }
-            if (w_same_fold(v, "initial")) { st->color = 0x1A1A1A; st->ink_none = 0; break; }
-            if (css_color(v, &st->color)) st->ink_none = css_last_alpha < 13;
+            if (w_same_fold(v, "initial")) { st->color = 0x1A1A1A; st->ink_alpha = 255; break; }
+            if (css_color_at(v, &st->color, st->color_up, 0)) {
+                st->ink_alpha = (unsigned char)css_last_alpha;
+                st->color = css_last_raw;
+            }
             break;
         case P_BACKGROUND: {
             u32 c;
             st->bg_a = 255;
-            if (w_same_fold(v, "currentcolor")) { st->background = st->color; st->has_bg = 1; break; }
             /* Spotify's buttons say initial, which is transparent, and wore the
                browser's grey circle. */
             if (w_same_fold(v, "initial") || w_same_fold(v, "unset") || w_same_fold(v, "none")) {
@@ -3621,7 +3764,8 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                 st->has_bg = 0;
                 break;
             }
-            if (!css_color(v, &c)) break;
+            if (w_same_fold(v, "currentcolor")) css_rgba_result(st->color, st->ink_alpha, &c);
+            else if (!css_color_at(v, &c, st->color, 0)) break;
             /* (Nearly) transparent is no background at all, and what shows is
                what is behind: the grey it took away was the backdrop its
                drawings were made on, and Spotify's grey cross was drawn on a
@@ -3631,20 +3775,15 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                than over white: Hugging Face's glow, 45% white on its dark
                hero, was a white box under its white words. */
             if (css_last_alpha < 255) {
-                u32 raw = css_last_raw, up = st->background_up;
-                int a = css_last_alpha, r = 0, g = 0, b = 0;
-                r = ((int)((raw >> 16) & 255) * a + (int)((up >> 16) & 255) * (255 - a)) / 255;
-                g = ((int)((raw >> 8) & 255) * a + (int)((up >> 8) & 255) * (255 - a)) / 255;
-                b = ((int)(raw & 255) * a + (int)(up & 255) * (255 - a)) / 255;
-                c = (u32)((r << 16) | (g << 8) | b);
-                st->bg_a = (unsigned char)a;
-                st->bg_raw = raw & 0xFFFFFF;
+                c = css_over(css_last_raw, css_last_alpha, st->background_up);
+                st->bg_a = (unsigned char)css_last_alpha;
+                st->bg_raw = css_last_raw;
             }
             st->background = c;
             st->has_bg = 1;
             break;
         }
-        case P_BORDER_COLOR: css_color(v, &st->border_color); break;
+        case P_BORDER_COLOR: css_color_at(v, &st->border_color, st->color, 0); break;
         case P_DISPLAY:
             /* Not inherited, but it can be asked for: Apple's menu is a list
                of display: contents inside display: inherit inside display:
@@ -3859,7 +3998,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             unsigned char said = 0;
             if (w_starts_fold(v, "none")) said = 2;
             else if (w_starts_fold(v, "currentcolor")) said = 3;
-            else if (!w_starts_fold(v, "url(") && css_color(v, &c)) said = 1;
+            else if (!w_starts_fold(v, "url(") && css_color_at(v, &c, st->color, 0)) said = 1;
             if (!said) break;
             if (prop == P_FILL) { st->fill = c; st->fill_said = said; }
             else { st->stroke = c; st->stroke_said = said; }
@@ -4117,7 +4256,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             for (int i = 0; i < n; i++) {
                 u32 rgb;
                 if (w_same_fold(tok[i], "currentcolor")) continue;
-                if (css_color(tok[i], &rgb)) {
+                if (css_color_at(tok[i], &rgb, st->color, 0)) {
                     rgba = ((u32)css_last_alpha << 24) | (css_last_alpha < 255 ? css_last_raw : rgb);
                     continue;
                 }
@@ -4422,7 +4561,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                     if (w_starts_fold(part, "none") || w_starts_fold(part, "hidden")) hidden = 1;
                     else if (w_starts_fold(part, "medium")) px = 2;
                     else if (w_starts_fold(part, "thick")) px = 4;
-                    else if (css_color(part, &color)) st->border_color = color;
+                    else if (css_color_at(part, &color, st->color, 0)) st->border_color = color;
                     else {
                         clen width = css_len(part);
                         if (width.unit != U_AUTO)

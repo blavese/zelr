@@ -2805,11 +2805,54 @@ int main(void) {
         ok("nor one 0 wide with padding at its sides", !sl);
     }
     {
+        u32 c;
+        ok("sRGB mixes default to equal weights, including named colours",
+           css_color("color-mix(in srgb, red, blue)", &c) && c == 0x800080);
+        ok("linear light and OKLab interpolate in different spaces",
+           css_color("color-mix(in srgb-linear, black, white)", &c) && c == 0xbcbcbc
+           && css_color("color-mix(in oklab, black, white)", &c) && c == 0x636363
+           && css_color("color-mix(in oklab, red, blue)", &c) && c == 0x8c53a2);
+        ok("mixes split nested commas and fill in the missing percentage",
+           css_color("color-mix(in srgb, rgb(255, 0, 0) 25%, #00f)", &c) && c == 0x4000bf
+           && css_color("color-mix(in srgb, 12.5% #fff, #000)", &c) && c == 0x202020
+           && css_color("color-mix(in srgb, color-mix(in srgb, red, blue), #000)", &c) && c == 0x400040);
+        ok("mixing uses premultiplied alpha and normalizes weights above 100 percent",
+           css_color("color-mix(in srgb, #ff000080, blue)", &c) && css_last_raw == 0x5500aa && css_last_alpha == 192
+           && css_color("color-mix(in srgb, red 75%, blue 75%)", &c) && c == 0x800080 && css_last_alpha == 255);
+        ok("weights under 100 reduce opacity without washing out the straight RGB channels",
+           css_color("color-mix(in srgb, red 25%, blue 25%)", &c) && css_last_raw == 0x800080 && css_last_alpha == 128
+           && css_color("color-mix(in oklab, #102030 20%, transparent)", &c) && css_last_raw == 0x102030
+           && css_last_alpha == 51);
+        ok("invalid colour mixes do not replace earlier declarations",
+           !css_color("color-mix(in srgb, red 0%, blue 0%)", &c)
+           && !css_color("color-mix(in srgb, red, blue 101%)", &c)
+           && !css_color("color-mix(in lab, red, blue)", &c)
+           && !css_color("color-mix(in srgb, red, blue", &c)
+           && !css_color("color-mix(in srgb, red, blue, green)", &c)
+           && !css_color("color-mix(in srgb, red, )", &c));
+        lay("<style>:root{--brand:#ff0000}.mix{color:#123456}"
+            "@supports (color:color-mix(in srgb,red,blue)){.mix{color:color-mix(in srgb,var(--brand),blue)}}"
+            ".badge{height:12px;color:#00ff00;background:color-mix(in oklab,currentColor 25%,transparent)}"
+            ".fallback{height:12px;background:red;background:color-mix(in lab,black,white)}</style>"
+            "<p class=mix>mixedbrand</p><div class=badge id=badge></div><div class=fallback id=fall></div>", 800);
+        const litem *brand = word("mixedbrand"), *badge = box_of(by_id("badge")), *fall = box_of(by_id("fall"));
+        ok("supported mixes use theme variables and the current text colour",
+           brand && brand->color == 0x800080 && badge && badge->has_bg && badge->bg == 0x00ff00 && badge->bgt == 191);
+        ok("an unsupported mix in the background shorthand leaves the fallback colour", fall && fall->bg == 0xff0000);
+        lay("<style>.night{color:color-mix(in srgb,white 40%,transparent);background:#000}"
+            ".child{background:#0000ff}.light{color:rgba(0,0,0,.5);background:#00ff00}</style>"
+            "<div class=night>dimmed <span class=child>nestedink</span></div><div class=light>shade</div>", 800);
+        const litem *dim = word("dimmed"), *nested = word("nestedink"), *shade = word("shade");
+        ok("translucent text composites against the final background and inherits onto new surfaces",
+           dim && dim->color == 0x666666 && nested && nested->color == 0x6666ff && shade && shade->color == 0x008000);
+        ok("an extreme hue finishes without looping", css_color("oklch(0.5 0 999999999999999999deg)", &c) && c == 0x636363);
+    }
+    {
         /* Tailwind 4's palette is oklch(): unread, no colour from it reached
            the page. Its red-500, blue-600 and gray-900 as the specification
            works them out, and oklab's pure red, to within a step; and an
            opacity written both ways, #rrggbbaa and then color-mix() under
-           @supports, keeps the first, since color-mix() is not read. */
+           @supports, keeps the first when the requested space is Lab. */
         lay("<style>:root{--red:oklch(63.7% 0.237 25.331)}.r{color:var(--red)}.b{color:oklch(54.6% .245 262.881deg)}"
             ".g{color:oklch(0.21 0.034 264.665)}.o{color:oklab(0.628 0.2249 0.1258)}.m{--c:#00800080;color:var(--c)}"
             "@supports (color:color-mix(in lab, red, red)){.m{--c:color-mix(in oklab, #008000 50%, transparent)}}"

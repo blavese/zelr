@@ -796,13 +796,13 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
     litem *it = lay_item(L);
     if (!it) return;
     it->kind = LK_TEXT;
-    it->at = st->ink_none ? -1 : lay_put(L, s, n);
+    it->at = st->ink_alpha < 13 ? -1 : lay_put(L, s, n);
     it->x = L->pen;
     it->w = w;
     it->ls = (signed char)st->lspace;
     it->h = tface_h(face);
     it->face = (short)face;
-    it->color = st->color;
+    it->color = css_ink(st);
     it->under = st->underline;
     it->strike = st->strike;
     it->link = L->cur_link;
@@ -838,7 +838,7 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 it->w = w;
                 it->h = tface_h(face);
                 it->face = (short)face;
-                it->color = st->color;
+                it->color = css_ink(st);
                 it->link = L->cur_link;
                 it->node = L->word_node;
                 L->pen += w;
@@ -885,12 +885,12 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 litem *it = lay_item(L);
                 if (!it) return;
                 it->kind = LK_TEXT;
-                it->at = st->ink_none ? -1 : lay_put(L, cs, cn);
+                it->at = st->ink_alpha < 13 ? -1 : lay_put(L, cs, cn);
                 it->x = L->pen;
                 it->w = w;
                 it->h = tface_h(face);
                 it->face = (short)face;
-                it->color = st->color;
+                it->color = css_ink(st);
                 it->under = st->underline;
                 it->strike = st->strike;
                 it->link = L->cur_link;
@@ -1211,12 +1211,14 @@ static void lay_apply_short(lctx *L, cstyle *st, const char *nv, int pct_of) {
            as when the sheet split it (css.h). */
         int bs[12], bl[12], bn = css_parts(v, w_len(v), bs, bl, 12);
         for (int i = 0; i < bn; i++) {
-            char one[96];
-            int m = bl[i] < 95 ? bl[i] : 95;
+            char one[512];
+            if (bl[i] >= (int)sizeof(one)) continue;
+            int m = bl[i];
             for (int c = 0; c < m; c++) one[c] = v[bs[i] + c];
             one[m] = 0;
             u32 c;
             if (css_color(one, &c)) { css_apply_v(P_BACKGROUND, one, st, L->root_px, pct_of); return; }
+            if (w_starts_fold(one, "color-mix(")) return;
         }
         if (!css_bg_undrawn(v, w_len(v))) css_apply_v(P_BACKGROUND, "transparent", st, L->root_px, pct_of);
         return;
@@ -1361,7 +1363,7 @@ static inline void lay_hints(lctx *L, int el, cstyle *st, int pct_of) {
     if (tag == T_BODY || tag == T_TABLE || tag == T_TR || tag == T_TD || tag == T_TH) {
         if (lay_attr_color(dom_attr(d, el, "bgcolor"), &c)) { st->background = c; st->has_bg = 1; }
     }
-    if (tag == T_BODY && lay_attr_color(dom_attr(d, el, "text"), &c)) st->color = c;
+    if (tag == T_BODY && lay_attr_color(dom_attr(d, el, "text"), &c)) { st->color = c; st->ink_alpha = 255; }
 
     if (tag == T_TABLE || tag == T_TD || tag == T_TH || tag == T_HR) {
         int w = lay_attr_len(dom_attr(d, el, "width"), pct_of);
@@ -1459,7 +1461,7 @@ static inline void lay_hints(lctx *L, int el, cstyle *st, int pct_of) {
         st->display = D_TABLE_GROUP;
 
     if (lay_named(d, el, "font")) {
-        if (lay_attr_color(dom_attr(d, el, "color"), &c)) st->color = c;
+        if (lay_attr_color(dom_attr(d, el, "color"), &c)) { st->color = c; st->ink_alpha = 255; }
         v = dom_attr(d, el, "face");
         if (v) {
             for (const char *q = v; q[0] && q[1] && q[2] && q[3]; q++) {
@@ -2378,7 +2380,7 @@ static void lay_drawing(lctx *L, int at, const cstyle *st, int *y) {
         it->node = at;
         it->at = -1;
         it->link = L->cur_link;
-        it->color = st->color;
+        it->color = css_ink(st);
         it->bg = st->background;
     }
     L->pen += w + mr;
@@ -2459,7 +2461,7 @@ static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
         }
         it->ofit = st->obj_fit; it->obj_pos = st->obj_pos;
         it->radius = (unsigned char)(st->radius > 255 ? 255 : st->radius < 0 ? 0 : st->radius);
-        it->color = st->color;
+        it->color = css_ink(st);
         it->bg = st->background;
     }
     L->pen += w + mr;
@@ -2780,6 +2782,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                         cstyle s2;
                         lay_cs(&s2, &st);
                         s2.color = 0x6B6B6B;
+                        s2.ink_alpha = 255;
                         s2.italic = 1;
                         L->word_node = at;
                         lay_text_run(L, alt, &s2, y);
@@ -2857,7 +2860,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                         it->node = at;
                         it->at = -1;
                         it->face = (short)face;
-                        it->color = st.color;
+                        it->color = css_ink(&st);
                         it->bg = st.background;
                         it->has_bg = st.has_bg;
                         it->link = L->cur_link;
@@ -5629,7 +5632,7 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
         if (b) {
             b->kind = LK_BULLET;
             b->node = node;
-            b->color = st.color;
+            b->color = css_ink(&st);
             b->face = (short)face_pick(st.font_px, 0, 0);
             b->x = cx - 18;
             b->y = *y;

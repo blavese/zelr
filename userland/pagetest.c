@@ -2787,6 +2787,12 @@ int main(void) {
         jsdom_view(0, 0, 0);
         jsdom_scroll_with(0);
     }
+    oks("CSS.supports checks colour mix spaces, operands and percentages",
+        titled("<script>document.title = [CSS.supports('color','color-mix(in oklab,red,blue)'),"
+               " CSS.supports('background:color-mix(in srgb, rgb(1,2,3), transparent)'),"
+               " CSS.supports('color','color-mix(in lab,red,blue)'),"
+               " CSS.supports('color','color-mix(in srgb,red 110%,blue)')].join(' ');</script>"),
+        "true true false false");
     oks("CSS.supports says what @supports would, and CSS.escape writes an identifier",
         titled("<script>document.title = [CSS.supports('display', 'flex'), CSS.supports('display: grid'),"
                " CSS.escape('1a b')].join(' ');</script>"),
