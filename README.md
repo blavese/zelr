@@ -1696,8 +1696,21 @@ Twitch past broadcast does the same from Twitch's own. The JSON is read where
 it lies rather than parsed into a tree, and everything taken from it is
 escaped before it goes into the page, since it came from somebody else.
 
-A live Twitch channel can be watched. Its page has a "watch" link, which
-starts the player (`userland/play.c`) rather than going anywhere: it asks
+**Stream controls.** Twitch's Watch live link opens the HLS player.
+Press Space or K to pause and resume, M to mute, and Up or Down to change
+the player's volume. The sound card may still have about a third of a
+second queued. Pausing a live stream stops requests. If the broadcaster
+removes the old segments, playback resumes near the live edge.
+
+For a finished HLS playlist, click the timeline or press 0 through 9 to
+jump in tenths of the recording. Left and Right move one segment. Home
+and End go to the first and last segments. Space replays a finished
+recording. Seeks start at the segment boundary, so their precision depends
+on the stream. The player indexes up to 16,384 segments in a playlist
+under 1 MiB. These controls apply to the separate Player window. YouTube
+uses the browser's own video controls and still has a verification issue.
+
+The player (`userland/play.c`) asks
 Twitch's API for an access token the way Twitch's own page does, takes the
 channel's playlist with it, and fetches the two-second pieces of the stream
 as they appear. Each piece is an MPEG transport stream (`ts.h`) of AAC
@@ -1720,6 +1733,11 @@ stream from the host, clicks its link in the browser on the desktop, measures
 the recording (its pitch, its length, any gap where the card ran dry) and
 looks at the screen while it plays, for colours the stream holds, each for as
 long as the sound says it should be there.
+
+Run `python tools/playcheck.py --long --fmp4` for the 65-segment local
+recording, `python tools/playcheck.py --video-only` for a stream without
+audio, and `python tools/playcontrols.py` for pause, mute, timeline seeks
+and replay. The guest plays synthetic test tones into a temporary WAV file.
 
 A page's own player plays as well, the way the players on the web do it:
 by Media Source Extensions. The page's script fetches the pieces of a film

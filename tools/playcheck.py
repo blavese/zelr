@@ -28,8 +28,9 @@ What going wrong would look or sound like:
   the end of the list mishandled     less than six seconds, or no end said
   the colours or the frames wrong    the four colours not seen, in pairs
 
-  python tools/playcheck.py
+  python tools/playcheck.py [--fmp4 | --video-only] [--long]
 """
+from array import array
 import http.server
 import os
 import re
@@ -46,11 +47,12 @@ from browsercheck import PAGE, PARK                      # noqa: E402
 # --fmp4: the same stream as fragmented MP4 under an initialisation segment
 # (EXT-X-MAP), as Twitch now sends some channels: genmedia's hls_fragments.
 FMP4 = "--fmp4" in sys.argv
+VIDEO_ONLY = "--video-only" in sys.argv
 
 DISK = os.path.join(ROOT, "playcheck.%d.img" % os.getpid())
 WAV = os.path.join(ROOT, "playcheck.%d.wav" % os.getpid())
 
-SEGMENTS = 3
+SEGMENTS = 65 if "--long" in sys.argv else 3
 FRAME = 9000          # a picture's time, at 90 kHz: the colours are ten a second
 AUDIO = ["-audiodev", "wav,id=a0,path=" + WAV.replace("\\", "/"),
          "-device", "intel-hda",
@@ -339,9 +341,12 @@ def read_stereo(path):
             break
         at = body + size + (size & 1)
     n = len(data) // (2 * chans)
-    s = struct.unpack("<%dh" % (n * chans), data[:n * chans * 2])
-    left = list(s[0::chans])
-    right = list(s[1::chans]) if chans > 1 else left
+    s = array("h")
+    s.frombytes(data[:n * chans * 2])
+    if sys.byteorder != "little":
+        s.byteswap()
+    left = s[0::chans]
+    right = s[1::chans] if chans > 1 else left
     return rate, left, right
 
 
@@ -411,7 +416,12 @@ def main():
     c = Checks("play test, fragmented MP4" if FMP4 else "play test")
     tone = adts_frames(b"".join(ts_payloads(header_array("AACD_TS", "aacdata.h"))[0x0F]))
     units = access_units(header_array("H264D_COLOURS", "h264data.h"))
-    if FMP4:
+    if VIDEO_ONLY and FMP4:
+        raise SystemExit("--video-only uses transport stream fixtures")
+    if VIDEO_ONLY:
+        Handler.segs = [segment(k, units, []) for k in range(SEGMENTS)]
+        Handler.seconds = len(units)*FRAME/90000
+    elif FMP4:
         from genmedia import hls_fragments
         Handler.init, Handler.segs, Handler.seconds, _ = hls_fragments("H264D_COLOURS", 10, SEGMENTS, 2)
     else:
@@ -454,12 +464,14 @@ def main():
             # the stream has ended -- as long as six seconds take a guest
             # that may be running at half speed under a busy host, and then
             # some: the wait is for what it says, not for a time.
-            end = time.time() + 180
+            end = time.time() + max(180, SEGMENTS * 7)
             while time.time() < end and "play: the stream has ended" not in vm.serial()[mark:]:
                 if "play: playing" in vm.serial()[mark:]:
-                    w, h, px, _ = mon.screen("play-look")
+                    w, h, px, _ = mon.screen("play-look-%d" % os.getpid())
                     n = colours_seen(w, h, px)
                     looks += 1
+                    if SEGMENTS > 3:
+                        time.sleep(0.18)  # avoid continuous guest monitor capture during long runs
                     if n["red"] > 2000 and n["blue"] > 2000:
                         pairs["red and blue"] += 1
                     if n["green"] > 2000 and n["yellow"] > 2000:
@@ -467,7 +479,7 @@ def main():
                 else:
                     time.sleep(0.2)
         said = vm.serial()[mark:]
-        # The card has a second and a third queued when the queue empties.
+        # Leave time for the emulated device to finish its output.
         time.sleep(2.5)
     finally:
         try:
@@ -499,6 +511,13 @@ def main():
     m = re.search(r"play: shown (\d+) frames, passed over (\d+)", said)
     frames, passed = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
     print("      %d frames shown, %d passed over; %d looks at the screen: %s" % (frames, passed, looks, pairs))
+    if not VIDEO_ONLY:
+        audio = re.search(r"play: AAC blocks (\d+), device frames written (\d+), rate (\d+)", said)
+        blocks, samples, freq = map(int, audio.groups()) if audio else (0, 0, 0)
+        print("      %d AAC blocks, %d output frames at %d Hz" % (blocks, samples, freq))
+        c.add("all AAC blocks reach the device at the negotiated sample rate",
+              blocks == SEGMENTS * len(tone) * 2 and freq > 0 and
+              abs(samples - SEGMENTS * Handler.seconds * freq) <= 4 + samples // 50000)
     total = SEGMENTS * len(units)
     c.add("the picture is shown, most of it on time (%d of %d frames)" % (frames, total),
           frames >= total // 2 and frames + passed <= total)
@@ -519,7 +538,9 @@ def main():
     c.add("something was recorded", rate > 0 and len(left) > rate)
 
     found = stretches(left, rate) if rate else None
-    if found is None:
+    if VIDEO_ONLY:
+        c.add("video without an audio track stays silent", found is None)
+    elif found is None:
         c.add("and it is not silence", False)
     else:
         start, end, gap = found
@@ -529,7 +550,7 @@ def main():
         # Six seconds of tone, the encoder's lead-in at the very start quiet
         # and not counted.
         want = SEGMENTS * Handler.seconds
-        c.add("all three segments are heard (%.2fs)" % secs, want - 0.5 <= secs <= want + 0.5)
+        c.add("all segments are heard (%.2fs)" % secs, want - 0.5 <= secs <= want + 0.5)
         # The tone fades in under the encoder at the start of each second,
         # a few tens of milliseconds; the card running dry while the next
         # segment was fetched, or while pictures were decoded, would be far

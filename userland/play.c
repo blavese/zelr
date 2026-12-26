@@ -59,6 +59,14 @@
 static char status[160] = "starting";
 static char title[96] = "";
 static int dirty = 1;
+static hls_playlist list;
+static long long next_seq = -1;
+static int paused, muted, volume = 100, playing, requested = -1;
+static int ahead_ms, position_ms;
+static long long video_base = -1;
+static int video_tick, pause_tick;
+static int video_done;
+static u64 written_frames;
 
 static void say(const char *s) {
     if (!w_same(status, s)) { w_copy(status, sizeof(status), s, sizeof(status)); dirty = 1; }
@@ -93,9 +101,13 @@ static void feed(void) {
     zelr_sound snd;
     if (sound_info(&snd) != 0) return;
     int room = (int)snd.room;
+    /* Bound control latency without clearing another program's sound. */
+    int limit = dev_rate / 3 - (int)snd.queued;
+    if (room > limit) room = limit;
     static short out[4096 * 2];
     while (room > 64 && qlen > 2) {
-        int made = 0;
+        int made = 0, saved_head = qhead, saved_len = qlen;
+        u32 saved_frac = frac;
         int want = room < 4096 ? room : 4096;
         while (made < want && qlen > 2) {
             int i0 = qhead, i1 = (qhead + 1) % QUEUE_FRAMES;
@@ -103,14 +115,29 @@ static void feed(void) {
             for (int c = 0; c < dev_chans; c++) {
                 int cc = c < 2 ? c : 1;
                 int a = queue[i0 * 2 + cc], b = queue[i1 * 2 + cc];
-                out[made * dev_chans + c] = (short)(a + (((b - a) * f) >> 16));
+                int sample = a + (int)(((long long)(b-a) * f) >> 16);
+                out[made * dev_chans + c] = muted ? 0 : (short)(sample * volume / 100);
             }
             made++;
             frac += step;
-            while (frac >= 0x10000) { frac -= 0x10000; qhead = (qhead + 1) % QUEUE_FRAMES; qlen--; }
+            while (frac >= 0x10000 && qlen) { frac -= 0x10000; qhead = (qhead + 1) % QUEUE_FRAMES; qlen--; }
+            if (!qlen) frac = 0;
         }
         if (!made) break;
-        sound_write(out, made);
+        int wrote = sound_write(out, made);
+        if (wrote < 0) wrote = 0;
+        written_frames += wrote;
+        if (wrote < made) {
+            /* The sound device may have accepted just part of the block.
+               Put back everything else, including the resampler phase. */
+            u64 phase = saved_frac + (u64)step * wrote;
+            int used = (int)(phase >> 16);
+            if (used > saved_len) used = saved_len;
+            qhead = (saved_head + used) % QUEUE_FRAMES;
+            qlen = saved_len - used;
+            frac = qlen ? (u32)phase & 65535 : 0;
+            break;
+        }
         room -= made;
     }
 }
@@ -132,7 +159,8 @@ static void drain(void) {
 
 /* The time of the sample being heard now, or -1 before there is sound. */
 static long long heard_now(void) {
-    if (audio_end < 0 || !stream_rate) return -1;
+    if (audio_end < 0 || !stream_rate)
+        return video_base < 0 ? -1 : video_base + (long long)(ticks()-video_tick)*900;
     long long behind = (long long)qlen * 90000 / stream_rate;
     if (have_sound) {
         zelr_sound snd;
@@ -154,6 +182,8 @@ static long long last_au_pts = -1;
 static int video_failed;
 
 static void au_put(long long pts, const u8 *p, int n) {
+    if (pts < 0) pts = last_au_pts < 0 ? 0 : last_au_pts + 3000;
+    if (video_base < 0) { video_base = pts; video_tick = ticks(); }
     if (au_count > 2000) return;                   /* a stream far ahead of what is shown */
     au *a = (au *)malloc(sizeof(au) + (u64)n);
     if (!a) return;
@@ -204,15 +234,14 @@ static void blit(int win, const h264_picture *p) {
     int cy, yo, rv, gu, gv, bu;
     colour_terms(p, &cy, &yo, &rv, &gu, &gv, &bu);
     static int xmap[4096];
-    if (dw > 4096) dw = 4096;
-    for (int x = 0; x < dw; x++) xmap[x] = (int)((long long)x * p->width / dw);
+    for (int x = 0; x < dw && x < 4096; x++) xmap[x] = (int)((long long)x * p->width / dw);
     for (int y = 0; y < dh; y++) {
         int sy = (int)((long long)y * p->height / dh);
         const u8 *ly = p->y + sy * p->stride_y;
         const u8 *lu = p->cb + (sy >> 1) * p->stride_c, *lv = p->cr + (sy >> 1) * p->stride_c;
         u32 *out = px + (oy + y) * w + ox;
         for (int x = 0; x < dw; x++) {
-            int sx = xmap[x];
+            int sx = x < 4096 ? xmap[x] : (int)((long long)x * p->width / dw);
             int c = (ly[sx] - yo) * cy, d = lu[sx >> 1] - 128, e = lv[sx >> 1] - 128;
             out[x] = clip8((c + rv * e + 128) >> 8) << 16 | clip8((c - gu * d - gv * e + 128) >> 8) << 8 |
                      clip8((c + bu * d + 128) >> 8);
@@ -223,7 +252,8 @@ static void blit(int win, const h264_picture *p) {
 /* Shows the frame that is due, if the sound has reached it; decodes what
    is needed to have one due. Returns whether the window changed. */
 static int video_step(int win) {
-    if (!have_video || video_failed) return 0;
+    if (video_failed) { au_clear(); return 0; }
+    if (!have_video) return 0;
     long long now = heard_now();
     for (int guard = 0; guard < 16; guard++) {
         long long pts;
@@ -244,7 +274,7 @@ static int video_step(int win) {
             free(a);
             continue;
         }
-        if (now < 0 || pts > now + 900) return 0;      /* not its time yet */
+        if (!video_done && (now < 0 || pts > now + 900)) return 0;      /* not its time yet */
         h264_picture p;
         h264_frame(&vdec, &p);
         if (pts < now - 9000 && h264_peek(&vdec, &pts) && pts <= now) {   /* late, and another is due: pass it */
@@ -369,7 +399,7 @@ static int take_init(const char *url) {
 }
 
 /* A segment fetched and taken apart; 0 when it could not be had. */
-static int take_segment(const char *url) {
+static int take_segment(const char *url, const char *hls_map) {
     int st = 0;
     if (hls_map[0] && !take_init(hls_map)) return 0;
     int n = hls_get(url, segbuf, SEGMENT_MAX, &st);
@@ -377,8 +407,10 @@ static int take_segment(const char *url) {
     /* A transport stream starts with its sync byte; anything else under a
        playlist that named an initialisation segment is fragmented MP4. */
     if (hls_map[0] && (u8)segbuf[0] != 0x47) {
-        if (mp4_parse_media((const u8 *)segbuf, n, &minit, on_sample, 0) < 0)
+        if (mp4_parse_media((const u8 *)segbuf, n, &minit, on_sample, 0) < 0) {
             say(minit.why[0] ? minit.why : "a segment could not be read");
+            return 0;
+        }
         return 1;
     }
     ts_demux t;
@@ -467,41 +499,131 @@ static void linger(int win) {
     }
 }
 
-/* The status line, or with no picture yet the whole window as words. */
+/* The downloaded playlist remains in textbuf. Seeking goes to the start
+   of a segment so that the decoder receives an independent picture. */
+static int seekable(void) {
+    return list.ended && list.count && list.duration_ms > 0;
+}
+
+static void restart_at(int index) {
+    au_clear();
+    h264_close(&vdec);
+    h264_open(&vdec);
+    dec_open = qhead = qlen = frac = 0;
+    written_frames = frames_decoded = 0;
+    video_base = audio_end = last_au_pts = -1;
+    decode_ticks = decoded_span = video_failed = video_done = frames_bad = 0;
+    drain_tick = -1;
+    next_seq = list.first + index;
+    position_ms = list.segs[index].start_ms;
+    ahead_ms = 0;
+    paused = 0;
+    playing = dirty = 1;
+    puts("play: seek to segment ");
+    putn(index);
+    putc('\n');
+}
+
+static void control(int key) {
+    if (key == ' ' || key == 'k' || key == 'K') {
+        if (!playing && seekable()) requested = 0;
+        else if (playing) {
+            paused = !paused;
+            if (paused) pause_tick = ticks();
+            else {
+                if (video_base >= 0) video_tick += ticks()-pause_tick;
+                drain_tick = -1;
+            }
+            say(paused ? "paused" : "playing");
+        }
+    } else if (key == 'm' || key == 'M') {
+        muted = !muted;
+        puts(muted ? "play: muted\n" : "play: unmuted\n");
+    } else if (key == KEY_UP || key == '+' || key == KEY_DOWN || key == '-') {
+        volume += key == KEY_UP || key == '+' ? 10 : -10;
+        if (volume > 100) volume = 100;
+        if (volume < 0) volume = 0;
+        muted = 0;
+    } else if (seekable()) {
+        int at = requested >= 0 ? requested : hls_at(&list, position_ms);
+        if (key == KEY_RIGHT && at+1 < list.count) requested = at+1;
+        else if (key == KEY_LEFT) requested = at > 0 ? at-1 : 0;
+        else if (key == KEY_HOME) requested = 0;
+        else if (key == KEY_END) requested = list.count-1;
+        else if (key >= '0' && key <= '9')
+            requested = hls_at(&list, (long long)list.duration_ms*(key-'0')/10);
+    }
+    dirty = 1;
+}
+
+#define TRACK_X 238
+static void click_bar(int x, int width) {
+    if (x >= 6 && x < 76) control(' ');
+    else if (x >= 80 && x < 158) control('m');
+    else if (x >= 162 && x < 194) control('-');
+    else if (x >= 198 && x < 230) control('+');
+    else if (width >= TRACK_X+96 && x >= TRACK_X && x < width-8 && seekable())
+        requested = hls_at(&list, (long long)(x-TRACK_X)*list.duration_ms/(width-8-TRACK_X));
+}
+
+static void button(surface *s, const ui_theme *t, int x, int w, const char *label) {
+    if (x+w > s->w) return;
+    int y = s->h-BAR+5;
+    rect(s, x, y, w, BAR-10, t->raised);
+    face_draw(s, x+6, y+6, label, t->fg, UI_FACE_BODY);
+}
+
+static int clock_label(char *line, int n, int ms) {
+    int seconds = ms/1000;
+    n = wh_add_num(line, 96, n, seconds/60);
+    n = wh_add(line, 96, n, seconds%60 < 10 ? ":0" : ":");
+    return wh_add_num(line, 96, n, seconds%60);
+}
+
 static void draw_bar(int win) {
     int w = win_width(win), h = win_height(win);
     u32 *px = win_surface(win);
-    if (!px || w <= 0 || h <= 0) return;
+    if (!px || w <= 0 || h < BAR) return;
     surface s = { px, w, h };
     ui_theme t = ui_load_theme();
-    char line[160];
-    int n = 0, secs10 = stream_rate ? qlen * 10 / stream_rate : 0;
     if (!shown) {
         fill(&s, t.bg);
         boxed_w = -1;
         face_draw(&s, UI_PAD * 2, UI_PAD * 2, title, t.fg, UI_FACE_HEAD);
         face_draw(&s, UI_PAD * 2, UI_PAD * 2 + 34, status, t.dim, UI_FACE_BODY);
-        n = wh_add(line, sizeof(line), n, have_video ? "the picture is on its way; " : "sound only; ");
-    } else {
-        for (int y = h - BAR; y < h; y++) for (int x = 0; x < w; x++) px[y * w + x] = t.bg;
-        n = wh_add(line, sizeof(line), n, title);
-        n = wh_add(line, sizeof(line), n, " -- ");
-        n = wh_add_num(line, sizeof(line), n, video_w);
-        n = wh_add(line, sizeof(line), n, "x");
-        n = wh_add_num(line, sizeof(line), n, video_h);
-        n = wh_add(line, sizeof(line), n, "; ");
     }
-    n = wh_add_num(line, sizeof(line), n, secs10 / 10);
-    n = wh_add(line, sizeof(line), n, ".");
-    n = wh_add_num(line, sizeof(line), n, secs10 % 10);
-    n = wh_add(line, sizeof(line), n, " s ahead");
-    if (dropped) {
-        n = wh_add(line, sizeof(line), n, "; ");
-        n = wh_add_num(line, sizeof(line), n, dropped);
-        n = wh_add(line, sizeof(line), n, " frames passed over");
+    rect(&s, 0, h-BAR, w, BAR, t.panel);
+    if (!playing && !seekable()) {
+        face_draw(&s, 8, h-BAR+10, status, t.dim, UI_FACE_BODY);
+        return;
     }
-    if (shown) face_draw(&s, UI_PAD * 2, h - BAR + (BAR - 16) / 2, line, t.dim, UI_FACE_BODY);
-    else face_draw(&s, UI_PAD * 2, UI_PAD * 2 + 58, line, t.dim, UI_FACE_BODY);
+    button(&s, &t, 6, 70, !playing ? "Replay" : paused ? "Play" : "Pause");
+    button(&s, &t, 80, 78, muted ? "Unmute" : "Mute");
+    button(&s, &t, 162, 32, "-");
+    button(&s, &t, 198, 32, "+");
+    if (w < TRACK_X+96) return;
+    char line[96];
+    int n = wh_add_num(line, sizeof(line), 0, muted ? 0 : volume);
+    n = wh_add(line, sizeof(line), n, "%   ");
+    if (seekable()) {
+        n = clock_label(line, n, position_ms);
+        n = wh_add(line, sizeof(line), n, " / ");
+        n = clock_label(line, n, list.duration_ms);
+        int span = w-TRACK_X-8;
+        int progress = (int)((long long)span*position_ms/list.duration_ms);
+        rect(&s, TRACK_X, h-10, span, 5, t.stroke);
+        rect(&s, TRACK_X, h-10, progress, 5, t.accent);
+    } else n = wh_add(line, sizeof(line), n, "Live");
+    if (w >= 560) {
+        n = wh_add(line, sizeof(line), n, "   ");
+        if (!have_sound) n = wh_add(line, sizeof(line), n, "No audio device");
+        else if (paused) n = wh_add(line, sizeof(line), n, "Paused");
+        else {
+            n = wh_add_num(line, sizeof(line), n, ahead_ms/1000);
+            n = wh_add(line, sizeof(line), n, " s ahead");
+        }
+    }
+    if (n >= 0) face_draw(&s, TRACK_X, h-BAR+4, line, t.fg, UI_FACE_BODY);
 }
 
 int main(int argc, char **argv) {
@@ -547,11 +669,8 @@ int main(int argc, char **argv) {
         linger(win);
     }
 
-    static hls_segment segs[64];
-    int ns = 0, target = 0, fails = 0, retry_at = 0;
-    long long next_seq = -1;
-    int last_list = -1000, ended = 0;
-    int last_draw = 0, last_judged = 0, judged_span_ticks = 0;
+    int fails = 0, retry_at = 0;
+    int last_list = -1000, last_draw = 0;
 
     /* The master playlist, or a media one given directly, which is then
        already read: a finished one is never asked for twice. */
@@ -568,22 +687,35 @@ int main(int argc, char **argv) {
             w_copy(media, sizeof(media), variants[k].uri, sizeof(media));
         } else {
             w_copy(media, sizeof(media), master, sizeof(media));
-            ns = hls_media(media, textbuf, n, segs, 64, &target, &ended);
+            if (!hls_media(&list, textbuf, n)) {
+                list.count = 0;
+                media[0] = 0;
+                say("playlist too large or invalid");
+            }
             last_list = ticks();
         }
-        say("playing");
+        if (media[0]) say("playing");
     } else {
         say(st == 404 ? "the channel is not live" : "the stream could not be reached");
     }
-    int playing = media[0] != 0;
+    playing = media[0] != 0;
     for (;;) {
         win_event ev;
         while (win >= 0 && win_poll(win, &ev)) {
             if (ev.type == WIN_EV_CLOSE) { hls_drop_all(); exit(0); }
             if (ev.type == WIN_EV_RESIZE) { boxed_w = -1; dirty = 1; }
+            if (ev.type == WIN_EV_KEY) control(KEY_CODE(ev.key));
+            if (ev.type == WIN_EV_MOUSE && (ev.buttons & WIN_BTN_DOWN) &&
+                (ev.buttons & WIN_BTN_LEFT) && ev.y >= win_height(win)-BAR)
+                click_bar(ev.x, win_width(win));
+        }
+        if (requested >= 0 && seekable()) {
+            restart_at(requested);
+            requested = -1;
+            retry_at = fails = 0;
         }
 
-        if (playing) {
+        if (playing && !paused) {
             feed();
             drain();
             if (video_step(win) && win >= 0) {
@@ -591,11 +723,24 @@ int main(int argc, char **argv) {
                 win_commit(win);
             }
             int queued_ms = stream_rate ? (int)((long long)qlen * 1000 / stream_rate) : 0;
+            int card = 0;
+            if (have_sound && dev_rate && sound_info(&snd) == 0)
+                card = (int)((long long)snd.queued*1000 / dev_rate);
+            ahead_ms = queued_ms + card;
+            if (audio_end < 0 && au_tail && video_base >= 0) {
+                long long gap = au_tail->pts - heard_now();
+                if (gap > 0 && gap < 90000LL*3600) ahead_ms = (int)(gap/90);
+            }
+            if (seekable() && next_seq >= list.first) {
+                long long index = next_seq-list.first;
+                int end_ms = index < list.count ? list.segs[index].start_ms : list.duration_ms;
+                position_ms = end_ms > ahead_ms ? end_ms-ahead_ms : 0;
+            }
 
             /* Every few seconds of picture, whether to change rendition: up
                while decoding takes under a third of the time it covers, down
                when it takes more than four fifths. */
-            if (cur_rung >= 0 && decoded_span >= 4 * 90000) {
+            if (!list.ended && cur_rung >= 0 && decoded_span >= 4 * 90000) {
                 int cost = (int)((long long)decode_ticks * 900 * 100 / decoded_span);   /* per cent */
                 int to = cur_rung;
                 if (cost < 33 && cur_rung + 1 < norder && variants[order[cur_rung + 1]].height <= 1080) to++;
@@ -603,63 +748,77 @@ int main(int argc, char **argv) {
                 if (to != cur_rung) {
                     cur_rung = to;
                     w_copy(media, sizeof(media), variants[order[to]].uri, sizeof(media));
-                    ns = 0;
+                    list.count = 0;
                     last_list = -1000;
                 }
                 decode_ticks = 0;
                 decoded_span = 0;
-                (void)last_judged; (void)judged_span_ticks;
             }
 
             /* Segments the playlist listed that are not taken yet. Until they
                are, it is not read again: a finished one never is, so a queue
                that filled before the last of them must still come back for
                it. */
-            int left = ns > 0 && next_seq >= 0 && next_seq <= segs[ns - 1].seq;
-            if (!ended && !left && queued_ms < AHEAD_MS && ticks() - last_list >= 100) {
+            int left = list.count && next_seq >= list.first && next_seq < list.first+list.count;
+            if (!list.ended && !left && ahead_ms < AHEAD_MS && ticks() - last_list >= 100) {
                 last_list = ticks();
                 int ln = hls_get(media, textbuf, (1 << 20) - 1, &st);
                 if (ln > 0 && st == 200) {
                     textbuf[ln] = 0;
-                    ns = hls_media(media, textbuf, ln, segs, 64, &target, &ended);
+                    if (!hls_media(&list, textbuf, ln)) {
+                        list.count = list.ended = 0;
+                        say("playlist too large or invalid");
+                    }
                 } else {
-                    ns = 0;
+                    list.count = 0;
                     say("the stream stopped answering");
                 }
             }
-            if (ns > 0) {
-                long long first = segs[0].seq, last = segs[ns - 1].seq;
-                if (next_seq < 0 || next_seq < first || next_seq > last + 1)
-                    next_seq = ended ? first : last - 1 >= first ? last - 1 : first;
+            if (list.count) {
+                long long first = list.first, end = first+list.count;
+                if (next_seq < first || next_seq > end)
+                    next_seq = list.ended || list.count < 2 ? first : end-2;
             }
-            left = ns > 0 && next_seq <= segs[ns - 1].seq;
-            /* One segment a pass, so the card is fed and the window answers
-               between them. A segment that cannot be had is asked for again a
-               second later, and passed over after a third try: a gap in the
-               sound is better than a stream that stops. */
-            if (left && queued_ms < AHEAD_MS && ticks() >= retry_at) {
-                for (int i = 0; i < ns; i++) {
-                    if (segs[i].seq < next_seq) continue;
-                    if (take_segment(segs[i].uri)) {
-                        next_seq = segs[i].seq + 1;
-                        fails = 0;
-                        if (frames_bad) say("some of the sound could not be decoded");
-                        else if (!w_same(status, "playing")) say("playing");
-                    } else {
-                        say("a segment could not be fetched");
-                        retry_at = ticks() + 100;
-                        if (++fails >= 3) { next_seq = segs[i].seq + 1; fails = 0; }
-                    }
-                    break;
+            left = list.count && next_seq < list.first+list.count;
+            /* Take one segment per pass so controls get a turn between requests. */
+            if (left && ahead_ms < AHEAD_MS && ticks() >= retry_at) {
+                static char uri[HLS_URI], map_uri[HLS_URI];
+                int index = (int)(next_seq-list.first);
+                if (hls_resolve(media, textbuf, &list, index, uri, map_uri) &&
+                    take_segment(uri, map_uri)) {
+                    next_seq++;
+                    fails = 0;
+                    if (frames_bad) say("some of the sound could not be decoded");
+                    else if (!w_same(status, "playing")) say("playing");
+                } else {
+                    say("a segment could not be fetched");
+                    retry_at = ticks()+100;
+                    if (++fails >= 3) { next_seq++; fails = 0; }
                 }
                 feed();
-                left = ns > 0 && next_seq <= segs[ns - 1].seq;
+                continue;
             }
-            /* The end: everything fetched, heard and shown. */
-            if (ended && !left && qlen <= 2 && !au_head) {
+            /* Wait for the card as well as the software queue. A final
+               video frame may have a timestamp beyond the last sample. */
+            if (list.ended && !left && qlen <= 2 && !card) {
+                if (audio_end >= 0) video_done = 1;
+                if (au_head) { sleep_ms(10); continue; }
                 h264_flush(&vdec);
-                while (video_step(win)) { if (win >= 0) win_commit(win); }
+                long long pending;
+                if (!video_failed && h264_peek(&vdec, &pending)) {
+                    if (!video_done && pending > heard_now()+900) { sleep_ms(10); continue; }
+                    if (video_step(win) && win >= 0) win_commit(win);
+                    continue;
+                }
+                position_ms = list.duration_ms;
                 say("the stream has ended");
+                puts("play: AAC blocks ");
+                putn(frames_decoded);
+                puts(", device frames written ");
+                putn(written_frames);
+                puts(", rate ");
+                putn(dev_rate);
+                putc('\n');
                 puts("play: shown ");
                 putn(shown);
                 puts(" frames, passed over ");
@@ -670,11 +829,11 @@ int main(int argc, char **argv) {
                 au_clear();
                 /* Without a window there is nothing to stay for once the card
                    has played what it holds. */
-                if (win < 0) { sleep_ms(1500); exit(0); }
+                if (win < 0) exit(0);
             }
         }
 
-        if (win < 0) { sleep_ms(10); continue; }
+        if (win < 0) { if (!playing) exit(1); sleep_ms(10); continue; }
         if (dirty || ticks() - last_draw >= 50) {
             draw_bar(win);
             win_commit(win);
@@ -682,7 +841,7 @@ int main(int argc, char **argv) {
             last_draw = ticks();
         }
         /* A picture wants looking at every tick; sound alone every few. */
-        ui_due(ticks() + (have_video && playing ? 1 : 4));
+        ui_due(ticks() + (have_video && playing && !paused ? 1 : 4));
         ui_wait(win);
     }
 }

@@ -250,7 +250,15 @@ static int hls_get(const char *url, char *out, int cap, int *status) {
 /* --- playlists ---------------------------------------------------------------------------- */
 
 typedef struct { char uri[HLS_URI]; int bandwidth, width, height, fps; char name[48]; char codecs[64]; } hls_variant;
-typedef struct { char uri[HLS_URI]; int ms; long long seq; } hls_segment;
+/* Keep offsets into the playlist rather than a complete 2 KiB URI for
+   every segment. A changing EXT-X-MAP belongs to the following segments. */
+#define HLS_SEGMENTS 16384
+typedef struct { int uri, map, start_ms; } hls_segment;
+typedef struct {
+    hls_segment segs[HLS_SEGMENTS];
+    int count, duration_ms, ended, len;
+    long long first;
+} hls_playlist;
 
 /* The next line, without its end; 0 at the end of the text. */
 static int hls_line(const char *s, int n, int *at, char *out, int cap) {
@@ -289,7 +297,10 @@ static int hls_attr(const char *line, const char *key, char *out, int cap) {
 
 static int hls_num(const char *s) {
     int v = 0;
-    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+    while (*s >= '0' && *s <= '9') {
+        if (v > 214748363) return 2147483647;
+        v = v * 10 + (*s++ - '0');
+    }
     return v;
 }
 
@@ -323,44 +334,70 @@ static int hls_master(const char *base, const char *s, int n, hls_variant *out, 
     return count;
 }
 
-/* The segments a media playlist names, numbered; how many. *target is its
-   target duration in seconds and *ended whether it says it will not grow. */
-/* The initialisation segment the last media playlist named (EXT-X-MAP),
-   whole, or empty: segments of fragmented MP4 need it read first, and a
-   playlist of transport streams names none. */
-static char hls_map[HLS_URI];
-
-static int hls_media(const char *base, const char *s, int n, hls_segment *out, int max, int *target, int *ended) {
+/* Parse once per playlist refresh. Resolve only the URI we need next. */
+static int hls_media(hls_playlist *list, const char *s, int n) {
     static char line[HLS_URI + 256];
-    int at = 0, count = 0, ms = 0;
-    long long seq = 0;
-    *target = 0;
-    *ended = 0;
-    hls_map[0] = 0;
-    while (hls_line(s, n, &at, line, sizeof(line))) {
-        if (w_starts_fold(line, "#EXT-X-MAP:")) {
-            static char uri[HLS_URI];
-            if (hls_attr(line, "URI", uri, sizeof(uri))) hls_join(base, uri, hls_map, HLS_URI);
-        } else if (w_starts_fold(line, "#EXT-X-MEDIA-SEQUENCE:")) {
-            seq = 0;
-            for (const char *p = line + 22; *p >= '0' && *p <= '9'; p++) seq = seq * 10 + (*p - '0');
-        } else if (w_starts_fold(line, "#EXT-X-TARGETDURATION:")) *target = hls_num(line + 22);
-        else if (w_starts_fold(line, "#EXT-X-ENDLIST")) *ended = 1;
+    int at = 0, map = -1, ms = 0;
+    list->count = list->ended = list->duration_ms = 0;
+    list->first = 0;
+    list->len = n;
+    while (at < n) {
+        int offset = at;
+        if (!hls_line(s, n, &at, line, sizeof(line))) break;
+        if (w_starts_fold(line, "#EXT-X-MAP:")) map = offset;
+        else if (w_starts_fold(line, "#EXT-X-MEDIA-SEQUENCE:")) {
+            long long seq = 0;
+            for (const char *p = line + 22; *p >= '0' && *p <= '9'; p++) {
+                if (seq > 900000000000000000LL) return 0;
+                seq = seq * 10 + (*p - '0');
+            }
+            list->first = seq;
+        } else if (w_starts_fold(line, "#EXT-X-ENDLIST")) list->ended = 1;
         else if (w_starts_fold(line, "#EXTINF:")) {
             const char *p = line + 8;
-            ms = hls_num(p) * 1000;
+            int seconds = hls_num(p);
+            if (seconds > 2147482) return 0;
+            ms = seconds * 1000;
             while (*p >= '0' && *p <= '9') p++;
-            if (*p == '.') { int scale = 100; for (p++; *p >= '0' && *p <= '9' && scale; p++, scale /= 10) ms += (*p - '0') * scale; }
-        } else if (line[0] && line[0] != '#') {
-            if (count < max) {
-                hls_join(base, line, out[count].uri, HLS_URI);
-                out[count].ms = ms;
-                out[count].seq = seq;
-                count++;
+            if (*p == '.') {
+                int scale = 100;
+                for (p++; *p >= '0' && *p <= '9' && scale; p++, scale /= 10)
+                    ms += (*p - '0') * scale;
             }
-            seq++;
+        } else if (line[0] && line[0] != '#') {
+            if (list->count == HLS_SEGMENTS || list->duration_ms > 2147483647-ms ||
+                w_len(line) >= HLS_URI) return 0;
+            list->segs[list->count++] = (hls_segment){offset, map, list->duration_ms};
+            list->duration_ms += ms;
             ms = 0;
         }
     }
-    return count;
+    return 1;
+}
+
+static int hls_at(const hls_playlist *list, int ms) {
+    int lo = 0, hi = list->count;
+    while (lo+1 < hi) {
+        int mid = (lo+hi)/2;
+        if (list->segs[mid].start_ms <= ms) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int hls_resolve(const char *base, const char *s, const hls_playlist *list,
+                       int index, char *uri, char *map) {
+    static char line[HLS_URI+256], ref[HLS_URI];
+    if (index < 0 || index >= list->count) return 0;
+    int at = list->segs[index].uri;
+    if (!hls_line(s, list->len, &at, line, sizeof(line))) return 0;
+    hls_join(base, line, uri, HLS_URI);
+    map[0] = 0;
+    at = list->segs[index].map;
+    if (at >= 0) {
+        if (!hls_line(s, list->len, &at, line, sizeof(line)) ||
+            !hls_attr(line, "URI", ref, sizeof(ref)) || !ref[0]) return 0;
+        hls_join(base, ref, map, HLS_URI);
+    }
+    return 1;
 }
