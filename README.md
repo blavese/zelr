@@ -259,8 +259,16 @@ apply to all apps and the test tones. The L and R meters show peaks in
 the outgoing audio. If the bars move but the speakers stay silent, check
 the output device and the VM's host audio settings.
 
-**Network.** Settings > Network shows your adapter, IP address, router and DNS server. Select Wireless
-to scan for nearby networks with a supported radio.
+**Network.** Settings > Network shows your adapter, address, router and DNS
+server. Request or refresh an IPv4 address there while you keep working.
+If DHCP times out during a refresh, the current address stays in place.
+The DHCP line in /sys/net reports idle, requesting, configured or failed.
+
+Open Wireless to scan with a supported radio. The strongest networks
+appear first. Choose a name, enter the WPA2 password and press Enter.
+Escape clears the password. Zelr refuses a name advertised with conflicting
+security settings. In a VM, connect the host to Wi-Fi and use a virtual
+Ethernet adapter. The built-in simulated radio is for testing.
 
 **Time zone.** On a fresh system, Settings > Time uses the time zone supplied
 by your router if it sends DHCP option 101 and Zelr recognizes the name.

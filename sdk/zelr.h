@@ -226,6 +226,10 @@ typedef long long          zelr_word;
    desktop to show it, or no end to the text in time. */
 #define SYS_NOTICE        73
 
+/* Start one background address request. Returns 0 when accepted,
+   -1 if already busy, disconnected or out of task slots. */
+#define SYS_DHCP_START    74
+
 typedef struct {
     u16 year, made_year;
     u8  month, day, hour, minute, second;
@@ -539,6 +543,9 @@ static inline int disconnect(int sock) {
 static inline int sock_wait(int sock, int ms) {
     return syscall(SYS_SOCK_WAIT, sock, ms, 0);
 }
+
+/* Request IPv4 configuration without waiting. Read progress from /sys/net. */
+static inline int dhcp_start(void) { return syscall(SYS_DHCP_START, 0, 0, 0); }
 
 /* Each returns at once: what happens next is read from /sys/wifi. -1 when
    the machine's network is not wireless, a scan while joined, or a network

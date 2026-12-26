@@ -24,9 +24,6 @@
 #include "gdt.h"
 #include "user.h"
 #include "elf.h"
-#include "heap.h"
-#include "elf.h"
-#include "user.h"
 #include "net.h"
 #include "wlan.h"
 #include "tcp.h"
@@ -1054,6 +1051,11 @@ static i64 sys_sock_wait(registers_t *r) {
     return 0;
 }
 
+static i64 sys_dhcp_start(registers_t *r) {
+    (void)r;
+    return net_dhcp_start() ? 0 : -1;
+}
+
 /* Wireless (wlan.h), for a program: the shell's wifi command without the
    waiting, which a call cannot do with interrupts off. The station moves on
    in the network's own loop; /sys/wifi is where a program reads how. */
@@ -1068,9 +1070,10 @@ static i64 sys_wifi(registers_t *r) {
     case WIFI_JOIN: {
         char name[WIFI_NAME_MAX], pass[WIFI_PASS_MAX];
         if (!copy_path(r->rcx, name, sizeof(name))) return -1;
-        if (r->rdx) { if (!copy_path(r->rdx, pass, sizeof(pass))) return -1; }
-        else pass[0] = 0;
-        int rc = wlan_join(name, pass);
+        pass[0] = 0;
+        int rc = -1;
+        if (!r->rdx || copy_path(r->rdx, pass, sizeof(pass)))
+            rc = wlan_join(name, pass);
         /* Not left lying on the stack for the next call to find. */
         volatile char *wipe = pass;
         for (u32 i = 0; i < sizeof(pass); i++) wipe[i] = 0;
@@ -1380,6 +1383,7 @@ static const syscall_fn TABLE[] = {
     [SYS_SOCK_STATE]  = sys_sock_state,
     [SYS_FILE_TIMES]  = sys_file_times,
     [SYS_NOTICE]      = sys_notice,
+    [SYS_DHCP_START]  = sys_dhcp_start,
 };
 
 #define N_SYSCALLS (sizeof(TABLE) / sizeof(TABLE[0]))

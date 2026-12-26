@@ -254,7 +254,8 @@ static u32 render_net(char *b, u32 cap) {
     net_format_ip(net_netmask(), ip); put(&o, "netmask   %s\n", ip);
     net_format_ip(net_gateway(), ip); put(&o, "gateway   %s\n", ip);
     net_format_ip(net_dns(), ip);     put(&o, "dns       %s\n", ip);
-    put(&o, "state     %s\n", net_up() ? "configured" : "no address yet");
+    put(&o, "state     %s\n", net_ip() ? "configured" : "no address yet");
+    put(&o, "dhcp      %s\n", net_dhcp_status());
     put(&o, "packets   %d in, %d out\n", net_rx_packets(), net_tx_packets());
     put(&o, "queue     %d waiting, %d deepest, %d dropped\n",
         net_rx_queued(), net_rx_deepest(), net_rx_dropped());

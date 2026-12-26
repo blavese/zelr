@@ -264,6 +264,9 @@ static volatile bool  dhcp_offer_got, dhcp_ack_got;
 static volatile ipv4_t dhcp_offer_ip, dhcp_server_ip;
 static volatile ipv4_t dhcp_mask, dhcp_gw, dhcp_dns;
 static u32 dhcp_xid;
+static volatile bool dhcp_asking;
+static volatile u32 link_generation;
+static const char *dhcp_result = "idle";
 static char dhcp_zone[40];
 
 static volatile bool  dns_got;
@@ -316,7 +319,7 @@ static const u8 *dhcp_option(const dhcp_t *d, u16 len, u8 want, u8 *len_out) {
 }
 
 static void handle_dhcp(const u8 *p, u16 len) {
-    if (len < 240) return;
+    if (!dhcp_asking || len < 240) return;
     const dhcp_t *d = (const dhcp_t *)p;
     if (d->xid != dhcp_xid || d->op != 2 || d->htype != 1 || d->hlen != 6 ||
         d->cookie != hl(0x63825363u) || memcmp(d->chaddr, my_mac, 6)) return;
@@ -384,10 +387,14 @@ static void handle_ip(const u8 *p, u16 len) {
     ipv4_t dst = hl(ip->dst);
     /* Accept our own address, broadcast, and anything while unbound so the
        DHCP reply is not thrown away before we have an address. */
-    if (my_ip && dst != my_ip && dst != 0xFFFFFFFFu && bound) return;
-
     const u8 *body = p + ihl;
     u16 blen = (u16)(total - ihl);
+    if (my_ip && dst != my_ip && dst != 0xFFFFFFFFu && bound) {
+        /* A server may unicast its answer to the offered address while
+           ordinary traffic still uses the current address. */
+        if (!dhcp_asking || ip->proto != IP_UDP || blen < sizeof(udp_t) ||
+            hs(((const udp_t *)body)->dport) != 68) return;
+    }
 
     if (ip->proto == IP_ICMP) handle_icmp(ip, body, blen);
     else if (ip->proto == IP_UDP) handle_udp(ip, body, blen);
@@ -617,6 +624,8 @@ static void net_follow_wireless(void) {
     }
     if (!now && joined) {
         wanted = false;
+        link_generation++;
+        dhcp_result = "idle";
         my_ip = my_mask = my_gw = my_dns = 0;
         zone_network(0);
         bound = false;
@@ -664,7 +673,9 @@ static bool udp_send_to(ipv4_t dst, u16 sport, u16 dport,
         ip->len = hs((u16)(sizeof(ip_t) + total));
         ip->id = hs(ip_id++); ip->frag = 0;
         ip->ttl = 64; ip->proto = IP_UDP; ip->csum = 0;
-        ip->src = hl(my_ip);
+        /* DISCOVER and SELECTING use the unspecified source even when
+           the existing address is still available to applications. */
+        ip->src = sport == 68 && dport == 67 ? 0 : hl(my_ip);
         ip->dst = hl(0xFFFFFFFFu);
         ip->csum = hs(checksum(ip, sizeof(ip_t), 0));
         memcpy(ipbuf + sizeof(ip_t), pkt, total);
@@ -704,33 +715,58 @@ static void dhcp_build(dhcp_t *d, u8 type, ipv4_t req_ip, ipv4_t server) {
     *o++ = 0xFF;
 }
 
-bool net_dhcp(u32 timeout_ms) {
-    if (!netdev_up()) return false;
+static u32 dhcp_generation;
 
+static bool dhcp_connected(void) {
+    return netdev_up() && (!wlan_is_network() || wlan_state() == WLAN_CONNECTED);
+}
+
+static bool dhcp_begin(void) {
+    bool enabled = interrupts_enabled();
+    if (enabled) cli();
+    bool start = !dhcp_asking && dhcp_connected();
+    if (start) {
+        dhcp_generation = link_generation;
+        dhcp_asking = true;
+    }
+    if (enabled) sti();
+    return start;
+}
+
+static bool dhcp_current(void) {
+    return dhcp_generation == link_generation && dhcp_connected();
+}
+
+static bool dhcp_exchange(u32 timeout_ms) {
+    if (!dhcp_current()) return false;
     dhcp_xid = 0x5A4C5200u ^ (u32)timer_ticks();
     dhcp_offer_got = dhcp_ack_got = false;
     dhcp_mask = dhcp_gw = dhcp_dns = 0;
-    my_ip = 0; bound = false;
 
     dhcp_t d;
     dhcp_build(&d, 1, 0, 0);                 /* DISCOVER */
     udp_send_to(0xFFFFFFFFu, 68, 67, &d, sizeof(d), true);
 
     u64 deadline = timer_ticks() + (timeout_ms * timer_hz()) / 1000u;
-    while (!dhcp_offer_got && timer_ticks() < deadline) {
+    while (!dhcp_offer_got && dhcp_current() && timer_ticks() < deadline) {
         net_poll();
         if (!dhcp_offer_got) net_wait();
     }
-    if (!dhcp_offer_got) return false;
+    if (!dhcp_offer_got || !dhcp_current()) return false;
 
     dhcp_build(&d, 3, dhcp_offer_ip, dhcp_server_ip);   /* REQUEST */
     udp_send_to(0xFFFFFFFFu, 68, 67, &d, sizeof(d), true);
 
-    while (!dhcp_ack_got && timer_ticks() < deadline) {
+    while (!dhcp_ack_got && dhcp_current() && timer_ticks() < deadline) {
         net_poll();
         if (!dhcp_ack_got) net_wait();
     }
-    if (!dhcp_ack_got) return false;
+    if (!dhcp_ack_got || !dhcp_current()) return false;
+
+    /* A timeout keeps the previous configuration intact. Only an ACK
+       replaces it, and a different route invalidates cached neighbours. */
+    if (my_ip != dhcp_offer_ip || my_gw != dhcp_gw || my_mask != dhcp_mask)
+        memset(arp_cache, 0, sizeof(arp_cache));
 
     my_ip   = dhcp_offer_ip;
     my_mask = dhcp_mask ? dhcp_mask : 0xFFFFFF00u;
@@ -741,20 +777,23 @@ bool net_dhcp(u32 timeout_ms) {
     return true;
 }
 
-/* --- asking for one without stopping to wait ----------------------------- */
+static bool dhcp_finish(bool success) {
+    dhcp_result = success ? "configured" : dhcp_current() ? "failed" : "idle";
+    dhcp_asking = false;
+    return success;
+}
 
-/* An exchange takes seconds, and there are two places that start one: the
-   machine at startup, and the button on the panel for when that did not
-   work. Neither can afford to block, and both sharing one socket and one
-   transaction id means they must not overlap, so the flag lives here with
-   the socket rather than in either caller. */
-static bool dhcp_asking;
+bool net_dhcp(u32 timeout_ms) {
+    return dhcp_begin() && dhcp_finish(dhcp_exchange(timeout_ms));
+}
 
 bool net_dhcp_busy(void) { return dhcp_asking; }
+const char *net_dhcp_status(void) {
+    return dhcp_asking ? "requesting" : dhcp_result;
+}
 
 static void dhcp_task(void) {
-    bool bound = net_dhcp(6000);
-    dhcp_asking = false;
+    bool bound = dhcp_finish(dhcp_exchange(6000));
     /* With an address, the time: a clock out by years fails every
        certificate (timesync.h). In this task, so nobody waits for it. The
        settings are read again first, since this can come before anything
@@ -766,14 +805,10 @@ static void dhcp_task(void) {
     task_exit();
 }
 
-void net_dhcp_start(void) {
-    /* A wireless network not joined has nobody to answer; joining asks. The
-       machine's own exchange at startup was six seconds of asking the air,
-       and still going when somebody joined. */
-    if (wlan_is_network() && wlan_state() != WLAN_CONNECTED) return;
-    if (dhcp_asking || !netdev_up()) return;
-    dhcp_asking = true;
-    if (!task_create("dhcp", dhcp_task)) dhcp_asking = false;
+bool net_dhcp_start(void) {
+    if (!dhcp_begin()) return false;
+    if (!task_create("dhcp", dhcp_task)) return dhcp_finish(false);
+    return true;
 }
 
 /* --- icmp echo ---------------------------------------------------------- */

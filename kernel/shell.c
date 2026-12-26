@@ -410,7 +410,9 @@ static void cmd_wifi(u32 argc, char **argv) {
         int known = 0, n = wlan_networks(b, WLAN_BSS_MAX);
         for (int i = 0; i < n; i++) if (!strcmp(b[i].ssid, argv[2])) known = 1;
         if (!known) { wlan_scan(); wifi_wait(WLAN_SCANNING, 10); }
-        if (wlan_join(argv[2], pass) < 0) { kprintf("not joined: %s\n", wlan_why()); return; }
+        int rc = wlan_join(argv[2], pass);
+        memset(pass, 0, sizeof(pass));
+        if (rc < 0) { kprintf("not joined: %s\n", wlan_why()); return; }
         kprintf("joining %s...\n", argv[2]);
         wifi_wait(WLAN_AUTH, 8);
         if (wlan_state() == WLAN_CONNECTED) kprintf("joined %s\n", argv[2]);
@@ -534,7 +536,7 @@ static void execute(char *buf) {
         u64 until = timer_ticks() + 8 * timer_hz();
         bool waited = false;
         while (net_dhcp_busy() && timer_ticks() < until) { waited = true; net_poll(); net_wait(); }
-        if ((waited && net_ip()) || net_dhcp(6000)) {
+        if (waited ? !strcmp(net_dhcp_status(), "configured") : net_dhcp(6000)) {
             char b[20]; net_format_ip(net_ip(), b);
             kprintf("got %s\n", b);
         } else kprintf("no answer\n");

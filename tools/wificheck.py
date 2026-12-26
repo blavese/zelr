@@ -63,7 +63,7 @@ def main():
     keep = "--keep" in sys.argv
     build_once()
     c = Checks("wireless, end to end")
-    vm = Guest(DISK, memory=256, args="console wlansim", extra=["-nic", "none"])
+    vm = Guest(DISK, memory=256, args="console wlansim", extra=["-nic", "none", "-audio", "none"])
     try:
         boot = vm.wait_boot() and vm.serial()
         c.add("a machine with no card boots with the simulated radio as its network",
@@ -125,7 +125,7 @@ def main():
             except OSError:
                 pass
 
-    vm = Guest(DISK2, memory=256, args="console wlansim", extra=["-nic", "none"])
+    vm = Guest(DISK2, memory=256, args="console wlansim", extra=["-nic", "none", "-audio", "none"])
     try:
         vm.wait_boot()
         desktop(vm, c)
@@ -184,11 +184,22 @@ def desktop(vm, c):
     c.add("Settings has a Wireless page, and it says nothing is joined", shown)
     if not shown:
         return
-    heard = click_until(LOOK, "settings: wireless heard zelr-sim (wpa2, channel 6)", timeout=40)
+    listing = "settings: wireless heard zelr-sim (wpa2, channel 6)"
+    c.add("opening Wireless looks for networks automatically", said_since(0, listing, 20))
+    heard = click_until(LOOK, listing, timeout=40)
     c.add("looking for networks lists the network, how it is protected and its channel", heard)
     # Chosen, which gives the password field the keyboard; a wrong password,
     # and return.
     mark = len(vm.serial())
+    mon.click(*ROW0)
+    time.sleep(1)
+    for ch in "tiny":
+        key(ch)
+    key("ret", settle=1)
+    mon.screen("wifi-short")
+    c.add("a short password stays in the form without a join attempt",
+          "settings: wireless Joining" not in vm.serial()[mark:] and "tiny" not in vm.serial()[mark:])
+    key("esc", settle=0.5)
     mon.click(*ROW0)
     time.sleep(1)
     for ch in "not the password":

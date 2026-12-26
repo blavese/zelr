@@ -208,7 +208,14 @@ static void heard_bss(const u8 *f, u32 len, int signal) {
     for (u32 at = 36; at + 2 <= len && at + 2 + f[at + 1] <= len; at += 2 + f[at + 1]) {
         int id = f[at], n = f[at + 1];
         const u8 *v = f + at + 2;
-        if (id == 0 && n <= WLAN_SSID_MAX) { memcpy(b.ssid, v, (u32)n); b.ssid[n] = 0; }
+        if (id == 0 && n <= WLAN_SSID_MAX) {
+            /* The shell and /sys/wifi represent a network on one line.
+               Never turn a truncated or control-containing name into a
+               different selectable network. */
+            for (int j = 0; j < n; j++) if (v[j] < 32 || v[j] == 127) return;
+            memcpy(b.ssid, v, (u32)n);
+            b.ssid[n] = 0;
+        }
         else if (id == 3 && n >= 1) b.channel = v[0];
         else if (id == 48 && n + 2 <= (int)sizeof(b.rsn)) {
             memcpy(b.rsn, f + at, (u32)n + 2);
@@ -237,10 +244,28 @@ void wlan_scan(void) {
 
 int wlan_join(const char *ssid, const char *passphrase) {
     if (!radio) return -1;
+    /* The scan list can change after Settings draws it. Recheck the
+       selection here before using the strongest access point. */
     int k = -1;
-    for (int i = 0; i < nbss; i++) if (!strcmp(bss[i].ssid, ssid)) { if (k < 0 || bss[i].signal > bss[k].signal) k = i; }
+    for (int i = 0; i < nbss; i++) {
+        if (strcmp(bss[i].ssid, ssid)) continue;
+        if (k >= 0 && bss[i].secure != bss[k].secure) {
+            why = "networks with this name have different security";
+            return -1;
+        }
+        if (k < 0 || bss[i].signal > bss[k].signal) k = i;
+    }
     if (k < 0) { why = "no such network was heard"; return -1; }
     if (bss[k].secure < 0) { why = "that network is protected in a way this does not do"; return -1; }
+    u32 size = passphrase ? strlen(passphrase) : 0;
+    if (bss[k].secure && (size < 8 || size > 63)) {
+        why = "a WPA2 password needs 8 to 63 characters";
+        return -1;
+    }
+    if (!bss[k].secure && size) {
+        why = "this network is open, check the name";
+        return -1;
+    }
     cur = bss[k];
     keys_in = group_in = 0;
     have_replay = 0;

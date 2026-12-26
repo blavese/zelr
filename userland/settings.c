@@ -931,11 +931,13 @@ static int page_file(surface *s, ui_input *in, ui_theme *t,
 #define WIFI_ROWS 6
 
 typedef struct {
-    int  channel;
+    int  channel, signal;
     char prot[8];
     char name[WIFI_NAME_MAX];
 } wifi_net;
 
+static int wifi_short, wifi_checked, wifi_refused;
+static char wifi_security[8];
 static char wifi_pick[WIFI_NAME_MAX];      /* the network chosen from the list */
 static char wifi_pass[WIFI_PASS_MAX];
 static ui_field wifi_field = { wifi_pass, WIFI_PASS_MAX, 0, 0, 0, 1 };
@@ -973,16 +975,39 @@ static int wifi_heard(const char *buf, wifi_net *out, int max) {
             char sig[12];
             int at = word(line, 0, i, sig, sizeof(sig));
             out[n].channel = num(sig);
-            at = word(line, at, i, sig, sizeof(sig));                 /* the signal */
+            at = word(line, at, i, sig, sizeof(sig));
+            out[n].signal = num(sig);
             at = word(line, at, i, out[n].prot, sizeof(out[n].prot));
-            while (at < i && line[at] == ' ') at++;
+            if (at < i && line[at] == ' ') at++;    /* preserve leading spaces in names */
             copy_into(out[n].name, WIFI_NAME_MAX, line + at, i - at);
             if (out[n].name[0]) n++;
         }
         while (*p && *p != '\n') p++;
         if (*p) p++;
     }
-    return n;
+    /* A mesh can advertise the same name on several channels. Show the
+       strongest one, matching wlan_join. Never hide a security mismatch. */
+    int unique = 0;
+    for (int i = 0; i < n; i++) {
+        int j = 0;
+        while (j < unique && strcmp(out[j].name, out[i].name)) j++;
+        if (j == unique) out[unique++] = out[i];
+        else {
+            int mixed = strcmp(out[j].prot, out[i].prot);
+            if (out[i].signal > out[j].signal) out[j] = out[i];
+            if (mixed) strcpy(out[j].prot, "mixed");
+        }
+    }
+    for (int i = 1; i < unique; i++) {
+        wifi_net next = out[i];
+        int j = i;
+        while (j && out[j-1].signal < next.signal) {
+            out[j] = out[j-1];
+            j--;
+        }
+        out[j] = next;
+    }
+    return unique;
 }
 
 static void wifi_say(const char *line) {
@@ -994,15 +1019,20 @@ static void wifi_say(const char *line) {
 }
 
 static void wifi_clear_password(void) {
+    wifi_short = wifi_refused = 0;
     memset(wifi_pass, 0, sizeof(wifi_pass));
     wifi_field.len = wifi_field.cursor = wifi_field.focused = 0;
 }
 
-static void wifi_join_picked(void) {
+static void wifi_join_picked(int open) {
     if (!wifi_pick[0]) return;
+    if (!open && wifi_field.len < 8) {
+        wifi_field.focused = wifi_short = 1;
+        return;
+    }
     int rc = wifi_join(wifi_pick, wifi_pass);
     wifi_clear_password();
-    if (rc < 0) wifi_pick[0] = 0;
+    if (rc < 0) wifi_refused = 1;
 }
 
 static void password_field(surface *s, ui_input *in, ui_theme *t, int x, int y, int w,
@@ -1066,12 +1096,16 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
     line[at] = 0;
     wifi_say(line);
     ui_label(s, t, x, y, line);
-    ui_dim_label(s, t, x + w - face_w(card, UI_FACE_BODY), y, card);
+    int card_w = face_w(card, UI_FACE_BODY);
+    if (face_w(line, UI_FACE_BODY) + card_w + 12 < w)
+        ui_dim_label(s, t, x + w - card_w, y, card);
+    if (!wifi_checked && !nn && !strcmp(state, "idle")) wifi_scan();
+    wifi_checked = 1;
     y += 24;
 
     if (is_joined || joining) {
         if (ui_button(s, in, t, x, y, 120, "leave")) wifi_leave();
-    } else if (ui_button(s, in, t, x, y, 170, looking ? "looking..." : "look for networks")) {
+    } else if (ui_button(s, in, t, x, y, 170, looking ? "Scanning..." : "Scan again") && !looking) {
         wifi_clear_password();
         wifi_pick[0] = 0;
         first = 0;
@@ -1084,6 +1118,7 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
         if (first && ui_button(s, in, t, x + 180, by, 94, "Previous")) first -= WIFI_ROWS;
         if (first + WIFI_ROWS < nn && ui_button(s, in, t, x + 280, by, 70, "Next")) first += WIFI_ROWS;
     }
+    if (w >= 490 && ui_button(s, in, t, x+w-124, y-UI_BTN_H-UI_GAP*2, 124, "Network")) page = 14;
     y = ui_section(s, t, x, y, w, "Nearby networks");
     int top = y;
     char list[200];
@@ -1102,8 +1137,20 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
             for (const char *p = bits[k]; *p && ln < (int)sizeof(list) - 1; p++) list[ln++] = *p;
         list[ln] = 0;
         int picked = !strcmp(nets[i].name, wifi_pick);
-        if (ui_row(s, in, t, x, y, w, nets[i].name, right, picked) == 1 && !picked) {
+        char label[WIFI_NAME_MAX+4];
+        strcpy(label, nets[i].name);
+        int room = w - 26 - face_w(right, UI_FACE_BODY);
+        if (face_w(label, UI_FACE_BODY) > room) {
+            int cut = strlen(label);
+            while (cut && face_w(label, UI_FACE_BODY)+18 > room) {
+                do { cut--; } while (cut && (label[cut] & 0xc0) == 0x80);
+                label[cut] = 0;
+            }
+            strcpy(label+cut, "...");
+        }
+        if (ui_row(s, in, t, x, y, w, label, right, picked) == 1 && !picked && !looking && !joining && !is_joined) {
             copy_into(wifi_pick, WIFI_NAME_MAX, nets[i].name, WIFI_NAME_MAX);
+            strcpy(wifi_security, nets[i].prot);
             wifi_clear_password();
             wifi_field.focused = !strcmp(nets[i].prot, "wpa2");
         }
@@ -1118,20 +1165,21 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
 
     y = ui_section(s, t, x, y, w, "Join");
     if (!wifi_pick[0]) {
-        ui_dim_label(s, t, x, y, "Choose a network above.");
+        ui_dim_label(s, t, x, y, is_joined ? "Leave to switch networks." :
+                     looking ? "Wait for the scan to finish." : "Choose a network above.");
         return y + 30;
     }
-    int open = 0;
-    int found = 0, protected = 0;
-    for (int i = 0; i < nn; i++) if (!strcmp(nets[i].name, wifi_pick)) {
-        found++;
-        if (!strcmp(nets[i].prot, "open")) open++;
-        if (!strcmp(nets[i].prot, "wpa2")) protected++;
-    }
-    if (!found || (open != found && protected != found) || joining || is_joined) {
+    const char *security = 0;
+    for (int i = 0; i < nn; i++)
+        if (!strcmp(nets[i].name, wifi_pick)) security = nets[i].prot;
+    int open = security && !strcmp(security, "open");
+    if (!security || strcmp(security, wifi_security) ||
+        (!open && strcmp(security, "wpa2")) || joining || is_joined || looking) {
         wifi_clear_password();
         ui_dim_label(s, t, x, y, joining ? "Connecting..." : is_joined ? "Leave to switch networks."
-                     : !found ? "Scan again to find this network." : "Unsupported or mixed network security.");
+                     : looking ? "Scanning..." : !security ? "Scan again to find this network."
+                     : strcmp(security, wifi_security) ? "Security changed. Scan again before joining."
+                     : "Unsupported or mixed network security.");
         return y + 30;
     }
     if (open) wifi_clear_password();
@@ -1147,14 +1195,31 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
         /* Typed into the real buffer, shown as stars, and never copied
            (the field is secret). */
         for (int k = 0; k < in->nkeys; k++) {
-            if (in->keys[k] == '\n' && wifi_field.focused) { wifi_join_picked(); continue; }
+            if (in->keys[k] == 27) {
+                wifi_clear_password();
+                wifi_pick[0] = 0;
+                return y + UI_BTN_H + UI_GAP;
+            }
+            if (in->keys[k] == '\n' && wifi_field.focused) { wifi_join_picked(0); break; }
             ui_field_key(&wifi_field, in->keys[k]);
+            if (wifi_field.len >= 8) wifi_short = 0;
         }
-        password_field(s, in, t, x, y, 260, &wifi_field, "Password");
-        fx = x + 270;
+        int fw = w >= 370 ? 260 : w >= 220 ? w-110 : w;
+        password_field(s, in, t, x, y, fw, &wifi_field, "Password");
+        if (w < 220) y += UI_BTN_H + UI_GAP;
+        else fx = x + fw + 10;
     }
-    if (ui_button_primary(s, in, t, fx, y, 100, "join")) wifi_join_picked();
-    return y + UI_BTN_H + UI_GAP;
+    if (ui_button_primary(s, in, t, fx, y, 100, "Join")) wifi_join_picked(open);
+    if (fx+202 <= x+w && ui_button(s, in, t, fx+110, y, 92, "Cancel")) {
+        wifi_clear_password();
+        wifi_pick[0] = 0;
+    }
+    y += UI_BTN_H + UI_GAP;
+    if (wifi_refused) ui_label(s, t, x, y+4, "Unable to join. Scan again and check network security.");
+    else if (wifi_short) ui_label(s, t, x, y+4, "Enter 8 to 63 characters for WPA2.");
+    else ui_dim_label(s, t, x, y+4, open ? "Open network. Traffic may be visible to others." :
+                      "Press Enter to join or Escape to clear the password.");
+    return y+30;
 }
 
 /* Test one output at a time. Never stop another application's stream. */
@@ -1288,7 +1353,7 @@ static int page_sound(surface *s, ui_input *in, ui_theme *t, int x, int y, int w
 
 static int page_network(surface *s, ui_input *in, ui_theme *t, int x, int y, int w) {
     char buf[2048], adapter[96], addr[32], val[96];
-    static int copied, details_copied;
+    static int copied, details_copied, rejected, requested;
     int n = slurp("/sys/devices", buf, sizeof(buf)-1);
     buf[n > 0 ? n : 0] = 0;
     sys_value(buf, "network", adapter, sizeof(adapter));
@@ -1296,8 +1361,17 @@ static int page_network(surface *s, ui_input *in, ui_theme *t, int x, int y, int
     buf[n > 0 ? n : 0] = 0;
     sys_value(buf, "address", addr, sizeof(addr));
     int ready = addr[0] && strcmp(addr, "0.0.0.0");
+    char state[24], wifi[256], radio[32];
+    sys_value(buf, "dhcp", state, sizeof(state));
+    int busy = !strcmp(state, "requesting"), failed = !strcmp(state, "failed");
+    n = slurp("/sys/wifi", wifi, sizeof(wifi)-1);
+    wifi[n > 0 ? n : 0] = 0;
+    sys_value(wifi, "state", radio, sizeof(radio));
+    int offline = !strcmp(radio, "idle") || !strcmp(radio, "looking") ||
+                  !strcmp(radio, "joining") || !strcmp(radio, "failed");
     y = ui_section(s, t, x, y, w, "Network");
-    ui_label(s, t, x, y, ready ? "Local address configured" :
+    ui_label(s, t, x, y, offline ? "Join a wireless network first" :
+             busy ? "Requesting an address..." : ready ? "Local address configured" :
              addr[0] ? "Waiting for an address" : "No active network adapter");
     ui_dim_label(s, t, x, y + 24, adapter);
     y += 56;
@@ -1327,8 +1401,25 @@ static int page_network(surface *s, ui_input *in, ui_theme *t, int x, int y, int
         ui_dim_label(s, t, x + 135, y, val);
         y += UI_ROW;
     }
-    ui_dim_label(s, t, x, y + 12, "Use the network icon on the dock to request an address.");
-    return y + 44;
+    if (offline) return y+16;
+    y = ui_section(s, t, x, y+8, w, "Automatic address (DHCP)");
+    if (busy) ui_label(s, t, x, y+6, "Waiting for the router...");
+    else if (ui_button(s, in, t, x, y, 170, ready ? "Refresh address" : "Request address")) {
+        rejected = dhcp_start() < 0;
+        if (!rejected) { busy = 1; failed = 0; }
+        requested = ticks() + 400;
+        puts(rejected ? "settings: address request unavailable\n" : "settings: address requested\n");
+    }
+    const char *hint = busy ? (ready ? "Keeping your current address." : "This can take a few seconds.") :
+        failed ? (ready ? "No reply. Kept your current address." : "No reply. Check the network and retry.") :
+        ticks() < requested && rejected ? "Could not start. Try again." :
+        ticks() < requested && ready && !busy ? "Address refreshed." :
+        ready ? "Your router supplies these settings." : "Ask your router for an IP address.";
+    if (w < 190 + face_w(hint, UI_FACE_BODY)) {
+        y += UI_BTN_H + 6;
+        ui_dim_label(s, t, x, y+5, hint);
+    } else ui_dim_label(s, t, x+182, y+5, hint);
+    return y + UI_BTN_H + 8;
 }
 
 /* --- time ------------------------------------------------------------------
@@ -1897,7 +1988,7 @@ int main(int argc, char **argv) {
             offset = max_offset = 0;
             if (page != 8) search.focused = 0;
             if (page != 5) width_field.focused = height_field.focused = 0;
-            if (page != 7) wifi_clear_password();
+            if (page != 7) { wifi_clear_password(); wifi_checked = 0; }
             if (old_page == 12) {
                 memset(lock_pass, 0, sizeof(lock_pass));
                 lock_field.len = lock_field.cursor = lock_field.focused = 0;
@@ -1934,7 +2025,7 @@ int main(int argc, char **argv) {
         /* Links between Network and Wireless navigate during painting.
            Recompute the scroll range using the destination on the next frame. */
         if (page != painted_page) {
-            if (painted_page == 7) wifi_clear_password();
+            if (painted_page == 7) { wifi_clear_password(); wifi_checked = 0; }
             offset = max_offset = last_visible = 0;
             ui_due(ticks() + 1);
         } else max_offset = page == 6 || page == 8 ? 0 : y + offset + UI_ROW + UI_PAD - h;

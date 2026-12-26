@@ -5841,6 +5841,11 @@ static void test_wlan(void) {
        wlan_state() == WLAN_IDLE && k >= 0 && nets[k].channel == 6 && nets[k].secure == 1 &&
        !memcmp(nets[k].bssid, wlansim_bssid(), 6));
 
+    ok("an incomplete WPA2 password is refused before joining",
+       wlan_join(wlansim_ssid(), "short") < 0 && wlan_state() == WLAN_IDLE);
+    ok("a password beyond the wireless field limit is refused",
+       wlan_join(wlansim_ssid(), "1234567890123456789012345678901234567890123456789012345678901234") < 0 &&
+       wlan_state() == WLAN_IDLE);
     ok("joining with the wrong password begins", wlan_join(wlansim_ssid(), "not the password") == 0);
     wlan_run(600, WLAN_FAILED);
     ok("and fails at the handshake, said so, the access point having found the MIC wrong",
