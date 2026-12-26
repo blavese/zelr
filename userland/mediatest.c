@@ -285,6 +285,44 @@ int main(void) {
     }
     media_close(&med);
 
+    media_open(&med);
+    {
+        mp4_track track;
+        for (int i = 0; i < (int)sizeof(track); i++) ((volatile u8 *)&track)[i] = 0;
+        track.kind = MP4_VIDEO;
+        track.timescale = 10;
+        media_source *clip = &med.src[0];
+        clip->offset = 10;
+        clip->window_start = 10.2;
+        clip->window_end = 10.65;
+        media_ctx cx = { &med, clip };
+        static const u8 one[] = {1};
+        for (int i = 0; i < 8; i++)
+            media_take(&cx, &track, i, i, 1, i == 0 || i == 4, one, 1);
+        ok("clipped video resumes at a keyframe and drops a frame crossing the end",
+           clip->count == 2 && clip->head->key && clip->head->pts == 10.4 && clip->tail->pts == 10.5);
+        clip->window_end = 11;
+        media_take(&cx, &track, 8, 8, 1, 0, one, 1);
+        media_take(&cx, &track, 9, 9, 1, 1, one, 1);
+        ok("extending an append window still waits for independent video", clip->count == 3 && clip->tail->key);
+    }
+    media_close(&med);
+    media_open(&med);
+    {
+        int bytes = 2*1024*1024;
+        u8 *box = malloc(bytes);
+        if (box) {
+            for (int i = 0; i < 8; i++) ((volatile u8 *)box)[i] = 0;
+            box[1] = 32;
+            box[4] = 'f'; box[5] = 'r'; box[6] = 'e'; box[7] = 'e';
+        }
+        ok("large partial boxes release their staging memory on completion",
+           box && !media_append(&med, 0, box, bytes-1) && med.src[0].pend_n == bytes-1 &&
+           !media_append(&med, 0, box+bytes-1, 1) && !med.src[0].pend && !med.src[0].pend_cap);
+        if (box) free(box);
+    }
+    media_close(&med);
+
     /* --- sound ------------------------------------------------------------------------------ */
     media_open(&med);
     med.test_clock = 0;

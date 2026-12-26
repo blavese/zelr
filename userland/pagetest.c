@@ -4412,6 +4412,40 @@ int main(void) {
         jsdom_close();
         ok("navigation releases outstanding video callbacks", !jd_video_count && !jd_video_requests[0].id);
 
+        titled("<body><audio id=v></audio><script>"
+               "var v=document.getElementById('v'),ms=new MediaSource(),r=[];"
+               "ms.onsourceopen=function(){ms.duration=Infinity;ms.setLiveSeekableRange(20,80);"
+               "var sb=ms.addSourceBuffer('audio/mp4'),step=0;"
+               "function send(url){fetch(url).then(function(x){return x.arrayBuffer()}).then(function(b){sb.appendBuffer(b)})}"
+               "sb.onupdateend=function(){if(step++===0){"
+               "r.push(v.seekable.start(0),v.seekable.end(0));"
+               "try{ms.setLiveSeekableRange(9,8)}catch(e){r.push(e.name)}"
+               "sb.timestampOffset=10;sb.appendWindowStart=10.2;sb.appendWindowEnd=10.7;send('/a-media');return}"
+               "r.push(sb.buffered.length,sb.buffered.start(0)>=10.2,sb.buffered.end(0)<=10.7,"
+               "sb.buffered.end(0)-sb.buffered.start(0)>0.4,v.seekable.start(0)===sb.buffered.start(0),v.seekable.end(0));"
+               "ms.clearLiveSeekableRange();r.push(v.seekable.start(0),v.seekable.end(0)===sb.buffered.end(0));"
+               "ms.duration=120;r.push(v.seekable.end(0));document.title=r.join(' ')};send('/a-init')};"
+               "v.src=URL.createObjectURL(ms)</script></body>");
+        media_passes(50);
+        oks("live ranges include buffered media and append windows clip samples after their offset",
+            page.title >= 0 ? page.arena + page.title : "",
+            "20 80 TypeError 1 true true true true 80 0 true 120");
+        titled("<body><video id=v></video><script>"
+               "var v=document.getElementById('v'),ms=new MediaSource(),r=[];"
+               "ms.onsourceopen=function(){var sb=ms.addSourceBuffer('video/mp4'),first=true;"
+               "sb.appendWindowStart=2;sb.appendWindowEnd=3;"
+               "sb.onupdatestart=function(){r.push('start');if(!first)return;first=false;"
+               "try{sb.appendWindowEnd=9}catch(e){r.push(e.name)}"
+               "sb.abort();r.push(sb.appendWindowStart,sb.appendWindowEnd===Infinity);"
+               "sb.appendBuffer(new Uint8Array(4))};"
+               "sb.onabort=function(){r.push('abort')};sb.onupdate=function(){r.push('update')};"
+               "sb.onupdateend=function(){r.push('end');document.title=r.join(' ')};"
+               "sb.appendBuffer(new Uint8Array(4))};v.src=URL.createObjectURL(ms)</script></body>");
+        media_passes(20);
+        oks("abort during updatestart resets clipping and preserves the next append's events",
+            page.title >= 0 ? page.arena + page.title : "",
+            "start InvalidStateError 0 true abort end start update end");
+
         /* What is not MP4 is an error, told as the standard tells it. */
         oks("before it is open a MediaSource takes no buffer and no duration",
             titled("<body><video id=v></video><script>var v = document.getElementById('v'), ms = new MediaSource(), r = [];"

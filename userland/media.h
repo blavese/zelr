@@ -56,6 +56,8 @@ typedef struct {
     mp4_init init;
     int have_init;
     double offset;                       /* timestampOffset */
+    double window_start, window_end;      /* zero end for ordinary files */
+    int await_key;                       /* resume video on a sync sample after clipping */
     media_sample *head, *tail;           /* by decoding time */
     int count;
     char why[80];
@@ -189,12 +191,27 @@ static void media_take(void *ctx, const mp4_track *t, long long dts, long long p
     media_ctx *c = (media_ctx *)ctx;
     media_source *s = c->s;
     if (!t->timescale || len <= 0 || s->count > 200000) return;
+    double start = (double)pts / t->timescale + s->offset;
+    double span = (double)(dur > 0 ? dur : t->def_duration) / t->timescale;
+    if (s->window_end > 0) {
+        /* The window is in presentation time, after timestampOffset.
+           Never feed dependent pictures across a discarded reference.
+           A clipped audio frame does not break the video chain. */
+        if (start < s->window_start || start+span > s->window_end+1e-9) {
+            if (t->kind == MP4_VIDEO) s->await_key = 1;
+            return;
+        }
+        if (t->kind == MP4_VIDEO) {
+            if (s->await_key && !key) return;
+            s->await_key = 0;
+        }
+    }
     media_sample *x = (media_sample *)malloc(sizeof(media_sample) + (u64)len);
     if (!x) return;
     x->next = 0;
     x->dts = (double)dts / t->timescale + s->offset;
-    x->pts = (double)pts / t->timescale + s->offset;
-    x->dur = dur > 0 ? (double)dur / t->timescale : t->def_duration ? (double)t->def_duration / t->timescale : 0;
+    x->pts = start;
+    x->dur = span;
     x->key = key;
     x->len = len;
     x->kind = t->kind;
@@ -232,12 +249,22 @@ static void media_take(void *ctx, const mp4_track *t, long long dts, long long p
     s->count++;
 }
 
+static void media_discard_pending(media_source *s) {
+    if (s->pend) free(s->pend);
+    s->pend = 0;
+    s->pend_cap = s->pend_n = 0;
+}
+
 /* Bytes a script appended to source k; -1 with why said when they are not
    MP4 this reads. */
 static int media_append(media_t *m, int k, const u8 *p, long long n) {
     media_source *s = &m->src[k];
     if (s->pend_n + n > s->pend_cap) {
-        long long cap = (s->pend_n + n) * 2 + 65536;
+        /* A full fragment already has a copy in the pending JS append.
+           Grow partial boxes geometrically, but avoid doubling a large
+           first append and keeping that allocation for the whole stream. */
+        long long cap = (s->pend_n+n+65535) & ~65535LL;
+        if (cap < s->pend_cap*2) cap = s->pend_cap*2;
         u8 *b = (u8 *)malloc((u64)cap);
         if (!b) return -1;
         for (long long i = 0; i < s->pend_n; i++) b[i] = s->pend[i];
@@ -303,6 +330,7 @@ static int media_append(media_t *m, int k, const u8 *p, long long n) {
     long long keep = s->pend_n - used;
     for (long long i = 0; i < keep; i++) s->pend[i] = s->pend[used + i];
     s->pend_n = keep;
+    if (!keep && s->pend_cap > 1024*1024) media_discard_pending(s);
     return 0;
 }
 

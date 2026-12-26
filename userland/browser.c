@@ -7013,9 +7013,14 @@ static void jump_key(u32 k) {
     if (k == '\n' || k == '\r') {
         int at = jump_seconds(jump_text);
         jdmedia *d = &jd_media[player];
-        if (at < 0 || !(at < d->m.duration)) { jump_error = 1; return; }
-        if (watch_hold_jump(at)) { jump_error = 2; return; }
-        jval target = js_num(at);
+        double bounds[2];
+        if (at < 0 || !jd_seek_bounds(player, bounds) || !(at < bounds[1]-bounds[0])) {
+            jump_error = 1;
+            return;
+        }
+        double time = bounds[0]+at;
+        if (watch_hold_jump(time)) { jump_error = 2; return; }
+        jval target = js_num(time);
         nat_media_set_time(&jd_J, js_from_obj(d->el), &target, 1);
         jump_slot = -1;
         return;
@@ -7075,7 +7080,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
     int x = 4, y = h - UI_ROW;
     rect(s, 0, y, w, UI_ROW, t->panel);
     if (player >= 0 && jump_slot == player) {
-        ui_label(s, t, 8, y + 4, "Jump to");
+        ui_label(s, t, 8, y + 4, d->m.duration == 1.0/0.0 ? "From start" : "Jump to");
         rect(s, 82, y + 2, 134, UI_ROW - 4, t->well);
         ui_label(s, t, 88, y + 4, jump_len ? jump_text : "hh:mm:ss");
         ui_label(s, t, 224, y + 4, jump_error == 1 ? "Time outside video or invalid format" :
@@ -7117,8 +7122,14 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
     if (w - x >= 150) {
         int show_info = w - x >= info_w + 86;
         int left = x + (show_info ? info_w : 10), span = w - left - 14;
-        double duration = d->m.duration, at = jd_media_now(player);
-        int seekable = !d->error && span >= 72 && duration > 0 && duration < 3600000;
+        double bounds[2] = {0, 0};
+        int known = jd_seek_bounds(player, bounds);
+        double origin = known ? bounds[0] : 0;
+        double duration = known ? bounds[1]-origin : d->m.duration;
+        double at = jd_media_now(player);
+        int live = d->m.duration == 1.0/0.0;
+        int seekable = known && !d->error && span >= 72 && duration > 0 && duration < 3600000;
+        if (!seekable && scrub == player) scrub = -1;
         if (show_info && seekable && in->released && scrub < 0 &&
             ui_hit(in, x, y, info_w - 4, UI_ROW)) {
             in->released = 0;
@@ -7129,7 +7140,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
         if (seekable && hit && in->pressed) scrub = player;
         if (seekable && (scrub == player || (hit && in->released))) {
             int offset = in->mx - left;
-            at = duration * (offset <= 0 ? 0 : offset >= span ? 1 : (double)offset / span);
+            at = origin + duration * (offset <= 0 ? 0 : offset >= span ? 1 : (double)offset / span);
             if (in->released) {
                 scrub = -1;
                 in->released = 0;
@@ -7141,8 +7152,12 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
                 changed = 1;
             }
         }
+        /* Live streams use absolute media timestamps. The controls show
+           seconds from the beginning of the current seekable window. */
+        at = at > origin ? at-origin : 0;
         char info[80], value[16];
         int n = 0;
+        if (live) for (const char *p = "Live "; *p; p++) info[n++] = *p;
         number_into(value, (int)(100 * d->m.volume + 0.5));
         for (char *p = value; *p; p++) info[n++] = *p;
         info[n++] = '%';
@@ -7180,7 +7195,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
                 double ranges[64];
                 int n = jd_media_buffered(player, ranges, 32);
                 for (int i = 0; i < n; i++) {
-                    double lo = ranges[2*i], hi = ranges[2*i+1];
+                    double lo = ranges[2*i]-origin, hi = ranges[2*i+1]-origin;
                     if (!(hi > lo && hi > 0 && lo < duration)) continue;
                     int a = lo <= 0 ? 0 : (int)(span * (lo / duration));
                     int b = hi >= duration ? span : (int)(span * (hi / duration));
@@ -7191,8 +7206,8 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             /* Mark the part that can be replayed without a decoder restart. */
             media_replay *r = d->m.replay;
             if (mode && r && r->count) {
-                double lo = r->picture[r->first].pts / 1000000.0;
-                double hi = r->picture[(r->first + r->count - 1) % r->capacity].pts / 1000000.0;
+                double lo = r->picture[r->first].pts / 1000000.0 - origin;
+                double hi = r->picture[(r->first + r->count - 1) % r->capacity].pts / 1000000.0 - origin;
                 int a = lo <= 0 ? 0 : lo >= duration ? span : (int)(span * (lo / duration));
                 int b = hi <= 0 ? 0 : hi >= duration ? span : (int)(span * (hi / duration));
                 if (b > a) rect(s, left + a, cy + 4, b - a, 2, t->accent);

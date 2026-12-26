@@ -27,8 +27,8 @@
  * media_file_want), from the network through the browser, or from what a
  * blob: or data: address holds.
  *
- * Not done: sequence mode (taken, and played as segments), append windows
- * (kept, not applied), pitch preservation and text tracks. */
+ * Not done: sequence mode (taken, and played as segments),
+ * pitch preservation and text tracks. */
 #include "aac.h"
 #include "h264.h"
 #include "media.h"
@@ -46,6 +46,8 @@ typedef struct {
     int     node;
     jobj   *ms;                  /* the MediaSource attached, or 0 */
     int     ms_state;
+    int     live_range;
+    double  live_start, live_end;
     media_t m;
     int     ready, net, paused, seeking, waiting, ended_told, loaded_told;
     double  seek_to;
@@ -79,7 +81,7 @@ typedef struct {
     int     removing;
     double  from, to;
     int     sequence;            /* mode is "sequence" */
-    double  win_start, win_end;
+    u32     operation;           /* abort and reappend during updatestart */
 } jdsbuf;
 
 static jdmedia jd_media[JD_MEDIA];
@@ -557,6 +559,7 @@ static void jd_ms_detach(int s) {
         }
     d->ms = 0;
     d->ms_state = JM_MS_CLOSED;
+    d->live_range = 0;
     jd_keep(ms, jd_k_msslot, js_num(-1));
     jd_mq_add(ms, -1, "sourceclose");
 }
@@ -663,7 +666,7 @@ static jval nat_ms_add(jctx *J, jval t, jval *a, int n) {
     x->ms = t.obj;
     x->slot = s;
     x->k = k;
-    x->win_end = 1.0 / 0.0;
+    jd_media[s].m.src[k].window_end = 1.0 / 0.0;
     jd_keep(sb, jd_k_sbslot, js_num(b));
     jval l = jd_kept(t.obj, jd_k_mslist);
     if (js_is_obj(l)) { jd_list_put(l.obj, sb, 1); jd_mq_add(l.obj, -1, "addsourcebuffer"); }
@@ -709,11 +712,29 @@ static jval nat_ms_end(jctx *J, jval t, jval *a, int n) {
 }
 
 static jval nat_ms_live_range(jctx *J, jval t, jval *a, int n) {
+    if (!js_is_obj(t)) return jd_illegal(J);
+    double start = js_to_num(J, js_arg(a, n, 0));
+    if (J->sig != JS_OK) return js_undef();
+    double end = js_to_num(J, js_arg(a, n, 1));
+    if (J->sig != JS_OK) return js_undef();
+    int s = jd_ms_slot(t.obj);
+    if (s < 0 || jd_media[s].ms_state != JM_MS_OPEN)
+        return js_throw_dom(J, "InvalidStateError", "the MediaSource is not open");
+    if (!(start >= 0 && end >= start) || end-end != 0)
+        return js_throw(J, JS_ERR_TYPE, "invalid live seek range", J->error_line);
+    jd_media[s].live_start = start;
+    jd_media[s].live_end = end;
+    jd_media[s].live_range = 1;
+    return js_undef();
+}
+
+static jval nat_ms_clear_live_range(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     if (!js_is_obj(t)) return jd_illegal(J);
     int s = jd_ms_slot(t.obj);
     if (s < 0 || jd_media[s].ms_state != JM_MS_OPEN)
         return js_throw_dom(J, "InvalidStateError", "the MediaSource is not open");
+    jd_media[s].live_range = 0;
     return js_undef();
 }
 
@@ -750,6 +771,7 @@ static jval nat_sb_append(jctx *J, jval t, jval *a, int n) {
     if (!x->data) return js_throw_dom(J, "QuotaExceededError", "no memory for that append");
     for (u32 i = 0; i < len; i++) x->data[i] = p[i];
     x->n = len;
+    x->operation++;
     x->updating = 1;
     return js_undef();
 }
@@ -769,6 +791,7 @@ static jval nat_sb_remove(jctx *J, jval t, jval *a, int n) {
     x->removing = 1;
     x->from = from;
     x->to = to;
+    x->operation++;
     x->updating = 1;
     return js_undef();
 }
@@ -792,9 +815,11 @@ static jval nat_sb_abort(jctx *J, jval t, jval *a, int n) {
     }
     /* Whatever was cut short is thrown away, and the parser starts again at
        the beginning of a segment. */
-    jd_media[x->slot].m.src[x->k].pend_n = 0;
-    x->win_start = 0;
-    x->win_end = 1.0 / 0.0;
+    media_source *src = &jd_media[x->slot].m.src[x->k];
+    media_discard_pending(src);
+    src->window_start = 0;
+    src->window_end = 1.0 / 0.0;
+    src->await_key = 1;
     return js_undef();
 }
 
@@ -850,10 +875,14 @@ static jval nat_sb_set_mode(jctx *J, jval t, jval *a, int n) {
     return js_undef();
 }
 
+static media_source *jd_sb_source(int b) {
+    return &jd_media[jd_sb[b].slot].m.src[jd_sb[b].k];
+}
+
 static jval nat_sb_win_start(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int b = jd_sb_of(t);
-    return js_num(b < 0 ? 0 : jd_sb[b].win_start);
+    return js_num(b < 0 ? 0 : jd_sb_source(b)->window_start);
 }
 
 static jval nat_sb_set_win_start(jctx *J, jval t, jval *a, int n) {
@@ -862,15 +891,17 @@ static jval nat_sb_set_win_start(jctx *J, jval t, jval *a, int n) {
     if (b < 0) return js_undef();
     double v = js_to_num(J, js_arg(a, n, 0));
     if (J->sig != JS_OK) return js_undef();
-    if (!(v >= 0) || v >= jd_sb[b].win_end) return js_throw(J, JS_ERR_TYPE, "that is not a start for the window", J->error_line);
-    jd_sb[b].win_start = v;
+    if (jd_sb_of(t) != b || jd_sb[b].updating)
+        return js_throw_dom(J, "InvalidStateError", "the buffer was removed or is updating");
+    if (!(v >= 0) || v >= jd_sb_source(b)->window_end) return js_throw(J, JS_ERR_TYPE, "that is not a start for the window", J->error_line);
+    jd_sb_source(b)->window_start = v;
     return js_undef();
 }
 
 static jval nat_sb_win_end(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int b = jd_sb_of(t);
-    return js_num(b < 0 ? 1.0 / 0.0 : jd_sb[b].win_end);
+    return js_num(b < 0 ? 1.0 / 0.0 : jd_sb_source(b)->window_end);
 }
 
 static jval nat_sb_set_win_end(jctx *J, jval t, jval *a, int n) {
@@ -879,8 +910,10 @@ static jval nat_sb_set_win_end(jctx *J, jval t, jval *a, int n) {
     if (b < 0) return js_undef();
     double v = js_to_num(J, js_arg(a, n, 0));
     if (J->sig != JS_OK) return js_undef();
-    if (v != v || v <= jd_sb[b].win_start) return js_throw(J, JS_ERR_TYPE, "that is not an end for the window", J->error_line);
-    jd_sb[b].win_end = v;
+    if (jd_sb_of(t) != b || jd_sb[b].updating)
+        return js_throw_dom(J, "InvalidStateError", "the buffer was removed or is updating");
+    if (v != v || v <= jd_sb_source(b)->window_start) return js_throw(J, JS_ERR_TYPE, "that is not an end for the window", J->error_line);
+    jd_sb_source(b)->window_end = v;
     return js_undef();
 }
 
@@ -1200,22 +1233,31 @@ static jval nat_media_buffered(jctx *J, jval t, jval *a, int n) {
     return jd_ranges(J, r, c);
 }
 
+static int jd_seek_bounds(int s, double *bounds) {
+    if (s < 0 || jd_media[s].ready == JM_NOTHING) return 0;
+    jdmedia *d = &jd_media[s];
+    double duration = d->m.duration;
+    if (duration != duration) return 0;
+    bounds[0] = 0;
+    bounds[1] = duration;
+    if (duration-duration == 0) return 1;
+    /* Live DVR may include content a page can fetch but has not yet
+       appended. Buffered material remains accessible outside that range. */
+    double b[64];
+    int c = jd_media_buffered(s, b, 32);
+    if (!c && !d->live_range) return 0;
+    bounds[0] = d->live_range ? d->live_start : 0;
+    bounds[1] = d->live_range ? d->live_end : 0;
+    if (c && b[0] < bounds[0]) bounds[0] = b[0];
+    if (c && b[2*c-1] > bounds[1]) bounds[1] = b[2*c-1];
+    return 1;
+}
+
 static jval nat_media_seekable(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
-    int s = jd_media_of(t);
-    double r[2] = { 0, 0 };
-    if (s >= 0 && jd_media[s].ready > JM_NOTHING && jd_media[s].m.duration == jd_media[s].m.duration) {
-        r[1] = jd_media[s].m.duration;
-        if (r[1] - r[1] != 0) {               /* live: what is buffered */
-            double b[64];
-            int c = jd_media_buffered(s, b, 32);
-            if (!c) return jd_ranges(J, r, 0);
-            r[0] = b[0];
-            r[1] = b[2 * c - 1];
-        }
-        return jd_ranges(J, r, 1);
-    }
-    return jd_ranges(J, r, 0);
+    double r[2];
+    int count = jd_seek_bounds(jd_media_of(t), r);
+    return jd_ranges(J, r, count);
 }
 
 static jval nat_media_played(jctx *J, jval t, jval *a, int n) {
@@ -1371,9 +1413,12 @@ static void jd_media_judge(int s) {
         if (at >= r[2 * i] - 0.15 && at < r[2 * i + 1]) {
             now = 1;
             double end = r[2 * i + 1];
-            /* Keep consuming a short tail during a refill. After a real
-               underrun, wait for a full second again to avoid chattering. */
-            if (end >= at + (m->playing && m->long_audio ? 0.1 : 1.0) || (m->eos && i == c - 1) ||
+            /* A running stream can play almost to the edge. Holding back
+               a whole second here stalls two-second live segments halfway
+               through. Keep a larger margin for startup and rebuffering. */
+            double margin = m->playing && (d->ms || m->long_audio) ? 0.08 :
+                            d->live_range ? 0.5 : 1.0;
+            if (end >= at + margin || (m->eos && i == c - 1) ||
                 (m->duration == m->duration && end >= m->duration - 0.1)) ahead = 1;
         }
     if (m->ended || (m->eos && c && at >= r[2 * c - 1] - 0.05)) now = ahead = 1;
@@ -1411,8 +1456,11 @@ static void jd_sb_work(int b) {
     jdsbuf *x = &jd_sb[b];
     jobj *sb = x->self;
     int s = x->slot;
+    u32 operation = x->operation;
     jd_obj_simple(sb, "updatestart");
-    if (!jd_sb[b].self || jd_sb[b].self != sb) return;     /* removed by a listener */
+    /* A listener can remove, abort or even replace this append. Its
+       abort/updateend events must precede the next updatestart. */
+    if (x->self != sb || !x->updating || x->operation != operation) return;
     int failed = 0;
     if (x->removing) {
         media_remove(&jd_media[s].m, x->k, x->from, x->to);
@@ -1428,7 +1476,7 @@ static void jd_sb_work(int b) {
     if (failed) {
         /* The standard's append error: the stream ended with a decode error
            before the buffer's error and updateend are told. */
-        jd_media[s].m.src[x->k].pend_n = 0;
+        media_discard_pending(&jd_media[s].m.src[x->k]);
         if (jd_media[s].ms_state == JM_MS_OPEN) {
             jd_media[s].ms_state = JM_MS_ENDED;
             jd_mq_add(jd_media[s].ms, -1, "sourceended");
@@ -1752,7 +1800,13 @@ static inline void jd_player_command(int slot, int cmd) {
             nat_media_set_muted(&jd_J, el, &arg, 1);
         }
     } else if (d->ready >= JM_METADATA && (cmd == JM_BACK || cmd == JM_FORWARD)) {
-        arg = js_num((d->seeking ? d->seek_to : jd_media_now(slot)) + (cmd == JM_BACK ? -10 : 10));
+        double target = (d->seeking ? d->seek_to : jd_media_now(slot)) + (cmd == JM_BACK ? -10 : 10);
+        double bounds[2];
+        if (d->live_range && jd_seek_bounds(slot, bounds)) {
+            if (target < bounds[0]) target = bounds[0];
+            if (target > bounds[1]) target = bounds[1];
+        }
+        arg = js_num(target);
         nat_media_set_time(&jd_J, el, &arg, 1);
     }
 }
@@ -1870,7 +1924,7 @@ static void jd_setup_media(jctx *J) {
     jd_method(J, jd_p_ms, "removeSourceBuffer", nat_ms_remove, 1);
     jd_method(J, jd_p_ms, "endOfStream", nat_ms_end, 0);
     jd_method(J, jd_p_ms, "setLiveSeekableRange", nat_ms_live_range, 2);
-    jd_method(J, jd_p_ms, "clearLiveSeekableRange", nat_ms_live_range, 0);
+    jd_method(J, jd_p_ms, "clearLiveSeekableRange", nat_ms_clear_live_range, 0);
     jobj *ctor = jd_ctor_of(jd_p_ms);
     if (ctor) {
         js_method(J, ctor, "isTypeSupported", nat_ms_supported, 1);

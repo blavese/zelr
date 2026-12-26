@@ -1821,6 +1821,18 @@ its picture (tried on the host with public test streams). A harness serves
 pages that do both from the host, and checks what the element told, the
 colours in its box and the sound at the card.
 
+**Live playback.** When a page supplies a live seek range, the browser
+shows a Live timeline. Its start is the earliest available point in that
+window. Click the timeline or enter a time with Ctrl+J relative to that
+start. For example, 1:12 selects a point 72 seconds into the window.
+Playback still depends on the site providing the requested segments.
+
+Media Source Extensions apply append windows after the timestamp offset.
+Frames crossing a boundary are skipped, and video resumes at a keyframe.
+The player releases staging buffers larger than 1 MiB after parsing a
+complete fragment. Run `python tools/livewindow.py` to test live seeking
+and stereo playback on a local fixture.
+
 **Media controls.** A page's audio or video element with `controls` gets a
 bar below the page. Click or drag the timeline to seek. Next switches between players. Ctrl+K plays or pauses,
 Ctrl+M mutes, Ctrl+Left and Ctrl+Right move ten seconds, and Ctrl+Up and
