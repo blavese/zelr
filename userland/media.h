@@ -68,10 +68,10 @@ typedef struct {
     double vnext;                        /* the decoding time of the next video sample to feed */
     int need_key;                        /* at the start and after a seek: from a picture that needs no other */
     double show_from;                    /* pictures before this are decoded, not shown (a seek's) */
-    int frames_shown, frames_dropped, seek_picture;
+    int frames_shown, frames_dropped, seek_picture, seek_passes;
     /* Sound. */
     aac_dec *adec;
-    int a_open, a_rate, a_chans;
+    int a_open, a_rate, a_chans, long_audio;
     int pcm_bytes;                       /* bytes per PCM sample in a WAVE file, zero for AAC */
     short *queue;
     int qhead, qlen;
@@ -639,6 +639,7 @@ static void media_seek(media_t *m, double t) {
     m->need_key = 1;
     m->show_from = t;
     m->seek_picture = 1;
+    m->seek_passes = 0;
     m->ended = 0;
     m->flushed = 0;
     if (m->vdec) { h264_close(m->vdec); h264_open(m->vdec); }
@@ -725,8 +726,9 @@ static void media_sound_step(media_t *m) {
     if (sound_info(&snd) != 0) return;
     int room = (int)snd.room;
     /* The decode queue can hold seconds of sound. Apply gain on output
-       and leave at most a quarter second committed to the device. */
-    int ahead = media_dev_rate / 4 - (int)snd.queued;
+       with extra headroom for video decoding and page callbacks in the
+       window-sized player. Its controls flush committed samples on changes. */
+    int ahead = media_dev_rate * (m->long_audio ? 3 : 1) / 4 - (int)snd.queued;
     if (room > ahead) room = ahead;
     int gain = m->muted ? 0 : (int)(m->volume * 65536 + 0.5);
     static short out[4096 * 2];
@@ -864,6 +866,20 @@ static int media_video_step(media_t *m) {
 /* Once a pass of the browser's loop: sound fed, the position moved on,
    pictures made, samples long played let go. Returns whether a frame is new. */
 static int media_step(media_t *m) {
+    /* Decode from the previous keyframe before restarting sound. Otherwise
+       the clock keeps running away from the requested still during a seek.
+       Bound the work and fall back if the video track stops advancing. */
+    if (m->seek_picture && m->playing && m->vdec && m->seek_passes < 32) {
+        double before = m->vnext;
+        m->playing = 0;
+        int picture = media_video_step(m);
+        m->playing = 1;
+        m->clock_at = media_seconds(m);
+        m->clock_pos = m->position;
+        m->seek_passes++;
+        if (picture || before != m->vnext) return picture;
+        m->seek_passes = 32;
+    }
     media_sound_step(m);
     int fresh = media_video_step(m);
     if (m->playing) {

@@ -144,6 +144,9 @@ typedef int  (*jd_sask_start_fn)(const char *src);
 typedef int  (*jd_sask_poll_fn)(int ask, const char **text);
 typedef void (*jd_sask_end_fn)(int ask);
 static jd_sask_start_fn jd_sask_start;
+/* Optional scheduling policy for dynamically inserted scripts. A deferred
+   script remains queued without taking a socket or blocking other jobs. */
+static int (*jd_defer_script)(const char *src);
 static jd_sask_poll_fn  jd_sask_poll;
 static jd_sask_end_fn   jd_sask_end;
 
@@ -187,7 +190,9 @@ static void jd_scripts_drop(void) {
 }
 
 static int jd_scripts_waiting(void) {
-    for (int k = 0; k < jd_nsq; k++) if (!jd_sq[k].ask) return 1;
+    for (int k = 0; k < jd_nsq; k++)
+        if (!jd_sq[k].ask && (!jd_defer_script ||
+            !jd_defer_script(dom_attr(jd_doc, jd_sq[k].node, "src")))) return 1;
     return 0;
 }
 
@@ -1255,7 +1260,7 @@ static int jd_scripts_pump(void) {
         for (int k = 0; k < jd_nsq && !jd_spent(); ) {
             int i = jd_sq[k].node;
             const char *src = dom_attr(jd_doc, i, "src");
-            if (jd_sq[k].ask || jd_same_site(src) != !round) { k++; continue; }
+            if (jd_sq[k].ask || jd_same_site(src) != !round || (jd_defer_script && jd_defer_script(src))) { k++; continue; }
             int id = src && *src ? jd_sask_start(src) : -2;
             if (id == -1) { jd_asks_full = 1; break; }
             if (id >= 0) { jd_sq[k].ask = id + 1; k++; continue; }

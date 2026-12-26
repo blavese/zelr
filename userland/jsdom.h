@@ -5258,6 +5258,7 @@ static void jd_run_timer(jtimer *t) {
  * A repeating timer is booked forward from now rather than from when it was
  * due, so a page whose interval is shorter than the work in it falls behind
  * rather than accumulating a backlog it can never run down. */
+static int jd_timer_slice;  /* ticks per batch, zero for unlimited */
 static int jsdom_timers(void) {
     if (!jd_open || jd_spent()) return 0;
     int ran = jd_ws_pump();
@@ -5279,7 +5280,7 @@ static int jsdom_timers(void) {
            not picked again in this pass. */
         jd_run_timer(&jd_timer[pick]);
         ran++;
-        if (jd_spent()) break;
+        if (jd_spent() || (jd_timer_slice && ticks() - now >= jd_timer_slice)) break;
     }
     return ran;
 }

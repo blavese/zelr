@@ -1244,7 +1244,9 @@ static void jd_media_judge(int s) {
         if (at >= r[2 * i] - 0.15 && at < r[2 * i + 1]) {
             now = 1;
             double end = r[2 * i + 1];
-            if (end >= at + 1.0 || (m->eos && i == c - 1) ||
+            /* Keep consuming a short tail during a refill. After a real
+               underrun, wait for a full second again to avoid chattering. */
+            if (end >= at + (m->playing && m->long_audio ? 0.1 : 1.0) || (m->eos && i == c - 1) ||
                 (m->duration == m->duration && end >= m->duration - 0.1)) ahead = 1;
         }
     if (m->ended || (m->eos && c && at >= r[2 * c - 1] - 0.05)) now = ahead = 1;

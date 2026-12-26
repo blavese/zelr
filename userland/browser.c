@@ -2275,6 +2275,29 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
     return pick;
 }
 
+static int theater, shell_since, theater_started;
+
+/* The desktop shell is separate from the player scripts. Loading it can
+   occupy a socket and then the interpreter for seconds. Keep it queued
+   during theater playback. If startup fails, let the page take over. */
+static int defer_watch_shell(const char *src) {
+    if (!theater || !src || !yt_is_watch(&here)) return 0;
+    url_t u;
+    if (!url_join(&base, src, &u) || !site_is_youtube(&u) ||
+        !w_starts_fold(u.path, "/s/_/ytmainappweb/_/js/")) return 0;
+    /* A preroll ending is not a request for page mode. A watch page
+       can replace the element or briefly have no media source at all. */
+    if (theater_started) return 1;
+    for (int i = 0; i < JD_MEDIA; i++) {
+        jdmedia *d = &jd_media[i];
+        if (!d->el || !d->ms || d->error || d->m.ended || !jd_connected(d->node)) continue;
+        if (d->pic) return 1;
+        if (!shell_since) shell_since = ticks();
+        return ticks() - shell_since < 2000;
+    }
+    return 0;
+}
+
 /* A script element's file, which a page's script put in (jsnet.h,
    jsdom_script_asks_with): counted as the scripts the page was written with
    are, against SCRIPTS_MAX and SCRIPTS_BYTES, and not as a request. */
@@ -3543,6 +3566,8 @@ static void build(const char *html, int len, int width, int want_sheets,
         jsdom_want_with(script_want);
         jsdom_request_with(do_request);
         jsdom_asks_with(ask_start, ask_poll, ask_end);
+        shell_since = theater_started = 0;
+        jd_defer_script = defer_watch_shell;
         jsdom_script_asks_with(script_ask_start, script_ask_poll, ask_end);
         jsdom_boxes_with(box_of);
         jsdom_points_with(node_at_point);
@@ -4568,7 +4593,7 @@ static void build_noted(const char *note, const char *html, int len, int width,
    next load only: YouTube's or Twitch's application, run as it is. */
 static int site_readers_off;
 static int youtube_reader;
-static int reader_once, watch_click, watch_start, theater;
+static int reader_once, watch_click, watch_start;
 
 /* The pictures, as many as have come and how many are still coming,
    between the halves load said. */
@@ -4672,8 +4697,9 @@ static void load(const char *address, int width, int keep_scroll) {
     if (!load_post) {
         yt_watch_address(&u);
         if (yt_is_watch(&u) && !prefer_reader) {
+            theater = readers || clicked;
+            watch_start = clicked;
             readers = 0;
-            watch_start = theater = clicked;
         }
     }
     url_copy(&here, &u);
@@ -5639,17 +5665,39 @@ static int watch_picture(void) {
 static void theater_frame(surface *s, int x, int y, int w, int h) {
     jdmedia *d = &jd_media[player];
     if (x < 0 || y < 0 || x + w > s->w || y + h > s->h || w <= 0 || h <= 0) return;
-    rect(s, x, y, w, h, 0);
     int dw = w, dh = (int)((long long)w * d->pic_h / d->pic_w);
     if (dh > h) { dh = h; dw = (int)((long long)h * d->pic_w / d->pic_h); }
-    x += (w - dw) / 2;
-    y += (h - dh) / 2;
+    if (dw <= 0 || dh <= 0) return;
+    theater_started = 1;
+    /* Only clear the letterbox bars. A full clear followed by a division
+       per pixel cost more than decoding some low resolution frames. */
+    int left = (w - dw) / 2, top = (h - dh) / 2;
+    if (w > dw) {
+        rect(s, x, y, left, h, 0);
+        rect(s, x + left + dw, y, w - dw - left, h, 0);
+    }
+    if (h > dh) {
+        rect(s, x, y, w, top, 0);
+        rect(s, x, y + top + dh, w, h - dh - top, 0);
+    }
+    x += left;
+    y += top;
+    int last = -1;
     for (int j = 0; j < dh; j++) {
-        const u8 *row = d->pic + 3 * (j * d->pic_h / dh) * d->pic_w;
+        int sy = j * d->pic_h / dh;
         u32 *out = s->px + (y + j) * s->w + x;
+        if (sy == last) {
+            for (int i = 0; i < dw; i++) out[i] = (out - s->w)[i];
+            continue;
+        }
+        last = sy;
+        const u8 *q = d->pic + 3 * sy * d->pic_w;
+        int phase = 0, step = 3 * (d->pic_w / dw), rem = d->pic_w % dw;
         for (int i = 0; i < dw; i++) {
-            const u8 *q = row + 3 * (i * d->pic_w / dw);
             out[i] = ((u32)q[0] << 16) | ((u32)q[1] << 8) | q[2];
+            q += step;
+            phase += rem;
+            if (phase >= dw) { phase -= dw; q += 3; }
         }
     }
 }
@@ -5988,6 +6036,8 @@ static double watch_end;
 
 static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *frames) {
     int slot = jd_media_sound_owner;
+    if (slot < 0 && theater && watch_picture() && jd_media[player].m.no_sound &&
+        !jd_media_audible(&jd_media[player])) slot = player;
     if (!jd_open || slot < 0 || youtube_reader || !site_is_youtube(&here)) return 0;
     jdmedia *d = &jd_media[slot];
     media_t *m = &d->m;
@@ -6002,11 +6052,21 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
         /* If the tail is already here, play through it. Otherwise leave
            time for the page to append the following segment. */
         int tail = m->duration > 0 && end >= m->duration - 0.1;
-        watch_end = tail ? m->duration : end - 1.0;
-        watch_until = now + (tail ? 1200 : 200);
+        /* Ask the player for more while there are still seconds left.
+           A single late timeupdate used to arrive after the audio ran dry. */
+        watch_end = tail ? m->duration : end - 2.5;
+        watch_until = now + (tail ? 1200 : 50);
         watch_owner = slot;
     }
-    if (now >= watch_until || m->position >= watch_end) return 0;
+    if (now >= watch_until || m->position >= watch_end || jd_mq_n > JD_MQ / 2) return 0;
+    /* Drain in-flight sockets between frames. Network completion callbacks
+       stay in the normal event loop, outside the decoder. */
+    for (int i = 0; i < ASK_SLOTS; i++) {
+        web_job *j = &asks[i].job;
+        if (asks[i].used && (j->state == WJ_READING || j->state == WJ_CONNECTING))
+            web_job_step(j);
+    }
+    m->long_audio = theater;
     if (media_step(m)) {
         d->pic = m->frame;
         d->pic_w = m->vw;
@@ -6018,8 +6078,8 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
             jd_media_resized = jd_media_frames_new = 1;
             return 0;
         }
-        ui_theme theme = ui_load_theme();
-        if (draw_video_frames(s, win, x, y, w, h, theme.well) <= 0) {
+        u32 well = theater && watch_picture() ? 0 : ui_load_theme().well;
+        if (draw_video_frames(s, win, x, y, w, h, well) <= 0) {
             jd_media_frames_new = 1;
             return 0;
         }
@@ -6033,6 +6093,8 @@ static void browser_wait(int win) {
        a zero timeout from inside one would otherwise have the processor to
        itself, where the old sixteen milliseconds held it to sixty a second. */
     int due = jsdom_next_due();
+    if (theater && !theater_started && shell_since && ticks() - shell_since < 2000)
+        ui_due(shell_since + 2000);
     if (due >= 0) ui_due(ticks() + (due > 0 ? due : 1));
     /* Pictures still coming are asked after every tick. */
     if (npic_wait) ui_due(ticks() + 1);
@@ -6130,7 +6192,15 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             in->released = 0;
             if (i == 6 && mode) theater = !theater;
             else if (i == 6) player = next;
-            else jd_player_command(player, i);
+            else {
+                /* Already committed samples have the old volume. Drop them
+                   on gain changes and refill from the actual playhead. */
+                int refill = i >= 1 && i <= 3 && d->m.long_audio &&
+                             d->m.playing && !d->m.no_sound;
+                if (refill) media_pause(&d->m);
+                jd_player_command(player, i);
+                if (refill) jd_media_clock(player);
+            }
             changed = 1;
         }
         x += bw + 3;
@@ -6284,9 +6354,27 @@ int main(int argc, char **argv) {
             if (in.nkeys >= UI_KEYS) break;
         }
         if (closing) break;
-        if (!want_load && !want_width && !dirty && !in.nkeys && !scrolled && !in.down &&
+        /* Pointer motion over a movie must not turn a buffered frame into
+           a full page script and layout pass. Handle the native controls
+           here, before timers, and dispatch page events on the next pass. */
+        int cinema = theater && watch_picture() && !menu_open && !bar.focused &&
+                     !find_field.focused && !want_width && !want_load && !dirty;
+        if (cinema && (in.pressed || in.down || in.released) &&
+            (scrub >= 0 || in.my >= h - UI_ROW)) {
+            ui_theme theme = ui_load_theme();
+            if (player_bar(&s, &in, &theme, w, h)) {
+                if (!theater) dirty = 1;
+                else if (jd_media[player].seeking) {
+                    watch_owner = -1;
+                    jd_media_judge(player);
+                }
+            }
+            win_commit_rect(win, 0, h - UI_ROW, w, UI_ROW);
+        }
+        if (!want_load && !want_width && !dirty && !in.nkeys && !scrolled &&
+            (!in.down || (cinema && scrub >= 0)) &&
             !in.released && !in.right_pressed && !in.middle_released && !menu_open &&
-            in.mx == last_mx && in.my == last_my &&
+            (cinema || (in.mx == last_mx && in.my == last_my)) &&
             watch_turn(win, &s, view_x, view_y, view_w, view_h, &frames_alone)) {
             static int bar_due;
             if (player >= 0 && !find_field.focused && ticks() >= bar_due) {
@@ -6541,7 +6629,13 @@ int main(int argc, char **argv) {
         /* Anything the page asked to have done later. A page that calls
            setTimeout and is never called back is not slow: it is stopped
            part of the way through whatever it was doing. */
-        if (jsdom_live() && jsdom_timers() && jsdom_changed()) {
+        jd_timer_slice = theater ? 2 : 0;
+        /* A completed response gets its turn before a delayed timeout
+           can abort it. Only one request pump per pass. */
+        int early_network = theater && jsdom_live() && jd_requests_under_way();
+        int page_changed = early_network && jsdom_requests() && jsdom_changed();
+        if (jsdom_live() && jsdom_timers() && jsdom_changed()) page_changed = 1;
+        if (page_changed) {
             relayout(view_w - UI_PAD * 2);
             dirty = 1;
         }
@@ -6570,7 +6664,7 @@ int main(int argc, char **argv) {
 
         /* And anything it asked the network for: started, and the answers
            that have come handed over (asks, below). */
-        if (jsdom_live() && jsdom_requests() && jsdom_changed()) {
+        if (!early_network && jsdom_live() && jsdom_requests() && jsdom_changed()) {
             relayout(view_w - UI_PAD * 2);
             dirty = 1;
         }

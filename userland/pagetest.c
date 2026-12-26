@@ -237,6 +237,10 @@ static int ask_take(const char *url, int left, const char *text) {
     return -1;
 }
 
+static int defer_slow_script(const char *src) {
+    return src && find_in(src, "slow.js");
+}
+
 static int fake_sask_start(const char *src) {
     if (find_in(src, "missing")) { ask_note(src); return -2; }
     if (find_in(src, "slow.js")) return ask_take(src, 3, "order.push('slow ran');");
@@ -1923,6 +1927,27 @@ int main(void) {
             sleep_ms(10);
         }
         oks("the page's own site's scripts are asked for first", ask_order, "b.js c.js d.js a.js e.js");
+        /* A deferred interface bundle takes no slot. The player script
+           can finish and the interface still runs once when enabled. */
+        ask_order[0] = 0;
+        load("<body><script>window.order=[];"
+             "['slow.js','fast.js'].forEach(function (url) {"
+             " var s=document.createElement('script'); s.src=url; document.head.appendChild(s); });"
+             "</script></body>");
+        run_scripts(&page, err, (int)sizeof(err), 0);
+        jd_defer_script = defer_slow_script;
+        ask_budget = 8;
+        for (int k = 0; k < 4; k++) {
+            jsdom_timers();
+            jsdom_requests();
+            sleep_ms(10);
+        }
+        oks("a deferred script leaves the request slot free", ask_order, "fast.js");
+        ok("the deferred script stays queued without polling", jd_nsq == 1 && !jd_scripts_waiting());
+        jd_defer_script = 0;
+        for (int k = 0; k < 5; k++) jsdom_requests();
+        oks("the queued script resumes once", ask_order, "fast.js slow.js");
+        ok("no script remains queued", !jd_nsq);
         jsdom_script_asks_with(0, 0, 0);
 
         jsdom_asks_with(fake_ask_start, fake_ask_poll, fake_ask_end);

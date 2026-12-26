@@ -87,8 +87,8 @@ runs on the machine zelr boots.
 
 ## running it on Windows
 
-To run 0.232.5, download **zelr.iso** from the
-[release page](https://github.com/blavese/zelr/releases/tag/v0.232.5)
+To run 0.232.6, download **zelr.iso** from the
+[release page](https://github.com/blavese/zelr/releases/tag/v0.232.6)
 and boot it as a virtual DVD in QEMU. Give the machine at least 512 MiB
 for browsing and attach Intel HD Audio for sound. From the directory
 where the ISO is saved, with QEMU on the path, run
@@ -1737,12 +1737,18 @@ while waiting for the first frame.
 **YouTube playback is experimental.** Click a video title or thumbnail to
 load the full watch page directly. Zelr requests playback once when the
 player has video metadata. If YouTube waits for input, click Play.
-Videos opened from the feed or search fill the browser window once decoded.
+Watch links, including direct URLs, fill the browser window once decoded.
+Video view defers YouTube's desktop interface while the player is active.
+Selecting Page lets the interface finish loading, which can take several seconds.
+If no picture arrives within 20 seconds of deferring the interface, the
+browser lets it load automatically.
 Click the picture to pause or resume. Use Page and Video, or Ctrl+T, to
 switch between the site and the window-sized picture.
 The bottom bar shows Zelr's own playback controls. Click or drag the
 timeline to jump, or use Ctrl+Left and Ctrl+Right for ten-second steps.
-A jump outside the buffered range can wait for YouTube to supply more data.
+For a buffered jump, the decoder starts at a keyframe and works forward
+to the selected picture before resuming audio. A jump outside the buffered
+range can wait for YouTube to supply more data.
 When the home page has no recommendations, a labeled shelf shows real
 search results for nature documentaries.
 Ctrl+R opens the reader for descriptions and comments. Ctrl+U returns
