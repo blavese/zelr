@@ -349,9 +349,9 @@ to answer the first time. `browser example.com`,
 or the browser in the launcher, shows the same page laid out rather than as
 markup. Anything typed at it that is not an address is something to look
 for, so `browser how an operating system boots` comes back with results, and
-clicking one goes to the page. The middle button on a link, or a click with
-ctrl held, opens it in a window of its own and leaves the page where it is;
-ctrl+N opens another window on the start page. A page's own `window.open`
+clicking one goes to the page. Middle-click or Ctrl+click a link to queue
+it in a background tab. Shift+click opens another window in regular browsing.
+Ctrl+N opens another window on the start page. A page's own `window.open`
 opens one too, when it is asked for in the reader's click or key and not
 otherwise. The right button opens a menu of what can be done with what is
 under it: a link opened, opened in a window of its own, its address copied
@@ -685,7 +685,8 @@ instead.
     python tools/printcheck.py  press print screen, decode the PNG here, compare it with the screen
     python tools/viewcheck.py   open pictures by name and from Files, walk the folder, count the colours
     python tools/localcheck.py  open a site on the disk in the browser; a web page asks for one of its files
-    python tools/opencheck.py   open links in new windows: the middle button, ctrl and a click, ctrl+N
+    python tools/opencheck.py   open separate windows with Shift+click or Ctrl+N
+    python tools/tablinks.py    queue links, reorder tabs and check private history
     python tools/menucheck.py   the browser's right button menu: a link, a picture and the page, each row
     python tools/selectcheck.py  drag over a page's words, copy them, and read the clipboard back
     python tools/historycheck.py  the browser's history kept, listed, suggested in the bar and forgotten
@@ -1778,13 +1779,20 @@ the browser tries the next compatible source listed by the page. It keeps
 the volume and mute settings. Video boxes use the page's CSS aspect ratio
 while waiting for the first frame.
 
-**Browser tabs and privacy.** Ctrl+T opens a tab outside video view.
-Right-click a link to open it in another tab. Ctrl+Tab cycles through tabs,
-Ctrl+1 through Ctrl+8 select by position, and Ctrl+9 selects the last tab.
-Ctrl+W closes the current tab. Ctrl+Shift+T reopens the last closed regular
-page with its scroll position while history is enabled. Only the active tab
-runs. Switching back reloads the page, so save unfinished work before
-switching.
+**Browser tabs and privacy.** Ctrl+T opens a tab outside video view and
+selects the address field. Middle-click or Ctrl+click a link to queue it
+without interrupting the current page. A dot marks a queued link. Its page
+loads when you select it. Browser settings lets you switch these gestures
+to new windows. Right-click a link to open it immediately in a new tab.
+
+Drag tabs to reorder them. Middle-click a tab or use its close button to
+close it, including a background tab. Ctrl+Tab and Ctrl+Page Down advance.
+Ctrl+Shift+Tab and Ctrl+Page Up go back. Ctrl+1 through Ctrl+8 select by
+position and Ctrl+9 selects the last tab. Ctrl+W closes the active tab.
+Ctrl+Shift+T reopens the last closed regular page with its scroll position
+while history is enabled. Only the active tab runs. Returning to a tab
+reloads it without adding a second visit to history. Save unfinished work
+before switching.
 
 Ctrl+Shift+P opens a private tab. Private tabs share temporary cookies until
 the last one closes. Private visits stay out of history and closed-tab

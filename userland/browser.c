@@ -154,7 +154,7 @@ typedef struct { char text[URL_TEXT]; int scroll; } hist_t;
 #define OPTIONS_ADDRESS "about:settings"
 typedef struct {
     hist_t *entries;
-    int count, at, priv;
+    int count, at, priv, pending;
     char name[96];
     jstore session;
 } browser_tab;
@@ -162,11 +162,13 @@ static hist_t first_history[HIST_MAX];
 static hist_t *hist = first_history;
 static browser_tab tabs[TAB_MAX];
 static int tab_count = 1, tab_index, private_tab;
-enum { TAB_NEW = TAB_MAX, TAB_PRIVATE, TAB_CLOSE, TAB_REOPEN };
+enum { TAB_NEW = TAB_MAX, TAB_PRIVATE, TAB_CLOSE, TAB_REOPEN, TAB_BACKGROUND };
+static int tab_held = -1, tab_middle = -1, tab_close_hit, tab_resume, tab_focus;
+static int links_in_tabs = 1;
 /* Only the last public address and scroll position, never form data. */
 static hist_t closed_page;
 static int tab_request = -1;
-static char tab_url[URL_TEXT];
+static char tab_url[URL_TEXT], tab_label[96];
 static cookie_t spare_jar[CK_MAX];
 static jstore spare_local;
 static int private_count;
@@ -4717,7 +4719,12 @@ static void browser_settings(int width) {
         "<a href='about:settings?visits'>",
         remember_visits ? "Saving visits - pause" : "Paused - resume",
         "</a> &nbsp; <a href='about:history'>Manage history</a></div>"
-        "<div><b>Tabs</b><p>Ctrl+T opens a tab. Ctrl+W closes it. Ctrl+Tab switches. "
+        "<div><b>Tabs</b><p>Middle-click or Ctrl+click links to open them in ",
+        links_in_tabs ? "<a style='color:#545ca4' href='about:settings?links'>background tabs</a>" :
+                        "<a style='color:#147362' href='about:settings?links'>new windows</a>",
+        ". Click to change. Shift+click opens a new window. A background tab "
+        "loads when you select it.</p><p>Drag tabs to reorder. Middle-click a tab to close it. "
+        "Ctrl+T opens a tab. Ctrl+W closes it. Ctrl+Tab, Ctrl+Page Up and Ctrl+Page Down switch tabs. "
         "Ctrl+1 through Ctrl+8 select a tab. Ctrl+9 selects the last tab. "
         "Inactive tabs reload when selected. Save your work first.</p>"
         "<p>Right-click a link to open it in a tab. Ctrl+Shift+T reopens the last closed "
@@ -6017,7 +6024,7 @@ static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, in
 /* What the console is told of a page once it is all there: where it
    landed, its title and the status. */
 static char announce_at[URL_TEXT];
-static int  announce_owed, pics_relayout, pics_laid_at;
+static int  announce_owed, announce_resume, pics_relayout, pics_laid_at;
 
 /* Another browser, on an address or (0) the start page: a program of its
    own, so each window's page, scripts and memory are its own, and closing
@@ -6067,6 +6074,7 @@ static int follow_link(const char *href, const char *joined) {
             }
             data_action = DATA_IDLE;
             if (w_same(href, OPTIONS_ADDRESS "?cancel")) return 1;
+            if (w_same(href, OPTIONS_ADDRESS "?links")) { links_in_tabs = !links_in_tabs; return 1; }
             if (w_same(href, OPTIONS_ADDRESS "?cookies")) { ck_partitioned = !ck_partitioned; return 1; }
             if (w_same(href, OPTIONS_ADDRESS "?visits")) { remember_visits = !remember_visits;
                 memset(&closed_page, 0, sizeof(closed_page));
@@ -6296,7 +6304,7 @@ static int menu_do(int act) {
 }
 
 static void announce_page(void) {
-    if (announce_owed) hs_note(announce_at, title);
+    if (announce_owed && !announce_resume) hs_note(announce_at, title);
     announce_owed = 0;
     puts("browser: ");
     puts(announce_at);
@@ -6307,21 +6315,95 @@ static void announce_page(void) {
     putc('\n');
 }
 
+/* Capture the link caption at click time. The next round of page scripts
+   can remove the link before the background tab is created. */
+static void tab_queue(int link, const char *address) {
+    tab_request = TAB_BACKGROUND;
+    w_copy(tab_url, URL_TEXT, address, URL_TEXT);
+    int n = 0, cap = (int)sizeof(tab_label);
+    for (int i = 0; !private_tab && i < page.nitems && n < cap-2; i++) {
+        const litem *it = &page.items[i];
+        if (it->kind != LK_TEXT || it->link != link || it->at < 0) continue;
+        const char *p = page.text + it->at;
+        if (!*p) continue;
+        if (n) tab_label[n++] = ' ';
+        while (*p && n < cap-1) tab_label[n++] = *p++;
+    }
+    tab_label[n] = 0;
+}
+
+/* An inactive tab owns its history and session. Never touch the live
+   renderer when closing a neighbour or rearranging the strip. */
+static void tab_remove(int index) {
+    browser_tab *gone = &tabs[index];
+    if (gone->priv) private_count--;
+    else if (remember_visits && gone->at >= 0 &&
+             !w_starts_fold(gone->entries[gone->at].text, "about:"))
+        memcpy(&closed_page, &gone->entries[gone->at], sizeof(closed_page));
+    tab_dispose_store(&gone->session);
+    if (gone->entries == first_history) memset(first_history, 0, sizeof(first_history));
+    else free(gone->entries);
+    tab_count--;
+    for (int i = index; i < tab_count; i++) memcpy(&tabs[i], &tabs[i+1], sizeof(browser_tab));
+    tabs[tab_count] = (browser_tab){0};
+    if (index < tab_index) tab_index--;
+    if (!private_count && !private_tab) {
+        memset(spare_jar, 0, sizeof(spare_jar));
+        tab_dispose_store(&spare_local);
+    }
+}
+
+static void tab_move(int from, int to) {
+    if (from == to) return;
+    browser_tab moved;
+    memcpy(&moved, &tabs[from], sizeof(moved));
+    int step = from < to ? 1 : -1;
+    for (int i = from; i != to; i += step)
+        memcpy(&tabs[i], &tabs[i+step], sizeof(moved));
+    memcpy(&tabs[to], &moved, sizeof(moved));
+    if (tab_index == from) tab_index = to;
+    else if (from < tab_index && tab_index <= to) tab_index--;
+    else if (to <= tab_index && tab_index < from) tab_index++;
+}
+
 /* Keep one live renderer. A suspended tab owns only navigation entries,
    its session storage and a title. Never replay POST bodies on activation. */
 static int tab_activate(int request) {
+    tab_held = tab_middle = -1;
     if (request < 0 || request == tab_index) return 0;
     int reopen = request == TAB_REOPEN;
     if (reopen && (private_tab || !closed_page.text[0])) {
         say("No recently closed tab available", 0);
         return 0;
     }
-    int create = request == TAB_NEW || request == TAB_PRIVATE || reopen;
+    int create = request == TAB_NEW || request == TAB_PRIVATE || request == TAB_BACKGROUND || reopen;
     if (create && tab_count >= TAB_MAX) { say("Close a tab before opening another", 0); return 0; }
     if (request == TAB_CLOSE && tab_count == 1) return -1;
     if (request < TAB_MAX && request >= tab_count) return 0;
     hist_t *entries = create ? malloc(sizeof(first_history)) : 0;
     if (create && !entries) { say("Not enough memory for another tab", 0); return 0; }
+    if (request == TAB_BACKGROUND) {
+        /* Store only the destination. Opening links this way keeps forms,
+           timers and media on the current page running without interruption. */
+        browser_tab *next = &tabs[tab_count++];
+        *next = (browser_tab){.entries = entries, .count = 1, .priv = private_tab, .pending = 1};
+        entries[0].scroll = 0;
+        w_copy(entries[0].text, URL_TEXT, tab_url, URL_TEXT);
+        url_t dest;
+        const char *label = tab_label;
+        if (!label[0] && !private_tab && url_parse(tab_url, &dest)) {
+            label = dest.host;
+            if (w_starts_fold(tab_url, "file:")) {
+                label = dest.path;
+                for (const char *p = dest.path; *p; p++) if (*p == '/' && p[1]) label = p+1;
+            }
+        }
+        w_copy(next->name, sizeof(next->name), private_tab ? "Private" :
+               label[0] ? label : "New tab", sizeof(next->name));
+        if (private_tab) private_count++;
+        say("Link ready in a background tab", 0);
+        return 2;
+    }
     if (announce_owed) announce_page();
     if (hist_at >= 0) hist[hist_at].scroll = scroll;
     browser_tab *old = &tabs[tab_index];
@@ -6342,15 +6424,7 @@ static int tab_activate(int request) {
         request = tab_count++;
         tabs[request] = (browser_tab){ .entries = entries, .at = -1, .priv = priv };
     } else if (request == TAB_CLOSE) {
-        if (private_tab) private_count--;
-        else if (remember_visits && hist_at >= 0 && !w_starts_fold(hist[hist_at].text, "about:"))
-            memcpy(&closed_page, &hist[hist_at], sizeof(closed_page));
-        tab_dispose_store(&old->session);
-        if (hist == first_history) memset(hist, 0, sizeof(first_history));
-        else free(hist);
-        tab_count--;
-        for (int i = tab_index; i < tab_count; i++) memcpy(&tabs[i], &tabs[i+1], sizeof(browser_tab));
-        tabs[tab_count] = (browser_tab){0};
+        tab_remove(tab_index);
         request = tab_index < tab_count ? tab_index : tab_count-1;
     }
     data_action = DATA_IDLE;
@@ -6372,6 +6446,9 @@ static int tab_activate(int request) {
         tab_dispose_store(&spare_local);
     }
     private_tab = next->priv;
+    tab_resume = !create && !next->pending;
+    tab_focus = create && !reopen && !tab_url[0];
+    next->pending = 0;
     jd_stores[1] = next->session;
     next->session = (jstore){0};
     hist = next->entries;
@@ -6393,26 +6470,87 @@ static int tab_activate(int request) {
     return 1;
 }
 
+static int tab_width(int w) {
+    int width = (w-8) / tab_count;
+    return width > 220 ? 220 : width;
+}
+
+static int tab_at(const ui_input *in, int width) {
+    if (width < 4 || in->my < BAR_H || in->my >= BAR_H+TAB_H-2 || in->mx < 5) return -1;
+    int index = (in->mx-5) / width;
+    return index < tab_count && (in->mx-5)%width < width-3 ? index : -1;
+}
+
+static int tab_pointer(ui_input *in, int w) {
+    if (TOOLBAR_H == BAR_H || menu_open || (bar.focused && sg_n)) {
+        tab_held = tab_middle = -1;
+        return 0;
+    }
+    int width = tab_width(w), over = tab_at(in, width);
+    int close_hit = over >= 0 && width >= 72 && in->mx >= 5+(over+1)*width-28;
+    int close = -1;
+    if (in->middle_pressed) tab_middle = over;
+    if (in->middle_released && tab_middle >= 0) {
+        if (over == tab_middle) close = over;
+        tab_middle = -1;
+        in->middle_released = 0;
+    }
+    if (in->pressed) {
+        tab_held = over;
+        tab_close_hit = close_hit;
+    }
+    if (tab_held >= 0) {
+        in->pressed = 0;
+        if (in->released) {
+            in->released = 0;
+            if (over == tab_held) {
+                if (tab_close_hit && close_hit) close = over;
+                else if (!tab_close_hit && !close_hit) tab_request = over;
+            } else if (!tab_close_hit && over >= 0) tab_move(tab_held, over);
+            tab_held = -1;
+        }
+        if (close < 0) return 1;
+    }
+    if (close < 0) return 0;
+    tab_held = tab_middle = -1;
+    if (close == tab_index) tab_request = TAB_CLOSE;
+    else tab_remove(close);
+    return 1;
+}
+
 static void tab_strip(surface *s, ui_input *in, ui_theme *t, int w) {
     if (TOOLBAR_H == BAR_H) return;
-    int width = (w-8) / tab_count;
-    if (width > 220) width = 220;
+    int width = tab_width(w), hover = tab_at(in, width);
+    if (width < 8) return;
     for (int i = 0; i < tab_count; i++) {
         int x = 5+i*width, y = BAR_H;
         int priv = tabs[i].priv;
         int active = i == tab_index;
         const char *label = active ? title : tabs[i].name;
-        int over = ui_hit(in, x, y, width-3, TAB_H-2);
+        int over = hover == i;
+        int close = width >= 72 && (active || over || width >= 128);
         ui_round_outline(s, x, y, width-3, TAB_H-3, 9, active ? t->well : t->panel,
                          active || over ? t->accent : t->stroke);
-        if (priv) rect(s, x+7, y+7, 3, 15, 0x966be0);
-        if (width >= 48) face_draw_clip(s, x+13, y+6, x+12, x+width-28,
+        if (priv && width >= 14) rect(s, x+6, y+7, 3, 15, 0x966be0);
+        else if (tabs[i].pending && width >= 24) ui_round(s, x+5, y+12, 5, 5, 2, t->accent, 255);
+        if (active && width >= 38) rect(s, x+12, y+TAB_H-5, width-27, 2, priv ? 0x966be0 : t->accent);
+        if (width >= 58) face_draw_clip(s, x+13, y+6, x+12, x+width-(close ? 28 : 8),
                                         priv ? "Private" : label, t->fg, UI_FACE_BODY);
-        if (width > 28) face_centred(s, x+width-27, y, 22, 28, active ? "x" : "", t->dim, UI_FACE_BODY);
-        if (over && in->released) {
-            in->released = 0;
-            tab_request = active && width > 28 && in->mx >= x+width-28 ? TAB_CLOSE : i;
+        else if (width >= 22) {
+            char digit[2] = {(char)('1'+i), 0};
+            face_centred(s, x+4, y, width-5, 28, digit, t->fg, UI_FACE_BODY);
         }
+        if (close) {
+            int cx = x+width-17, cy = y+14;
+            int hot = over && in->mx >= x+width-28;
+            if (hot) ui_round(s, cx-9, cy-9, 18, 18, 9, t->accent, 50);
+            for (int j = -3; j <= 3; j++) {
+                rect(s, cx+j, cy+j, 2, 2, t->dim);
+                rect(s, cx+j, cy-j, 2, 2, t->dim);
+            }
+        }
+        if (over && tab_held >= 0 && i != tab_held && !tab_close_hit)
+            rect(s, x+(i > tab_held ? width-5 : 0), y+3, 3, TAB_H-8, t->accent);
     }
 }
 
@@ -6882,6 +7020,13 @@ int main(int argc, char **argv) {
             if (in.nkeys >= UI_KEYS) break;
         }
         if (closing) break;
+        if (tab_pointer(&in, w)) {
+            dirty = 1;
+            view_y = TOOLBAR_H+3;
+            view_h = h-view_y-UI_ROW-3;
+            if (view_h < 40) view_h = 40;
+            css_view_h = view_h;
+        }
         /* Pointer motion over a movie must not turn a buffered frame into
            a full page script and layout pass. Handle the native controls
            here, before timers, and dispatch page events on the next pass. */
@@ -6957,6 +7102,8 @@ int main(int argc, char **argv) {
                     break;
                 }
                 if (letter == 't' && in.key_shift[ki]) tab_request = TAB_REOPEN;
+                else if (k == KEY_PAGE_UP) tab_request = (tab_index+tab_count-1)%tab_count;
+                else if (k == KEY_PAGE_DOWN) tab_request = (tab_index+1)%tab_count;
                 else if (k == '9') tab_request = tab_count - 1;
                 else if (k >= '1' && k <= '8' && (int)(k - '1') < tab_count) tab_request = k - '1';
                 else if (letter == 't' && !watch_picture()) tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
@@ -7340,12 +7487,15 @@ int main(int argc, char **argv) {
         if (tab_request >= 0) {
             int changed = tab_activate(tab_request);
             tab_request = -1;
-            tab_url[0] = 0;
+            tab_url[0] = tab_label[0] = 0;
             if (changed < 0) break;
             if (changed) {
-                want_load = dirty = 1;
+                dirty = 1;
+                if (changed == 1) want_load = 1;
                 view_y = TOOLBAR_H + 3;
                 view_h = h - view_y - UI_ROW - 3;
+                if (view_h < 40) view_h = 40;
+                css_view_h = view_h;
                 in.pressed = in.released = in.middle_released = 0;
                 scrolled = 0;
             }
@@ -7458,6 +7608,13 @@ int main(int argc, char **argv) {
             frames_alone = frames_whole = 0;
             /* Said once its pictures are in too (announce_page), which is
                what anything reading the console takes this line to mean. */
+            announce_resume = tab_resume;
+            tab_resume = 0;
+            if (tab_focus) {
+                if (focus_node >= 0) give_focus(-1);
+                bar.focused = bar_fresh = 1;
+                tab_focus = 0;
+            }
             announce_owed = 1;
             if (!npic_wait) announce_page();
             laid_for = view_w;
@@ -7734,18 +7891,18 @@ int main(int argc, char **argv) {
                 || lay_control_kind(&doc, node_under) == CTL_NONE))
             give_focus(-1);
 
-        /* A link with the middle button, or clicked with ctrl held, opens
-           in a window of its own, and this page stays where it is. The page
+        /* Middle-click or Ctrl+click leaves this page in place. The page
            has had a ctrl click already, told it was one, and may have kept
            it; a middle click is never a page's click. */
-        if (over_link >= 0 && (in.middle_released || (in.released && in.ctrl))) {
+        if (over_link >= 0 && (in.middle_released || (in.released && (in.ctrl || in.shift)))) {
             in.released = 0;
             url_t next;
             const char *href = page.text + page.links[over_link].href;
             if (!w_starts_fold(href, "play:") && link_target(over_link, &next)) {
                 char text_of[URL_TEXT];
                 url_text(&next, text_of, sizeof(text_of));
-                open_window(text_of);
+                if (links_in_tabs && !in.shift) tab_queue(over_link, text_of);
+                else open_window(text_of);
                 dirty = 1;
             }
         }

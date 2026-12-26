@@ -7,10 +7,11 @@ page's router does, unless ctrl was held. The browser says on the console
 what it loaded and when it starts another window ("browser window: a new
 one for ADDRESS"); each step waits for that, then counts the screen.
 
-  - the middle button on the link to b opens b in a new window; a stays on
+  - Shift and the middle button on the link to b open b in a new window; a stays on
     a, which shows beside b and fills the screen again once b is closed;
-  - ctrl and a click on the same link does the same;
-  - ctrl and a click on the router's link gets past the router, since the
+  - Shift and a click on the same link does the same;
+  - the Tabs setting also allows Ctrl+click to open a window;
+  - Ctrl and a click on the router's link gets past the router, since the
     page is told ctrl was held, and opens c;
   - a click on a block whose script calls window.open opens b in a new
     window (a window asked for in the reader's click, and only then);
@@ -96,7 +97,7 @@ def main():
         print(r.stdout[-800:], r.stderr[-800:])
         return c.report(keep=keep)
 
-    vm = Guest(IMAGE, memory=256, reuse=True, keep=True)
+    vm = Guest(IMAGE, memory=256, reuse=True, keep=True, extra=["-audio", "none", "-nic", "none"])
     try:
         vm.wait_boot()
         vm.type("desktop\n")
@@ -140,13 +141,16 @@ def main():
         mark = len(vm.serial())
         at = centre(TO_B)
         if at:
-            mon.click(at[0], at[1], button=4)
+            mon.move_to(*at)
+            mon.send("sendkey shift 1200", settle=0.25)
+            mon.send("mouse_button 4", settle=0.25)
+            mon.send("mouse_button 0", settle=0.75)
         told = said_since(mark, "browser window: a new one for file:///home/open/b.htm", 30)
         came = said_since(mark, "browser: file:///home/open/b.htm -- page b", 60)
         _, _, _, shot, both = mon.wait_screen(
             "open-mid", lambda w, h, px: count_in(px, w, SCREEN, BLUE) > 100000
             and count_in(px, w, SCREEN, RED) > 5000, timeout=30)
-        c.add("the middle button on a link opens it in a new window", bool(at) and told and came, shot)
+        c.add("Shift and middle-click open a link in a new window", bool(at) and told and came, shot)
         c.add("and the first page shows beside it, still itself (b loaded %d times)"
               % times_said(mark, "browser: file:///home/open/b.htm --"),
               both and times_said(mark, "browser: file:///home/open/b.htm --") == 1, shot)
@@ -156,12 +160,12 @@ def main():
         c.add("closing the new window leaves page a, not loaded again",
               back and times_said(mark, "browser: file:///home/open/a.htm --") == 0, shot)
 
-        # ctrl held and the left button, on the same link.
+        # Shift held and the left button, on the same link.
         mark = len(vm.serial())
         at = centre(TO_B)
         if at:
             mon.move_to(at[0], at[1])
-            mon.send("sendkey ctrl 2500", settle=0.3)
+            mon.send("sendkey shift 1500", settle=0.3)
             mon.send("mouse_button 1", settle=0.4)
             mon.send("mouse_button 0", settle=0.5)
         told = said_since(mark, "browser window: a new one for file:///home/open/b.htm", 30)
@@ -169,12 +173,36 @@ def main():
         _, _, _, shot, both = mon.wait_screen(
             "open-ctrl", lambda w, h, px: count_in(px, w, SCREEN, BLUE) > 100000
             and count_in(px, w, SCREEN, RED) > 5000, timeout=30)
-        c.add("so does a click with ctrl held", bool(at) and told and came and both, shot)
+        c.add("so does a click with Shift held", bool(at) and told and came and both, shot)
         if told:                            # only a window that came: else it is page a
             mon.send("sendkey alt-q", settle=1.0)
-        time.sleep(2.0)                     # ctrl has come up
+        time.sleep(2.0)                     # Shift has come up
         _, _, _, shot, back = page_a_whole("open-ctrl-closed")
         c.add("and page a is still there after", back, shot)
+
+        # Select the window preference in the browser's own settings.
+        mon.send("sendkey ctrl-comma", settle=1.0)
+        mon.send("sendkey end", settle=0.8)
+        w, h, px, _ = mon.screen("open-tabs")
+        toggle = box_of(w, h, px, (0x54, 0x5c, 0xa4))
+        if toggle:
+            mon.click((toggle[0]+toggle[2])//2, (toggle[1]+toggle[3])//2)
+            mon.move_to(712, 240)
+            time.sleep(0.8)
+            mon.send("sendkey end", settle=0.8)
+        # A hovered link is painted in the browser's hover colour. The
+        # new caption "new windows" is shorter than "background tabs".
+        def changed(w, h, px):
+            if not toggle:
+                return False
+            link = box_of(w, h, px, (0x14, 0x73, 0x62)) or box_of(w, h, px, (8, 66, 160))
+            return link and 60 < link[2]-link[0] < toggle[2]-toggle[0]-10
+
+        _, _, _, shot, switched = mon.wait_screen("open-preference", changed, timeout=6)
+        c.add("Tabs can switch the link preference to windows", switched, shot)
+        mon.send("sendkey ctrl-l", settle=0.4)
+        keys("/home/open/a.htm\n")
+        page_a_whole("open-a-again")
 
         # The router's link: kept by the page for a plain click, it lets a
         # click with ctrl through because the page is told.
@@ -182,7 +210,7 @@ def main():
         at = centre(TO_C)
         if at:
             mon.move_to(at[0], at[1])
-            mon.send("sendkey ctrl 2500", settle=0.3)
+            mon.send("sendkey ctrl 1500", settle=0.3)
             mon.send("mouse_button 1", settle=0.4)
             mon.send("mouse_button 0", settle=0.5)
         told = said_since(mark, "browser window: a new one for file:///home/open/c.htm", 30)
