@@ -23,6 +23,7 @@ typedef enum {
     WALLPAPER_ORBS,
     WALLPAPER_PULSE,
     WALLPAPER_BLOOM,        /* deep colour with soft lights in it */
+    WALLPAPER_LAKE,
     WALLPAPER_COUNT
 } wallpaper_t;
 

@@ -2278,6 +2278,23 @@ int main(void) {
         jsdom_request_with(0);
     }
     {
+        url_t embedded;
+        char isolated[128];
+        url_parse("https://media.example.org/video", &embedded);
+        ck_forget_all();
+        w_copy(ck_top, URL_HOST, "first.example", URL_HOST);
+        ck_take_one(&embedded, "player=one; Path=/");
+        ck_header(&embedded, isolated, sizeof(isolated));
+        oks("embedded player retains cookies on its original host", isolated, "player=one");
+        w_copy(ck_top, URL_HOST, "second.example", URL_HOST);
+        ck_header(&embedded, isolated, sizeof(isolated));
+        oks("embedded cookies do not cross top-level hosts", isolated, "");
+        ck_take_one(&embedded, "player=two; Path=/");
+        w_copy(ck_top, URL_HOST, "first.example", URL_HOST);
+        ck_header(&embedded, isolated, sizeof(isolated));
+        oks("another host cannot overwrite the original partition", isolated, "player=one");
+        ck_top[0] = 0;
+        ck_forget_all();
         /* The server's cookies, one of them HttpOnly, then the page's go at
            them. */
         ck_forget_all();

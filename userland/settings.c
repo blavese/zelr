@@ -63,11 +63,11 @@ static const char *const PRESET_NAMES[UI_PRESETS] = {
     "Teal", "Indigo", "Amber", "Rose", "Slate", "Lime"
 };
 
-#define N_WALLPAPERS 12
+#define N_WALLPAPERS 13
 #define WALLPAPER_COLS 4
 static const char *const WALLPAPERS[N_WALLPAPERS] = {
     "Plain", "Grid", "Dots", "Gradient", "Stars", "Waves", "Weave",
-    "Aurora", "Rain", "Orbs", "Pulse", "Bloom"
+    "Aurora", "Rain", "Orbs", "Pulse", "Bloom", "Lake"
 };
 
 static const char *const HIDE_NAMES[3] = {
@@ -608,7 +608,7 @@ static int page_desktop(surface *s, ui_input *in, ui_theme *t,
     y = ui_section(s, t, x, y, w, "Wallpaper");
     {
         knob *k = K("wallpaper");
-        int at = k ? k->value : 11;
+        int at = k ? k->value : 12;
         for (int i = 0; i < N_WALLPAPERS; i++) {
             int col = i % WALLPAPER_COLS, r = i / WALLPAPER_COLS;
             int bx = x + col * 96, by = y + r * (UI_BTN_H + UI_GAP);

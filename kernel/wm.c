@@ -1413,7 +1413,7 @@ static int desk_icon_at(int mx, int my) {
     return -1;
 }
 
-/* A fold of light across the default Glass background. Coordinates
+/* A fold of light across the Glass Bloom background. Coordinates
    are normalised to keep the curves on portrait and wide screens. */
 static void glass_bloom(int w, int h) {
     int l, top, right, bottom;
@@ -1451,6 +1451,30 @@ static void glass_bloom(int w, int h) {
    moves on at the next whole frame, a twelfth of a second away at most. */
 static u64 wall_now;
 
+/* Fixed-size palette and pixel data only. No file parser in the kernel.
+   Cover and centre the image, including after a VM resolution change. */
+extern const u32 lake_palette[256];
+extern const u8 lake_pixels[720][1152];
+
+static void paint_lake(int w, int h) {
+    int left, top, right, bottom;
+    fb_clip_get(&left, &top, &right, &bottom);
+    int step = 1152 * 65536 / w;
+    if (720 * 65536 / h < step) step = 720 * 65536 / h;
+    int ox = (1152*65536 - w*step) / 2, oy = (720*65536 - h*step) / 2;
+    for (int y = top; y < bottom; y++) {
+        u32 *row = fb_row(y);
+        int v = oy + y*step, j = v >> 16;
+        const u8 *a = lake_pixels[j], *b = lake_pixels[j < 719 ? j+1 : j];
+        for (int x = left, u = ox+left*step; x < right; x++, u += step) {
+            int i = u >> 16, next = i < 1151 ? i+1 : i, blend = (u >> 8) & 255;
+            u32 hi = gfx_mix(lake_palette[a[i]], lake_palette[a[next]], blend);
+            u32 lo = gfx_mix(lake_palette[b[i]], lake_palette[b[next]], blend);
+            row[x] = gfx_mix(hi, lo, (v >> 8) & 255);
+        }
+    }
+}
+
 static void paint_wallpaper(void) {
     const theme_t *t = theme();
     /* All the way down, because the panel no longer covers the bottom of
@@ -1458,6 +1482,9 @@ static void paint_wallpaper(void) {
     int h = (int)fb_height();
 
     switch (t->wallpaper) {
+    case WALLPAPER_LAKE:
+        if (fb_width() && h > 0) paint_lake((int)fb_width(), h);
+        break;
     case WALLPAPER_GRADIENT:
         /* Lit from the top left, which is where a desktop usually is. */
         fb_vgradient(0, 0, (int)fb_width(), h, paper(22), t->desktop);
@@ -1731,7 +1758,7 @@ static wall_key_t wall_key;
 static bool wall_valid;
 
 static bool wall_still(int wp) {
-    return wp == WALLPAPER_GRADIENT || wp == WALLPAPER_BLOOM || wp == WALLPAPER_GRID
+    return wp == WALLPAPER_LAKE || wp == WALLPAPER_GRADIENT || wp == WALLPAPER_BLOOM || wp == WALLPAPER_GRID
         || wp == WALLPAPER_DOTS || wp == WALLPAPER_WEAVE;
 }
 

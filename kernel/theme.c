@@ -132,7 +132,7 @@ static const theme_knob KNOBS[] = {
     { "glows",        "Lights in it",        K(glows),         1,   0,   1,   1 },
     { "wallpaper",    "Wallpaper",           K(wallpaper),     0,   0,
                                              WALLPAPER_COUNT - 1,
-                                             WALLPAPER_BLOOM },
+                                             WALLPAPER_LAKE },
 
     /* --- behaviour ----------------------------------------------------- */
     { "animate",      "Fade rather than snap", K(animate),     1,   0,   1,   1 },

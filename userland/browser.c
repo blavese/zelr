@@ -65,7 +65,9 @@ static void movie_poll(void *context);
  * only for what it uses (the comment above `src`). */
 #define SRC_MAX    (8 * 1024 * 1024)
 /* The bar of buttons and the address across the top of the window. */
-#define TOOLBAR_H (UI_PAD + UI_BTN_H + UI_PAD)
+#define BAR_H (UI_PAD + UI_BTN_H + UI_PAD)
+#define TAB_H 32
+#define TOOLBAR_H (BAR_H + (tab_count > 1 || private_tab ? TAB_H : 0))
 #define DOC_ARENA  (2 * SRC_MAX)
 /* A sheet may be 4 MB: Ubuntu's is 1.1 MB, and cut at a megabyte the rule
    that hides its six notices was never read, so all six were drawn. The
@@ -147,7 +149,30 @@ static cmatch match;
 static cinline inl[DOM_NODES];
 
 typedef struct { char text[URL_TEXT]; int scroll; } hist_t;
-static hist_t hist[HIST_MAX];
+#define TAB_MAX 8
+#define OPTIONS_ADDRESS "about:settings"
+typedef struct {
+    hist_t *entries;
+    int count, at, priv;
+    char name[96];
+    jstore session;
+} browser_tab;
+static hist_t first_history[HIST_MAX];
+static hist_t *hist = first_history;
+static browser_tab tabs[TAB_MAX];
+static int tab_count = 1, tab_index, private_tab;
+enum { TAB_NEW = TAB_MAX, TAB_PRIVATE, TAB_CLOSE };
+static int tab_request = -1;
+static char tab_url[URL_TEXT];
+static cookie_t spare_jar[CK_MAX];
+static jstore spare_local;
+static int private_count;
+static int remember_visits = 1;
+
+/* Browser diagnostics go to the serial console. Keep private addresses,
+   suggestions, titles and selection text out of those messages. */
+static void browser_log(const char *text) { if (!private_tab) puts(text); }
+#define puts browser_log
 static int    hist_n, hist_at = -1;
 
 static url_t    here;
@@ -1023,6 +1048,7 @@ static int match_run(int i, const char *p, const char *q) {
 }
 
 static void publish_text(void) {
+    if (private_tab) { win_set_text(browser_win, "", 0); return; }
     static char buf[4096];
     int n = 0;
     for (int i = 0; i < page.nitems && n < (int)sizeof(buf) - 2; i++) {
@@ -4180,6 +4206,7 @@ static int  hs_len;
 
 static void hs_read(void) {
     hs_len = 0;
+    if (private_tab) { hs_text[0] = 0; return; }
     int fd = open(HISTORY, O_READ);
     if (fd >= 0) {
         int got;
@@ -4209,6 +4236,7 @@ static void hs_when(char *out) {
 }
 
 static void hs_note(const char *addr, const char *ttl) {
+    if (private_tab || !remember_visits) return;
     if (!addr[0] || w_starts_fold(addr, "about:")) return;
     char line[URL_TEXT + 256];
     int n = 0;
@@ -4273,6 +4301,7 @@ static int hs_prev(int *e, hs_line *l) {
 }
 
 static void hs_forget(void) {
+    if (private_tab) return;
     mkdir("/home");
     int fd = open(HISTORY, O_WRITE | O_CREATE | O_TRUNC);
     if (fd >= 0) close(fd);
@@ -4657,6 +4686,36 @@ static void status_compose(void) {
     say_more(status_tail);
 }
 
+static void browser_settings(int width) {
+    char buf[2400];
+    int n = 0;
+    const char *parts[] = {
+        "<title>Browser settings</title><style>body{padding:24px;max-width:680px;background:#f3f5fc;color:#202941}"
+        "div{padding:16px;margin:12px 0;background:white;border-radius:14px;box-shadow:0 3px 8px #13214418}"
+        "a{color:#3454ae}h1{font-size:26px}</style><h1>Browser settings</h1>",
+        "<div><b>Cross-site cookie protection</b><p>Keep embedded sites' cookies separate on each host. "
+        "Switch off if a sign-in or embedded player needs shared cookies.</p><a href='about:settings?cookies'>",
+        ck_partitioned ? "On - turn off" : "Off - turn on",
+        "</a></div><div><b>Browsing history</b><p>Private tabs never add pages to history.</p>"
+        "<a href='about:settings?visits'>",
+        remember_visits ? "Saving visits - pause" : "Paused - resume",
+        "</a> &nbsp; <a href='about:history'>Manage history</a></div>"
+        "<div><b>Tabs</b><p>Ctrl+T opens a tab. Ctrl+W closes it. Ctrl+Tab switches. "
+        "Inactive tabs reload when selected. Save your work first.</p>"
+        "<a href='about:settings?private'>New private tab</a> (Ctrl+Shift+P)"
+        "<p>Private tabs share temporary cookies until the last private tab closes. "
+        "Bookmarks and saved files remain. Sites and your network can still see visits.</p></div>"
+        "<p>Preferences apply to this browser window.</p>"
+    };
+    for (int i = 0; i < (int)(sizeof(parts)/sizeof(parts[0])); i++)
+        for (const char *p = parts[i]; *p && n < (int)sizeof(buf)-1; p++) buf[n++] = *p;
+    buf[n] = 0;
+    int fetched, skipped;
+    build(buf, n, width, 0, &fetched, &skipped);
+    scroll = 0;
+    say("Browser settings", 0);
+}
+
 static void load(const char *address, int width, int keep_scroll) {
     int readers = !site_readers_off;
     int prefer_reader = reader_once, clicked = watch_click;
@@ -4665,6 +4724,7 @@ static void load(const char *address, int width, int keep_scroll) {
     youtube_reader = 0;
     /* What was still coming for the last page is not this one's. */
     pic_wait_drop();
+    ck_top[0] = 0;
     pics_said = 0;
     /* The browser's own pages are no site's: a link on one may go anywhere,
        a file on this machine included, and says nothing of where it came
@@ -4674,6 +4734,7 @@ static void load(const char *address, int width, int keep_scroll) {
         web_referrer_from[0] = 0;
         web_files_ok = 0;
     }
+    if (w_same_fold(address, OPTIONS_ADDRESS)) { browser_settings(width); return; }
     if (w_starts_fold(address, HISTORY_ADDRESS)) {
         if (w_starts_fold(address, HISTORY_ADDRESS "?forget")) {
             hs_forget();
@@ -4739,6 +4800,7 @@ static void load(const char *address, int width, int keep_scroll) {
         }
     }
     url_copy(&here, &u);
+    w_copy(ck_top, URL_HOST, here.host, URL_HOST);
     /* A file is read only for a page that is itself one (fetch.h). */
     web_files_ok = here.secure == URL_FILE;
     say("fetching ", address);
@@ -4815,6 +4877,7 @@ static void load(const char *address, int width, int keep_scroll) {
 
     /* From here on the page is the one asking, under the policy it gave
        if it gave one. */
+    w_copy(ck_top, URL_HOST, here.host, URL_HOST);
     url_text(&here, web_referrer_from, sizeof(web_referrer_from));
     web_referrer_policy = REF_STRICT_CROSS;
     {
@@ -5740,7 +5803,7 @@ static void set_search(const char *what) {
    Files hands one over or a person types it, is a file on this machine. */
 static void go_or_search(const char *typed) {
     while (*typed == ' ') typed++;
-    if (w_same_fold(typed, START_ADDRESS) || w_starts_fold(typed, HISTORY_ADDRESS)) set_address(typed);
+    if (w_same_fold(typed, OPTIONS_ADDRESS) || w_same_fold(typed, START_ADDRESS) || w_starts_fold(typed, HISTORY_ADDRESS)) set_address(typed);
     else if (typed[0] == '/' && typed[1] != '/') {
         char full[URL_TEXT];
         int w = 0;
@@ -5937,6 +6000,11 @@ static int  announce_owed, pics_relayout, pics_laid_at;
    own, so each window's page, scripts and memory are its own, and closing
    one leaves the rest. */
 static void open_window(const char *address) {
+    if (private_tab) {
+        tab_request = TAB_PRIVATE;
+        if (address) w_copy(tab_url, URL_TEXT, address, URL_TEXT);
+        return;
+    }
     /* "browser window:", not "browser:": a line that begins "browser: " is
        a page that finished arriving, and harnesses count them so
        (sitecheck, browsercheck). */
@@ -5967,6 +6035,11 @@ static int follow_link(const char *href, const char *joined) {
         return 0;
     }
     if (w_starts_fold(href, "about:") && hist_at >= 0 && w_starts_fold(hist[hist_at].text, "about:")) {
+        if (w_same_fold(hist[hist_at].text, OPTIONS_ADDRESS)) {
+            if (w_same(href, OPTIONS_ADDRESS "?cookies")) { ck_partitioned = !ck_partitioned; return 1; }
+            if (w_same(href, OPTIONS_ADDRESS "?visits")) { remember_visits = !remember_visits; return 1; }
+            if (w_same(href, OPTIONS_ADDRESS "?private")) { tab_request = TAB_PRIVATE; return 0; }
+        }
         set_address(href);
         push_history(href);
         return 1;
@@ -6194,6 +6267,109 @@ static void announce_page(void) {
     puts(" -- ");
     puts(status);
     putc('\n');
+}
+
+static void tab_dispose_store(jstore *store) {
+    while (store->n) jd_store_drop(store, store->n-1);
+    if (store->items) free(store->items);
+    *store = (jstore){0};
+}
+
+/* Keep one live renderer. A suspended tab owns only navigation entries,
+   its session storage and a title. Never replay POST bodies on activation. */
+static int tab_activate(int request) {
+    if (request < 0 || request == tab_index) return 0;
+    int create = request == TAB_NEW || request == TAB_PRIVATE;
+    if (create && tab_count >= TAB_MAX) { say("Close a tab before opening another", 0); return 0; }
+    if (request == TAB_CLOSE && tab_count == 1) return -1;
+    if (request < TAB_MAX && request >= tab_count) return 0;
+    hist_t *entries = create ? malloc(sizeof(first_history)) : 0;
+    if (create && !entries) { say("Not enough memory for another tab", 0); return 0; }
+    if (announce_owed) announce_page();
+    if (hist_at >= 0) hist[hist_at].scroll = scroll;
+    browser_tab *old = &tabs[tab_index];
+    old->entries = hist;
+    old->count = hist_n;
+    old->at = hist_at;
+    old->priv = private_tab;
+    w_copy(old->name, sizeof(old->name), title, sizeof(old->name));
+    pic_wait_drop();
+    jsdom_close();
+    ahead_drop();
+    asks_drop_all();
+    old->session = jd_stores[1];
+    jd_stores[1] = (jstore){0};
+    if (create) {
+        int priv = request == TAB_PRIVATE;
+        if (priv) private_count++;
+        request = tab_count++;
+        tabs[request] = (browser_tab){ .entries = entries, .at = -1, .priv = priv };
+    } else if (request == TAB_CLOSE) {
+        if (private_tab) private_count--;
+        tab_dispose_store(&old->session);
+        if (hist == first_history) memset(hist, 0, sizeof(first_history));
+        else free(hist);
+        tab_count--;
+        for (int i = tab_index; i < tab_count; i++) memcpy(&tabs[i], &tabs[i+1], sizeof(browser_tab));
+        tabs[tab_count] = (browser_tab){0};
+        request = tab_index < tab_count ? tab_index : tab_count-1;
+    }
+    tab_index = request;
+    browser_tab *next = &tabs[tab_index];
+    if (private_tab != next->priv) {
+        u8 *current = (u8 *)ck_jar, *spare = (u8 *)spare_jar;
+        for (int i = 0; i < (int)sizeof(ck_jar); i++) {
+            u8 byte = current[i];
+            current[i] = spare[i];
+            spare[i] = byte;
+        }
+        jstore tmp = jd_stores[0];
+        jd_stores[0] = spare_local;
+        spare_local = tmp;
+    }
+    if (!private_count) {
+        memset(spare_jar, 0, sizeof(spare_jar));
+        tab_dispose_store(&spare_local);
+    }
+    private_tab = next->priv;
+    jd_stores[1] = next->session;
+    next->session = (jstore){0};
+    hist = next->entries;
+    hist_n = next->count;
+    hist_at = next->at;
+    scroll = 0;
+    if (create) push_history(tab_url[0] ? tab_url : START_ADDRESS);
+    set_address(hist[hist_at].text);
+    nav_from[0] = page_referrer[0] = web_referrer_from[0] = 0;
+    want_go = hist_go = go_is_post = load_post = go_replace = go_is_refresh = 0;
+    focus_node = player = jump_slot = scrub = -1;
+    sg_read = bar.focused = bar_fresh = menu_open = 0;
+    suggest_clear();
+    win_set_text(browser_win, "", 0);
+    return 1;
+}
+
+static void tab_strip(surface *s, ui_input *in, ui_theme *t, int w) {
+    if (TOOLBAR_H == BAR_H) return;
+    int width = (w-8) / tab_count;
+    if (width > 220) width = 220;
+    for (int i = 0; i < tab_count; i++) {
+        int x = 5+i*width, y = BAR_H;
+        int priv = tabs[i].priv;
+        int active = i == tab_index;
+        const char *label = active ? title : tabs[i].name;
+        int over = ui_hit(in, x, y, width-3, TAB_H-2);
+        ui_round_outline(s, x, y, width-3, TAB_H-3, 9, active ? t->well : t->panel,
+                         active || over ? t->accent : t->stroke);
+        if (priv) rect(s, x+7, y+7, 3, 15, 0x966be0);
+        if (width >= 48) face_draw_clip(s, x+13, y+6, x+12, x+width-28,
+                                        priv ? "Private" : label, t->fg, UI_FACE_BODY);
+        if (width > 28) face_centred(s, x+width-27, y, 22, 28, active ? "x" : "", t->dim, UI_FACE_BODY);
+        if (over && in->released) {
+            in->released = 0;
+            tab_request = active && width > 28 && in->mx >= x+width-28 ? TAB_CLOSE : i;
+        }
+    }
 }
 
 /* The watch page can spend seconds rebuilding itself in the middle
@@ -6666,7 +6842,7 @@ int main(int argc, char **argv) {
            a full page script and layout pass. Handle the native controls
            here, before timers, and dispatch page events on the next pass. */
         if (in.pressed || want_load || player != jump_slot || bar.focused || find_field.focused) jump_slot = -1;
-        int cinema = theater && watch_picture() && !menu_open && !bar.focused &&
+        int cinema = tab_request < 0 && theater && watch_picture() && !menu_open && !bar.focused &&
                      !find_field.focused && !want_width && !want_load && !dirty;
         if (cinema && (in.pressed || in.down || in.released) &&
             (scrub >= 0 || in.my >= h - UI_ROW)) {
@@ -6680,7 +6856,7 @@ int main(int argc, char **argv) {
             }
             win_commit_rect(win, 0, h - UI_ROW, w, UI_ROW);
         }
-        if (!want_load && !want_width && !dirty && !in.nkeys && !scrolled &&
+        if (tab_request < 0 && !want_load && !want_width && !dirty && !in.nkeys && !scrolled &&
             (!in.down || (cinema && scrub >= 0)) &&
             !in.released && !in.right_pressed && !in.middle_released && !menu_open &&
             (cinema || (in.mx == last_mx && in.my == last_my)) &&
@@ -6725,6 +6901,14 @@ int main(int argc, char **argv) {
         for (int ki = 0; ki < in.nkeys; ki++) {
             u32 raw = in.keys[ki];
             u32 k = KEY_CODE(raw);
+            if (KEY_CTRL(raw)) {
+                int letter = key_ctrl_letter(raw);
+                if (letter == 't' && !watch_picture()) tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
+                else if (letter == 'p' && in.key_shift[ki]) tab_request = TAB_PRIVATE;
+                else if (letter == 'w') tab_request = TAB_CLOSE;
+                else if (k == '\t') tab_request = (tab_index + (in.key_shift[ki] ? tab_count-1 : 1)) % tab_count;
+                if (tab_request >= 0) { dirty = 1; break; }
+            }
             if (jump_slot >= 0 && jump_slot == player) {
                 if (!KEY_CTRL(raw)) { jump_key(k); dirty = 1; continue; }
                 jump_slot = -1;
@@ -7097,6 +7281,19 @@ int main(int argc, char **argv) {
             dirty = 1;
         }
 
+        if (tab_request >= 0) {
+            int changed = tab_activate(tab_request);
+            tab_request = -1;
+            tab_url[0] = 0;
+            if (changed < 0) break;
+            if (changed) {
+                want_load = dirty = 1;
+                view_y = TOOLBAR_H + 3;
+                view_h = h - view_y - UI_ROW - 3;
+                in.pressed = in.released = in.middle_released = 0;
+                scrolled = 0;
+            }
+        }
         scroll -= scrolled * 48;
 
         int limit = page.height - view_h;
@@ -7508,6 +7705,7 @@ int main(int argc, char **argv) {
 
         /* --- the toolbar --------------------------------------------------- */
         ui_toolbar(&s, &t, w, TOOLBAR_H);
+        tab_strip(&s, &in, &t, w);
         int bx = UI_PAD;
         if (w >= 260) {
             if (ui_button(&s, &in, &t, bx, UI_PAD, 34, "<") && visit_history(-1)) want_load = 1;
@@ -7529,6 +7727,8 @@ int main(int argc, char **argv) {
         int field_w = w - bx - go_w - UI_GAP - UI_PAD;
         int history_button = !finding && w >= 660;
         if (history_button) field_w -= 70 + UI_GAP;
+        int extra = !finding && w >= 530;
+        if (extra) field_w -= 110 + UI_GAP*2;
         if (field_w < 40) field_w = 40;
         sg_bar_x = bx;
         sg_bar_w = field_w;
@@ -7552,6 +7752,18 @@ int main(int argc, char **argv) {
                 face_draw_clip(&s, bx + UI_PAD, ty, bx + 2, bx + field_w - 2,
                                address, t.fg, UI_FACE_BODY);
             }
+        }
+        if (extra) {
+            if (ui_button(&s, &in, &t, bx + field_w + UI_GAP, UI_PAD, 30, "+"))
+                tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
+            bx += 30 + UI_GAP;
+            if (ui_button(&s, &in, &t, bx + field_w + UI_GAP, UI_PAD, 80, "Settings")) {
+                suggest_clear();
+                set_address(OPTIONS_ADDRESS);
+                push_history(address);
+                want_load = 1;
+            }
+            bx += 80 + UI_GAP;
         }
         if (history_button) {
             if (ui_button(&s, &in, &t, bx + field_w + UI_GAP, UI_PAD, 70, "History")) {
@@ -7636,6 +7848,7 @@ int main(int argc, char **argv) {
         }
 
         win_commit(win);
+        if (tab_request >= 0 || want_load) { dirty = 1; continue; }
         browser_wait(win);
     }
 

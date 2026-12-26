@@ -214,6 +214,7 @@ typedef struct {
     char name[CK_NAME];
     char value[CK_VALUE];
     char domain[CK_DOMAIN];
+    char partition[URL_HOST];
     char path[CK_PATH];
     int  secure;
     int  httponly;               /* sent to the server, never shown to a script */
@@ -235,6 +236,16 @@ static inline int ck_domain_ok(const char *host, const char *domain) {
     for (int i = 0; i < d; i++)
         if (w_lower(host[h - d + i]) != w_lower(domain[i])) return 0;
     return d == h || host[h - d - 1] == '.';
+}
+
+/* Browsers supply a top-level host. Command line clients leave it blank.
+   Embedded hosts get distinct cookie namespaces per embedding host. */
+static char ck_top[URL_HOST];
+static int ck_partitioned = 1;
+
+static inline const char *ck_partition(const url_t *u) {
+    if (!ck_partitioned || !ck_top[0] || w_same_fold(ck_top, u->host)) return "";
+    return ck_top;
 }
 
 static inline int ck_path_ok(const char *path, const char *cpath) {
@@ -334,7 +345,7 @@ static inline void ck_take_line(const url_t *u, const char *line, int from_scrip
     int free_slot = -1;
     for (int k = 0; k < CK_MAX; k++) {
         if (!ck_jar[k].used) { if (free_slot < 0) free_slot = k; continue; }
-        if (ck_same(&ck_jar[k], name, domain, path)) {
+        if (w_same_fold(ck_jar[k].partition, ck_partition(u)) && ck_same(&ck_jar[k], name, domain, path)) {
             if (from_script && ck_jar[k].httponly) return;
             if (drop) ck_jar[k].used = 0;
             else {
@@ -348,6 +359,7 @@ static inline void ck_take_line(const url_t *u, const char *line, int from_scrip
     if (drop || free_slot < 0) return;
 
     cookie_t *k = &ck_jar[free_slot];
+    w_copy(k->partition, URL_HOST, ck_partition(u), URL_HOST);
     w_copy(k->name, CK_NAME, name, CK_NAME);
     w_copy(k->value, CK_VALUE, value, CK_VALUE);
     w_copy(k->domain, CK_DOMAIN, domain, CK_DOMAIN);
@@ -378,7 +390,7 @@ static inline int ck_cookies_for(const url_t *u, char *out, int cap, int for_scr
     out[0] = 0;
     for (int i = 0; i < CK_MAX; i++) {
         cookie_t *k = &ck_jar[i];
-        if (!k->used) continue;
+        if (!k->used || !w_same_fold(k->partition, ck_partition(u))) continue;
         if (for_script && k->httponly) continue;
         if (k->secure && !u->secure) continue;
         if (!ck_domain_ok(u->host, k->domain)) continue;
