@@ -263,7 +263,7 @@ typedef struct {
     unsigned char obj_fit;
 
     const char *bg_img;
-    /* And a linear-gradient() among the layers: its text, or null, and
+    /* And a linear or radial gradient among the layers: its text, or null, and
        whether it is under the picture (written after it) or over it. */
     const char *bg_grad;
     unsigned char bg_grad_under;
@@ -528,6 +528,44 @@ static inline int css_hex(char c) {
 static int css_last_alpha = 255;
 static u32 css_last_raw;         /* the last colour read, before it was laid over white */
 
+/* CSS angles are not lengths. Keep fractional turns and radians until
+   the last conversion, and bound very large values before integer math. */
+static inline int css_component(const char **p, float *value) {
+    const char *s = *p;
+    int negative = *s == '-', digits = 0;
+    if (negative || *s == '+') s++;
+    float x = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (x < 10000000) x = x*10 + (*s-'0');
+        digits = 1;
+        s++;
+    }
+    if (*s == '.') {
+        s++;
+        float unit = 0.1f;
+        while (*s >= '0' && *s <= '9') {
+            x += unit * (*s-'0');
+            unit *= 0.1f;
+            digits = 1;
+            s++;
+        }
+    }
+    if (!digits) return 0;
+    *value = negative ? -x : x;
+    *p = s;
+    return 1;
+}
+
+static inline float css_degrees(float x, const char *unit) {
+    if (w_starts_fold(unit, "turn")) x *= 360;
+    else if (w_starts_fold(unit, "rad")) x *= 57.2957795f;
+    else if (w_starts_fold(unit, "grad")) x *= 0.9f;
+    if (!(x >= -1e9f && x <= 1e9f)) return 0;
+    int whole = (int)x;
+    x = (float)(whole % 360) + (x - (float)whole);
+    return x < 0 ? x+360 : x;
+}
+
 /* hsl(h, s%, l%) as RGB, in whole numbers: h in degrees, s and l in
    hundredths of one. */
 static inline u32 css_hsl(int h, int s, int l) {
@@ -633,17 +671,10 @@ static inline int css_oklab(const char *s, int polar, u32 *out, int *alpha) {
         if (*s == '/') { slash = 1; s++; continue; }
         if (*s == ')') break;
         if (w_starts_fold(s, "none")) { s += 4; v[n++] = 0; continue; }
-        float x = 0, scale = 1;
-        int neg = 0, any = 0;
-        if (*s == '-') { neg = 1; s++; } else if (*s == '+') s++;
-        while (*s >= '0' && *s <= '9') { x = x * 10 + (*s - '0'); s++; any = 1; }
-        if (*s == '.') {
-            s++;
-            while (*s >= '0' && *s <= '9') { scale /= 10; x += (*s - '0') * scale; s++; any = 1; }
-        }
-        if (!any) return 0;
-        if (neg) x = -x;
+        float x;
+        if (!css_component(&s, &x)) return 0;
         int k = slash ? 3 : n;
+        if (polar && k == 2) x = css_degrees(x, s);
         if (*s == '%') {
             s++;
             x = k == 0 || k == 3 ? x / 100 : x * 0.004f;   /* L and alpha of 1; the rest of 0.4 */
@@ -770,32 +801,37 @@ static inline int css_plain_color(const char *s, u32 *out) {
         if (!((s[0] | 32) == 'c' ? css_colorfn(s, &rgb, &a) : css_oklab(s, (s[4] | 32) == 'h', &rgb, &a))) return 0;
         return css_rgba_result(rgb, a, out);
     }
-    if (w_starts_fold(s, "hsl")) {
-        while (*s && *s != '(') s++;
-        if (*s) s++;
-        int c[4] = { 0, 0, 0, 255 }, n = 0;
+    if (w_starts_fold(s, "hsl(") || w_starts_fold(s, "hsla(") || w_starts_fold(s, "hwb(")) {
+        int hwb = w_starts_fold(s, "hwb(");
+        while (*s != '(') s++;
+        s++;
+        float c[4] = {0, 0, 0, 1};
+        int n = 0;
         while (*s && *s != ')' && n < 4) {
             while (*s == ' ' || *s == ',' || *s == '/') s++;
-            int v = 0, any = 0, frac = 0, fdiv = 1, neg = 0;
-            if (*s == '-') { neg = 1; s++; }
-            while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; any = 1; }
-            if (*s == '.') {
-                s++;
-                while (*s >= '0' && *s <= '9') {
-                    if (fdiv < 1000) { frac = frac * 10 + (*s - '0'); fdiv *= 10; }
-                    s++; any = 1;
-                }
+            float x;
+            if (!css_component(&s, &x)) break;
+            if (n == 0) x = css_degrees(x, s);
+            else {
+                if (n < 3 || *s == '%') x /= 100;
+                x = x < 0 ? 0 : x > 1 ? 1 : x;
             }
-            if (!any) break;
-            if (n == 3) v = *s == '%' ? v * 255 / 100 : v * 255 + frac * 255 / fdiv;
-            if (*s == '%') s++;
-            while (*s && *s != ' ' && *s != ',' && *s != '/' && *s != ')') s++;   /* deg */
-            c[n++] = neg ? -v : v;
+            while (*s && *s != ' ' && *s != ',' && *s != '/' && *s != ')') s++;
+            c[n++] = x;
         }
         if (n < 3) return 0;
-        css_last_alpha = c[3] < 0 ? 0 : (c[3] > 255 ? 255 : c[3]);
-        u32 rgb = css_hsl(c[0], c[1], c[2]);
-        return css_rgba_result(rgb, css_last_alpha, out);
+        int hue = (int)(c[0]+0.5f);
+        u32 rgb;
+        if (hwb) {
+            float white = c[1], total = white + c[2];
+            if (total >= 1) white /= total;
+            float sat = total >= 1 ? 0 : 1-total;
+            u32 pure = css_hsl(hue, 100, 50);
+            rgb = 0;
+            for (int bit = 0; bit <= 16; bit += 8)
+                rgb |= (u32)(white*255 + sat*((pure >> bit)&255) + 0.5f) << bit;
+        } else rgb = css_hsl(hue, (int)(c[1]*100+0.5f), (int)(c[2]*100+0.5f));
+        return css_rgba_result(rgb, (int)(c[3]*255+0.5f), out);
     }
     if (w_same_fold(s, "transparent")) { *out = 0xFFFFFF; css_last_alpha = 0; css_last_raw = 0; return 1; }
     if (*s == '#') {
@@ -1692,12 +1728,11 @@ static inline int css_size_keyword(const char *v, int n) {
     return 0;
 }
 
-/* Whether a background holds a gradient that is not drawn (only linear ones
-   are, browser.c's draw_background), in any of its layers. */
+/* Keep fallback colours for unsupported gradient layers. */
 static int css_bg_undrawn(const char *v, int vlen) {
-    for (int i = 0; i + 16 <= vlen; i++)
+    for (int i = 0; i + 10 <= vlen; i++)
         if ((v[i] == 'r' || v[i] == 'c' || v[i] == 'R' || v[i] == 'C')
-            && (w_starts_fold(v + i, "radial-gradient(") || w_starts_fold(v + i, "conic-gradient(")
+            && (w_starts_fold(v + i, "conic-gradient(")
                 || w_starts_fold(v + i, "repeating-"))) return 1;
     return 0;
 }
@@ -3407,14 +3442,15 @@ static inline const char *css_tlen(const char *v, int font_px, int root_px, int 
 
 static inline clen css_len_at(const char *v, int font_px, int root_px, int pct_of);
 
-/* Where linear-gradient( starts in a value, any layer, or null. */
+/* Where a supported gradient starts in a value, any layer, or null. */
 static inline const char *css_grad_in(const char *v) {
     int depth = 0;
     for (const char *q = v; *q; q++) {
         if (*q == '(') depth++;
         else if (*q == ')') depth--;
         else if (!depth && (q == v || q[-1] == ' ' || q[-1] == ',')
-                 && (w_starts_fold(q, "linear-gradient(") || w_starts_fold(q, "-webkit-linear-gradient(")))
+                 && (w_starts_fold(q, "linear-gradient(") || w_starts_fold(q, "radial-gradient(")
+                     || w_starts_fold(q, "-webkit-linear-gradient(")))
             return q;
     }
     return 0;

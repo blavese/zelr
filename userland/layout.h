@@ -111,12 +111,14 @@ typedef struct {
     int url;                      /* -1 for a gradient alone */
     unsigned char mask, fit, rep, swp, shp, ppx, ppy;
     short sw, sh, px, py;
-    /* A linear gradient: how many stops (0 for none), whether it goes under
+    /* A gradient: how many stops (0 for none), whether it goes under
        the picture, its angle in degrees (0 up, 90 to the right, as CSS
        has them), and each stop's colour, alpha and place in hundredths of
        the gradient's length. */
     unsigned char nstops, under;
     short angle;
+    unsigned char radial, circle, closest, side, explicit_size;
+    cposition centre, radii;
     u32 stop_c[LAY_STOPS];
     unsigned char stop_a[LAY_STOPS], stop_p[LAY_STOPS];
 } lbg;
@@ -2085,11 +2087,49 @@ static void lay_beside_floats(lctx *L, const cstyle *st, int *x, int *avail, int
    list behind what is written on top of it. */
 /* A box's background picture kept for the browser to draw: the address out
    of url("..."), and how it is placed. -1 when there is none or no room. */
-/* A linear-gradient()'s direction and stops into b: nstops stays 0 when it
-   cannot be read. */
-static inline void lay_gradient(lbg *b, const char *g) {
+/* A radial prelude may specify a shape, a size keyword or explicit
+   radii, then an optional centre. Resolve percentages at paint time. */
+static int lay_radial(lbg *b, const char *arg, const cstyle *st, int root_px) {
+    int start[8], len[8], n = css_parts(arg, w_len(arg), start, len, 8);
+    char tok[8][48];
+    int nr = 0;
+    b->centre = (cposition){50, 50, 1, 1};
+    b->circle = b->closest = b->side = b->explicit_size = 0;
+    for (int i = 0; i < n; i++) {
+        if (len[i] >= 48) return 0;
+        memcpy(tok[i], arg+start[i], len[i]);
+        tok[i][len[i]] = 0;
+    }
+    for (int i = 0; i < n; i++) {
+        const char *t = tok[i];
+        if (w_same_fold(t, "at")) {
+            if (i+1 >= n || n-i > 3) return 0;
+            b->centre = css_position(tok+i+1, n-i-1, st, root_px);
+            break;
+        }
+        if (w_same_fold(t, "circle")) b->circle = 1;
+        else if (w_same_fold(t, "ellipse")) b->circle = 0;
+        else if (w_same_fold(t, "closest-side") || w_same_fold(t, "farthest-side") ||
+                 w_same_fold(t, "closest-corner") || w_same_fold(t, "farthest-corner")) {
+            b->closest = w_starts_fold(t, "closest");
+            b->side = w_same_fold(t, "closest-side") || w_same_fold(t, "farthest-side");
+        } else if (nr < 2 && ((*t >= '0' && *t <= '9') || *t == '.')) {
+            short v;
+            unsigned char pct;
+            if (!css_bg_one_pos(t, st->font_px, root_px, &v, &pct) || v < 0) return 0;
+            if (!nr) b->radii = (cposition){v, v, pct, pct};
+            else { b->radii.y = v; b->radii.yp = pct; }
+            nr++;
+        } else return 0;
+    }
+    if (nr) { b->explicit_size = 1; b->circle = nr == 1; }
+    return n != 0;
+}
+
+static inline void lay_gradient(lbg *b, const char *g, const cstyle *st, int root_px) {
     b->nstops = 0;
     b->angle = 180;
+    b->radial = w_starts_fold(g, "radial-gradient(");
     int webkit = w_starts_fold(g, "-webkit-");
     while (*g && *g != '(') g++;
     if (!*g) return;
@@ -2104,10 +2144,13 @@ static inline void lay_gradient(lbg *b, const char *g) {
         if (k < 63) arg[na][k++] = *g;
     }
     if (k && na < LAY_STOPS + 2) { arg[na][k] = 0; na++; }
+    if (na < 2) return;
     int first = 0;
     const char *a0 = arg[0];
     while (*a0 == ' ') a0++;
-    if (w_starts_fold(a0, "to ")) {
+    if (b->radial) {
+        first = lay_radial(b, a0, st, root_px);
+    } else if (w_starts_fold(a0, "to ")) {
         int up = 0, down = 0, left = 0, right = 0;
         for (const char *q = a0 + 3; *q; q++) {
             if (w_starts_fold(q, "top")) up = 1;
@@ -2120,15 +2163,10 @@ static inline void lay_gradient(lbg *b, const char *g) {
                          : y == 0 ? (x > 0 ? 90 : 270)
                          : x > 0 ? (y < 0 ? 45 : 135) : (y < 0 ? 315 : 225));
         first = 1;
-    } else if ((*a0 >= '0' && *a0 <= '9') || *a0 == '-' || *a0 == '.') {
-        clen A = css_len(a0);
-        int v = A.v;                              /* hundredths */
-        const char *u = a0;
-        while (*u && ((*u >= '0' && *u <= '9') || *u == '-' || *u == '.' || *u == '+')) u++;
-        if (w_starts_fold(u, "turn")) v = v * 360;
-        else if (w_starts_fold(u, "rad")) v = v * 180 * 100 / 314159;
-        else if (w_starts_fold(u, "grad")) v = v * 9 / 10;
-        b->angle = (short)(((v / 100) % 360 + 360) % 360);
+    } else if ((*a0 >= '0' && *a0 <= '9') || *a0 == '-' || *a0 == '+' || *a0 == '.') {
+        float v;
+        if (!css_component(&a0, &v)) return;
+        b->angle = (short)((int)(css_degrees(v, a0)+0.5f) % 360);
         first = 1;
     } else if (webkit && (w_starts_fold(a0, "top") || w_starts_fold(a0, "left")
                           || w_starts_fold(a0, "bottom") || w_starts_fold(a0, "right"))) {
@@ -2152,7 +2190,7 @@ static inline void lay_gradient(lbg *b, const char *g) {
         }
         col[c] = 0;
         u32 rgb;
-        if (!css_color(col, &rgb)) continue;
+        if (!css_color_at(col, &rgb, st->color, 0)) continue;
         b->stop_c[n] = css_last_raw;
         b->stop_a[n] = (unsigned char)css_last_alpha;
         placed[n] = 0;
@@ -2164,6 +2202,19 @@ static inline void lay_gradient(lbg *b, const char *g) {
                 int pc = P.v / 100;
                 b->stop_p[n] = (unsigned char)(pc < 0 ? 0 : pc > 100 ? 100 : pc);
                 placed[n] = 1;
+                /* Two positions on one colour define a solid band. */
+                while (*p && !css_space(*p)) p++;
+                while (css_space(*p)) p++;
+                if (*p && n+1 < LAY_STOPS) {
+                    clen second = css_len(p);
+                    if (second.unit == U_PCT) {
+                        pc = second.v / 100;
+                        b->stop_p[n+1] = (unsigned char)(pc < 0 ? 0 : pc > 100 ? 100 : pc);
+                        b->stop_a[n+1] = b->stop_a[n];
+                        b->stop_c[n+1] = b->stop_c[n];
+                        placed[++n] = 1;
+                    }
+                }
             }
         }
         n++;
@@ -2181,6 +2232,7 @@ static inline void lay_gradient(lbg *b, const char *g) {
         int j = i;
         while (!placed[j]) j++;
         int from = b->stop_p[i - 1], to = b->stop_p[j];
+        if (to < from) to = from;
         for (int m = i; m < j; m++)
             b->stop_p[m] = (unsigned char)(from + (to - from) * (m - i + 1) / (j - i + 1));
         i = j - 1;
@@ -2203,7 +2255,7 @@ static inline int lay_bg(lctx *L, const cstyle *st) {
     lbg *b = &L->out->bgs[L->out->nbgs];
     b->nstops = 0;
     b->under = st->bg_grad_under;
-    if (st->bg_grad && !st->bg_mask) lay_gradient(b, st->bg_grad);
+    if (st->bg_grad && !st->bg_mask) lay_gradient(b, st->bg_grad, st, L->root_px);
     if (at < 0 && !b->nstops) return -1;
     b->url = at;
     b->mask = st->bg_mask;

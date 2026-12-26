@@ -2296,6 +2296,30 @@ int main(void) {
            g2 && g2->nstops == 2 && g2->angle == 180 && !g2->under && g2->url >= 0
            && w_same(page.text + g2->url, "h.jpg") && g2->fit == 1);
         ok("and the prefixed form names where it starts", g3 && g3->nstops == 2 && g3->angle == 90);
+        lay("<style>div{height:120px;color:#123456}"
+            "#r1{background:radial-gradient(circle closest-side at top right,currentColor 0% 40%,transparent)}"
+            "#r2{background-image:radial-gradient(ellipse 25% 32px at 10% 20px,red,blue)}"
+            "#r3{background:radial-gradient(white,black)}"
+            "#r4{background:linear-gradient(1.571rad,red 75%,green,blue 30%)}"
+            "</style><div id=r1></div><div id=r2></div><div id=r3></div><div id=r4></div>", 600);
+        const litem *ra = box_of(by_id("r1")), *rb = box_of(by_id("r2")),
+                    *rc = box_of(by_id("r3")), *rd = box_of(by_id("r4"));
+        g1 = ra && ra->bgi >= 0 ? &page.bgs[ra->bgi] : 0;
+        g2 = rb && rb->bgi >= 0 ? &page.bgs[rb->bgi] : 0;
+        g3 = rc && rc->bgi >= 0 ? &page.bgs[rc->bgi] : 0;
+        const lbg *g4 = rd && rd->bgi >= 0 ? &page.bgs[rd->bgi] : 0;
+        ok("a circular gradient keeps an off-centre origin and its size rule",
+           g1 && g1->radial && g1->circle && g1->closest && g1->side && g1->centre.x == 100 && !g1->centre.y);
+        ok("double-position stops extend currentColor before fading",
+           g1 && g1->nstops == 3 && g1->stop_c[1] == 0x123456 && g1->stop_p[1] == 40 && !g1->stop_a[2]);
+        ok("an explicit ellipse mixes lengths and percentages",
+           g2 && g2->explicit_size && !g2->circle && g2->radii.xp && g2->radii.x == 25 &&
+           !g2->radii.yp && g2->radii.y == 32 && g2->centre.x == 10 && g2->centre.y == 20);
+        ok("a bare radial gradient centres an ellipse through the farthest corner",
+           g3 && g3->radial && !g3->circle && !g3->closest && !g3->side && !g3->explicit_size &&
+           g3->centre.x == 50 && g3->centre.y == 50 && g3->nstops == 2);
+        ok("radians and descending stops resolve in the right direction",
+           g4 && g4->angle >= 89 && g4->angle <= 90 && g4->stop_p[1] == 75 && g4->stop_p[2] == 75);
     }
 
     /* --- a picture's fit and corners ------------------------------------------- */
@@ -2845,6 +2869,15 @@ int main(void) {
         const litem *dim = word("dimmed"), *nested = word("nestedink"), *shade = word("shade");
         ok("translucent text composites against the final background and inherits onto new surfaces",
            dim && dim->color == 0x666666 && nested && nested->color == 0x6666ff && shade && shade->color == 0x008000);
+        ok("HSL takes fractional turns and negative angles",
+           css_color("hsl(-.5turn 100% 50%)", &c) && c == 0x00ffff);
+        ok("HWB mixes a pure hue with white and black",
+           css_color("hwb(200grad 20% 20% / .5)", &c) && css_last_raw == 0x33cccc && css_last_alpha == 128);
+        ok("HWB normalizes excess white and black",
+           css_color("hwb(0 80% 80%)", &c) && c == 0x808080);
+        u32 turn;
+        ok("OKLCH resolves angle units before mixing",
+           css_color("oklch(.6 .1 .25turn)", &turn) && css_color("oklch(.6 .1 90deg)", &c) && c == turn);
         ok("an extreme hue finishes without looping", css_color("oklch(0.5 0 999999999999999999deg)", &c) && c == 0x636363);
     }
     {
@@ -2932,7 +2965,7 @@ int main(void) {
            button a white circle under its grey cross. A gradient that is not
            drawn keeps the colour before it, its only stand-in. */
         lay("<style>.g{background:#ff0000;height:10px}.n{background:none}.i{background-color:initial}"
-            ".u{background:url(x.png) no-repeat}.r{background:radial-gradient(#fff,#000)}"
+            ".u{background:url(x.png) no-repeat}.r{background:conic-gradient(#fff,#000)}"
             ".v{--b:none;background:var(--b)}.w{--b:url(x.png) no-repeat 0 0 #00ff00;background:var(--b)}</style>"
             "<div class='g n' id=bn></div><div class='g i' id=bi></div><div class='g u' id=bu></div>"
             "<div class='g r' id=br></div><div class=g id=bg></div><div class='g v' id=bv></div>"

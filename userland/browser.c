@@ -642,27 +642,70 @@ static int sin65536(int deg) {
     return -q[360 - deg];
 }
 
-/* A linear gradient across a box: each pixel's place along the gradient's
-   line (as long as the box is across in that direction, as CSS has it)
-   picks a colour between the stops round it, colour and alpha interpolated
-   together, laid over what is there. */
+static int web_inset(int row, int w, int h, int radius);
+
+typedef struct { float cx, cy, inv_x, inv_y; } radial_box;
+
+static float radial_extent(float pos, int size, int closest) {
+    float a = pos < 0 ? -pos : pos, b = pos > size ? pos-size : size-pos;
+    return (a < b) == closest ? a : b;
+}
+
+/* Normalise to a unit circle once per box. A corner ellipse has the
+   same aspect ratio as its side ellipse, stretched to meet the corner. */
+static radial_box radial_geometry(const lbg *g, int w, int h) {
+    float x = g->centre.x * (g->centre.xp ? w*0.01f : 1);
+    float y = g->centre.y * (g->centre.yp ? h*0.01f : 1);
+    float rx = radial_extent(x, w, g->closest), ry = radial_extent(y, h, g->closest);
+    if (g->explicit_size) {
+        rx = g->radii.x * (g->radii.xp ? w*0.01f : 1);
+        ry = g->circle ? rx : g->radii.y * (g->radii.yp ? h*0.01f : 1);
+    } else if (g->circle) {
+        if (g->side) rx = (rx < ry) == g->closest ? rx : ry;
+        else rx = sv_sqrt(rx*rx + ry*ry);
+        ry = rx;
+    } else if (!g->side) {
+        rx *= 1.41421356f;
+        ry *= 1.41421356f;
+    }
+    return (radial_box){x, y, rx > 0 ? 1/rx : 0, ry > 0 ? 1/ry : 0};
+}
+
+/* Sample at pixel centres, clipping before the loops so a very large
+   background costs only the visible part of the viewport. */
 static void draw_gradient(surface *s, const litem *it, const lbg *g, int x, int sy, int ox, int oy, int vw, int vh) {
     int bw = it->w, bh = it->h;
     int sn = sin65536(g->angle), cs = sin65536(g->angle + 90);
     long long len = ((long long)bw * (sn < 0 ? -sn : sn) + (long long)bh * (cs < 0 ? -cs : cs)) >> 16;
     if (len < 1) len = 1;
     int n = g->nstops;
-    for (int row = 0; row < bh; row++) {
+    int left = ox < 0 ? 0 : ox, top = oy < 0 ? 0 : oy;
+    int right = ox+vw > s->w ? s->w : ox+vw;
+    int bottom = oy+vh > s->h ? s->h : oy+vh;
+    if (bw <= 0 || bh <= 0 || x >= right || sy >= bottom ||
+        (long long)x+bw <= left || (long long)sy+bh <= top) return;
+    int first = x < left ? left-x : 0, last = bw < right-x ? bw : right-x;
+    int end = bh < bottom-sy ? bh : bottom-sy;
+    radial_box r = {0};
+    if (g->radial) r = radial_geometry(g, bw, bh);
+    for (int row = sy < top ? top-sy : 0; row < end; row++) {
         int dy = sy + row;
-        if (dy < oy || dy >= oy + vh || dy < 0 || dy >= s->h) continue;
-        long long yy = 2 * row + 1 - bh;              /* twice, from the centre */
-        for (int col = 0; col < bw; col++) {
+        int inset = web_inset(row, bw, bh, it->radius);
+        int limit = last < bw-inset ? last : bw-inset;
+        long long yy = 2LL * row + 1 - bh;
+        float ry = (row+0.5f-r.cy)*r.inv_y;
+        for (int col = first > inset ? first : inset; col < limit; col++) {
             int dx = x + col;
-            if (dx < ox || dx >= ox + vw || dx < 0 || dx >= s->w) continue;
-            long long xx = 2 * col + 1 - bw;
-            /* along the direction, 0 at the start and 10000 at the end */
-            long long along = (xx * sn - yy * cs) >> 16;      /* twice the distance */
-            long long t = 5000 + along * 5000 / len;
+            long long t;
+            if (g->radial) {
+                float rx = (col+0.5f-r.cx)*r.inv_x;
+                float d2 = rx*rx + ry*ry;
+                t = d2 >= 1 || !r.inv_x || !r.inv_y ? 10000 : (int)(sv_sqrt(d2)*10000);
+            } else {
+                long long xx = 2LL * col + 1 - bw;
+                long long along = (xx * sn - yy * cs) >> 16;
+                t = 5000 + along * 5000 / len;
+            }
             if (t < 0) t = 0;
             if (t > 10000) t = 10000;
             int k = 0;
@@ -5484,9 +5527,8 @@ static int web_inset(int row, int w, int h, int radius) {
     if (radius > h/2) radius = h/2;
     int edge = row < h-1-row ? row : h-1-row;
     if (edge >= radius) return 0;
-    int x = radius, y = radius-edge;
-    while (x > 0 && x*x + y*y > radius*radius) x--;
-    return radius-x;
+    int y = radius-edge;
+    return radius - (int)sv_sqrt((float)((long long)radius*radius - (long long)y*y));
 }
 
 /* Interpolate a soft edge with nested rounded silhouettes. Exclude the
