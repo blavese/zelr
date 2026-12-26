@@ -1,21 +1,55 @@
 #pragma once
 
-/* Shared by the EFI loader and the kernel. Only trust a complete EDID
-   base block with a progressive preferred detailed timing. */
+/* Shared by the EFI loader and the kernel. Check both the EDID block
+   checksum and the inner DisplayID section before trusting any timing. */
+static inline int display_checksum(const u8 *data, u32 size) {
+    u8 sum = 0;
+    for (u32 i = 0; i < size; i++) sum += data[i];
+    return !sum;
+}
+
+/* A high pixel clock can exceed the base block's 16-bit timing field.
+   DisplayID 1.x Type I uses a larger clock and stores active sizes minus one. */
+static inline int display_extended(const u8 *ext, u32 *w, u32 *h) {
+    if (ext[0] != 0x70 || ext[1] >> 4 != 1 || ext[2] > 121 ||
+        !display_checksum(ext, 128) || !display_checksum(ext+1, 5u+ext[2])) return 0;
+    u32 end = 5u + ext[2];
+    for (u32 i = 5; i + 3 <= end; ) {
+        u32 tag = ext[i], length = ext[i+2];
+        i += 3;
+        if (length > end-i) return 0;
+        if (tag == 3 && length % 20 == 0) {
+            for (u32 j = 0; j < length; j += 20) {
+                const u8 *t = ext+i+j;
+                if ((t[3] & 0x90) != 0x80) continue; /* preferred, progressive */
+                u32 x = 1u + t[4] + (t[5] << 8);
+                u32 y = 1u + t[12] + (t[13] << 8);
+                if (x < 640 || y < 480 || x > 16384 || y > 16384) continue;
+                *w = x; *h = y;
+                return 1;
+            }
+        }
+        i += length;
+    }
+    return 0;
+}
+
 static inline int display_preferred(const u8 *data, u32 size, u32 *w, u32 *h) {
     if (!data || size < 128 || data[0] || data[7] || data[18] != 1) return 0;
     for (int i = 1; i < 7; i++) if (data[i] != 255) return 0;
-    u8 sum = 0;
-    for (int i = 0; i < 128; i++) sum += data[i];
-    if (sum || (data[19] < 4 && !(data[24] & 2))) return 0;
+    if (!display_checksum(data, 128)) return 0;
     const u8 *d = data + 54;
-    if (!(d[0] | d[1]) || (d[17] & 128)) return 0;
-    u32 x = d[2] | ((d[4] & 240) << 4);
-    u32 y = d[5] | ((d[7] & 240) << 4);
-    if (x < 640 || y < 480) return 0;
-    *w = x;
-    *h = y;
-    return 1;
+    if ((data[19] >= 4 || (data[24] & 2)) && (d[0] | d[1]) && !(d[17] & 128)) {
+        u32 x = d[2] | ((d[4] & 240) << 4);
+        u32 y = d[5] | ((d[7] & 240) << 4);
+        if (x >= 640 && y >= 480) {
+            *w = x; *h = y;
+            return 1;
+        }
+    }
+    for (u32 i = 1; i <= data[126] && (i+1)*128 <= size; i++)
+        if (display_extended(data+i*128, w, h)) return 1;
+    return 0;
 }
 
 /* Spend the same pixel budget on landscape, portrait or ultrawide.
@@ -29,4 +63,26 @@ static inline u64 display_score(u32 w, u32 h, u32 pw, u32 ph) {
     u32 error = (u32)((u64)delta * 100 / (a > b ? a : b));
     u64 fits = w <= pw && h <= ph && w >= 800 && h >= 600;
     return (fits << 48) + ((u64)(100-error) << 32) + w*h;
+}
+
+/* Choose a smaller desktop of the same shape when the preferred timing
+   would exhaust the adapter or leave no room for the compositor. */
+static inline int display_fit(u32 *w, u32 *h, u64 bytes) {
+    u32 pw = *w, ph = *h;
+    if (pw < 640 || ph < 480 || pw > 16384 || ph > 16384) return 0;
+    if (display_score(pw, ph, 0, 0) && (u64)pw*ph*4 <= bytes) return 1;
+    static const u32 sizes[] = {3840, 3440, 3200, 2880, 2560, 2304, 2048,
+                                1920, 1680, 1600, 1440, 1360, 1280, 1152, 1024, 960, 800, 720, 640};
+    u32 longest = pw > ph ? pw : ph;
+    for (u32 i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) {
+        u32 side = sizes[i];
+        if (side >= longest) continue;
+        u32 x = ((pw*side + longest/2) / longest + 4) & ~7u;
+        u32 y = (ph*side + longest/2) / longest;
+        if (x < 640 || y < 480 || x > pw || y > ph) continue;
+        if (!display_score(x, y, 0, 0) || (u64)x*y*4 > bytes) continue;
+        *w = x; *h = y;
+        return 1;
+    }
+    return 0;
 }

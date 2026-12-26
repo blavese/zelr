@@ -194,6 +194,8 @@ static bool bga_mode(u32 w, u32 h) {
     u64 phys = vga.bar0 & 0xFFFFFFF0u;
     if (!phys) return false;
 
+    u64 capacity = (u64)vbe_read(0x0a) * 65536;
+    if (!display_score(w, h, 0, 0) || (capacity && (u64)w*h*4 > capacity)) return false;
     vbe_write(VBE_ENABLE, VBE_DISABLED);
     vbe_write(VBE_XRES, (u16)w);
     vbe_write(VBE_YRES, (u16)h);
@@ -233,13 +235,16 @@ static bool bga_preferred(const pci_dev_t *vga, u32 *w, u32 *h) {
     if ((bar & 7) || bar < 0x100000) return false;
     u64 addr = bar & 0xfffffff0u;
     if (addr % PAGE_SIZE || !map_page(addr, addr, PTE_PRESENT | PTE_RW)) return false;
-    u8 edid[128];
+    u8 edid[512];
     for (int i = 0; i < 128; i++) edid[i] = ((volatile u8 *)addr)[i];
-    if (!display_preferred(edid, sizeof(edid), w, h)) return false;
-    u64 bytes = (u64)*w * *h * 4;
-    return display_score(*w, *h, 0, 0) &&
-           bytes <= (u64)vbe_read(0x0a)*65536 &&
-           bytes*2 + 16*1024*1024 <= heap_total() - heap_used();
+    u32 size = 128u * (1 + (edid[126] < 3 ? edid[126] : 3));
+    for (u32 i = 128; i < size; i++) edid[i] = ((volatile u8 *)addr)[i];
+    if (!display_preferred(edid, size, w, h)) return false;
+    u64 free = heap_total() - heap_used();
+    if (free <= 16*1024*1024) return false;
+    u64 budget = (free - 16*1024*1024) / 2;
+    u64 vram = (u64)vbe_read(0x0a) * 65536;
+    return display_fit(w, h, vram < budget ? vram : budget);
 }
 
 bool fb_init(u32 w, u32 h) {
@@ -322,14 +327,14 @@ bool fb_set_mode(u32 w, u32 h) {
     clipped = false;               /* a clip is in the old mode's pixels */
     if (w < 640 || h < 480 || w > 4096 || h > 4096) return false;
     if (w == width && h == height) return true;
+    if (!display_score(w, h, 0, 0) || (u64)w*h*4 + 4194304 > heap_total()-heap_used())
+        return false;
 
     u32 ow = width, oh = height, opitch = pitch;
     u8 *oback = back, *olfb = lfb;
 
     if (via_svga) {
         svga_mode_t mode;
-        if (!display_score(w, h, 0, 0) || (u64)w*h*4 + 4194304 > heap_total()-heap_used())
-            return false;
         if (svga_init(w, h, &mode)) {
             u8 *fresh = kmalloc(mode.fb_bytes);
             if (fresh) {

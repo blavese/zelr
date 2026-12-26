@@ -443,7 +443,7 @@ static const struct {
 #define CTX_N ((int)(sizeof(CTX) / sizeof(CTX[0])))
 #define CTX_H (CTX_N * CTX_ITEM + CTX_PAD * 2)
 
-static u64 last_theme_check;
+static u64 last_theme_check, last_host_check;
 static u64 last_dock_look;                /* the once a second look at the clock */
 static u32 passes;                        /* of the loop, for the self test and framecheck */
 static u64 marked_at;                     /* the tick a commit was first waiting */
@@ -2164,7 +2164,7 @@ static void snap_rect(snap_t zone, int *x, int *y, int *cw, int *ch) {
     int fh = (zone == SNAP_FULL) ? (int)fb_height() : work_h();
     switch (zone) {
     case SNAP_LEFT:  *x = 0;      *y = 0; *cw = fw / 2 - WM_BORDER * 2; break;
-    case SNAP_RIGHT: *x = fw / 2; *y = 0; *cw = fw / 2 - WM_BORDER * 2; break;
+    case SNAP_RIGHT: *x = fw / 2; *y = 0; *cw = fw - fw / 2 - WM_BORDER * 2; break;
     default:         *x = 0;      *y = 0; *cw = fw - WM_BORDER * 2;     break;
     }
     *ch = fh - WM_TOP - WM_BORDER;
@@ -2192,7 +2192,13 @@ static void toggle_maximize(window_t *w) {
            brought back. */
         int cw = w->restore_cw < WM_MIN_CW ? WM_MIN_CW : w->restore_cw;
         int ch = w->restore_ch < WM_MIN_CH ? WM_MIN_CH : w->restore_ch;
-        if (place(w, w->restore_x, w->restore_y, cw, ch))
+        if (cw > (int)fb_width() - WM_BORDER*2) cw = (int)fb_width() - WM_BORDER*2;
+        int maxh = panel_rest_y() - WM_TOP - WM_BORDER;
+        if (ch > maxh && maxh >= WM_MIN_CH) ch = maxh;
+        int rx = w->restore_x, ry = w->restore_y;
+        if (rx + cw + WM_BORDER*2 > (int)fb_width()) rx = 0;
+        if (ry + ch > maxh) ry = 0;
+        if (place(w, rx, ry, cw, ch))
             w->maximized = false;
     } else {
         apply_snap(w, SNAP_FULL);
@@ -4268,10 +4274,30 @@ static void open_menu_at(int x, int y) {
  * fb_width and fb_height every frame, so the only work here is that the
  * windows do not know the ground moved under them.
  */
-static void screen_changed(void) {
+static void screen_changed(int old_width, int old_work) {
+    /* A mode change can strand the pointer beyond the new right or
+       bottom edge until the user moves it. Keep it reachable at once. */
+    int dx = (int)fb_width() - 1 - mouse_x();
+    int dy = mouse_y() - (int)fb_height() + 1;
+    if (dx < 0 || dy > 0) mouse_inject(dx < 0 ? dx : 0, dy > 0 ? dy : 0, mouse_buttons());
+    dragging = resizing = 0;
+    snap_preview = SNAP_NONE;
+    desk_drag = -1;
+    band_on = false;
+
     for (int i = 0; i < nwin; i++) {
         window_t *w = stack[i];
 
+        snap_t zone = SNAP_NONE;
+        if (w->resizable && !w->maximized && w->y == 0 && wm_outer_h(w) == old_work) {
+            if (!w->x && wm_outer_w(w) == old_width/2) zone = SNAP_LEFT;
+            if (w->x == old_width/2 && wm_outer_w(w) == old_width-w->x) zone = SNAP_RIGHT;
+        }
+        if (zone != SNAP_NONE) {
+            int x, y, cw, ch;
+            snap_rect(zone, &x, &y, &cw, &ch);
+            if (place(w, x, y, cw, ch)) continue;
+        }
         if (w->maximized) {
             /* Refitted rather than un-maximised and done again, so where it
                would go back to is still where it came from. */
@@ -4320,9 +4346,10 @@ static bool fit_guest(u32 w, u32 h) {
         return false;
     }
     if (w != fb_width() || h != fb_height()) {
+        int old_width = fb_width(), old_work = work_h();
         if (!fb_set_mode(w, h)) return false;
         fbcon_init();
-        screen_changed();
+        screen_changed(old_width, old_work);
         kprintf("vmfit: desktop %dx%d\n", w, h);
     }
     boot_w = w; boot_h = h;
@@ -4337,10 +4364,11 @@ static void apply_screen_size(void) {
     if (!w || !h) return;
     if (w == fb_width() && h == fb_height()) return;
     if (!fb_mode_settable()) return;
+    int old_width = fb_width(), old_work = work_h();
     if (!fb_set_mode(w, h)) return;
 
     fbcon_init();          /* the console behind this is a different shape */
-    screen_changed();
+    screen_changed(old_width, old_work);
 }
 
 /* --- input -------------------------------------------------------------- */
@@ -5578,6 +5606,8 @@ static u32 idle_ms(void) {
         return 1;
     u64 hz = timer_hz(), now = timer_ticks();
     u64 next = last_theme_check + hz / 4 + 1;
+    if (vmfit_ready() && last_host_check + hz / 20 < next)
+        next = last_host_check + hz / 20;
     if (last_dock_look + hz < next) next = last_dock_look + hz;
     if (notice_until && notice_until < next) next = notice_until;   /* when it goes */
     u64 left = next > now ? next - now : 1;
@@ -5611,6 +5641,7 @@ void wm_run(void) {
     last_touch = timer_ticks();
     need_frame();
     last_theme_check = timer_ticks();
+    theme_t applied = *theme();
 
     while (running) {
         passes++;
@@ -5707,9 +5738,22 @@ void wm_run(void) {
            and is a 512 byte read. */
         if (timer_ticks() - last_theme_check > timer_hz() / 4) {
             last_theme_check = timer_ticks();
-            if (theme_reload()) { apply_screen_size(); need_frame(); }
-            vmfit_poll(fit_guest);
+            /* Reading /sys/time can load the new theme first. Compare
+               with the state this compositor has actually applied. */
+            theme_reload();
+            const theme_t *t = theme();
+            if (memcmp(&applied, t, sizeof(applied))) {
+                if (applied.want_w != t->want_w || applied.want_h != t->want_h)
+                    apply_screen_size();
+                applied = *t;
+                need_frame();
+            }
             wall_pic_look();
+        }
+        /* Resize events should not wait on the settings file poll. */
+        if (timer_ticks() - last_host_check >= timer_hz() / (vmfit_ready() ? 20 : 4)) {
+            last_host_check = timer_ticks();
+            vmfit_poll(fit_guest);
         }
 
         /* Locked by itself after the knob's minutes with nobody there.

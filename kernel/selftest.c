@@ -60,6 +60,7 @@
 #include "winsrv.h"
 #include "theme.h"
 #include "svga.h"
+#include "display.h"
 #include "pins.h"
 #include "smp.h"
 #include "gdt.h"
@@ -3053,6 +3054,32 @@ static void test_vmfit(void) {
        !vmfit_size("Resolution_Set 800 600x", &w, &h) &&
        !vmfit_size("Resolution_Set -1 600", &w, &h) &&
        !vmfit_size("Resolution_Set 1 2", &w, &h) && w == 1080 && h == 1920);
+    ok("single VMware display topology accepts a window at the origin",
+       vmfit_size("DisplayTopology_Set 1 , 0 0 1623 905", &w, &h) && w == 1623 && h == 905);
+    ok("a second monitor, offsets and incomplete requests are refused",
+       !vmfit_size("DisplayTopology_Set 2, 0 0 1024 768, 1024 0 800 600", &w, &h) &&
+       !vmfit_size("DisplayTopology_Set 1, 1 0 800 600", &w, &h) &&
+       !vmfit_size("DisplayTopology_Set 1, 0 0 800", &w, &h) && w == 1623 && h == 905);
+    w = 3840; h = 2160;
+    ok("an eight MiB card fits a 4K panel without stretching",
+       display_fit(&w, &h, 8*1024*1024) && w == 1920 && h == 1080);
+    w = 2160; h = 3840;
+    ok("portrait fallback respects the same budget and alignment",
+       display_fit(&w, &h, 8*1024*1024) && w == 1080 && h == 1920);
+    ok("too little memory leaves the dimensions unchanged",
+       !display_fit(&w, &h, 1024) && w == 1080 && h == 1920);
+    w = 5120; h = 1440;
+    ok("an ultra-wide panel beyond the renderer limit keeps its aspect ratio",
+       display_fit(&w, &h, 16*1024*1024) && w == 3840 && h == 1080);
+    u8 ext[128] = {0x70, 0x13, 23, 3, 0, 3, 0, 20, 0x70, 0x53, 1, 0x88,
+                   0xff, 14, 63, 5, 191, 3, 114, 0, 111, 8, 74, 0, 9, 0, 9, 0, 24};
+    ext[127] = 0x90;
+    ok("DisplayID preferred progressive timing", display_extended(ext, &w, &h) &&
+       w == 3840 && h == 2160);
+    ext[12]--; ext[127]++;
+    ok("a corrupt inner checksum invalidates the timing", !display_extended(ext, &w, &h));
+    ext[2] = 255;
+    ok("an oversized DisplayID section stops at the outer block", !display_extended(ext, &w, &h));
 }
 
 static void test_theme(void) {

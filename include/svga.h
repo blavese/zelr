@@ -32,6 +32,7 @@ bool svga_present(void);
    and the screen goes on showing the old one. */
 void svga_update(u32 x, u32 y, u32 w, u32 h);
 
+bool vmfit_ready(void);
 bool vmfit_size(const char *request, u32 *w, u32 *h);
 void vmfit_poll(bool (*resize)(u32, u32));
 void vmfit_close(void);

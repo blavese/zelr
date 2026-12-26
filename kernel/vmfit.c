@@ -9,7 +9,9 @@
 enum { OPEN, SEND_SIZE, SEND_WORD, RECV_SIZE, RECV_WORD, ACK, CLOSE };
 typedef struct { u32 id, high, low; } channel;
 static channel control;
-static bool connected, ping;
+static bool connected, ping, registered;
+
+bool vmfit_ready(void) { return connected && registered; }
 static int cooldown;
 
 /* VMware message port, using the four-byte transfer protocol. */
@@ -70,9 +72,24 @@ static bool dimension(const char **s, u32 *n) {
 }
 
 bool vmfit_size(const char *request, u32 *w, u32 *h) {
-    static const char prefix[] = "Resolution_Set ";
-    if (strncmp(request, prefix, sizeof(prefix)-1)) return false;
-    const char *p = request + sizeof(prefix)-1;
+    static const char simple[] = "Resolution_Set ";
+    static const char topology[] = "DisplayTopology_Set ";
+    const char *p;
+    if (!strncmp(request, simple, sizeof(simple)-1)) {
+        p = request + sizeof(simple)-1;
+    } else if (!strncmp(request, topology, sizeof(topology)-1)) {
+        /* One display at the origin. Never collapse a multi-head request
+           onto one panel or silently discard its other rectangles. */
+        p = request + sizeof(topology)-1;
+        u32 count;
+        if (!dimension(&p, &count) || count != 1) return false;
+        while (*p == ' ') p++;
+        if (*p++ != ',') return false;
+        for (int axis = 0; axis < 2; axis++) {
+            while (*p == ' ') p++;
+            if (*p++ != '0' || *p != ' ') return false;
+        }
+    } else return false;
     u32 x, y;
     if (!dimension(&p, &x) || *p != ' ' || !dimension(&p, &y)) return false;
     while (*p == ' ') p++;
@@ -84,7 +101,7 @@ bool vmfit_size(const char *request, u32 *w, u32 *h) {
 
 void vmfit_close(void) {
     if (connected) message(&control, CLOSE, 0, 0);
-    connected = false;
+    connected = registered = false;
     control = (channel){0};
 }
 
@@ -110,13 +127,18 @@ void vmfit_poll(bool (*resize)(u32, u32)) {
         if (n < 0) goto failed;
         if (!n) { ping = true; return; }
         const char *reply = "ERROR Unknown command";
-        if (!strcmp(request, "reset")) reply = "OK ATR toolbox";
+        if (!strcmp(request, "reset")) {
+            registered = false;
+            reply = "OK ATR toolbox";
+        }
         else if (!strcmp(request, "ping")) reply = "OK ";
         else if (!strcmp(request, "Capabilities_Register")) {
             announce("vmx.capability.unified_loop toolbox");
             announce("tools.set.version 2147483647");
             bool ok = announce("tools.capability.resolution_set 1");
             ok &= announce("tools.capability.resolution_server toolbox 1");
+            registered = ok;
+            announce("tools.capability.display_topology_set 1");
             kprintf("vmfit: registration %d\n", ok);
             reply = "OK ";
         } else {

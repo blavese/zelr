@@ -28,8 +28,8 @@ void guide_print(void) {
     vga_set_color(VGA_LGREY, VGA_BLACK);
     kprintf("     desktop                  windows, a mouse, a terminal\n");
     kprintf("     Drag a title bar to move a window; the three dots\n");
-    kprintf("     close, maximise and put away. Drag the bottom right\n");
-    kprintf("     corner to resize, or a title bar to an edge to snap.\n");
+    kprintf("     close, maximise and put away. Drag any\n");
+    kprintf("     edge or corner to resize, or a title bar to an edge to snap.\n");
     kprintf("     Alt and tab changes window, alt and an arrow snaps,\n");
     kprintf("     alt and d clears the desktop.\n");
     kprintf("     Pick a colour and drag on the white area to draw.\n");

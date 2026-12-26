@@ -1282,11 +1282,18 @@ fit and aspect ratio, with a pixel budget of 3840 x 2160 in either orientation.
 Without a preferred timing it chooses the largest supported mode in budget.
 A firmware-only framebuffer stays at its boot size until restart.
 
-QEMU standard VGA can also supply EDID directly. Zelr checks available
-memory and the actual mode the card accepted. A card that rejects an odd
+QEMU standard VGA can also supply EDID directly. Zelr reads preferred
+progressive timings from the base block or a DisplayID 1.x Type I extension.
+If the desktop exceeds available memory or the rendering limit, Zelr tries
+a smaller mode with the same aspect ratio. For example, a 4K monitor with
+8 MiB of video memory can run at 1920 x 1080. Zelr checks the actual mode
+the card accepted. A card that rejects an odd
 width gets a second try at the nearest lower multiple of eight. The BIOS
 fallback is 1024 x 768. On cards with live mode switching, choose **Auto fit**
-in Settings to return to the startup mode after a manual override.
+in Settings > Screen to return to the detected size. Enter a custom width
+and height and press Apply for an unusual aspect ratio. Each side is limited
+to 4096 pixels and the total to 3840 x 2160 pixels. Windows snapped to the
+sides follow the new screen edges.
 On VMware Workstation with SVGA II, leave **Auto fit** selected and enable
 **View > Autosize > Autofit Guest** in Workstation. Zelr listens for
 single-display resizing requests from the host. The guest checks each

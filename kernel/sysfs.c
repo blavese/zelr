@@ -35,6 +35,7 @@
 #include "wifi.h"
 #include "tcp.h"
 #include "fb.h"
+#include "svga.h"
 #include "wm.h"
 #include "vfs.h"
 #include "wait.h"
@@ -390,6 +391,7 @@ static u32 render_screen(char *b, u32 cap) {
     put(&o, "height %d\n", fb_active() ? fb_height() : 0);
     put(&o, "settable %d\n", fb_mode_settable() ? 1 : 0);
     put(&o, "source %s\n", fb_backend());
+    put(&o, "hostfit %d\n", vmfit_ready() ? 1 : 0);
     put(&o, "frames %d\n", (u32)fb_frames());
     put(&o, "shared %d\n", (u32)fb_shared_frames());
     put(&o, "stalled %d\n", (u32)fb_stalled_frames());

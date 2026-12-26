@@ -86,6 +86,10 @@ static const struct { int w, h; const char *name; } MODES[] = {
     { 1440,  900, "1440x900" },
     { 1600,  900, "1600x900" },
     { 1920, 1080, "1920x1080" },
+    { 1920, 1200, "1920x1200" },
+    { 2560, 1440, "2560x1440" },
+    { 2560, 1080, "2560x1080" },
+    { 1080, 1920, "1080x1920" },
 };
 #define N_MODES ((int)(sizeof(MODES) / sizeof(MODES[0])))
 #define MODE_COLS 3
@@ -665,6 +669,15 @@ static int page_behaviour(surface *s, ui_input *in, ui_theme *t,
     return y + 26;
 }
 
+static char mode_w[6], mode_h[6];
+static ui_field width_field = {mode_w, sizeof(mode_w), 0, 0, 0, 0};
+static ui_field height_field = {mode_h, sizeof(mode_h), 0, 0, 0, 0};
+
+static int mode_number(const char *s) {
+    for (int i = 0; s[i]; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return num(s);
+}
+
 static int page_screen(surface *s, ui_input *in, ui_theme *t,
                        int x, int y, int w) {
     y = ui_section(s, t, x, y, w, "Screen");
@@ -692,11 +705,19 @@ static int page_screen(surface *s, ui_input *in, ui_theme *t,
             y += 26;
         } else {
             knob *kw = K("width"), *kh = K("height");
+            static int invalid;
+            int host = ui_cfg_int(screen, "hostfit", 0);
+            int manual = kw && kh && (kw->value || kh->value);
+            ui_dim_label(s, t, x, y + 3, manual ? "Manual size. Select Auto fit to resume detection." :
+                         host ? "Auto fit follows your VMware window." : "Auto fit uses the size detected at startup.");
+            y += 28;
+            int cols = w < 312 ? (w < 206 ? 1 : 2) : MODE_COLS;
             for (int i = 0; i < N_MODES; i++) {
-                int col = i % MODE_COLS, r = i / MODE_COLS;
+                int col = i % cols, r = i / cols;
                 int bx = x + col * 106, by = y + r * (UI_BTN_H + UI_GAP);
                 if (ui_button(s, in, t, bx, by, 100, MODES[i].name)
                     && kw && kh) {
+                    invalid = width_field.focused = height_field.focused = 0;
                     kw->value = MODES[i].w;
                     kh->value = MODES[i].h;
                     save();
@@ -705,10 +726,44 @@ static int page_screen(surface *s, ui_input *in, ui_theme *t,
                     rect(s, bx, by + UI_BTN_H - 2, 100, 2, t->accent);
             }
             y += (UI_BTN_H + UI_GAP)
-                 * ((N_MODES + MODE_COLS - 1) / MODE_COLS) + UI_GAP;
-            ui_dim_label(s, t, x, y + 4,
-                         "A size the card will not take leaves the screen alone.");
-            y += 26;
+                 * ((N_MODES + cols - 1) / cols) + UI_GAP;
+            y = ui_section(s, t, x, y, w, "Custom size in pixels");
+            int submit = 0;
+            for (int i = 0; i < in->nkeys; i++) {
+                u32 key = in->keys[i];
+                if (key == '\t') {
+                    height_field.focused = width_field.focused;
+                    width_field.focused = !height_field.focused;
+                } else if (key == '\n' && (width_field.focused || height_field.focused)) {
+                    submit = 1;
+                } else {
+                    ui_field_key(&width_field, key);
+                    ui_field_key(&height_field, key);
+                    invalid = 0;
+                }
+            }
+            if (ui_field_draw(s, in, t, x, y, 92, &width_field, "Width")) height_field.focused = 0;
+            ui_label(s, t, x + 100, y + 6, "x");
+            if (ui_field_draw(s, in, t, x + 116, y, 92, &height_field, "Height")) width_field.focused = 0;
+            int narrow = w < 308;
+            if (narrow) y += UI_BTN_H + UI_GAP;
+            if (ui_button_primary(s, in, t, narrow ? x : x + 216, y, 92, "Apply")) submit = 1;
+            if (submit && kw && kh) {
+                int mw = mode_number(mode_w), mh = mode_number(mode_h);
+                invalid = mw < 640 || mh < 480 || mw > 4096 || mh > 4096 || mw*mh > 3840*2160;
+                if (!invalid) {
+                    kw->value = mw; kh->value = mh;
+                    width_field.focused = height_field.focused = 0;
+                    save();
+                }
+            }
+            y += UI_BTN_H + UI_GAP;
+            int mismatch = kw && kh && kw->value && kh->value &&
+                (kw->value != now_w || kh->value != now_h) && ticks() - last_write > 100;
+            ui_dim_label(s, t, x, y + 4, invalid ? "Use 640 x 480 or larger, up to 8.29 million pixels." :
+                         mismatch ? "Size unavailable. Choose Auto fit or a smaller size." :
+                         "The adapter may limit available sizes.");
+            y += 30;
         }
     }
 
@@ -1771,6 +1826,7 @@ int main(int argc, char **argv) {
         if (old_page != page) {
             offset = max_offset = 0;
             if (page != 8) search.focused = 0;
+            if (page != 5) width_field.focused = height_field.focused = 0;
             if (page != 7) wifi_clear_password();
             if (page != 12) lock_field.focused = 0;
             in.nkeys = 0;
