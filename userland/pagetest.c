@@ -1766,6 +1766,13 @@ int main(void) {
                "s.selectedIndex = 0;"
                "document.title = r + ' ' + s.value + ' ' + s.options[1].selected;</script></body>"),
         "zelr b 1 2 a false");
+    oks("multiple lists can start empty and keep independent selections",
+        titled("<body><select id=s multiple><option>A<option>B</select>"
+               "<select id=t multiple><option selected>A<option selected>B</select>"
+               "<script>var s=document.getElementById('s'),t=document.getElementById('t');"
+               "document.title=[s.selectedIndex,s.value,s.options[0].selected,t.selectedIndex,"
+               "t.options[0].selected,t.options[1].selected].join('|');</script></body>"),
+        "-1||false|0|true|true");
     oks("DOMRect orders the edges while keeping signed fractional sizes",
         titled("<body><script>var r = new DOMRect(10.5, 4.25, -3.25, -5.5);"
                "document.title = [r.x, r.y, r.width, r.height, r.left, r.right, r.top, r.bottom].join(' ');"

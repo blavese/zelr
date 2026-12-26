@@ -1005,7 +1005,52 @@ static void field_set_checked(int el, int on) {
     lay_hits_forget();             /* :checked matches it: the rules may differ */
 }
 
+/* Options are in document order, including those inside an optgroup.
+   Use the same selected attribute that the script bindings read. */
+static int next_option(int el, int after) {
+    for (int i = dom_next(&doc, after, el); i >= 0; i = dom_next(&doc, i, el))
+        if (doc.nodes[i].kind == DN_ELEMENT && doc.nodes[i].tag == T_OPTION) return i;
+    return -1;
+}
+
+static int selected_option(int el) {
+    int first = next_option(el, el);
+    for (int i = first; i >= 0; i = next_option(el, i))
+        if (dom_attr(&doc, i, "selected")) return i;
+    return dom_attr(&doc, el, "multiple") ? -1 : first;
+}
+
+static int option_locked(int el, int i) {
+    for (; i >= 0 && i != el; i = doc.nodes[i].parent)
+        if (dom_attr(&doc, i, "disabled")) return 1;
+    return 0;
+}
+
+static const char *option_text(int i, int submit) {
+    static char label[1024];
+    if (i < 0) return "";
+    const char *v = dom_attr(&doc, i, submit ? "value" : "label");
+    if (v && (submit || *v)) return v;
+    dom_text_content(&doc, i, label, sizeof(label));
+    return label;
+}
+
+static int picker = -1;
+
 static const char *field_value(int el, int kind) {
+    if (kind == CTL_SELECT) {
+        if (!dom_attr(&doc, el, "multiple")) return option_text(selected_option(el), 0);
+        static char labels[1024];
+        int n = 0;
+        for (int i = el; (i = next_option(el, i)) >= 0 && n < (int)sizeof(labels)-3;) {
+            if (!dom_attr(&doc, i, "selected")) continue;
+            if (n) { labels[n++] = ','; labels[n++] = ' '; }
+            const char *p = option_text(i, 0);
+            while (*p && n < (int)sizeof(labels)-1) labels[n++] = *p++;
+        }
+        labels[n] = 0;
+        return labels;
+    }
     return lay_control_label(&doc, el, kind);
 }
 
@@ -1142,6 +1187,7 @@ static void field_click(int el, int x, int shift) {
 }
 
 static void focus_control(int el) {
+    picker = -1;
     field_anchor = -1;
     field_first = 0;
     focus_node = el;
@@ -1392,6 +1438,13 @@ static void url_encode_into(char *out, int cap, int *at, const char *v) {
     out[*at] = 0;
 }
 
+static void form_pair(char *out, int cap, int *at, const char *name, const char *value) {
+    if (*at && *at < cap - 1) out[(*at)++] = '&';
+    url_encode_into(out, cap, at, name);
+    if (*at < cap - 1) out[(*at)++] = '=';
+    url_encode_into(out, cap, at, value);
+}
+
 static int form_query(int form, char *out, int cap) {
     int at = 0;
     out[0] = 0;
@@ -1409,17 +1462,24 @@ static int form_query(int form, char *out, int cap) {
         /* Copied out before anything else is read: the value of a textarea
            comes back in a buffer that the next read of any label reuses. */
         char keep[1024];
-        if (ck == CTL_CHECK || ck == CTL_RADIO) {
+        if (ck == CTL_SELECT) {
+            if (dom_attr(&doc, i, "multiple")) {
+                for (int j = i; (j = next_option(i, j)) >= 0;)
+                    if (dom_attr(&doc, j, "selected") && !option_locked(i, j))
+                        form_pair(out, cap, &at, name, option_text(j, 1));
+                continue;
+            }
+            int option = selected_option(i);
+            if (option < 0 || option_locked(i, option)) continue;
+            w_copy(keep, sizeof(keep), option_text(option, 1), sizeof(keep));
+        } else if (ck == CTL_CHECK || ck == CTL_RADIO) {
             const char *vv = dom_attr(&doc, i, "value");
             w_copy(keep, sizeof(keep), vv && *vv ? vv : "on", sizeof(keep));
         } else {
             w_copy(keep, sizeof(keep), field_value(i, ck), sizeof(keep));
         }
 
-        if (at && at < cap - 1) out[at++] = '&';
-        url_encode_into(out, cap, &at, name);
-        if (at < cap - 1) out[at++] = '=';
-        url_encode_into(out, cap, &at, keep);
+        form_pair(out, cap, &at, name, keep);
     }
     out[at] = 0;
     return at;
@@ -5962,6 +6022,11 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             /* Keep the insertion point visible, then fill the rest from
                the right. Hints are display-only and never move the caret. */
             int room = w-10;
+            if (ck == CTL_SELECT && w >= 28) {
+                room -= 16;
+                for (int r = 0; r < 5; r++)
+                    rect(s, x+w-16+r, sy+h/2-2+r, 9-2*r, 1, it->color);
+            }
             if (room <= 0) continue;
             int caret = focused && !hint && ck != CTL_BUTTON ? focus_field.cursor : 0;
             if (caret > n) caret = n;
@@ -6016,7 +6081,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                 shown[lo] = 0;
                 tface_draw(s, tx, ty, shown+from, ink, it->face);
             } else tface_draw(s, tx, ty, shown+from, ink, it->face);
-            if (focused && ck != CTL_BUTTON)
+            if (focused && ck != CTL_BUTTON && ck != CTL_SELECT)
                 rect(s, tx+before, ty, 1, th, it->color);
             continue;
         }
@@ -6086,10 +6151,158 @@ static void give_focus(int el) {
     page_active = el;
 }
 
+/* The popup uses only the visible rows. A large country list does not
+   need a second copy in memory. Re-read it if the page changes it. */
+#define PICK_ROWS 8
+static int pick_x, pick_y, pick_w, pick_rows, pick_count, pick_top, pick_at;
+static int pick_options[PICK_ROWS];
+
+static int pick_layout(int vx, int vy, int vw, int vh) {
+    if (picker < 0 || picker != focus_node || lay_control_kind(&doc, picker) != CTL_SELECT ||
+        dom_attr(&doc, picker, "disabled")) return 0;
+    const litem *box = 0;
+    for (int j = 0; j < page.nitems; j++)
+        if (page.items[j].kind == LK_FIELD && page.items[j].node == picker) {
+            box = &page.items[j];
+            break;
+        }
+    if (!box || vh < UI_ROW+2*UI_GAP) return 0;
+    pick_count = 0;
+    for (int i = picker; (i = next_option(picker, i)) >= 0;) pick_count++;
+    if (!pick_count) return 0;
+    pick_rows = (vh-2*UI_GAP)/UI_ROW;
+    if (pick_rows > PICK_ROWS) pick_rows = PICK_ROWS;
+    if (pick_rows > pick_count) pick_rows = pick_count;
+    if (pick_at >= pick_count) pick_at = pick_count-1;
+    if (pick_top > pick_count-pick_rows) pick_top = pick_count-pick_rows;
+    if (pick_top < 0) pick_top = 0;
+    int i = picker;
+    for (int j = 0; j < pick_top+pick_rows; j++) {
+        i = next_option(picker, i);
+        if (j >= pick_top) pick_options[j-pick_top] = i;
+    }
+    pick_w = box->w < 180 ? 180 : box->w;
+    if (pick_w > vw) pick_w = vw;
+    pick_x = vx+UI_PAD+box->x;
+    if (pick_x > vx+vw-pick_w) pick_x = vx+vw-pick_w;
+    if (pick_x < vx) pick_x = vx;
+    int height = pick_rows*UI_ROW+UI_GAP*2;
+    int top = vy+box->y-scroll;
+    pick_y = top+box->h;
+    if (pick_y+height > vy+vh) pick_y = top-height;
+    if (pick_y < vy) pick_y = vy;
+    if (pick_y+height > vy+vh) pick_y = vy+vh-height;
+    return 1;
+}
+
+static void pick_open(int el) {
+    picker = el;
+    int selected = selected_option(el);
+    pick_at = 0;
+    if (selected >= 0)
+        for (int i = el; (i = next_option(el, i)) >= 0 && i != selected;) pick_at++;
+    pick_top = pick_at;
+}
+
+static void option_unselect(int i) {
+    if (jsdom_live()) { jd_attr_remove(i, "selected"); return; }
+    dnode *n = &doc.nodes[i];
+    dattr *attrs = &doc.attrs[n->attr_at];
+    for (int j = 0; j < n->attr_n; j++) {
+        if (!w_same(doc.arena+attrs[j].name, "selected")) continue;
+        for (; j+1 < n->attr_n; j++) attrs[j] = attrs[j+1];
+        n->attr_n--;
+        break;
+    }
+}
+
+static void pick_commit(int option, int width) {
+    int el = picker;
+    if (el < 0 || option < 0 || option_locked(el, option)) return;
+    int multiple = dom_attr(&doc, el, "multiple") != 0;
+    if (!multiple) {
+        picker = -1;
+        if (option == selected_option(el)) return;
+    }
+    if (multiple && dom_attr(&doc, option, "selected")) option_unselect(option);
+    else {
+        if (jsdom_live()) jd_attr_set(option, "selected", "");
+        else dom_attr_set(&doc, option, "selected", "");
+        if (!dom_attr(&doc, option, "selected")) return;
+        if (!multiple)
+            for (int i = el; (i = next_option(el, i)) >= 0;)
+                if (i != option && dom_attr(&doc, i, "selected")) option_unselect(i);
+    }
+    lay_hits_forget();
+    jsdom_toggled(el);
+    relayout(width);
+}
+
+static void pick_key(u32 key, int width) {
+    if (key == '\n' && dom_attr(&doc, picker, "multiple")) {
+        picker = -1;
+        return;
+    }
+    int chosen = -1, at = 0, index = -1;
+    int up = key == KEY_UP || key == KEY_LEFT, down = key == KEY_DOWN || key == KEY_RIGHT;
+    for (int i = picker; (i = next_option(picker, i)) >= 0; at++) {
+        if (option_locked(picker, i)) continue;
+        if (key == '\n' || key == ' ') {
+            if (at == pick_at) { pick_commit(i, width); return; }
+            continue;
+        }
+        if ((up && at >= pick_at) || (down && at <= pick_at)) continue;
+        if (!up && !down && key != KEY_HOME && key != KEY_END) {
+            if (key < 33 || key > 126) return;
+            const char *label = option_text(i, 0);
+            if (!*label || w_lower(*label) != w_lower((char)key)) continue;
+            if (at <= pick_at && chosen >= 0) continue;
+        }
+        index = at;
+        chosen = i;
+        if (key == KEY_HOME || down || (at > pick_at && !up && key != KEY_END)) break;
+    }
+    if (chosen < 0) return;
+    pick_at = index;
+    if (index < pick_top) pick_top = index;
+    if (index >= pick_top+pick_rows) pick_top = index-pick_rows+1;
+}
+
+static void pick_draw(surface *s, const ui_theme *t, ui_input *in) {
+    int height = pick_rows*UI_ROW+2*UI_GAP;
+    ui_round_outline(s, pick_x, pick_y, pick_w, height, 8, t->panel, t->stroke);
+    for (int j = 0; j < pick_rows; j++) {
+        int y = pick_y+UI_GAP+j*UI_ROW, i = pick_options[j];
+        int locked = option_locked(picker, i);
+        int active = !locked && pick_top+j == pick_at;
+        int hover = !locked && ui_hit(in, pick_x, y, pick_w, UI_ROW);
+        if (active || hover)
+            round_rect(s, pick_x+4, y, pick_w-10, UI_ROW, 5,
+                       active ? t->accent : mix(t->panel, t->accent, 55));
+        int multiple = dom_attr(&doc, picker, "multiple") != 0;
+        if (multiple) {
+            int on = dom_attr(&doc, i, "selected") != 0;
+            ui_round_outline(s, pick_x+10, y+7, 12, 12, 3,
+                             on ? (active ? 0xffffff : t->accent) : t->well, t->stroke);
+            if (on) rect(s, pick_x+14, y+11, 4, 4, active ? t->accent : 0xffffff);
+        }
+        face_draw_clip(s, pick_x+(multiple ? 28 : 10), y+(UI_ROW-face_h(UI_FACE_BODY))/2, pick_x+6,
+                       pick_x+pick_w-10, option_text(i, 0),
+                       locked ? t->dim : active ? 0xffffff : t->fg, UI_FACE_BODY);
+    }
+    if (pick_count > pick_rows) {
+        int track = pick_rows*UI_ROW;
+        int thumb = track*pick_rows/pick_count;
+        if (thumb < 8) thumb = 8;
+        rect(s, pick_x+pick_w-5, pick_y+UI_GAP+(track-thumb)*pick_top/(pick_count-pick_rows),
+             3, thumb, t->dim);
+    }
+}
+
 /* Tab: the keyboard to the next field drawn on the page after the one that
    has it -- something to type in or tick -- from the top when none has it
    or the last is passed. Where it is drawn, so the page can be scrolled to
-   it, or -1 when the page has none. Buttons and lists are passed over:
+   it, or -1 when the page has none. Buttons are passed over:
    nothing here presses one from the keyboard yet. */
 static int tab_next(int backwards) {
     int i = focus_node >= 0 ? focus_node : page_active;
@@ -6099,7 +6312,7 @@ static int tab_next(int backwards) {
         if (i < 0) i = doc.count-1;
         if (i >= doc.count) i = 0;
         int ck = lay_control_kind(&doc, i);
-        if (ck != CTL_TEXT && ck != CTL_PASSWORD && ck != CTL_AREA && ck != CTL_CHECK && ck != CTL_RADIO)
+        if (ck != CTL_TEXT && ck != CTL_PASSWORD && ck != CTL_AREA && ck != CTL_CHECK && ck != CTL_RADIO && ck != CTL_SELECT)
             continue;
         const char *tab = dom_attr(&doc, i, "tabindex");
         if (dom_attr(&doc, i, "disabled") || (tab && *tab == '-')) continue;
@@ -6122,7 +6335,7 @@ static int follow_page_focus(void) {
     int was = page_active;
     page_active = a;
     int ck = a >= 0 && a < doc.count ? lay_control_kind(&doc, a) : CTL_NONE;
-    if (ck == CTL_TEXT || ck == CTL_PASSWORD || ck == CTL_AREA) focus_control(a);
+    if (ck == CTL_TEXT || ck == CTL_PASSWORD || ck == CTL_AREA || ck == CTL_SELECT) focus_control(a);
     else if (focus_node >= 0 && focus_node == was) focus_control(-1);
     return 1;
 }
@@ -6872,7 +7085,7 @@ static int tab_activate(int request) {
     set_address(hist[hist_at].text);
     nav_from[0] = page_referrer[0] = web_referrer_from[0] = 0;
     want_go = hist_go = go_is_post = load_post = go_replace = go_is_refresh = 0;
-    focus_node = player = jump_slot = scrub = -1;
+    picker = focus_node = player = jump_slot = scrub = -1;
     sg_read = bar.focused = bar_fresh = menu_open = 0;
     suggest_clear();
     win_set_text(browser_win, "", 0);
@@ -7484,6 +7697,30 @@ int main(int argc, char **argv) {
             if (in.nkeys >= UI_KEYS) break;
         }
         if (closing) break;
+        if (picker >= 0 && (want_load || want_width || in.right_pressed || in.middle_pressed ||
+                            scrolled || in.released || in.pressed)) {
+            dirty = 1;
+            if (want_load || want_width || in.right_pressed || in.middle_pressed ||
+                !pick_layout(view_x, view_y, view_w, view_h)) picker = -1;
+            else {
+                if (scrolled) {
+                    pick_top -= scrolled*3;
+                    scrolled = 0;
+                    pick_layout(view_x, view_y, view_w, view_h);
+                }
+                if (in.released) {
+                    int row = in.my-pick_y-UI_GAP;
+                    if (in.mx >= pick_x && in.mx < pick_x+pick_w && row >= 0 && row < pick_rows*UI_ROW) {
+                        int option = pick_options[row/UI_ROW];
+                        if (!option_locked(picker, option)) {
+                            pick_at = pick_top+row/UI_ROW;
+                            pick_commit(option, view_w-2*UI_PAD);
+                        }
+                    } else picker = -1;
+                }
+                in.pressed = in.released = 0;
+            }
+        }
         if (tab_pointer(&in, w)) {
             dirty = 1;
             view_y = TOOLBAR_H+3;
@@ -7555,6 +7792,15 @@ int main(int argc, char **argv) {
         for (int ki = 0; ki < in.nkeys; ki++) {
             u32 raw = in.keys[ki];
             u32 k = KEY_CODE(raw);
+            if (picker >= 0) {
+                dirty = 1;
+                if (KEY_CTRL(raw) || k == '\t' || picker != focus_node) picker = -1;
+                else {
+                    if (k == 27) picker = -1;
+                    else pick_key(k, view_w-2*UI_PAD);
+                    continue;
+                }
+            }
             if (KEY_CTRL(raw)) {
                 int letter = key_ctrl_letter(raw);
                 if (k == ',') {
@@ -7753,6 +7999,12 @@ int main(int argc, char **argv) {
                 int ck = lay_control_kind(&doc, focus_node);
                 if (k == 27 || dom_attr(&doc, focus_node, "disabled")) {
                     give_focus(-1);
+                } else if (ck == CTL_SELECT) {
+                    if (!KEY_CTRL(raw)) {
+                        pick_open(focus_node);
+                        if (!pick_layout(view_x, view_y, view_w, view_h)) picker = -1;
+                        else if (k != ' ' && k != '\n') pick_key(k, view_w-2*UI_PAD);
+                    }
                 } else if (k == '\n' && ck != CTL_AREA) {
                     /* Return in a field sends the form it is in, which is
                        how a search box has always worked and the only way
@@ -8009,6 +8261,7 @@ int main(int argc, char **argv) {
         last_my = in.my;
         last_scroll = scroll;
 
+        if (picker >= 0 && video_due) dirty = 1;
         if (!dirty && video_due && !want_load) {
             ui_theme vt = ui_load_theme();
             int alone = draw_video_frames(&s, win, view_x, view_y, view_w, view_h, vt.well);
@@ -8357,6 +8610,9 @@ int main(int argc, char **argv) {
                     toggled = activate_choice(node_under, ck);
                     give_focus(node_under);
                     if (toggled) jsdom_toggled(node_under);
+                } else if (ck == CTL_SELECT) {
+                    give_focus(node_under);
+                    pick_open(node_under);
                 } else if (ck == CTL_BUTTON) {
                     const char *t = dom_attr(&doc, node_under, "type");
                     /* The page's keyboard goes to the button; the browser
@@ -8556,6 +8812,10 @@ int main(int argc, char **argv) {
             ui_scrollbar(&s, &t, view_x + view_w + 2, view_y + 2, view_h - 4,
                          scroll, view_h,
                          page.height < view_h ? view_h : page.height);
+        }
+        if (picker >= 0) {
+            if (pick_layout(view_x, view_y, view_w, view_h)) pick_draw(&s, &t, &in);
+            else picker = -1;
         }
         /* Over everything, under the bar. */
         if (sg_n > 0 && bar.focused) draw_suggestions(&s, &t);

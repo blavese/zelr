@@ -3629,7 +3629,7 @@ static int jd_selected_option(int sel) {
         if (first < 0) first = i;
         if (jd_attr(i, "selected")) return i;
     }
-    return first;
+    return jd_attr(sel, "multiple") ? -1 : first;
 }
 
 static jval nat_value(jctx *J, jval t, jval *a, int n) {
@@ -3797,7 +3797,7 @@ static jval nat_option_selected(jctx *J, jval t, jval *a, int n) {
     if (x < 0) return js_undef();
     int p = x;
     while (p >= 0 && jd_doc->nodes[p].tag != T_SELECT) p = jd_doc->nodes[p].parent;
-    return js_bool(p >= 0 ? jd_selected_option(p) == x : jd_attr(x, "selected") != 0);
+    return js_bool(p >= 0 && !jd_attr(p, "multiple") ? jd_selected_option(p) == x : jd_attr(x, "selected") != 0);
 }
 
 static jval nat_option_index(jctx *J, jval t, jval *a, int n) {

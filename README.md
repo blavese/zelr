@@ -1262,6 +1262,13 @@ between editable fields, read-only text and checkboxes or radio buttons.
 Disabled controls are skipped and left out of the request. The editor still
 uses a single line and a 1,023-byte buffer.
 
+Click a dropdown or Tab to it and press Space. Use the wheel to scroll
+long lists. Arrow keys, Home, End and the first letter of an option move
+the highlight. Enter accepts a choice and Escape cancels. In a list with
+checkboxes, click or press Space to toggle each choice immediately and
+press Enter to close. Forms send the option values, including a repeated
+key for each selected item in a multiple-choice list.
+
 `GET` puts the fields in the address and `POST` puts them in a body, which
 is the whole difference between a form and a password in a server's log. A
 redirect after a `POST` is followed with `GET` for 301, 302 and 303 and with

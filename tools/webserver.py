@@ -1597,6 +1597,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(POSTED)
         elif path == "/search-bar":
             self._send(SEARCH_BAR)
+        elif path == "/choices":
+            self._send(b'<title>dropdowns</title><style>select{width:220px;height:44px}'
+                       b'#list{background:#102040;color:white}</style><form action="/said">'
+                       b'<select id=list name=place><option value=au>Australia</option>'
+                       b'<option value=ca>Canada</option><option value=fr>France</option></select>'
+                       b'<p><select name=day><option>Sunday</option><option selected>Monday</option>'
+                       b'<option disabled>Tuesday</option><option>Wednesday</option></select></p>'
+                       b'<p><select name=number>' +
+                       b''.join(b'<option value="%d">Number %d</option>' % (i, i) for i in range(30)) +
+                       b'</select></p><select name=fruit><option>Apple</option>'
+                       b'<option label=Berry value=blue>Blueberry</option></select>'
+                       b'<p><select name=days multiple><option selected>Mon</option>'
+                       b'<option>Tue</option><option disabled selected>Wed</option>'
+                       b'<option>Thu</option><option>Fri</option></select></p>'
+                       b'<input type=hidden id=events name=events value="">'
+                       b'<input type=text name=finish></form><script>'
+                       b"var pick=document.getElementById('list'), log=document.getElementById('events');"
+                       b"pick.addEventListener('input',function(){log.value+='i';});"
+                       b"pick.addEventListener('change',function(){log.value+=pick.value;});</script>")
         elif path == "/radios":
             self._send(b'<html><head><title>radio keys</title></head><body><form action="/said">'
                        b'<input disabled name="skip" value="private">'
