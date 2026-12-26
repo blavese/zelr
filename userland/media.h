@@ -56,6 +56,9 @@ typedef struct {
     mp4_init init;
     int have_init;
     double offset;                       /* timestampOffset */
+    int sequence, group_pending;         /* sequence mode starts a group at the next frame */
+    double group_end, group_start;
+    double last_decode[2], last_span[2];  /* separate audio and video discontinuity clocks */
     double window_start, window_end;      /* zero end for ordinary files */
     int await_key;                       /* resume video on a sync sample after clipping */
     media_sample *head, *tail;           /* by decoding time */
@@ -186,13 +189,41 @@ static void media_close(media_t *m) {
 
 typedef struct { media_t *m; media_source *s; } media_ctx;
 
+/* A sequence joins coded frame groups, not appendBuffer calls. The same
+   fragment can arrive in pieces and a single call can carry many fragments.
+   Detect discontinuities in decoding order (B pictures reorder PTS). Keep
+   one offset for both tracks so a multiplexed stream keeps its A/V delay. */
+static void media_group_at(media_source *s, double at) {
+    s->group_start = at;
+    s->group_pending = 1;
+}
+
 static void media_take(void *ctx, const mp4_track *t, long long dts, long long pts, long long dur, int key,
                        const u8 *data, int len) {
     media_ctx *c = (media_ctx *)ctx;
     media_source *s = c->s;
     if (!t->timescale || len <= 0 || s->count > 200000) return;
-    double start = (double)pts / t->timescale + s->offset;
+    double presentation = (double)pts / t->timescale;
+    double decode = (double)dts / t->timescale;
     double span = (double)(dur > 0 ? dur : t->def_duration) / t->timescale;
+    int track = t->kind == MP4_AUDIO;
+    if (s->sequence) {
+        double delta = decode - s->last_decode[track];
+        if (!s->group_pending && s->last_span[track] > 0 &&
+            (delta < 0 || delta > 2*s->last_span[track]+1e-9 ||
+             (delta == 0 && (track || key))))
+            media_group_at(s, s->group_end);
+        if (s->group_pending) {
+            s->offset = s->group_start - presentation;
+            s->group_end = s->group_start;
+            s->group_pending = 0;
+            s->last_span[0] = s->last_span[1] = 0;
+            s->await_key = 1;
+        }
+        s->last_decode[track] = decode;
+        s->last_span[track] = span;
+    }
+    double start = presentation + s->offset;
     if (s->window_end > 0) {
         /* The window is in presentation time, after timestampOffset.
            Never feed dependent pictures across a discarded reference.
@@ -209,7 +240,8 @@ static void media_take(void *ctx, const mp4_track *t, long long dts, long long p
     media_sample *x = (media_sample *)malloc(sizeof(media_sample) + (u64)len);
     if (!x) return;
     x->next = 0;
-    x->dts = (double)dts / t->timescale + s->offset;
+    if (start+span > s->group_end) s->group_end = start+span;
+    x->dts = decode + s->offset;
     x->pts = start;
     x->dur = span;
     x->key = key;

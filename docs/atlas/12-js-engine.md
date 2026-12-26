@@ -242,8 +242,11 @@ Source root the repository root (github.com/blavese/zelr main, 2026-09-22). All 
   `<video>` out at `jsdom_media_size`, and redraws when `jsdom_media_frames` says a frame came (atlas 11). Only the first
   element to play has the card's sound (`m.no_sound` on the others). Checked by pagetest (the whole flow, its events in
   order and every picture against Windows' decoding, a seek after the end, errors) and msecheck in QEMU.
-  Not done: files as a src, sequence mode (taken, played as segments), the append window, rates other than 1, text,
-  audio and video track lists (empty arrays).
+  File playback, append windows, adjustable playback rates and sequence mode are supported. In sequence mode
+  each source tracks its highest presentation end and the last audio and video decode times separately.
+  A timestamp reset or gap larger than twice the previous frame duration starts a new group. Both tracks
+  share its offset. Assigning timestampOffset sets the next group start. Aborting resets parser state and
+  resumes at the previous group end. Track lists remain empty and playback speed changes pitch.
 
 **Since 0.94.0**:
 - **Frames** (userland/jsframe.h): an iframe in the page has a window (`jd_frame_window`, kept on the element):

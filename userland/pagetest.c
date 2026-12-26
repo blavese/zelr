@@ -4421,6 +4421,23 @@ int main(void) {
 
         titled("<body><audio id=v></audio><script>"
                "var v=document.getElementById('v'),ms=new MediaSource(),r=[];"
+               "ms.onsourceopen=function(){var sb=ms.addSourceBuffer('audio/mp4'),step=0,end;"
+               "function send(url){fetch(url).then(function(x){return x.arrayBuffer()}).then(function(b){sb.appendBuffer(b)})}"
+               "sb.onupdateend=function(){step++;if(step===1){send('/a-media');return}"
+               "if(step===2){end=sb.buffered.end(0);sb.mode='sequence';send('/a-media');return}"
+               "if(step===3){r.push(sb.mode,sb.buffered.length,Math.abs(sb.buffered.end(0)-2*end)<.001,"
+               "Math.abs(sb.timestampOffset-end)<.001);sb.timestampOffset=20;send('/a-media');return}"
+               "if(step===4){r.push(sb.buffered.length,sb.buffered.start(1));sb.abort();send('/a-media');return}"
+               "r.push(Math.abs(sb.buffered.end(1)-20-2*end)<.001);sb.mode='segments';"
+               "r.push(sb.mode);document.title=r.join(' ')};send('/a-init')};"
+               "v.src=URL.createObjectURL(ms)</script></body>");
+        media_passes(65);
+        oks("sequence mode joins a repeated audio fragment and respects an explicit restart and abort",
+            page.title >= 0 ? page.arena + page.title : "",
+            "sequence 1 true true 2 20 true segments");
+
+        titled("<body><audio id=v></audio><script>"
+               "var v=document.getElementById('v'),ms=new MediaSource(),r=[];"
                "ms.onsourceopen=function(){ms.duration=Infinity;ms.setLiveSeekableRange(20,80);"
                "var sb=ms.addSourceBuffer('audio/mp4'),step=0;"
                "function send(url){fetch(url).then(function(x){return x.arrayBuffer()}).then(function(b){sb.appendBuffer(b)})}"

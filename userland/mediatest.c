@@ -309,6 +309,39 @@ int main(void) {
     media_close(&med);
     media_open(&med);
     {
+        mp4_track track;
+        for (int i = 0; i < (int)sizeof(track); i++) ((volatile u8 *)&track)[i] = 0;
+        track.timescale = 8;
+        track.kind = MP4_VIDEO;
+        media_source *seq = &med.src[0];
+        seq->sequence = 1;
+        seq->window_end = 100;
+        media_group_at(seq, 5);
+        media_ctx cx = { &med, seq };
+        static const u8 one[] = {1};
+        media_take(&cx, &track, 80, 80, 1, 1, one, 1);
+        media_take(&cx, &track, 81, 82, 1, 0, one, 1);
+        media_take(&cx, &track, 82, 81, 1, 0, one, 1);
+        ok("sequence mode follows decode order through reordered presentation times",
+           seq->count == 3 && seq->head->pts == 5 && seq->tail->pts == 5.125 &&
+           seq->group_end == 5.375 && seq->offset == -5);
+        track.kind = MP4_AUDIO;
+        media_take(&cx, &track, 81, 81, 1, 1, one, 1);
+        ok("multiplexed audio retains its delay from the start of the video group",
+           seq->count == 4 && seq->group_end == 5.375 && seq->offset == -5);
+        track.kind = MP4_VIDEO;
+        media_take(&cx, &track, 80, 80, 1, 1, one, 1);
+        media_take(&cx, &track, 400, 400, 1, 1, one, 1);
+        ok("backward and forward discontinuities join after the highest presentation end",
+           seq->count == 6 && seq->tail->pts == 5.5 && seq->group_end == 5.625);
+        media_group_at(seq, 2);
+        media_take(&cx, &track, 0, 0, 1, 1, one, 1);
+        ok("an explicit sequence start may move back before previously buffered data",
+           seq->head->pts == 2 && seq->group_end == 2.125);
+    }
+    media_close(&med);
+    media_open(&med);
+    {
         int bytes = 2*1024*1024;
         u8 *box = malloc(bytes);
         if (box) {

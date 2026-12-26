@@ -27,8 +27,7 @@
  * media_file_want), from the network through the browser, or from what a
  * blob: or data: address holds.
  *
- * Not done: sequence mode (taken, and played as segments),
- * pitch preservation and text tracks. */
+ * Still missing pitch preservation and text tracks. */
 #include "aac.h"
 #include "h264.h"
 #include "media.h"
@@ -80,7 +79,6 @@ typedef struct {
     long long n;
     int     removing;
     double  from, to;
-    int     sequence;            /* mode is "sequence" */
     u32     operation;           /* abort and reappend during updatestart */
 } jdsbuf;
 
@@ -820,6 +818,7 @@ static jval nat_sb_abort(jctx *J, jval t, jval *a, int n) {
     src->window_start = 0;
     src->window_end = 1.0 / 0.0;
     src->await_key = 1;
+    if (src->sequence) media_group_at(src, src->group_end);
     return js_undef();
 }
 
@@ -839,6 +838,10 @@ static jval nat_sb_buffered(jctx *J, jval t, jval *a, int n) {
     return jd_ranges(J, r, c);
 }
 
+static media_source *jd_sb_source(int b) {
+    return &jd_media[jd_sb[b].slot].m.src[jd_sb[b].k];
+}
+
 static jval nat_sb_offset(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int b = jd_sb_of(t);
@@ -853,15 +856,19 @@ static jval nat_sb_set_offset(jctx *J, jval t, jval *a, int n) {
     double v = js_to_num(J, js_arg(a, n, 0));
     if (J->sig != JS_OK) return js_undef();
     if (v != v || v - v != 0) return js_throw(J, JS_ERR_TYPE, "an offset is a finite number", J->error_line);
+    if (jd_sb_of(t) != b || jd_sb[b].updating)
+        return js_throw_dom(J, "InvalidStateError", "the SourceBuffer changed while reading the offset");
     jd_ms_open_again(jd_sb[b].slot);
-    jd_media[jd_sb[b].slot].m.src[jd_sb[b].k].offset = v;
+    media_source *src = jd_sb_source(b);
+    src->offset = v;
+    if (src->sequence) media_group_at(src, v);
     return js_undef();
 }
 
 static jval nat_sb_mode(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int b = jd_sb_of(t);
-    return jd_str(b >= 0 && jd_sb[b].sequence ? "sequence" : "segments");
+    return jd_str(b >= 0 && jd_sb_source(b)->sequence ? "sequence" : "segments");
 }
 
 static jval nat_sb_set_mode(jctx *J, jval t, jval *a, int n) {
@@ -869,14 +876,16 @@ static jval nat_sb_set_mode(jctx *J, jval t, jval *a, int n) {
     jd_sb_check(J, t, &b);
     if (b < 0) return js_undef();
     jstr *v = jd_arg_str(J, a, n, 0);
+    if (J->sig != JS_OK) return js_undef();
     if (!js_str_is(v, "segments") && !js_str_is(v, "sequence")) return js_undef();
-    if (jd_sb[b].updating) return js_throw_dom(J, "InvalidStateError", "an append or a removal is still going on");
-    jd_sb[b].sequence = js_str_is(v, "sequence");
+    if (jd_sb_of(t) != b || jd_sb[b].updating)
+        return js_throw_dom(J, "InvalidStateError", "the SourceBuffer is busy or detached");
+    jd_ms_open_again(jd_sb[b].slot);
+    media_source *src = jd_sb_source(b);
+    src->sequence = js_str_is(v, "sequence");
+    if (src->sequence) media_group_at(src, src->group_end);
+    else src->group_pending = 0;
     return js_undef();
-}
-
-static media_source *jd_sb_source(int b) {
-    return &jd_media[jd_sb[b].slot].m.src[jd_sb[b].k];
 }
 
 static jval nat_sb_win_start(jctx *J, jval t, jval *a, int n) {

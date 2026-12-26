@@ -34,6 +34,7 @@ What going wrong would look or sound like:
   python tools/msecheck.py [--keep]
   python tools/msecheck.py --jump [--speed]   seek with Ctrl+J and check resumed stereo output
   python tools/msecheck.py --long [--speed | --slow]   90 seconds of pictures and stereo tone
+  python tools/msecheck.py --sequence [--jump]   join 45 timestamp resets in separate MSE tracks
   python tools/msecheck.py --serve PORT     (the page and segments, for the host browser)
 """
 import http.server
@@ -364,12 +365,51 @@ def serve(port=0):
     return httpd, frames, w, h, seconds
 
 
-def long_playback(jump=False, speed=False, slow=False):
+def long_playback(jump=False, speed=False, slow=False, sequence=False):
     """Separate sustained playback from external service availability."""
     build_once()
     film, frames, samples, rate, _ = muxed_file("H264D_COLOURS", 10, 90, repeats=45)
     httpd, *_ = serve()
-    Handler.files["/film/long.mp4"] = (film, "video/mp4")
+    source = b"v.src = '/film/long.mp4'; v.play();"
+    if sequence:
+        # Each two-second group starts its decode clock at zero again. Cut
+        # both streams inside boxes, independently of the group boundaries.
+        for track, parts, mime in [("v", colour_film()[1], "video/mp4"),
+                                   ("a", tone_film()[1], "audio/mp4")]:
+            data = b"".join(parts)*45
+            for i in range(5):
+                Handler.files["/seq-%s%d" % (track, i)] = (
+                    data[len(data)*i//5:len(data)*(i+1)//5], mime)
+        source = b"""
+var ms = new MediaSource();
+function feed(sb, url) {
+  return fetch(url).then(function(r){return r.arrayBuffer()}).then(function(b){
+    return new Promise(function(done) {
+      sb.onupdateend=function(){sb.onupdateend=null;done()};
+      sb.appendBuffer(b);
+    });
+  });
+}
+ms.onsourceopen=function(){
+  var vb=ms.addSourceBuffer('video/mp4'), ab=ms.addSourceBuffer('audio/mp4');
+  vb.mode=ab.mode='sequence';
+  var chain=feed(vb,'/film/v-init').then(function(){return feed(ab,'/film/a-init')});
+  [0,1,2,3,4].forEach(function(i){
+    chain=chain.then(function(){return feed(vb,'/seq-v'+i)})
+               .then(function(){return feed(ab,'/seq-a'+i)});
+  });
+  chain.then(function(){
+    if(vb.buffered.length!==1 || ab.buffered.length!==1 ||
+       Math.abs(vb.buffered.end(0)-90)>.01 || Math.abs(ab.buffered.end(0)-91.95)>.01){
+      fetch('/mse-note?bad-sequence-ranges');return;
+    }
+    ms.endOfStream();v.play();
+  });
+};
+v.src=URL.createObjectURL(ms);
+"""
+    else:
+        Handler.files["/film/long.mp4"] = (film, "video/mp4")
     events = b"""
 v.addEventListener('playing', function () { fetch('/mse-note?started'); });
 v.addEventListener('seeked', function () { fetch('/mse-note?at-' + Math.floor(v.currentTime)); });
@@ -407,9 +447,7 @@ v.addEventListener('ended', function () {
   var q = v.getVideoPlaybackQuality();
   fetch('/mse-note?' + [q.totalVideoFrames, q.droppedVideoFrames, waits, callbacks, errors].join('_'));
 });
-v.src = '/film/long.mp4';
-v.play();
-</script>""", "text/html")
+""" + source + b"""</script>""", "text/html")
     try:
         vm = Guest(DISK, memory=1024, machine="q35", extra=AUDIO + ["-nic", "user,model=e1000"])
         try:
@@ -473,10 +511,11 @@ v.play();
 
 
 def main():
-    if "--long" in sys.argv or "--jump" in sys.argv:
+    if "--long" in sys.argv or "--jump" in sys.argv or "--sequence" in sys.argv:
         if "--slow" in sys.argv and ("--jump" in sys.argv or "--speed" in sys.argv):
             raise SystemExit("--slow is for the long test alone")
-        return long_playback(jump="--jump" in sys.argv, speed="--speed" in sys.argv, slow="--slow" in sys.argv)
+        return long_playback(jump="--jump" in sys.argv, speed="--speed" in sys.argv,
+                             slow="--slow" in sys.argv, sequence="--sequence" in sys.argv)
     if "--serve" in sys.argv:
         httpd, frames, w, h, seconds = serve(int(sys.argv[sys.argv.index("--serve") + 1]))
         print("http://127.0.0.1:%d/mse.html (%d pictures %dx%d, %.2fs of sound)"

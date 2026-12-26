@@ -1967,6 +1967,14 @@ To test the decoder independently, run `python tools/msecheck.py --long`.
 It uses the local colour and stereo tone fixtures and checks both audio
 channels, the number of frames and any playback waits.
 
+For a streaming test, run `python tools/msecheck.py --sequence`. The page
+appends 45 copies of a short clip to separate audio and video buffers.
+Each copy restarts its timestamps at zero. In MediaSource sequence mode,
+the browser joins these groups on one timeline even when a network chunk
+ends in the middle of a fragment. Add `--jump` to seek to 1:12 and check
+both audio channels after the jump. These local tests do not contact
+YouTube or Twitch.
+
 Google's results are made by a program that first decides whether a
 person is asking, which is not something to get round, so a search asked of
 Google is asked of DuckDuckGo, and the page says that too.
