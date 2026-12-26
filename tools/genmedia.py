@@ -283,12 +283,16 @@ def stbl_tables(samples, chunk_of, offsets, ctts=None, sync=None):
     return out
 
 
-def muxed_file(stream="H264D_2", fps=30, tones=1):
+def muxed_file(stream="H264D_2", fps=30, tones=1, repeats=1):
     """A stream (h264data.h's third, unless another is named, at fps a
     second) and the tone (tones times over) in one file, half a second of
     each in turn, the moov after the media; the pictures' offsets made
-    positive and an edit list saying where they start."""
+    positive and an edit list saying where they start. Repeat whole video
+    sequences with continuous presentation timestamps for longer tests."""
     sps, pps, units = video_units(header_array(stream, "h264data.h"))
+    if repeats > 1:
+        units = [(idr, idx + n * len(units), au)
+                 for n in range(repeats) for idr, idx, au in units]
     w, h = sps_size(sps)
     avcc = bytes([1, sps[1], sps[2], sps[3], 0xFF, 0xE1]) + struct.pack(">H", len(sps)) + sps + \
         bytes([1]) + struct.pack(">H", len(pps)) + pps

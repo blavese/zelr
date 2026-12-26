@@ -1735,8 +1735,10 @@ the volume and mute settings. Video boxes use the page's CSS aspect ratio
 while waiting for the first frame.
 
 **YouTube playback is experimental.** Click a video title or thumbnail to
-load the full watch page directly. Zelr requests playback once when the
-player has video metadata. If YouTube waits for input, click Play.
+load the full watch page directly. Zelr prioritizes the player script and
+requests playback once. If YouTube is still showing its poster without
+a video source, Zelr forwards the selection to the player's Play button.
+If the site still waits for input, click Play.
 Watch links, including direct URLs, fill the browser window once decoded.
 Video view defers YouTube's desktop interface while the player is active.
 Selecting Page lets the interface finish loading, which can take several seconds.
@@ -1746,9 +1748,13 @@ Click the picture to pause or resume. Use Page and Video, or Ctrl+T, to
 switch between the site and the window-sized picture.
 The bottom bar shows Zelr's own playback controls. Click or drag the
 timeline to jump, or use Ctrl+Left and Ctrl+Right for ten-second steps.
-For a buffered jump, the decoder starts at a keyframe and works forward
-to the selected picture before resuming audio. A jump outside the buffered
-range can wait for YouTube to supply more data.
+Recent pictures can be replayed without decoding again. Video view keeps
+up to 64 MiB of pictures in memory, reducing the limit to 16 MiB or turning
+it off when memory is low. A thin line under the timeline marks the cached
+interval. Higher resolutions leave less time in this cache.
+For other buffered jumps the decoder works forward from a keyframe before
+resuming audio. Outside the buffered range, playback waits for YouTube to
+supply more data.
 When the home page has no recommendations, a labeled shelf shows real
 search results for nature documentaries.
 Ctrl+R opens the reader for descriptions and comments. Ctrl+U returns
@@ -1759,6 +1765,12 @@ The browser now preserves paths and queries up to 4,095 bytes. The old
 on “Me at the zoo” in QEMU. There can still be pauses, delayed controls,
 layout problems and rejected requests. Direct YouTube embed links now
 open as watch pages to avoid the embedded player's error 152-4.
+Some longer videos stop around one minute even when the server continues
+replying. In a test of the 7:32 Feynman interview, the playable range ended
+at 60.52 seconds. Seeking beyond the available data can also stall.
+To test the decoder independently, run `python tools/msecheck.py --long`.
+It uses the local colour and stereo tone fixtures and checks both audio
+channels, the number of frames and any playback waits.
 
 Google's results are made by a program that first decides whether a
 person is asking, which is not something to get round, so a search asked of

@@ -2275,7 +2275,7 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
     return pick;
 }
 
-static int theater, shell_since, theater_started;
+static int theater, shell_since, theater_started, watch_styles;
 
 /* The desktop shell is separate from the player scripts. Loading it can
    occupy a socket and then the interpreter for seconds. Keep it queued
@@ -2288,14 +2288,10 @@ static int defer_watch_shell(const char *src) {
     /* A preroll ending is not a request for page mode. A watch page
        can replace the element or briefly have no media source at all. */
     if (theater_started) return 1;
-    for (int i = 0; i < JD_MEDIA; i++) {
-        jdmedia *d = &jd_media[i];
-        if (!d->el || !d->ms || d->error || d->m.ended || !jd_connected(d->node)) continue;
-        if (d->pic) return 1;
-        if (!shell_since) shell_since = ticks();
-        return ticks() - shell_since < 2000;
-    }
-    return 0;
+    /* The shell can be queued before the first MediaSource exists. Give
+       the player a head start even in that ordering. */
+    if (!shell_since) shell_since = ticks();
+    return ticks() - shell_since < 2000;
 }
 
 /* A script element's file, which a page's script put in (jsnet.h,
@@ -2489,6 +2485,21 @@ static void files_ahead(int want_sheets) {
             continue;
         url_t u;
         if (url_join(&base, s, &u)) ahead_add(&u, SCRIPT_MAX);
+    }
+    if (watch_styles) {
+        /* Reserve the first available connection for the player bundle.
+           Scripts still execute in document order. */
+        for (int i = 1; i < nahead; i++) {
+            url_t u;
+            if (!url_join(&base, ahead[i].url, &u) || !w_starts_fold(u.path, "/s/player/")) continue;
+            char first[URL_TEXT];
+            w_copy(first, sizeof(first), ahead[0].url, sizeof(first));
+            w_copy(ahead[0].url, URL_TEXT, ahead[i].url, URL_TEXT);
+            w_copy(ahead[i].url, URL_TEXT, first, URL_TEXT);
+            break;
+        }
+        ahead_pump();
+        return;
     }
     /* And the modules the page says it will import (modulepreload, or a
        script it preloads): a module's own imports are known only once it
@@ -3515,6 +3526,10 @@ static void build(const char *html, int len, int width, int want_sheets,
     pics_drop();
     asks_made = 0;
     asks_drop_all();
+    /* The player depends on the page scripts, but the window-sized
+       picture does not need the desktop styles or suggested thumbnails. */
+    watch_styles = want_sheets && theater && yt_is_watch(&here);
+    if (watch_styles) want_sheets = 0;
     files_ahead(want_sheets);
 
     css_init(&sheet);
@@ -3591,6 +3606,7 @@ static void build(const char *html, int len, int width, int want_sheets,
         scripts_ran = jsdom_scripts(script_err, (int)sizeof(script_err));
         ahead_drop();
         jsdom_loaded();
+        if (watch_styles && !shell_since) shell_since = ticks();
         scripts_changed = jsdom_changed();
     }
 
@@ -6066,8 +6082,28 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
         if (asks[i].used && (j->state == WJ_READING || j->state == WJ_CONNECTING))
             web_job_step(j);
     }
+    if (theater && !m->replay_budget) {
+        /* Share a single history allowance across successive players.
+           Leave space for page scripts, compressed segments and the OS. */
+        for (int i = 0; i < JD_MEDIA; i++) {
+            media_t *other = &jd_media[i].m;
+            if (other == m || !other->replay_budget) continue;
+            replay_clear(other);
+            other->replay_budget = 0;
+        }
+        long long available = free_memory();
+        m->replay_budget = available > 256LL * 1024 * 1024 ? 64 * 1024 * 1024 :
+                           available > 128LL * 1024 * 1024 ? 16 * 1024 * 1024 : -1;
+    }
     m->long_audio = theater;
     if (media_step(m)) {
+        /* Long streams need more than one page's worth of segment requests.
+           Earn back at most one request per second of visible playback. */
+        static int credit_at;
+        if (theater && now - credit_at >= 100) {
+            credit_at = now;
+            if (asks_made > 0) asks_made--;
+        }
         d->pic = m->frame;
         d->pic_w = m->vw;
         d->pic_h = m->vh;
@@ -6244,12 +6280,21 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
         info[n] = 0;
         if (show_info) ui_label(s, t, x + 4, y + (UI_ROW - face_h(UI_FACE_BODY)) / 2,
                  d->error ? "Cannot play media" : !media_have_sound ? "No sound card" :
-                 d->waiting ? "Buffering..." : info);
+                 d->seeking ? "Seeking..." : d->waiting ? "Buffering..." : info);
         if (seekable) {
             int fill = at >= duration ? span : at > 0 ? (int)(span * (at / duration)) : 0;
             int cy = y + UI_ROW / 2;
             rect(s, left, cy - 2, span, 4, t->stroke);
             rect(s, left, cy - 2, fill, 4, mode ? 0xe50025 : t->accent);
+            /* Mark the part that can be replayed without a decoder restart. */
+            media_replay *r = d->m.replay;
+            if (mode && r && r->count) {
+                double lo = r->picture[r->first].pts / 1000000.0;
+                double hi = r->picture[(r->first + r->count - 1) % r->capacity].pts / 1000000.0;
+                int a = lo <= 0 ? 0 : lo >= duration ? span : (int)(span * (lo / duration));
+                int b = hi <= 0 ? 0 : hi >= duration ? span : (int)(span * (hi / duration));
+                if (b > a) rect(s, left + a, cy + 4, b - a, 2, t->accent);
+            }
             rect(s, left + fill - 2, cy - 6, 5, 12, t->fg);
         }
     }
@@ -6629,6 +6674,16 @@ int main(int argc, char **argv) {
         /* Anything the page asked to have done later. A page that calls
            setTimeout and is never called back is not slow: it is stopped
            part of the way through whatever it was doing. */
+        if (watch_styles && jsdom_live() && (!theater ||
+            (!theater_started && shell_since && ticks() - shell_since >= 2000))) {
+            watch_styles = 0;
+            styles_live = pics_follow_on = 1;
+            sheets_remake();
+            gather_pictures();
+            relayout(view_w - UI_PAD * 2);
+            gather_backgrounds();
+            dirty = 1;
+        }
         jd_timer_slice = theater ? 2 : 0;
         /* A completed response gets its turn before a delayed timeout
            can abort it. Only one request pump per pass. */
@@ -6642,13 +6697,32 @@ int main(int argc, char **argv) {
         /* One play request for a clicked video. Never restart a pause
            or change the user's mute or volume settings. */
         if (watch_start && jsdom_live() && yt_is_watch(&here)) {
+            int attached = 0;
             for (int i = 0; i < JD_MEDIA; i++) {
                 jdmedia *d = &jd_media[i];
-                if (!d->el || !d->ms || !d->vw || !jd_connected(d->node)) continue;
+                if (!d->el || !d->ms || !jd_connected(d->node)) continue;
+                attached = 1;
+                if (!d->vw) continue;
                 watch_start = 0;
                 if (d->paused && !d->error && !d->m.ended && d->m.position == 0)
                     jd_player_command(i, JM_TOGGLE);
                 break;
+            }
+            /* Some watch pages wait at the poster without attaching any
+               source. Forward the user's video choice once to the player's
+               own Play button, never to an overlay or unrelated control. */
+            if (!attached && here.secure && theater && shell_since &&
+                ticks() - shell_since >= 75 && ticks() - shell_since < 2000 && !in.pressed && !in.released) {
+                int root = jd_by_id("movie_player");
+                static const char play[] = "ytp-large-play-button";
+                for (int el = root; el >= 0; el = dom_next(&doc, el, root)) {
+                    if (doc.nodes[el].kind != DN_ELEMENT || !w_same(dom_tag_name(&doc, el), "button") ||
+                        !dom_has_class(&doc, el, play, sizeof(play) - 1)) continue;
+                    watch_start = 0;
+                    jd_fire_click(el, 0, 0, 0);
+                    dirty = 1;
+                    break;
+                }
             }
         }
 

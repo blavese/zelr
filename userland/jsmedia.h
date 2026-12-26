@@ -418,6 +418,7 @@ static void jd_sb_drop(int b) {
     x->n = 0;
     if (x->slot >= 0 && x->slot < JD_MEDIA && jd_media[x->slot].el) {
         media_source *src = &jd_media[x->slot].m.src[x->k];
+        if (src->kind & MP4_VIDEO) replay_clear(&jd_media[x->slot].m);
         media_free_samples(src);
         if (src->pend) free(src->pend);
         for (int i = 0; i < (int)sizeof(*src); i++) ((volatile u8 *)src)[i] = 0;
@@ -1497,6 +1498,16 @@ static int jd_media_pump(void) {
         if (d->error || d->retry) continue;
         jd_media_judge(s);
         if (d->ready < JM_METADATA) continue;
+        /* Keep the decoder at need_key until the requested range arrives.
+           Otherwise it walks the old range and starts the new one without
+           establishing its keyframe. File reads continue above. */
+        if (d->ms && d->seeking) {
+            if (!d->paused && !d->waiting) {
+                d->waiting = 1;
+                jd_media_tell(s, "waiting");
+            }
+            continue;
+        }
         if (jd_media_sound_owner < 0 && jd_media_audible(d)) {
             jd_media_sound_owner = s;
             d->m.a_next = d->m.a_end = d->m.position;

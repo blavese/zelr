@@ -173,6 +173,7 @@ int main(void) {
     media_end_of_stream(&med);
     okn("the end of the stream makes the duration where it ends (ms)", med.duration > 0.99 && med.duration < 1.05,
         (int)(med.duration * 1000));
+    med.replay_budget = 18 * c->width * c->height * 3 / 2;
     media_play(&med);
     play_to(0, 1.2);
     int inorder = nseen == c->frames;
@@ -184,7 +185,10 @@ int main(void) {
     /* A seek half way: back to the IDR picture at the half (the stream's
        second GOP) and on from there. */
     nseen = 0;
+    ok("the replay ring wraps and stays bounded", med.replay && med.replay->count == 18 && med.replay->first == 12);
+    double edge = med.vnext;
     media_seek(&med, 0.5);
+    ok("a cached rewind preserves the decoder position", med.replay && med.vnext == edge && !med.need_key);
     media_play(&med);                     /* it had reached the end and stopped */
     play_to(0.5, 1.2);
     okn("after a seek to half way, the first picture shown is the one there (its number)", nseen > 0 && seen[0] == 15,
@@ -201,6 +205,12 @@ int main(void) {
     okn("a paused seek between frames shows the next picture once",
         !med.playing && nseen == 1 && seen[0] == 16, nseen ? seen[0] : -1);
     media_remove(&med, 0, 0, 0.5);
+    ok("removing video samples invalidates overlapping replay pictures", !med.replay);
+    media_seek(&med, 0.55);
+    ok("a cache miss requests a new keyframe", med.need_key && med.vnext == 0.55);
+    nseen = 0;
+    for (int i = 0; i < 8; i++) media_step(&med);
+    ok("a cache miss decodes the requested still", nseen == 1 && seen[0] == 17);
     nr = media_buffered(&med, 0, r, 4);
     okn("taking out the first half leaves what is buffered starting there (ms)", nr == 1 && r[0] > 0.49 && r[0] < 0.51,
         nr ? (int)(r[0] * 1000) : -1);

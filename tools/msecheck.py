@@ -32,6 +32,7 @@ What going wrong would look or sound like:
   no sound, or the wrong rate           silence, or the wrong pitch
 
   python tools/msecheck.py [--keep]
+  python tools/msecheck.py --long         90 seconds of pictures and stereo tone
   python tools/msecheck.py --serve PORT     (the page and segments, for the host browser)
 """
 import http.server
@@ -362,7 +363,56 @@ def serve(port=0):
     return httpd, frames, w, h, seconds
 
 
+def long_playback():
+    """Separate sustained playback from external service availability."""
+    build_once()
+    film, frames, samples, rate, _ = muxed_file("H264D_COLOURS", 10, 90, repeats=45)
+    httpd, *_ = serve()
+    Handler.files["/film/long.mp4"] = (film, "video/mp4")
+    Handler.files["/play.html"] = (b"""<title>long film</title><video id=v width=640 height=352></video>
+<script>
+var v = document.getElementById('v'), waits = 0;
+v.addEventListener('waiting', function () { if (v.currentTime > 0) waits++; });
+v.addEventListener('ended', function () {
+  var q = v.getVideoPlaybackQuality();
+  fetch('/mse-note?' + [q.totalVideoFrames, q.droppedVideoFrames, waits].join('_'));
+});
+v.src = '/film/long.mp4';
+v.play();
+</script>""", "text/html")
+    try:
+        vm = Guest(DISK, memory=1024, machine="q35", extra=AUDIO + ["-nic", "user,model=e1000"])
+        try:
+            vm.wait_boot()
+            vm.run("dhcp", timeout=25)
+            vm.type("desktop\n")
+            time.sleep(7)
+            vm.type("browser http://10.0.2.2:%d/play.html\n" % httpd.server_address[1])
+            deadline = time.monotonic() + 150
+            while not NOTES and time.monotonic() < deadline:
+                time.sleep(0.25)
+        finally:
+            vm.stop()
+        if NOTES != ["%d_0_0" % frames]:
+            raise SystemExit("FAIL expected %d frames, zero drops and waits, got %r" % (frames, NOTES))
+        hz, left, right = read_stereo(WAV)
+        expected = samples * 1024 / rate
+        for channel in (left, right):
+            spans = runs(channel, hz, floor=500, quiet=0.1)
+            if len(spans) != 1 or abs((spans[0][1] - spans[0][0]) / hz - expected) > 0.3:
+                raise SystemExit("FAIL expected %.2fs continuous audio, got %r" % (expected, spans[:10]))
+        print("PASS %d frames, zero drops or waits, %.2fs stereo audio" % (frames, expected))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        for path in (DISK, WAV):
+            if os.path.exists(path):
+                os.remove(path)
+
+
 def main():
+    if "--long" in sys.argv:
+        return long_playback()
     if "--serve" in sys.argv:
         httpd, frames, w, h, seconds = serve(int(sys.argv[sys.argv.index("--serve") + 1]))
         print("http://127.0.0.1:%d/mse.html (%d pictures %dx%d, %.2fs of sound)"

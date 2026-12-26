@@ -30,6 +30,16 @@
 #define MEDIA_KEEP 30.0                  /* seconds kept behind the playing position */
 #define MEDIA_QUEUE (48000 * 4)          /* four seconds of sound at 48 kHz, stereo */
 
+/* A single window-sized player can keep recently displayed pictures in
+   planar 4:2:0. The decoder stays at the live edge of this ring during
+   replay. No reference pictures or decoder-owned pointers are retained. */
+#define REPLAY_FRAMES 768
+typedef struct {
+    int first, count, capacity, bytes, next;
+    h264_picture picture[REPLAY_FRAMES];
+    u8 data[];
+} media_replay;
+
 typedef struct media_sample {
     struct media_sample *next;
     double dts, pts, dur;
@@ -69,6 +79,8 @@ typedef struct {
     int need_key;                        /* at the start and after a seek: from a picture that needs no other */
     double show_from;                    /* pictures before this are decoded, not shown (a seek's) */
     int frames_shown, frames_dropped, seek_picture, seek_passes;
+    int replay_budget;
+    media_replay *replay;
     /* Sound. */
     aac_dec *adec;
     int a_open, a_rate, a_chans, long_audio;
@@ -134,7 +146,22 @@ static void media_free_samples(media_source *s) {
     s->count = 0;
 }
 
+static void replay_clear(media_t *m) {
+    if (!m->replay) return;
+    if (m->replay->next < m->replay->count) {
+        /* The samples changed underneath a replay. Decode from the new
+           source at the playhead instead of continuing at the old edge. */
+        m->need_key = 1;
+        m->show_from = m->vnext = m->position;
+        m->flushed = 0;
+        if (m->vdec) { h264_close(m->vdec); h264_open(m->vdec); }
+    }
+    free(m->replay);
+    m->replay = 0;
+}
+
 static void media_close(media_t *m) {
+    if (m->replay) free(m->replay);
     if (m->playing) media_drop_sound(m);
     for (int i = 0; i < MEDIA_SOURCES; i++) {
         media_free_samples(&m->src[i]);
@@ -178,6 +205,11 @@ static void media_take(void *ctx, const mp4_track *t, long long dts, long long p
         s->tail = x;
         s->count++;
         return;
+    }
+    if (x->kind == MP4_VIDEO && c->m->replay && c->m->replay->count) {
+        media_replay *r = c->m->replay;
+        if (x->pts <= r->picture[(r->first + r->count - 1) % r->capacity].pts / 1000000.0)
+            replay_clear(c->m);
     }
     media_sample **pp = &s->head;
     while (*pp && ((*pp)->dts < x->dts || ((*pp)->dts == x->dts && (*pp)->kind != x->kind))) pp = &(*pp)->next;
@@ -333,6 +365,12 @@ static int media_buffered(media_t *m, int k, double *r, int max) {
 /* Takes out what lies in [from, to) of source k. */
 static void media_remove(media_t *m, int k, double from, double to) {
     media_source *s = &m->src[k];
+    if ((s->kind & MP4_VIDEO) && m->replay && to > from) {
+        media_replay *r = m->replay;
+        if (r->count && to > r->picture[r->first].pts / 1000000.0 &&
+            from <= r->picture[(r->first + r->count - 1) % r->capacity].pts / 1000000.0)
+            replay_clear(m);
+    }
     media_sample **pp = &s->head, *last = 0;
     while (*pp) {
         media_sample *x = *pp;
@@ -626,6 +664,56 @@ static double media_clock(media_t *m) {
     return m->clock_pos + (now - m->clock_at);
 }
 
+static void replay_keep(media_t *m, const h264_picture *p) {
+    if (m->replay_budget <= 0 || m->file || p->width <= 0 || p->height <= 0 ||
+        p->width > 4096 || p->height > 4096 || ((p->width | p->height) & 1)) return;
+    int bytes = p->width * p->height * 3 / 2;
+    media_replay *r = m->replay;
+    if (r && r->count) {
+        h264_picture *last = &r->picture[(r->first + r->count - 1) % r->capacity];
+        if (last->width != p->width || last->height != p->height ||
+            p->pts < last->pts || p->pts - last->pts > 2000000) {
+            replay_clear(m);
+            r = 0;
+        }
+    }
+    if (!r) {
+        int cap = m->replay_budget / bytes;
+        if (cap > REPLAY_FRAMES) cap = REPLAY_FRAMES;
+        if (cap < 2) return;
+        r = malloc(sizeof(*r) + (u64)cap * bytes);
+        if (!r) { m->replay_budget = -1; return; }
+        m->replay = r;
+        r->capacity = cap;
+        r->first = r->count = 0;
+        r->bytes = bytes;
+    }
+    if (r->count == r->capacity) {
+        r->first = (r->first + 1) % r->capacity;
+        r->count--;
+    }
+    int at = (r->first + r->count++) % r->capacity;
+    r->next = r->count;
+    h264_picture *q = &r->picture[at];
+    *q = *p;
+    u8 *dst = r->data + at * r->bytes;
+    q->stride_y = p->width;
+    q->stride_c = p->width / 2;
+    q->y = dst;
+    q->cb = dst + p->width * p->height;
+    q->cr = q->cb + p->width * p->height / 4;
+    for (int plane = 0; plane < 3; plane++) {
+        const u8 *src = plane == 0 ? p->y : plane == 1 ? p->cb : p->cr;
+        int w = plane ? q->stride_c : q->stride_y;
+        int stride = plane ? p->stride_c : p->stride_y;
+        for (int j = 0; j < (plane ? p->height / 2 : p->height); j++) {
+            for (int x = 0; x < w; x++) dst[x] = src[x];
+            src += stride;
+            dst += w;
+        }
+    }
+}
+
 static void media_seek(media_t *m, double t) {
     media_drop_sound(m);
     m->position = t;
@@ -635,12 +723,22 @@ static void media_seek(media_t *m, double t) {
     m->frac = 0;
     m->a_next = t;
     m->a_end = t;
-    m->vnext = t;
-    m->need_key = 1;
     m->show_from = t;
     m->seek_picture = 1;
     m->seek_passes = 0;
     m->ended = 0;
+    media_replay *r = m->replay;
+    if (r && r->count && t >= r->picture[r->first].pts / 1000000.0 - 0.001) {
+        int i = 0;
+        while (i < r->count && r->picture[(r->first+i) % r->capacity].pts / 1000000.0 < t - 0.001) i++;
+        if (i < r->count && r->picture[(r->first+i) % r->capacity].pts / 1000000.0 <= t + 0.5) {
+            r->next = i;
+            return;
+        }
+    }
+    if (r) r->first = r->count = r->next = 0;
+    m->vnext = t;
+    m->need_key = 1;
     m->flushed = 0;
     if (m->vdec) { h264_close(m->vdec); h264_open(m->vdec); }
     media_file_seek(m, t);
@@ -693,7 +791,10 @@ static void media_sound_step(media_t *m) {
             m->a_end = m->position;
         }
         static short pcm[1024 * AAC_MAX_CH];
-        while (m->qlen + 1024 < MEDIA_QUEUE && m->a_end < media_clock(m) + 2.0) {
+        /* Start the device before decoding seconds of AAC after a jump.
+           Refill incrementally while the first samples are playing. */
+        int packets = m->long_audio ? 12 : MEDIA_QUEUE;
+        while (packets-- && m->qlen + 1024 < MEDIA_QUEUE && m->a_end < media_clock(m) + 2.0) {
             media_sample *x = s->head;
             while (x && (x->kind != MP4_AUDIO || (m->pcm_bytes ?
                    x->pts + x->dur <= m->a_next + 0.000001 : x->pts + 0.001 < m->a_next))) x = x->next;
@@ -782,6 +883,24 @@ static void media_convert(media_t *m, const h264_picture *p) {
 /* Pictures: decode what is needed for one to be due, and show it when the
    clock reaches it. Returns whether a new frame was made. */
 static int media_video_step(media_t *m) {
+    media_replay *r = m->replay;
+    if (r && r->next < r->count) {
+        double now = media_clock(m);
+        h264_picture *p = &r->picture[(r->first + r->next) % r->capacity];
+        if (!m->seek_picture && (!m->playing || p->pts / 1000000.0 > now + 0.01)) return 0;
+        while (r->next + 1 < r->count && m->playing) {
+            h264_picture *next = &r->picture[(r->first + r->next + 1) % r->capacity];
+            if (next->pts / 1000000.0 > now + 0.001) break;
+            p = next;
+            r->next++;
+        }
+        r->next++;
+        if (m->on_picture) m->on_picture(m->on_ctx, p);
+        media_convert(m, p);
+        m->seek_picture = 0;
+        m->frames_shown++;
+        return 1;
+    }
     for (int k = 0; k < MEDIA_SOURCES; k++) {
         media_source *s = &m->src[k];
         if (!(s->kind & MP4_VIDEO)) continue;
@@ -811,6 +930,7 @@ static int media_video_step(media_t *m) {
                     continue;
                 }
                 if (m->on_picture) m->on_picture(m->on_ctx, &p);
+                replay_keep(m, &p);
                 media_convert(m, &p);
                 m->seek_picture = 0;
                 m->frames_shown++;
