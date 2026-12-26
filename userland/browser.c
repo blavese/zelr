@@ -33,6 +33,7 @@
 #include "dom.h"
 #include "css.h"
 #include "layout.h"
+#include "responsive.h"
 static void movie_poll(void *context);
 #define JS_PLAYBACK_POLL(J) movie_poll(J)
 #include "jsdom.h"
@@ -2981,34 +2982,13 @@ static void accent_sheet(void) {
  * placeholder in src -- nothing, or a one-pixel image written into the
  * address itself -- and the real one in data-src or one of its spellings,
  * for its script to swap in. A responsive one may have only a srcset. */
-/* The first candidate of a srcset that is for one pixel a pixel: the one
-   with no descriptor or 1x, else the first. Into out; its length. */
-static int srcset_pick(const char *ss, char *out, int cap) {
-    const char *pick = 0;
-    int pick_n = 0;
-    for (const char *p = ss; *p; ) {
-        while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\t') p++;
-        if (!*p) break;
-        /* An address runs to white space; a comma at its end ends the
-           candidate (commas inside it are a resizing service's options). */
-        const char *u = p;
-        while (*p && *p != ' ' && *p != '\n' && *p != '\t') p++;
-        int un = (int)(p - u), bare = 0;
-        if (un > 0 && u[un - 1] == ',') { un--; bare = 1; }
-        const char *dsc = p;
-        if (!bare) {
-            while (*dsc == ' ' || *dsc == '\t' || *dsc == '\n') dsc++;
-            p = dsc;
-            while (*p && *p != ',') p++;
-        }
-        int one = bare || dsc == p || (dsc[0] == '1' && (dsc[1] == 'x' || dsc[1] == '.'));
-        if (!pick || one) { pick = u; pick_n = un; }
-        if (one) break;
-    }
-    if (!pick || pick_n <= 0 || pick_n >= cap) return 0;
-    for (int k = 0; k < pick_n; k++) out[k] = pick[k];
-    out[pick_n] = 0;
-    return pick_n;
+static int image_target(int source, int img) {
+    const char *sizes = dom_attr(&doc, source, "sizes");
+    if (!sizes) sizes = dom_attr(&doc, source, "data-sizes");
+    const char *width = dom_attr(&doc, img, "width");
+    if (width) for (const char *p = width; *p; p++)
+        if (*p == '%') { width = 0; break; }
+    return image_slot(sizes, width ? lay_number(width) : 0);
 }
 
 /* A picture element's source for this window: the first <source> before the
@@ -3034,7 +3014,7 @@ static const char *pic_from_sources(int el, char *out, int cap) {
         }
         const char *ss = dom_attr(&doc, c, "srcset");
         if (!ss) ss = dom_attr(&doc, c, "data-srcset");
-        if (ss && srcset_pick(ss, out, cap) > 0 && !w_starts_fold(out, "data:")) return out;
+        if (ss && srcset_pick(ss, image_target(c, el), 0, out, cap) > 0 && !w_starts_fold(out, "data:")) return out;
     }
     return 0;
 }
@@ -3052,18 +3032,10 @@ static const char *pic_source(int el) {
             if (v && *v && !w_starts_fold(v, "data:")) { src = v; placeholder = 0; break; }
         }
     }
-    if (placeholder) {
-        /* The first candidate of a srcset: up to its first space or comma. */
-        const char *ss = dom_attr(&doc, el, "srcset");
-        if (!ss) ss = dom_attr(&doc, el, "data-srcset");
-        if (ss) {
-            while (*ss == ' ') ss++;
-            int k = 0;
-            while (ss[k] && ss[k] != ' ' && ss[k] != ',' && k < URL_TEXT - 1) { pick[k] = ss[k]; k++; }
-            pick[k] = 0;
-            if (k) { src = pick; placeholder = 0; }
-        }
-    }
+    const char *ss = dom_attr(&doc, el, "srcset");
+    if (!ss || !*ss) ss = dom_attr(&doc, el, "data-srcset");
+    if (ss && srcset_pick(ss, image_target(el, el), !placeholder, pick, sizeof(pick)))
+        return pick;
     if (placeholder && (!src || !*src)) return 0;
     if (w_starts_fold(src, "data:")) return src;       /* decoded where it is */
     int n = w_len(src);
@@ -3148,11 +3120,13 @@ static void pic_drop(int k) {
 /* A picture's bytes made into what is drawn for the element: 1 when they
    could be. */
 static int pic_take(int i, const u8 *body, int len) {
-    /* A source changed by a script: the new picture in the old one's place. */
+    /* Retain the current image until its responsive replacement decodes. */
+    int old = -1;
     for (int k = 0; k < npics; k++)
-        if (pics[k].node == i) { pic_drop(k); break; }
-    if (npics >= PICS_MAX) return 0;
-    shown *s = &pics[npics];
+        if (pics[k].node == i) { old = k; break; }
+    if (npics >= PICS_MAX && old < 0) return 0;
+    shown fresh = {0};
+    shown *s = &fresh;
     s->key = 0;
     s->node = i;
     s->alpha = 0;
@@ -3217,6 +3191,8 @@ static int pic_take(int i, const u8 *body, int len) {
     int side = s->pic.w > s->pic.h ? s->pic.w : s->pic.h;
     if (side > PIC_KEEP) pic_shrink(&s->pic, &s->alpha, (side + PIC_KEEP - 1) / PIC_KEEP);
 
+    if (old >= 0) pic_drop(old);
+    memcpy(&pics[npics], s, sizeof(*s));
     pic_sizes[npic_sizes].node = i;
     pic_sizes[npic_sizes].w = s->nat_w;
     pic_sizes[npic_sizes].h = s->nat_h;
@@ -3475,6 +3451,13 @@ static int pictures_pump(void) {
     for (int k = 0; k < npic_wait; k++) {
         pic_wait_t *w = &pic_wait[k];
         int done = 0, ok = 0;
+        /* A resize or script may have selected a different candidate while
+           this request was queued. Never replace the current picture with it. */
+        url_t wanted;
+        if (w->bg == -1 && (w->node < 0 || w->node >= doc.count || pic_wanted(w->node, &wanted) != w->key)) {
+            if (w->ask) ask_end(w->ask - 1);
+            goto remove_wait;
+        }
         if (!w->ask) {
             int id = ask_begin("GET", w->url, 0, 0, 0, PIC_ACCEPT, CSS_MAX, 0);
             if (id == -1) break;                 /* every way out busy: a later pass */
@@ -3506,6 +3489,7 @@ static int pictures_pump(void) {
             if (ok) what |= w->bg >= 0 ? 2 : 1;
             what |= 4;
         }
+remove_wait:
         /* Field by field: assigning the whole would be a memcpy, which a
            program here does not have. */
         for (int m = k + 1; m < npic_wait; m++) {
@@ -3553,6 +3537,7 @@ static void build(const char *html, int len, int width, int want_sheets,
                   int *fetched, int *skipped) {
     /* Before the tree it is bound to is taken apart under it. */
     jsdom_close();
+    css_view_w = width;  /* picture media queries run before the first layout */
     page_loads++;
     nsources = 0;
     nreported = 0;
@@ -6908,6 +6893,7 @@ int main(int argc, char **argv) {
            dragging has stopped rather than on every frame of it. */
         if (want_width && !in.down) {
             relayout(view_w - UI_PAD * 2);
+            if (!jsdom_live()) pictures_follow();
             laid_for = view_w;
             want_width = 0;
             publish_text();

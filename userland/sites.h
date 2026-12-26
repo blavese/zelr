@@ -95,10 +95,10 @@ static inline int sj_find(const char *s, int from, int to, const char *key) {
         while (k < kl && s[i + 1 + k] == key[k]) k++;
         if (k < kl || s[i + 1 + kl] != '"') continue;
         int v = i + kl + 2;
-        while (v < to && s[v] == ' ') v++;
+        while (v < to && (s[v] == ' ' || s[v] == '\n' || s[v] == '\r' || s[v] == '\t')) v++;
         if (v >= to || s[v] != ':') continue;
         v++;
-        while (v < to && s[v] == ' ') v++;
+        while (v < to && (s[v] == ' ' || s[v] == '\n' || s[v] == '\r' || s[v] == '\t')) v++;
         return v < to ? v : -1;
     }
     return -1;
@@ -2061,17 +2061,33 @@ static inline void twitch_picture(site_page *p, const char *url, int w, int h) {
     sp_raw(p, "\" alt=\"\">");
 }
 
+/* GraphQL can return null edges alongside usable results. */
+static inline int twitch_object(const char *s, int *at, int end, const char *key) {
+    while (*at < end) {
+        int obj = sj_find(s, *at, end, key);
+        if (obj < 0) break;
+        *at = sj_skip(s, obj, end);
+        if (s[obj] == '{') return obj;
+    }
+    return -1;
+}
+
+static inline void twitch_watch(site_page *p, const char *login) {
+    sp_raw(p, "<p><a href=\"play:twitch:");
+    sp_raw(p, login);
+    sp_raw(p, "\">Watch live</a></p>");
+}
+
 static inline int twitch_streams(site_page *p, const char *s, int n) {
     static char title[YT_FIELD], login[64], raw[64], name[128], game[128], pic[256], viewers[32];
     int shown = 0;
-    for (int at = site_search(s, 0, n, "\"node\":{"); at >= 0;
-         at = site_search(s, at + 1, n, "\"node\":{")) {
-        int obj = sj_find(s, at, n, "node");
+    int cursor = 0;
+    for (int obj; (obj = twitch_object(s, &cursor, n, "node")) >= 0;) {
         int end = sj_skip(s, obj, n);
         int b = sj_find(s, obj, end, "broadcaster");
         if (b < 0 || s[b] != '{') continue;
         sj_field(s, b, n, "login", raw, sizeof(raw));
-        if (!site_ident(raw, login, sizeof(login), "_")) continue;
+        if (!site_ident(raw, login, sizeof(login), "_") || w_len(login) != w_len(raw)) continue;
         sj_field(s, b, n, "displayName", name, sizeof(name));
         sj_field(s, obj, n, "title", title, sizeof(title));
         sj_field(s, obj, n, "viewersCount", viewers, sizeof(viewers));
@@ -2097,6 +2113,7 @@ static inline int twitch_streams(site_page *p, const char *s, int n) {
         if (game[0]) { sp_raw(p, " &middot; "); sp_text(p, game); }
         if (viewers[0]) { sp_raw(p, "<br>"); sp_num(p, site_atoll(viewers)); sp_raw(p, " watching"); }
         sp_raw(p, "</small>");
+        twitch_watch(p, login);
         sp_row_close(p);
         shown++;
     }
@@ -2107,20 +2124,22 @@ static inline int twitch_streams(site_page *p, const char *s, int n) {
 /* The next object in an array, from `at` (just inside the bracket or just
    after the last one): its start, with `at` moved past it; -1 at the end. */
 static inline int sj_next_item(const char *s, int *at, int n) {
-    int i = *at;
-    while (i < n && (s[i] == ' ' || s[i] == ',' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) i++;
-    if (i >= n || s[i] != '{') return -1;
-    *at = sj_skip(s, i, n);
-    return i;
+    while (*at < n) {
+        int i = *at;
+        while (i < n && (s[i] == ' ' || s[i] == ',' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) i++;
+        if (i >= n || s[i] == ']' || s[i] == '}') break;
+        *at = sj_skip(s, i, n);
+        if (s[i] == '{') return i;
+    }
+    return -1;
 }
 
 /* A channel's past broadcasts, one row each, linked to their own pages. */
 static inline int twitch_videos(site_page *p, const char *s, int from, int to) {
     static char id[32], raw[32], title[YT_FIELD], len[24], views[24], when[40], pic[256], game[128];
     int shown = 0;
-    for (int at = site_search(s, from, to, "\"node\":{"); at >= 0 && at < to;
-         at = site_search(s, at + 1, to, "\"node\":{")) {
-        int obj = sj_find(s, at, to, "node");
+    int cursor = from;
+    for (int obj; (obj = twitch_object(s, &cursor, to, "node")) >= 0;) {
         int end = sj_skip(s, obj, to);
         sj_field(s, obj, to, "id", raw, sizeof(raw));
         if (!site_ident(raw, id, sizeof(id), "") || w_len(id) != w_len(raw)) continue;
@@ -2328,6 +2347,7 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
                         sp_raw(&p, " followers");
                     }
                     sp_raw(&p, "</small>");
+                    twitch_watch(&p, login);
                     sp_row_close(&p);
                 } else {
                     sp_raw(&p, "<p><a href=\"/");
@@ -2409,9 +2429,8 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
         sp_raw(&p, "<div class=\"feed games\">");
         static char game[128], art[256], viewers[32];
         int shown = 0;
-        for (int at = site_search(s, 0, n, "\"node\":{"); at >= 0;
-             at = site_search(s, at + 1, n, "\"node\":{")) {
-            int obj = sj_find(s, at, n, "node");
+        int cursor = 0;
+        for (int obj; (obj = twitch_object(s, &cursor, n, "node")) >= 0;) {
             sj_field(s, obj, n, "name", game, sizeof(game));
             if (!game[0]) continue;
             sj_field(s, obj, n, "viewersCount", viewers, sizeof(viewers));
@@ -2564,8 +2583,8 @@ static inline int twitch_failed(int kind, const char *s, int n) {
     if (sj_find(s, 0, n, "errors") < 0) return 0;
     int v;
     switch (kind) {
-    case TW_LIVE: case TW_CATEGORY: return site_search(s, 0, n, "\"broadcaster\":{") < 0;
-    case TW_CATEGORIES: return site_search(s, 0, n, "\"node\":{") < 0;
+    case TW_LIVE: case TW_CATEGORY: v = 0; return twitch_object(s, &v, n, "broadcaster") < 0;
+    case TW_CATEGORIES: v = 0; return twitch_object(s, &v, n, "node") < 0;
     case TW_CHANNEL: v = sj_find(s, 0, n, "user"); return v < 0 || s[v] != '{';
     case TW_VIDEO: v = sj_find(s, 0, n, "video"); return v < 0 || s[v] != '{';
     case TW_SEARCH: v = sj_find(s, 0, n, "items"); return v < 0 || s[v] != '[';

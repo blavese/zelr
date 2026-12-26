@@ -4198,7 +4198,7 @@ static int lay_centres_table(const ddoc *d, int table) {
 /* A track's kind: a length, a percentage, a share of what is left (fr, and
    auto, which is near enough), or capped: minmax(least, a length), which
    grows from its least toward its cap before the shares are handed out. */
-enum { GT_PX = 0, GT_PCT, GT_FR, GT_CAP };
+enum { GT_PX = 0, GT_PCT, GT_FR, GT_CAP, GT_EMPTY };
 
 /* A line of a grid by name: grid-template-columns can name the lines
    between its tracks, [content-start] 1fr [content-end], and an item be
@@ -4208,15 +4208,15 @@ typedef struct { char name[32]; short line; } lgline;
 
 /* One track, from `p`: its kind and amount, and the smallest it may be
    (for minmax); where it ended. */
-static const char *lay_grid_track(const char *p, const cstyle *st, int root_px, int cw,
+static const char *lay_grid_component(const char *p, const cstyle *st, int root_px, int cw, int nested,
                                   int *kind, int *v, int *min) {
     while (*p == ' ' || *p == ',') p++;
     *min = 0;
-    if (w_starts_fold(p, "minmax(")) {
+    if (!nested && w_starts_fold(p, "minmax(")) {
         int k2, v2, m2;
-        p = lay_grid_track(p + 7, st, root_px, cw, &k2, &v2, &m2);
+        p = lay_grid_component(p + 7, st, root_px, cw, 1, &k2, &v2, &m2);
         *min = k2 == GT_PX ? v2 : k2 == GT_PCT ? v2 * cw / 100 : 0;
-        p = lay_grid_track(p, st, root_px, cw, kind, v, &m2);
+        p = lay_grid_component(p, st, root_px, cw, 1, kind, v, &m2);
         /* A length for the most it may be is a cap, not a size: the column
            of a page built as minmax(0, 1200px) between two 1fr margins is
            as wide as the window allows, up to 1200. */
@@ -4269,6 +4269,11 @@ static const char *lay_grid_track(const char *p, const cstyle *st, int root_px, 
     return p;
 }
 
+static const char *lay_grid_track(const char *p, const cstyle *st, int root_px, int cw,
+                                  int *kind, int *v, int *min) {
+    return lay_grid_component(p, st, root_px, cw, 0, kind, v, min);
+}
+
 /* A grid's tracks, from grid-template-columns: each one's kind, amount and
    least width; how many there are. With grid-auto-flow: column, `items`
    items make a column each past the ones written, at grid-auto-columns. */
@@ -4277,7 +4282,7 @@ static const char *lay_grid_track(const char *p, const cstyle *st, int root_px, 
 static const char *lay_tracks_text;
 
 static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items,
-                           int *kind, int *val, int *mins, lgline *names, int *nnames) {
+                           int *kind, int *val, int *mins, lgline *names, int *nnames, u32 *fit) {
     int n = 0;
     if (nnames) *nnames = 0;
     const char *p = lay_tracks_text ? lay_tracks_text : st->grid_cols ? st->grid_cols : "";
@@ -4308,10 +4313,13 @@ static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items
             while (*p == ' ') p++;
             int count = 0, fill = 0;
             if (w_starts_fold(p, "auto-fill") || w_starts_fold(p, "auto-fit")) {
-                fill = 1;
+                fill = w_starts_fold(p, "auto-fit") ? 2 : 1;
                 while (*p && *p != ',') p++;
             } else {
-                while (*p >= '0' && *p <= '9') count = count * 10 + (*p++ - '0');
+                while (*p >= '0' && *p <= '9') {
+                    if (count < LAY_GRID_COLS) count = count * 10 + (*p - '0');
+                    p++;
+                }
                 while (*p && *p != ',') p++;
             }
             if (*p == ',') p++;
@@ -4333,11 +4341,16 @@ static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items
                     one += rk[i] == GT_PX || rk[i] == GT_CAP ? rv[i] : rk[i] == GT_PCT ? rv[i] * cw / 100
                          : (rm[i] > 0 ? rm[i] : 0);
                 if (one <= 0) one = 1;
-                count = (cw + gap) / (one + gap * rn);
+                int room = cw + gap;
+                for (int i = 0; i < n; i++)
+                    room -= gap + (kind[i] == GT_PX || kind[i] == GT_CAP ? val[i] :
+                                   kind[i] == GT_PCT ? val[i] * cw / 100 : mins[i]);
+                count = room > 0 ? room / (one + gap * rn) : 1;
                 if (count < 1) count = 1;
             }
             for (int c = 0; c < count && n < LAY_GRID_COLS; c++)
                 for (int i = 0; i < rn && n < LAY_GRID_COLS; i++) {
+                    if (fit && fill == 2) *fit |= 1u << n;
                     kind[n] = rk[i]; val[n] = rv[i]; mins[n] = rm[i]; n++;
                 }
             continue;
@@ -4370,7 +4383,8 @@ static void lay_grid_share(int cw, int gap, int n, const int *kind, const int *v
     int frbase = 0, ncap = 0;
     for (int i = 0; i < n; i++) {
         held[i] = 0;
-        if (kind[i] == GT_PX) fixed += val[i];
+        if (kind[i] == GT_EMPTY) fixed -= gap;
+        else if (kind[i] == GT_PX) fixed += val[i];
         else if (kind[i] == GT_PCT) fixed += val[i] * cw / 100;
         else if (kind[i] == GT_CAP) { cap[i] = base[i] > 0 ? base[i] : 0; fixed += cap[i]; ncap++; }
         else frbase += base[i] > 0 ? base[i] : 0;
@@ -4413,6 +4427,7 @@ static void lay_grid_share(int cw, int gap, int n, const int *kind, const int *v
         if (!again) break;
     }
     for (int i = 0; i < n; i++) {
+        if (kind[i] == GT_EMPTY) { width[i] = 0; continue; }
         if (kind[i] == GT_PX) width[i] = val[i];
         else if (kind[i] == GT_PCT) width[i] = val[i] * cw / 100;
         else if (kind[i] == GT_CAP) width[i] = cap[i];
@@ -4429,7 +4444,7 @@ static void lay_grid_share(int cw, int gap, int n, const int *kind, const int *v
    many there are. */
 static int lay_grid_columns(lctx *L, const cstyle *st, int cw, int gap, int *width) {
     int kind[LAY_GRID_COLS], val[LAY_GRID_COLS], mins[LAY_GRID_COLS];
-    int n = lay_grid_tracks(L, st, cw, gap, 0, kind, val, mins, 0, 0);
+    int n = lay_grid_tracks(L, st, cw, gap, 0, kind, val, mins, 0, 0, 0);
     if (n == 0) { width[0] = cw; return 1; }
     lay_grid_share(cw, gap, n, kind, val, mins, width);
     return n;
@@ -4743,7 +4758,7 @@ static int lay_grid_rows(lctx *L, const cstyle *st, int gap, int *rowh, int nrow
            and minmax(), with the grid's height for its width. (Not by a
            copy of the style: a ring 3 program has no memcpy to copy it.) */
         lay_tracks_text = st->grid_rows;
-        nt = lay_grid_tracks(L, st, H > 0 ? H : 0, gap, 0, kind, val, mins, 0, 0);
+        nt = lay_grid_tracks(L, st, H > 0 ? H : 0, gap, 0, kind, val, mins, 0, 0, 0);
         lay_tracks_text = 0;
     }
     int ak = GT_FR, av = 1, am = 0;
@@ -4781,7 +4796,7 @@ static int lay_grid_explicit_rows(lctx *L, const cstyle *st, int gap) {
     if (!st->grid_rows) return 0;
     int kind[LAY_GRID_COLS], val[LAY_GRID_COLS], mins[LAY_GRID_COLS];
     lay_tracks_text = st->grid_rows;
-    int nt = lay_grid_tracks(L, st, st->height > 0 ? st->height : 0, gap, 0, kind, val, mins, 0, 0);
+    int nt = lay_grid_tracks(L, st, st->height > 0 ? st->height : 0, gap, 0, kind, val, mins, 0, 0, 0);
     lay_tracks_text = 0;
     return nt;
 }
@@ -4955,7 +4970,8 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
     int kind[LAY_GRID_COLS], val[LAY_GRID_COLS], base[LAY_GRID_COLS];
     lgline names[LAY_GRID_NAMES];
     int nnames = 0;
-    int ncols = lay_grid_tracks(L, st, cw, gap, nitems, kind, val, base, names, &nnames);
+    u32 empty = 0;
+    int ncols = lay_grid_tracks(L, st, cw, gap, nitems, kind, val, base, names, &nnames, &empty);
     if (ncols == 0) { ncols = 1; kind[0] = GT_PX; val[0] = cw; base[0] = 0; }
     if (ncols > 1) {
         int col = 0, most = 0;
@@ -4971,6 +4987,15 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
             if (lay_grid_place(&own, ncols, names, nnames, &c0, &xs)) { col = c0; span = xs; }
             else if (xs > 1 && own.gspan == 0) span = xs;
             if (col + span > ncols) col = 0;
+            /* Keep line numbers stable. A spanned track is occupied too.
+               Explicit rows use the separate two-dimensional placer. */
+            if (empty) {
+                lslice part[4];
+                lay_grid_parts(&own, part);
+                int row, rows;
+                if (lay_grid_axis(part[0], part[2], 0, 0, 0, &row, &rows)) empty = 0;
+                for (int j = col; j < col + span; j++) empty &= ~(1u << j);
+            }
             if (span == 1) {
                 int m = lay_grid_least(L, k, ps, &own, cw);
                 if (kind[col] == GT_FR && m > base[col]) base[col] = m;
@@ -4978,6 +5003,7 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
             }
             col += span;
         }
+        for (int c = 0; c < ncols; c++) if (empty & (1u << c)) kind[c] = GT_EMPTY;
         lay_grid_share(cw, gap, ncols, kind, val, base, width);
 
         /* One that would scroll sideways cannot be scrolled inside a page
@@ -4988,7 +5014,7 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
             int k = ncols;
             while (k > 1) {
                 int t = gap * (k - 1);
-                for (int c = 0; c < k; c++) t += width[c];
+                for (int c = 0; c < k; c++) t += kind[c] == GT_EMPTY ? -gap : width[c];
                 if (t <= cw) break;
                 k--;
             }
@@ -5003,7 +5029,8 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
     }
     int colx[LAY_GRID_COLS + 1];
     colx[0] = cx;
-    for (int c = 0; c < ncols; c++) colx[c + 1] = colx[c] + width[c] + gap;
+    for (int c = 0; c < ncols; c++)
+        colx[c + 1] = colx[c] + (kind[c] == GT_EMPTY ? 0 : width[c] + gap);
 
     /* An item that names its row needs the grid placed properly; without
        one, row by row in order is the same answer at half the work. */

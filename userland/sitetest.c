@@ -380,7 +380,7 @@ static const char TW_CHANNEL_VIDEOS[] =
     "]}}}}";
 
 static const char TW_FOUND[] =
-    "{\"data\":{\"searchFor\":{\"channels\":{\"items\":["
+    "{\"data\":{\"searchFor\":{\"channels\":{\"items\":[null,"
     "{\"login\":\"chess\",\"displayName\":\"Chess\",\"followers\":{\"totalCount\":1274052},\"stream\":null},"
     "{\"login\":\"blitz\",\"displayName\":\"Blitz\",\"followers\":{\"totalCount\":241133},"
     "\"stream\":{\"viewersCount\":1037,\"title\":\"games <live>\",\"game\":{\"name\":\"Chess\"},"
@@ -788,6 +788,16 @@ static void checks(void) {
         ok("a stream with no category and no display name still shows", has(page, "second<br>7 watching"));
         ok("and a picture from anywhere but Twitch's own server is left out", !has(page, "evil.example"));
         ok("and the page says how a live channel plays", has(page, "from the watch link"));
+        ok("live rows open the player directly", count(page, "play:twitch:") == 2 &&
+           has(page, "play:twitch:first_one\"") && has(page, "play:twitch:second\""));
+        const char *mixed = "{\"data\":{\"streams\":{\"edges\":[{\"node\":null},{\"node\" :\n "
+                            "{\"broadcaster\" : {\"login\":\"new_user\"},\"title\":\"Fresh\"}},"
+                            "{\"node\":{\"broadcaster\":{\"login\":\"bad!suffix\"}}}]}},\"errors\":[]}";
+        n = tw(TW_LIVE, "", mixed);
+        ok("partial streams with JSON whitespace keep only usable channels",
+           n > 0 && !twitch_failed(TW_LIVE, mixed, w_len(mixed)) && has(page, "play:twitch:new_user\"")
+           && count(page, "class=\"row\"") == 1);
+
 
         n = tw(TW_CATEGORIES, "", TW_GAMES);
         ok("the categories are written as a page, each linked by its name",
@@ -843,6 +853,7 @@ static void checks(void) {
            n > 0 && has(page, "<a href=\"/blitz\"><b>Blitz</b></a><br><small>live: games &lt;live&gt;"
                             " &middot; Chess<br>1,037 watching &middot; 241,133 followers")
            && has(page, "live_user_blitz-320x180.jpg"));
+        ok("only live results offer playback", has(page, "play:twitch:blitz\"") && count(page, "play:twitch:") == 1);
         ok("and the others as offline", has(page, "<a href=\"/chess\"><b>Chess</b></a> <small>offline"
                                                   " &middot; 1,274,052 followers"));
         ok("but none whose login would close its link", !has(page, "bad"));

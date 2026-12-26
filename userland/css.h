@@ -872,8 +872,10 @@ static inline clen css_len(const char *s) {
         s++;
         int scale = 10;
         while (*s >= '0' && *s <= '9') {
-            if (scale <= 100) frac += (*s - '0') * (100 / scale);
-            scale *= 10;
+            if (scale <= 100) {
+                frac += (*s - '0') * (100 / scale);
+                scale *= 10;
+            }
             s++;
         }
         any = 1;

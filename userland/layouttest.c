@@ -18,6 +18,7 @@
 #include "dom.h"
 #include "css.h"
 #include "layout.h"
+#include "responsive.h"
 
 static int failed;
 
@@ -149,6 +150,29 @@ static const litem *word(const char *w) {
 
 int main(void) {
     puts("where things end up\n");
+
+    {
+        int previous = css_view_w;
+        css_view_w = 800;
+        char out[96];
+        ok("a responsive slot takes the first matching sizes clause",
+           image_slot("(max-width: 400px) 100vw, (min-width: 700px) 50vw, 20px", 0) == 400);
+        ok("commas inside a responsive length stay inside it",
+           image_slot("min(90vw, 600px), 100vw", 0) == 600);
+        ok("auto uses the image width and missing sizes use the viewport",
+           image_slot("auto, 100vw", 256) == 256 && image_slot(0, 0) == 800);
+        ok("width descriptors choose the smallest adequate candidate out of order",
+           srcset_pick("large 1280w, small 240w, medium 640w", 400, 0, out, sizeof(out)) && w_same(out,"medium"));
+        ok("an oversized slot takes the largest available image",
+           srcset_pick("tiny 120w, large 640w, medium 360w", 900, 0, out, sizeof(out)) && w_same(out,"large"));
+        ok("fractional density is distinct from 1x and src supplies a missing 1x",
+           srcset_pick("retina 1.5x, normal 1.0x", 600, 0, out, sizeof(out)) && w_same(out,"normal") &&
+           !srcset_pick("retina 2x", 600, 1, out, sizeof(out)));
+        ok("commas in a URL and invalid descriptors do not swallow adjacent candidates",
+           srcset_pick("bad 0w, cdn/fit,w=240/img 240w, other 560w", 200, 1, out, sizeof(out)) &&
+           w_same(out,"cdn/fit,w=240/img"));
+        css_view_w = previous;
+    }
 
     /* --- text a script put in --------------------------------------------
      *
@@ -1128,6 +1152,27 @@ int main(void) {
         c = box_of(by_id("c"));
         d = box_of(by_id("d"));
         ok("auto-fill makes as many columns as fit", a && c && d && c->y == a->y && d->y > a->y && a->w == 160);
+
+        lay("<style>.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:20px}"
+            ".g div{background:#eee}</style><div class=g><div id=a>1</div><div id=b>2</div></div>", 620);
+        a = box_of(by_id("a")); b = box_of(by_id("b"));
+        ok("auto-fit removes unused tracks and their gaps", a && b && a->w == 300 && b->x-a->x == 320);
+
+        lay("<style>.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:20px}"
+            ".g div{background:#eee}</style><div class=g><div id=a>1</div><div id=b>2</div></div>", 620);
+        a = box_of(by_id("a")); b = box_of(by_id("b"));
+        ok("auto-fill keeps space for future cards", a && b && a->w == 140 && b->x-a->x == 160);
+
+        lay("<style>.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:20px}"
+            ".g div{background:#eee}#a{grid-column:span 2}</style>"
+            "<div class=g><div id=a>1</div><div id=b>2</div></div>", 620);
+        a = box_of(by_id("a")); b = box_of(by_id("b"));
+        ok("a span keeps all its auto-fit columns", a && b && a->w == 406 && b->x-a->x == 426);
+
+        lay("<style>.g{display:grid;grid-template-columns:120px repeat(auto-fill,minmax(140px,1fr));gap:10px}"
+            ".g div{background:#eee}</style><div class=g><div id=a>1</div><div id=b>2</div></div>", 600);
+        a = box_of(by_id("a")); b = box_of(by_id("b"));
+        ok("the sidebar and its gutter come out of repeat's budget", a && b && a->w == 120 && b->w == 150);
 
         /* A 1fr column is never narrower than what is in it: 1fr is
            minmax(auto, 1fr). Six of them holding 280 pixel cards were six
