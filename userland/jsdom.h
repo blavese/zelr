@@ -4430,11 +4430,36 @@ typedef struct {
     jstr *type;
     jval  fn;                    /* a function, or an object with handleEvent */
     jobj *signal;                /* an AbortSignal that takes it away, or none */
-    u8    capture, once, passive, gone;
+    u8    capture, once, passive, gone, traced;
 } jlisten;
 
 static jlisten *jd_listen;
 static int      jd_nlisten, jd_caplisten;
+
+static void jd_forget_listener(jlisten *L) {
+    memset(L, 0, sizeof(*L));
+    L->gone = 1;
+}
+
+/* The table indexes targets, it does not own them. A callback may close
+   over its own target, or keep another target alive through a WeakMap.
+   Trace each live target's callbacks once in the collector's fixed point. */
+static int jd_trace_listeners(jctx *J, int phase) {
+    int more = 0;
+    if (phase == JS_WEAK_HOLD) js_gc_mark_only(J, jd_listen);
+    for (int i = 0; i < jd_nlisten; i++) {
+        jlisten *L = &jd_listen[i];
+        if (L->gone) continue;
+        if (phase == JS_WEAK_HOLD) L->traced = 0;
+        else if (phase == JS_WEAK_TRACE) {
+            if (L->traced || !js_gc_marked(J, L->on)) continue;
+            L->traced = 1;
+            js_gc_range(J, L, L + 1);
+            more = 1;
+        } else if (!L->traced) jd_forget_listener(L);
+    }
+    return more;
+}
 
 /* An event's state the page does not see: stopped, stopped at once, inside a
    passive listener. Kept under a symbol on the event, so that one event
@@ -4532,14 +4557,14 @@ static jval nat_remove_listener(jctx *J, jval t, jval *a, int n) {
     int capture = js_is_obj(opt) ? js_to_bool(js_get(J, opt, js_str(J, "capture"))) : js_to_bool(opt);
     jobj *on = jd_listener_on(J, t);
     for (int i = 0; i < jd_nlisten; i++)
-        if (jd_listen_same(&jd_listen[i], on, ty, fn, capture)) jd_listen[i].gone = 1;
+        if (jd_listen_same(&jd_listen[i], on, ty, fn, capture)) jd_forget_listener(&jd_listen[i]);
     return js_undef();
 }
 
 /* Everything an AbortSignal took away, when it is aborted. */
 __attribute__((unused)) static void jd_listeners_aborted(jobj *signal) {
     for (int i = 0; i < jd_nlisten; i++)
-        if (jd_listen[i].signal == signal) jd_listen[i].gone = 1;
+        if (jd_listen[i].signal == signal) jd_forget_listener(&jd_listen[i]);
 }
 
 /* --- event objects ---------------------------------------------------------------------------
@@ -4856,10 +4881,11 @@ static void jd_deliver(jobj *on, int node, jobj *ev, const jstr *type, int phase
         if (L->gone || L->on != on || !js_str_eq(L->type, type)) continue;
         if (pass == 1 && !L->capture) continue;
         if (pass == 3 && L->capture) continue;
-        if (L->once) L->gone = 1;
         jval fn = L->fn;
+        int passive = L->passive;
+        if (L->once) jd_forget_listener(L);
         int f = jd_ev_flags(ev);
-        if (L->passive) jd_ev_set_flags(ev, f | JE_PASSIVE);
+        if (passive) jd_ev_set_flags(ev, f | JE_PASSIVE);
         jd_invoke(fn, self, ev, 0);
         jd_ev_set_flags(ev, jd_ev_flags(ev) & ~JE_PASSIVE);
         if (jd_ev_flags(ev) & JE_STOPNOW) return;
@@ -5192,7 +5218,8 @@ static jval nat_clear_timer(jctx *J, jval t, jval *a, int n) {
     if (n < 1) return js_undef();
     int id = (int)js_to_num(J, a[0]);
     for (int i = 0; i < jd_ntimer; i++)
-        if (jd_timer[i].used && jd_timer[i].id == id && !jd_timer[i].native) jd_timer[i].used = 0;
+        if (jd_timer[i].used && jd_timer[i].id == id && !jd_timer[i].native)
+            memset(&jd_timer[i], 0, sizeof(jtimer));
     return js_undef();
 }
 
@@ -5226,7 +5253,7 @@ static void jd_run_timer(jtimer *t) {
     if (t->native) {
         void (*fn)(jval) = t->native;
         jval arg = t->arg;
-        t->used = 0;
+        memset(t, 0, sizeof(*t));
         fn(arg);
         /* The browser's own work may settle a promise from outside any call
            into the page, and its reactions are owed now. */
@@ -5237,7 +5264,7 @@ static void jd_run_timer(jtimer *t) {
     jobj *args = t->args;
     int frame = t->frame;
     if (t->every > 0) t->due = ticks() + t->every;
-    else t->used = 0;
+    else memset(t, 0, sizeof(*t));
     if (fn.t == JS_STR) {
         jd_J.sig = JS_OK;
         if (!js_run(&jd_J, fn.str->s, fn.str->len)) { jd_note_error(); jd_J.sig = JS_OK; }
@@ -7472,6 +7499,10 @@ static void jsdom_close(void) {
     jd_nlisten = jd_caplisten = 0;
     jd_timer = 0;
     jd_ntimer = jd_captimer = 0;
+    /* Static tables are roots even after the document has gone. */
+    jd_zero(jd_custom, sizeof(jd_custom));
+    jd_zero(jd_pending_defs, sizeof(jd_pending_defs));
+    jd_zero(jd_pending_names, sizeof(jd_pending_names));
     jd_ncustom = 0;
     jd_npending = 0;
 }
@@ -7483,6 +7514,7 @@ static int jsdom_open(ddoc *d, csheet *sheet) {
 
     js_init(&jd_J);
     jd_J.mem_cap = jd_mem_cap();
+    jd_J.host_weak = jd_trace_listeners;
     jd_J.host_get = jd_host_get;
     jd_J.host_set = jd_host_set;
     jd_J.import_hook = jd_import;

@@ -153,7 +153,10 @@ static void js_gc_drain(jctx *J) {
  * nothing new is found (a value may hold another entry's key), and an entry
  * whose key was not found is removed. A collection nothing reached has its
  * blocks unmarked, to go with it. */
+enum { JS_WEAK_HOLD, JS_WEAK_TRACE, JS_WEAK_SWEEP };
+
 static void js_gc_weak_hold(jctx *J) {
+    if (J->host_weak) J->host_weak(J, JS_WEAK_HOLD);
     for (u32 w = 0; w < J->nweak; w++) {
         jmap *m = (jmap *)J->weak[w]->internal;
         if (!m) continue;
@@ -171,7 +174,7 @@ static int js_gc_key_found(jctx *J, jval k) {
 
 static void js_gc_weak_settle(jctx *J) {
     for (;;) {
-        int more = 0;
+        int more = J->host_weak && J->host_weak(J, JS_WEAK_TRACE);
         for (u32 w = 0; w < J->nweak; w++) {
             jobj *o = J->weak[w];
             jmap *m = (jmap *)o->internal;
@@ -189,6 +192,7 @@ static void js_gc_weak_settle(jctx *J) {
         if (!more || js_gc_lost) break;
     }
     if (js_gc_lost) return;
+    if (J->host_weak) J->host_weak(J, JS_WEAK_SWEEP);
     u32 keep = 0;
     for (u32 w = 0; w < J->nweak; w++) {
         jobj *o = J->weak[w];

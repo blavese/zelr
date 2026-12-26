@@ -654,8 +654,42 @@ static void compressed_reply(void) {
     }
 }
 
+static void listener_lifetime(int again) {
+    load("<body><script>var kept = new XMLHttpRequest(), calls = 0;"
+         "kept.addEventListener('ping', function(){ calls++; }, {once:true});"
+         "for (var z=0;z<128;z++) (function(){ var req = new XMLHttpRequest();"
+         "req.addEventListener('ping', function(){ return req; }); })();"
+         "clearTimeout(setTimeout(function(){}, 10000, kept));</script></body>");
+    char err[128];
+    run_scripts(&page, err, sizeof(err), 0);
+    int before = jd_nlisten;
+    /* Run another batch on the same page. Conservative roots can keep
+       objects at addresses reused from earlier documents. */
+    js_gc(&jd_J);
+    if (again) {
+        static const char batch[] = "for (var z=0;z<128;z++) (function(){ var req = new XMLHttpRequest();"
+            "req.addEventListener('ping', function(){ return req; }); })();";
+        ok("another batch of listeners runs after collection", js_run(&jd_J, batch, sizeof(batch)-1));
+        js_gc(&jd_J);
+    }
+    int gone = 0;
+    for (int k = 0; k < jd_nlisten; k++) gone += jd_listen[k].gone;
+    ok(again ? "request listeners are collected across batches after navigation" :
+               "unreachable request listeners can be collected with their targets",
+       before >= 129 && gone >= 120);
+    int clear = 1;
+    for (int k = 0; k < jd_ntimer; k++)
+        if (!jd_timer[k].used && (jd_timer[k].args || jd_timer[k].fn.t == JS_OBJ)) clear = 0;
+    ok("cancelled timers release their arguments and functions", clear);
+    const char *fire = "(kept.dispatchEvent(new Event('ping')), kept.dispatchEvent(new Event('ping')), calls)";
+    jval result = js_undef();
+    js_eval_text(&jd_J, fire, (u32)strlen(fire), &result);
+    ok("a reachable once listener survives collection and runs once", result.t == JS_NUM && result.num == 1);
+}
+
 int main(void) {
     compressed_reply();
+    listener_lifetime(0);
     puts("a document, and a script on it\n");
 
     /* --- the document itself ---------------------------------------------- */
@@ -2117,6 +2151,7 @@ int main(void) {
         "made name:null>a in name:a>b made in true MY-THING true");
 
     /* --- events ----------------------------------------------------------------------- */
+    listener_lifetime(1);
     oks("an event a page makes goes where it is sent, bubbling when it asks to",
         titled("<body><div id=o><p id=i>x</p></div><script>var log = [];"
                "var o = document.getElementById('o'), i = document.getElementById('i');"

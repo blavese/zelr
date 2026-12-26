@@ -529,6 +529,8 @@ typedef struct jctx {
        host objects, which is how this file is testable on its own. */
     int  (*host_get)(struct jctx *J, jobj *o, const char *name, jval *out);
     int  (*host_set)(struct jctx *J, jobj *o, const char *name, jval v);
+    /* Host entries whose values live only as long as their keys. */
+    int (*host_weak)(struct jctx *, int);
     void *host_data;
 
     jstr *k_intl;             /* where an Intl object keeps its state (jsintl.h), one for each context */

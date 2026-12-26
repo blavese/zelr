@@ -216,6 +216,7 @@ static int jd_requests_under_way(void) {
 static void jd_request_drop(int i) {
     if (jd_req[i].ask && jd_ask_end) jd_ask_end(jd_req[i].ask - 1);
     jd_req[i].ask = 0;
+    jd_req[i].self = 0;
 }
 
 static int jd_queue(jobj *self, int kind) {
@@ -1377,10 +1378,12 @@ __attribute__((unused)) static int jsdom_requests(void) {
             jd_req[i].waiting = 0;
             if (id >= 0) { jd_req[i].ask = id + 1; continue; }
             rp.status = id;
+            jd_req[i].self = 0;
             jd_request_answered(o, kind, &rp);
             return told + 1;
         }
         jd_req[i].waiting = 0;
+        jd_req[i].self = 0;
         if (jd_is_data_url(url)) {
             /* Answered here, from the address itself; one that does not
                decode is a failure to fetch, as the standard has it. */
