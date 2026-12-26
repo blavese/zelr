@@ -206,7 +206,7 @@ static int   hover_reach[16], hover_n;   /* what :hover reaches there (css_hover
 
 /* The size everything relative is relative to. A page that says 1.2em means
    twenty per cent more than this, and a page that says nothing gets it. */
-static int   root_px = 16;
+static int   root_px = 16, default_px = 16;
 
 /* --- the pictures -------------------------------------------------------
  *
@@ -4615,43 +4615,50 @@ static void draw_suggestions(surface *s, const ui_theme *t) {
 static int start_recent;
 
 static void show_start(int width) {
-    static const char PAGE_START[] =
+    static const char head[] =
         "<html><head><title>start</title><style>"
-        "body{padding:22px 30px;max-width:760px}"
-        "h1{font-size:1.7em;color:#333;margin-bottom:0.5em}"
-        "h2{font-size:1.15em;color:#444;margin-top:1.4em}"
-        "li{margin:0.45em 0}small{color:#666}"
-        "</style></head><body>"
-        "<h1>where to?</h1>"
-        "<form action=\"https://lite.duckduckgo.com/lite/\" method=\"get\">"
-        "<input type=\"text\" name=\"q\" size=\"44\"> <input type=\"submit\" value=\"search\"></form>"
-        "<p><small>or type an address, or words to look for, into the bar above; "
-        "<a href=\"about:history\">history</a>. Ctrl+G finds the next match. Ctrl+Shift+G finds the previous one. F5 or Ctrl+R reloads. Ctrl++ and Ctrl+- zoom. Ctrl+0 resets.</small></p>"
-        "<!--bookmarks-->"
-        "<h2>sites</h2><ul>"
-        "<li><a href=\"https://www.youtube.com/\">YouTube</a> "
-        "<small>browse videos, search and open the full player</small></li>"
-        "<li><a href=\"https://www.twitch.tv/\">Twitch</a> "
-        "<small>who is live, the categories and the channels, from Twitch's API; a live "
-        "channel plays from its page's watch link</small></li>"
-        "<li><a href=\"https://en.wikipedia.org/wiki/Special:Random\">Wikipedia</a> "
-        "<small>an article at random</small></li>"
-        "<li><a href=\"https://news.ycombinator.com/\">Hacker News</a></li>"
-        "<li><a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo</a> "
-        "<small>where searches go, Google's included</small></li>"
-        "<li><a href=\"https://example.com/\">example.com</a></li>"
-        "</ul></body></html>";
-    /* The bookmarks go where the page leaves room for them, and the pages
-       visited last after them. */
-    static char page_with[sizeof(PAGE_START) + BOOKMARKS_MAX * 3 + START_RECENT * (URL_TEXT * 10 + 600)];
+        "body{padding:18px 24px;max-width:900px;color:#223154;background:#f2f5fd}"
+        "h1{font-size:1.55em;margin:0 0 10px}h2{font-size:1.1em;margin:20px 0 10px}"
+        "a{color:#3852ac}li{margin:8px 0}small{color:#465573}"
+        ".intro{padding:20px;border-radius:18px;background:linear-gradient(115deg,#e6edff,#d6f4ef)}"
+        ".private{background:linear-gradient(115deg,#eee6ff,#e0e9fd);color:#453382}"
+        ".quick{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}"
+        ".quick a{display:block;text-decoration:none;background:white;padding:15px 10px;"
+        "border-radius:12px;box-shadow:0 2px 6px #20325716;text-align:center;font-weight:bold}"
+        ".quick a:hover{background:#e5edff}form{margin:10px 0}input{max-width:95%}"
+        "@media(max-width:680px){.quick{grid-template-columns:repeat(2,1fr)}body{padding:12px}}"
+        "@media(max-width:360px){.quick{grid-template-columns:1fr}}"
+        "</style></head><body>";
+    static const char search[] =
+        "<form action='https://lite.duckduckgo.com/lite/' method='get'>"
+        "<input type='text' name='q' size='34' placeholder='Search DuckDuckGo'> "
+        "<input type='submit' value='Search'></form>"
+        "<a href='about:settings'>Browser settings</a></div>"
+        "<h2>Quick links</h2><div class='quick'>"
+        "<a style='color:#b12e45' href='https://www.youtube.com/'>YouTube</a>"
+        "<a style='color:#6843b4' href='https://www.twitch.tv/'>Twitch</a>"
+        "<a style='color:#24686a' href='https://en.wikipedia.org/'>Wikipedia</a>"
+        "<a style='color:#9c4d21' href='https://news.ycombinator.com/'>Hacker News</a></div>";
+    static const char tail[] =
+        "<p><small>Ctrl+L edits the address. Ctrl+T opens a tab. Ctrl+Shift+P opens a private tab.</small></p>"
+        "</body></html>";
+    /* Reserve space for the closing markup even if escaping a large
+       bookmarks file fills the variable part of the page. */
+    static char page_with[sizeof(head)+sizeof(search)+sizeof(tail)+1024+
+                          BOOKMARKS_MAX*3+START_RECENT*(URL_TEXT*10+600)];
+    const char *parts[] = {head, private_tab ?
+        "<div class='intro private'><h1>Private tab</h1>"
+        "Visits stay out of history. Bookmarks and saved files remain. Sites can still see your activity." :
+        "<div class='intro'><h1>Start</h1><a href='about:history'>History</a> &nbsp; "
+        "<a href='about:start?private' style='color:#554294'>New private tab</a>", search};
+    int w = 0;
+    for (int i = 0; i < 3; i++)
+        for (const char *p = parts[i]; *p; p++) page_with[w++] = *p;
     bm_read();
-    const char *mark = "<!--bookmarks-->";
-    int w = 0, i = 0, ml = w_len(mark);
-    while (PAGE_START[i] && !w_starts_fold(PAGE_START + i, mark)) page_with[w++] = PAGE_START[i++];
     if (bm_len > 0) {
-        const char *head = "<h2>bookmarks</h2><ul>";
-        for (const char *p = head; *p; p++) page_with[w++] = *p;
-        int cap = (int)sizeof(page_with) - 512;
+        const char *heading = "<h2>Bookmarks</h2><ul>";
+        for (const char *p = heading; *p; p++) page_with[w++] = *p;
+        int cap = (int)sizeof(page_with) - (int)sizeof(tail) - 256;
         for (int a = 0; a < bm_len && w < cap; ) {
             int e = a;
             while (e < bm_len && bm_text[e] != '\n') e++;
@@ -4671,16 +4678,16 @@ static void show_start(int width) {
             for (const char *p = close_; *p; p++) page_with[w++] = *p;
             a = e + 1;
         }
-        const char *tail = "</ul><p><small>ctrl+D keeps a page here, or lets it go</small></p>";
-        for (const char *p = tail; *p; p++) page_with[w++] = *p;
+        const char *after = "</ul><p><small>Ctrl+D adds or removes a bookmark.</small></p>";
+        for (const char *p = after; *p; p++) page_with[w++] = *p;
     } else {
-        const char *none = "<p><small>ctrl+D keeps the page you are on here</small></p>";
+        const char *none = "<p><small>Press Ctrl+D on a page to bookmark it here.</small></p>";
         for (const char *p = none; *p; p++) page_with[w++] = *p;
     }
     start_recent = 0;
     hs_read();
     {
-        int rcap = (int)sizeof(page_with) - 512;
+        int rcap = (int)sizeof(page_with) - (int)sizeof(tail) - 256;
         int seen_at[START_RECENT], seen_len[START_RECENT];
         hs_line l;
         for (int e = hs_len; start_recent < START_RECENT && w < rcap && hs_prev(&e, &l); ) {
@@ -4694,7 +4701,7 @@ static void show_start(int width) {
             if (dup) continue;
             seen_at[start_recent] = l.addr;
             seen_len[start_recent] = l.alen;
-            if (!start_recent) for (const char *p = "<h2>recently</h2><ul>"; *p; p++) page_with[w++] = *p;
+            if (!start_recent) for (const char *p = "<h2>Recently visited</h2><ul>"; *p; p++) page_with[w++] = *p;
             for (const char *p = "<li><a href=\""; *p; p++) page_with[w++] = *p;
             w = bm_put(page_with, w, rcap, hs_text + l.addr, l.alen);
             page_with[w++] = '"';
@@ -4707,12 +4714,11 @@ static void show_start(int width) {
             start_recent++;
         }
         if (start_recent) {
-            const char *tail = "</ul><p><small><a href=\"about:history\">all of the history</a></small></p>";
-            for (const char *p = tail; *p; p++) page_with[w++] = *p;
+            const char *after = "</ul><p><small><a href=\"about:history\">Show all history</a></small></p>";
+            for (const char *p = after; *p; p++) page_with[w++] = *p;
         }
     }
-    if (PAGE_START[i]) i += ml;
-    while (PAGE_START[i]) page_with[w++] = PAGE_START[i++];
+    for (const char *p = tail; *p; p++) page_with[w++] = *p;
     page_with[w] = 0;
     int fetched, skipped;
     build(page_with, w, width, 0, &fetched, &skipped);
@@ -4806,11 +4812,51 @@ static void clear_site_data(void) {
         if (tabs[i].priv == private_tab) tab_dispose_store(&tabs[i].session);
 }
 
-enum { DATA_IDLE, DATA_CONFIRM, DATA_CLEARED };
+/* Save only explicit preferences. A private group always starts with
+   partitioning on, independently of a regular group's exceptions. */
+#define WEB_PREFS "/home/webprefs.cfg"
+static int spare_partition = 1;
+static const char prefs_format[] = "history ?\npartition ?\ntabs ?\ntext ??\n";
+
+static void prefs_load(void) {
+    char buf[sizeof(prefs_format)];
+    int digits[5], at = 0;
+    int n = slurp(WEB_PREFS, buf, sizeof(buf));
+    if (n != (int)sizeof(buf)-1) return;
+    for (int i = 0; i < n; i++) {
+        if (prefs_format[i] != '?') {
+            if (buf[i] != prefs_format[i]) return;
+        } else {
+            if (buf[i] < '0' || buf[i] > (at < 3 ? '1' : '9')) return;
+            digits[at++] = buf[i]-'0';
+        }
+    }
+    int size = digits[3]*10 + digits[4];
+    if (size < 10 || size > 28 || size%2) return;
+    remember_visits = digits[0];
+    ck_partitioned = digits[1];
+    links_in_tabs = digits[2];
+    root_px = default_px = size;
+}
+
+static int prefs_save(void) {
+    if (private_tab) return 0;
+    int values[] = {remember_visits, ck_partitioned, links_in_tabs, default_px/10, default_px%10};
+    char buf[sizeof(prefs_format)], verify[sizeof(prefs_format)];
+    int n = (int)sizeof(buf)-1, at = 0;
+    for (int i = 0; i < n; i++)
+        buf[i] = prefs_format[i] == '?' ? '0'+values[at++] : prefs_format[i];
+    if (spit(WEB_PREFS, buf, n) != n || slurp(WEB_PREFS, verify, sizeof(verify)) != n) return 0;
+    for (int i = 0; i < n; i++) if (buf[i] != verify[i]) return 0;
+    return 1;
+}
+
+enum { DATA_IDLE, DATA_CONFIRM, DATA_CLEARED, PREF_SAVED, PREF_FAILED };
 static int data_action;
 
 static void browser_settings(int width) {
-    char buf[3200];
+    char buf[4096];
+    char size[] = {'0'+default_px/10, '0'+default_px%10, 0};
     int n = 0;
     const char *parts[] = {
         "<title>Browser settings</title><style>body{padding:24px;max-width:680px;background:#f3f5fc;color:#202941}"
@@ -4826,18 +4872,31 @@ static void browser_settings(int width) {
             "<span style='color:#167856'>Site data cleared.</span> History and bookmarks are unchanged.</p>" :
             "Remove cookies and website storage. History and bookmarks stay in place.</p>"
             "<a style='color:#5341b3' href='about:settings?clear'>Clear site data...</a>",
-        "</div><div><b>Cross-site cookie protection</b><p>Keep embedded sites' cookies separate on each host. "
-        "Switch off if a sign-in or embedded player needs shared cookies.</p><a href='about:settings?cookies'>",
-        ck_partitioned ? "On - turn off" : "Off - turn on",
-        "</a></div><div><b>Browsing history</b><p>Private tabs never add pages to history.</p>"
-        "<a href='about:settings?visits'>",
-        remember_visits ? "Saving visits - pause" : "Paused - resume",
-        "</a> &nbsp; <a href='about:history'>Manage history</a></div>"
-        "<div><b>Tabs</b><p>Middle-click or Ctrl+click links to open them in ",
-        links_in_tabs ? "<a style='color:#545ca4' href='about:settings?links'>background tabs</a>" :
+        "</div><div><b>Cross-site cookies</b> &nbsp; ",
+        ck_partitioned ? "<a style='color:#236053' href='about:settings?cookies'>Protected</a>" :
+                         "<a style='color:#a04b29' href='about:settings?cookies'>Shared</a>",
+        "<p>Click to switch. Sharing can help embedded players sign in, but allows more tracking.</p>",
+        private_tab ? "<b>Private history is always off.</b> Private cookie settings expire with the last private tab." :
+                      "<b>History</b> &nbsp; ",
+        private_tab ? "" : remember_visits ?
+            "<a style='color:#3561ae' href='about:settings?visits'>Saving visits - pause</a>" :
+            "<a style='color:#a34460' href='about:settings?visits'>Paused - resume</a>",
+        private_tab ? "" : " &nbsp; <a href='about:history'>Manage history</a>",
+        "</div><div>",
+        private_tab ? "<b>Private links</b> open in this window. Settings here are temporary." :
+            "<b>New tabs</b> &nbsp; Text size &nbsp; <a style='color:#493e93' href='about:settings?smaller'>Smaller</a> &nbsp; ",
+        private_tab ? "" : size,
+        private_tab ? "" : " px &nbsp; <a style='color:#2c6093' href='about:settings?larger'>Larger</a>"
+            "<p>Middle-click or Ctrl+click links to open them in ",
+        private_tab ? "" : links_in_tabs ? "<a style='color:#545ca4' href='about:settings?links'>background tabs</a>" :
                         "<a style='color:#147362' href='about:settings?links'>new windows</a>",
-        ". Click to change. Shift+click opens a new window. A background tab "
-        "loads when you select it.</p><p>Drag tabs to reorder. Right-click a tab or + for actions. Middle-click a tab to close it. "
+        private_tab ? "" : ".</p><a style='color:#4538a8' href='about:settings?save'>Save defaults</a> &nbsp; "
+            "<a style='color:#756144' href='about:settings?reset'>Reset this window</a>",
+        data_action == PREF_SAVED ? "<p style='color:#13714e'>Saved for new windows.</p>" :
+        data_action == PREF_FAILED ? "<p style='color:#a32c44'>Could not save /home/webprefs.cfg.</p>" :
+        private_tab ? "" : "<p>Save to use these preferences in future windows. Existing windows keep their settings.</p>",
+        "</div><div><b>Tab shortcuts</b><p>Background tabs load when selected. "
+        "Drag tabs to reorder. Right-click a tab or + for actions. Middle-click a tab to close it. "
         "Ctrl+T opens a tab. Ctrl+W closes it. Ctrl+Tab, Ctrl+Page Up and Ctrl+Page Down switch tabs. "
         "Ctrl+1 through Ctrl+8 select a tab. Ctrl+9 selects the last tab. "
         "Inactive tabs reload when selected. Save your work first.</p>"
@@ -4847,7 +4906,7 @@ static void browser_settings(int width) {
         "<a href='about:settings?private'>New private tab</a> (Ctrl+Shift+P)"
         "<p>Private tabs share temporary cookies until the last private tab closes. "
         "Bookmarks and saved files remain. Sites and your network can still see visits.</p></div>"
-        "<p>Preferences apply to this browser window. Press Ctrl+, to open Settings.</p>"
+        "<p>Press Ctrl+, to open Settings. Ctrl+0 uses your default text size.</p>"
     };
     for (int i = 0; i < (int)(sizeof(parts)/sizeof(parts[0])); i++)
         for (const char *p = parts[i]; *p && n < (int)sizeof(buf)-1; p++) buf[n++] = *p;
@@ -5757,39 +5816,43 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                page was laid out, because typing changes it and typing does
                not lay the page out again. */
             const char *val = field_value(it->node, ck);
-            char shown[192];
+            const char *hint = !*val && ck != CTL_BUTTON ? dom_attr(&doc, it->node, "placeholder") : 0;
+            if (hint) val = hint;
+            char shown[sizeof(focus_buf)];
             int n = 0;
-            if (ck == CTL_PASSWORD) {
-                for (const char *q = val; *q && n < (int)sizeof(shown) - 1; q++)
-                    shown[n++] = '*';
-            } else {
-                for (const char *q = val; *q && n < (int)sizeof(shown) - 1; q++)
-                    shown[n++] = (*q == '\n' || *q == '\r') ? ' ' : *q;
+            while (val[n] && n < (int)sizeof(shown)-1) {
+                char ch = val[n];
+                shown[n++] = ck == CTL_PASSWORD && !hint ? '*' : ch == '\n' || ch == '\r' ? ' ' : ch;
             }
-            shown[n] = 0;
-
-            /* The end of it rather than the start: somebody typing wants to
-               see what they are typing, and a field that shows the first
-               twenty characters of what they wrote is one they cannot use. */
-            int room = w - 10;
-            int from = 0;
-            while (from < n && tface_wn(shown + from, n - from, it->face) > room)
-                from++;
-
+            /* Keep the insertion point visible, then fill the rest from
+               the right. Hints are display-only and never move the caret. */
+            int room = w-10;
+            if (room <= 0) continue;
+            int caret = focused && !hint && ck != CTL_BUTTON ? focus_field.cursor : 0;
+            if (caret > n) caret = n;
+            int from = caret, end = caret, before = 0;
+            while (from > 0) {
+                int advance = tface_wn(shown+from-1, 1, it->face);
+                if (before+advance > room) break;
+                before += advance;
+                from--;
+            }
+            int used = before;
+            while (end < n) {
+                int advance = tface_wn(shown+end, 1, it->face);
+                if (used+advance > room) break;
+                used += advance;
+                end++;
+            }
+            shown[end] = 0;
             int th = tface_h(it->face);
-            int ty = sy + (h - th) / 2;
-            if (ck == CTL_AREA) ty = sy + 4;
-            int tx = x + 5;
-            if (ck == CTL_BUTTON)
-                tx = x + (w - tface_wn(shown + from, n - from, it->face)) / 2;
-
-            tface_draw(s, tx, ty, shown + from, 0x1A1A1A, it->face);
-
-            if (focused && ck != CTL_BUTTON) {
-                int cx = tx + tface_wn(shown + from, n - from, it->face);
-                if (cx > x + w - 3) cx = x + w - 3;
-                rect(s, cx + 1, ty, 1, th, 0x1A1A1A);
-            }
+            int ty = ck == CTL_AREA ? sy+4 : sy+(h-th)/2;
+            int tx = ck == CTL_BUTTON ? x+(w-used)/2 : x+5;
+            u32 ink = it->color;
+            if (hint) ink = ((ink & 0xfefefe) >> 1) + ((inside & 0xfefefe) >> 1);
+            tface_draw(s, tx, ty, shown+from, ink, it->face);
+            if (focused && ck != CTL_BUTTON)
+                rect(s, tx+before, ty, 1, th, it->color);
             continue;
         }
 
@@ -6175,7 +6238,12 @@ static int follow_link(const char *href, const char *joined) {
         return 0;
     }
     if (w_starts_fold(href, "about:") && hist_at >= 0 && w_starts_fold(hist[hist_at].text, "about:")) {
+        if (w_same_fold(hist[hist_at].text, START_ADDRESS) && w_same(href, START_ADDRESS "?private")) {
+            tab_request = TAB_PRIVATE;
+            return 0;
+        }
         if (w_same_fold(hist[hist_at].text, OPTIONS_ADDRESS)) {
+            hist[hist_at].scroll = scroll;
             if (w_same(href, OPTIONS_ADDRESS "?clear")) { data_action = DATA_CONFIRM; return 1; }
             if (data_action == DATA_CONFIRM && w_same(href, OPTIONS_ADDRESS "?confirm")) {
                 clear_site_data();
@@ -6184,11 +6252,26 @@ static int follow_link(const char *href, const char *joined) {
             }
             data_action = DATA_IDLE;
             if (w_same(href, OPTIONS_ADDRESS "?cancel")) return 1;
-            if (w_same(href, OPTIONS_ADDRESS "?links")) { links_in_tabs = !links_in_tabs; return 1; }
+            if (!private_tab) {
+                if (w_same(href, OPTIONS_ADDRESS "?save")) {
+                    data_action = prefs_save() ? PREF_SAVED : PREF_FAILED;
+                    return 1;
+                }
+                if (w_same(href, OPTIONS_ADDRESS "?reset")) {
+                    remember_visits = ck_partitioned = links_in_tabs = 1;
+                    default_px = 16;
+                    return 1;
+                }
+                if (w_same(href, OPTIONS_ADDRESS "?smaller")) { if (default_px > 10) default_px -= 2; return 1; }
+                if (w_same(href, OPTIONS_ADDRESS "?larger")) { if (default_px < 28) default_px += 2; return 1; }
+                if (w_same(href, OPTIONS_ADDRESS "?links")) { links_in_tabs = !links_in_tabs; return 1; }
+                if (w_same(href, OPTIONS_ADDRESS "?visits")) {
+                    remember_visits = !remember_visits;
+                    recent_clear();
+                    return 1;
+                }
+            }
             if (w_same(href, OPTIONS_ADDRESS "?cookies")) { ck_partitioned = !ck_partitioned; return 1; }
-            if (w_same(href, OPTIONS_ADDRESS "?visits")) { remember_visits = !remember_visits;
-                recent_clear();
-                return 1; }
             if (w_same(href, OPTIONS_ADDRESS "?private")) { tab_request = TAB_PRIVATE; return 0; }
         }
         set_address(href);
@@ -6489,6 +6572,7 @@ static void tab_remove(int index) {
     tabs[tab_count] = (browser_tab){0};
     if (index < tab_index) tab_index--;
     if (!private_count && !private_tab) {
+        spare_partition = 1;
         memset(spare_jar, 0, sizeof(spare_jar));
         tab_dispose_store(&spare_local);
     }
@@ -6588,6 +6672,9 @@ static int tab_activate(int request) {
     tab_index = request;
     browser_tab *next = &tabs[tab_index];
     if (private_tab != next->priv) {
+        int previous_partition = ck_partitioned;
+        ck_partitioned = spare_partition;
+        spare_partition = previous_partition;
         u8 *current = (u8 *)ck_jar, *spare = (u8 *)spare_jar;
         for (int i = 0; i < (int)sizeof(ck_jar); i++) {
             u8 byte = current[i];
@@ -6599,6 +6686,7 @@ static int tab_activate(int request) {
         spare_local = tmp;
     }
     if (!private_count) {
+        spare_partition = 1;
         memset(spare_jar, 0, sizeof(spare_jar));
         tab_dispose_store(&spare_local);
     }
@@ -6612,7 +6700,7 @@ static int tab_activate(int request) {
     hist_n = next->count;
     hist_at = next->at;
     scroll = 0;
-    root_px = next->zoom ? next->zoom : 16;
+    root_px = next->zoom ? next->zoom : default_px;
     if (create && !reopen && !duplicate) push_history(tab_url[0] ? tab_url : START_ADDRESS);
     set_address(hist[hist_at].text);
     nav_from[0] = page_referrer[0] = web_referrer_from[0] = 0;
@@ -7132,6 +7220,7 @@ int main(int argc, char **argv) {
     int win = win_create("Browser", 860, 620);
     if (win < 0) exit(1);
     browser_win = win;
+    prefs_load();
     win_allow_resize(win);
     win_want_escape(win);                   /* it has a use for Escape */
 
@@ -7317,7 +7406,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (KEY_CTRL(raw) && (k == '+' || k == '=' || k == '-' || k == '0')) {
-                int size = k == '0' ? 16 : root_px + (k == '-' ? -2 : 2);
+                int size = k == '0' ? default_px : root_px + (k == '-' ? -2 : 2);
                 if (size >= 10 && size <= 28 && size != root_px) {
                     root_px = size;
                     laid_for = -1;
@@ -7496,9 +7585,12 @@ int main(int argc, char **argv) {
                         relayout(view_w - UI_PAD * 2);    /* as a click does */
                     }
                 } else {
+                    int previous_len = focus_field.len;
                     ui_field_key(&focus_field, raw);
-                    field_set_value(focus_node, focus_buf);
-                    jsdom_typed(focus_node);
+                    if (previous_len != focus_field.len) {
+                        field_set_value(focus_node, focus_buf);
+                        jsdom_typed(focus_node);
+                    }
                 }
                 dirty = 1;
             } else if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'c') {
@@ -8100,7 +8192,7 @@ int main(int argc, char **argv) {
             if (!w_starts_fold(href, "play:") && link_target(over_link, &next)) {
                 char text_of[URL_TEXT];
                 url_text(&next, text_of, sizeof(text_of));
-                if (links_in_tabs && !in.shift) tab_queue(over_link, text_of);
+                if ((private_tab || links_in_tabs) && !in.shift) tab_queue(over_link, text_of);
                 else open_window(text_of);
                 dirty = 1;
             }

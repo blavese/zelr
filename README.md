@@ -402,7 +402,9 @@ look them up. A double click selects the word under the pointer and a
 triple click its paragraph; the page hears `dblclick` as well. Where it has been is kept
 on the disk and listed a day at a time at about:history, and as an address
 is typed the bar suggests the bookmarks and then the history that match it.
-The start page lists the pages visited last. A file a server sends to be kept goes to `/home/downloads`, a file
+The start page has search, quick links, bookmarks and recent visits.
+Select **New private tab** to open a separate start page without recent visits.
+A file a server sends to be kept goes to `/home/downloads`, a file
 bigger than the eight megabytes the browser holds at once fetched in parts,
 the window saying how far it has got.
 ctrl+S keeps the page in
@@ -1856,8 +1858,19 @@ before switching.
 Ctrl+Shift+P opens a private tab. Private tabs share temporary cookies until
 the last one closes. Private visits stay out of history and closed-tab
 recovery. Bookmarks and downloaded files remain. Websites and network
-operators can still see traffic. Press Ctrl+, or open `about:settings` to pause history
-or adjust cross-site cookie protection for this window. Clear site data
+operators can still see traffic. Each new group of private tabs starts
+with cross-site cookie protection on. Sharing cookies in one group
+leaves the other group's protection unchanged.
+
+Press Ctrl+, or open `about:settings` to pause history, change cookie
+protection and choose how links open. Set the text size for new tabs
+from 10 to 28 px. Ctrl+0 restores this size in the current tab. Choose
+**Save defaults** in a regular tab to keep these four preferences in
+`/home/webprefs.cfg` for future windows. **Reset this window** restores
+the built-in choices until you close it. Save again to keep the reset.
+Other open windows keep their own settings.
+
+Clear site data
 asks for confirmation, then clears cookies, local storage and session
 storage for the current group of tabs (regular or private). This may sign
 you out. History, bookmarks and the other group stay intact. Cookie
