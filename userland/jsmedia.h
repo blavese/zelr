@@ -1481,6 +1481,8 @@ static int jd_media_pump(void) {
             jd_media_ask_end(d);
             int muted = d->m.muted;
             double volume = d->m.volume;
+            d->pic = 0;
+            d->pic_w = d->pic_h = d->vw = d->vh = 0;
             media_close(&d->m);
             media_open(&d->m);
             d->m.volume = volume;

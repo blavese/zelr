@@ -2278,20 +2278,20 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
 }
 
 static int theater, shell_since, theater_started, watch_styles;
-static int watch_verify, watch_notice;
+static int watch_verify, watch_notice, jump_slot = -1;
 static double watch_retry;
 
 /* The desktop shell is separate from the player scripts. Loading it can
    occupy a socket and then the interpreter for seconds. Keep it queued
-   during theater playback. If startup fails, let the page take over. */
+   briefly so the player can start, then let the page finish starting. */
 static int defer_watch_shell(const char *src) {
     if (!theater || !src || !yt_is_watch(&here)) return 0;
     url_t u;
     if (!url_join(&base, src, &u) || !site_is_youtube(&u) ||
         !w_starts_fold(u.path, "/s/_/ytmainappweb/_/js/")) return 0;
-    /* A preroll ending is not a request for page mode. A watch page
-       can replace the element or briefly have no media source at all. */
-    if (theater_started) return 1;
+    /* Verification and sign-in may depend on the page shell even while
+       a video is visible. Never starve it for the length of a lecture. */
+    if (theater_started && shell_since) return ticks() - shell_since < 800;
     /* The shell can be queued before the first MediaSource exists. Give
        the player a head start even in that ordering. */
     if (!shell_since) shell_since = ticks();
@@ -3543,6 +3543,7 @@ static void build(const char *html, int len, int width, int want_sheets,
        the number of a slot that is about to be another file's. */
     pics_drop();
     watch_verify = watch_notice = 0;
+    jump_slot = -1;
     asks_made = 0;
     asks_drop_all();
     /* The player depends on the page scripts, but the window-sized
@@ -5767,6 +5768,8 @@ static int frame_cap;
 static int frames_whole, frames_alone;        /* for the console, per page */
 
 static int player = -1, scrub = -1;
+static int jump_error, jump_len;
+static char jump_text[16];
 
 static int watch_picture(void) {
     if (!jd_open || player < 0 || youtube_reader || !yt_is_watch(&here)) return 0;
@@ -5779,6 +5782,16 @@ static int watch_picture(void) {
 static void theater_frame(surface *s, int x, int y, int w, int h) {
     jdmedia *d = &jd_media[player];
     if (x < 0 || y < 0 || x + w > s->w || y + h > s->h || w <= 0 || h <= 0) return;
+    if (watch_verify && d->waiting && !d->seeking) {
+        rect(s, x, y, w, h, 0x141720);
+        if (w >= 260 && h >= 72) {
+            face_centred(s, x, y + h/2 - 27, w, 26, "YouTube needs verification", 0xf2f4fa, UI_FACE_BODY);
+            face_centred(s, x, y + h/2 + 1, w, 26,
+                         w >= 400 ? "Open Page for site controls or seek back with Ctrl+J" : "Ctrl+T opens the page",
+                         0xbcc8e0, UI_FACE_BODY);
+        }
+        return;
+    }
     int dw = w, dh = (int)((long long)w * d->pic_h / d->pic_w);
     if (dh > h) { dh = h; dw = (int)((long long)h * d->pic_w / d->pic_h); }
     if (dw <= 0 || dh <= 0) return;
@@ -5821,6 +5834,7 @@ static void theater_frame(surface *s, int x, int y, int w, int h) {
    callbacks, network operations or layout while JS is on the stack. */
 static int movie_win, movie_slot = -1, movie_due;
 static double movie_limit;
+static int movie_credit;
 
 static void movie_poll(void *context) {
     if (movie_slot < 0 || context != &jd_J || movie_slot != player ||
@@ -5835,7 +5849,16 @@ static void movie_poll(void *context) {
     media_sound_step(m);
     double at = media_clock(m);
     if (at > m->position && at < movie_limit) m->position = at;
-    if (!media_video_step(m)) return;
+    int frame = media_video_step(m);
+    /* Exclude measured decoder work from the script clock, up to five
+       seconds per event-loop pass. The instruction limit is unchanged. */
+    int elapsed = ticks() - now;
+    if (elapsed > movie_credit) elapsed = movie_credit;
+    if (elapsed > 0) {
+        jd_J.run_since += elapsed;
+        movie_credit -= elapsed;
+    }
+    if (!frame) return;
     d->pic = m->frame;
     d->pic_w = m->vw;
     d->pic_h = m->vh;
@@ -6365,6 +6388,47 @@ static void player_command(int cmd) {
     if (refill) jd_media_clock(player);
 }
 
+/* Accept seconds, m:ss and h:mm:ss without rounding to a pixel. */
+static int jump_seconds(const char *p) {
+    int total = 0, part = 0, fields = 0, digits = 0;
+    for (;; p++) {
+        if (*p >= '0' && *p <= '9') {
+            if (++digits > (fields ? 2 : 7)) return -1;
+            part = part * 10 + *p - '0';
+            continue;
+        }
+        if (!digits || (fields && part >= 60) || (*p && *p != ':')) return -1;
+        total = total * 60 + part;
+        if (total >= 3600000) return -1;
+        if (!*p) return total;
+        if (++fields > 2) return -1;
+        digits = part = 0;
+    }
+}
+
+static void jump_open(void) {
+    jump_slot = player;
+    jump_text[0] = jump_len = jump_error = 0;
+}
+
+static void jump_key(u32 k) {
+    if (k == 27) { jump_slot = -1; return; }
+    if (k == '\n' || k == '\r') {
+        int at = jump_seconds(jump_text);
+        jdmedia *d = &jd_media[player];
+        if (at < 0 || !(at < d->m.duration)) { jump_error = 1; return; }
+        if (watch_hold_jump(at)) { jump_error = 2; return; }
+        jval target = js_num(at);
+        nat_media_set_time(&jd_J, js_from_obj(d->el), &target, 1);
+        jump_slot = -1;
+        return;
+    }
+    if (k == 8 && jump_len) jump_len--;
+    else if (((k >= '0' && k <= '9') || k == ':') && jump_len < (int)sizeof(jump_text)-1)
+        jump_text[jump_len++] = (char)k;
+    jump_text[jump_len] = jump_error = 0;
+}
+
 static int player_key(u32 raw) {
     if (player < 0 || !KEY_CTRL(raw)) return 0;
     int key = KEY_CODE(raw);
@@ -6384,6 +6448,14 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
     static const int widths[] = { 68, 78, 34, 34, 54, 54, 56 };
     int x = 4, y = h - UI_ROW;
     rect(s, 0, y, w, UI_ROW, t->panel);
+    if (player >= 0 && jump_slot == player) {
+        ui_label(s, t, 8, y + 4, "Jump to");
+        rect(s, 82, y + 2, 134, UI_ROW - 4, t->well);
+        ui_label(s, t, 88, y + 4, jump_len ? jump_text : "hh:mm:ss");
+        ui_label(s, t, 224, y + 4, jump_error == 1 ? "Time outside video or invalid format" :
+                 jump_error == 2 ? "Unbuffered. Enter to retry" : "Enter to seek   Esc to cancel");
+        return 0;
+    }
     for (int i = 0; i < 7; i++) {
         if (i == 6 && !mode && next == player) break;
         if (i >= 2 && w < 480) break;
@@ -6408,6 +6480,12 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
         int left = x + (show_info ? info_w : 10), span = w - left - 14;
         double duration = d->m.duration, at = jd_media_now(player);
         int seekable = !d->error && span >= 72 && duration > 0 && duration < 3600000;
+        if (show_info && seekable && in->released && scrub < 0 &&
+            ui_hit(in, x, y, info_w - 4, UI_ROW)) {
+            in->released = 0;
+            jump_open();
+            return 1;
+        }
         int hit = ui_hit(in, left - 4, y, span + 9, UI_ROW);
         if (seekable && hit && in->pressed) scrub = player;
         if (seekable && (scrub == player || (hit && in->released))) {
@@ -6587,6 +6665,7 @@ int main(int argc, char **argv) {
         /* Pointer motion over a movie must not turn a buffered frame into
            a full page script and layout pass. Handle the native controls
            here, before timers, and dispatch page events on the next pass. */
+        if (in.pressed || want_load || player != jump_slot || bar.focused || find_field.focused) jump_slot = -1;
         int cinema = theater && watch_picture() && !menu_open && !bar.focused &&
                      !find_field.focused && !want_width && !want_load && !dirty;
         if (cinema && (in.pressed || in.down || in.released) &&
@@ -6646,6 +6725,16 @@ int main(int argc, char **argv) {
         for (int ki = 0; ki < in.nkeys; ki++) {
             u32 raw = in.keys[ki];
             u32 k = KEY_CODE(raw);
+            if (jump_slot >= 0 && jump_slot == player) {
+                if (!KEY_CTRL(raw)) { jump_key(k); dirty = 1; continue; }
+                jump_slot = -1;
+            }
+            if (player >= 0 && KEY_CTRL(raw) && key_ctrl_letter(raw) == 'j' &&
+                !bar.focused && !find_field.focused && jd_media[player].m.duration > 0) {
+                jump_open();
+                dirty = 1;
+                continue;
+            }
             if (KEY_CTRL(raw) && (k == '+' || k == '=' || k == '-' || k == '0')) {
                 int size = k == '0' ? 16 : root_px + (k == '-' ? -2 : 2);
                 if (size >= 10 && size <= 28 && size != root_px) {
@@ -6905,6 +6994,7 @@ int main(int argc, char **argv) {
                 movie_win = win;
                 movie_limit = ranges[2*k+1] - 0.15;
                 movie_due = ticks() + 4;
+                movie_credit = 500;
                 break;
             }
         }
@@ -7028,7 +7118,7 @@ int main(int argc, char **argv) {
          * part of a page rather than a page with no window around it. */
         int slot = browser_player_next(player < 0 ? -1 : player - 1);
         if (slot != player || (!in.down && !in.released) || find_field.focused) scrub = -1;
-        if (slot != player) { player = slot; dirty = 1; }
+        if (slot != player) { jump_slot = -1; player = slot; dirty = 1; }
         if (player >= 0) {
             jdmedia *d = &jd_media[player];
             double pos = jd_media_now(player);

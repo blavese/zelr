@@ -462,6 +462,16 @@ int main(void) {
     }
 
     {
+        lay("<style>#sides{border-width:1px 2px 3px 4px}"
+            "#logical{font-size:16px;border-inline:solid .25em red;border-block-end:3px hidden}</style>"
+            "<div id=sides>text</div><div id=logical>text</div>", 640);
+        const litem *sides = box_of(by_id("sides")), *logical = box_of(by_id("logical"));
+        ok("four border widths retain their own sides", sides && sides->bt == 1 &&
+           sides->br == 2 && sides->bb == 3 && sides->bl == 4);
+        ok("logical borders resolve relative widths and hidden styles", logical &&
+           logical->bl == 4 && logical->br == 4 && !logical->bb);
+    }
+    {
         lay("<style>#panel{width:120px;height:80px;box-shadow:0 4px 12px -2px #11223380}</style>"
             "<div id=panel></div>", 640);
         const litem *panel = box_of(by_id("panel"));

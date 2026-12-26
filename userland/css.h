@@ -1012,6 +1012,10 @@ static const cprop CSS_PROPS[] = {
     { "padding-block-start", P_PADDING_T },  { "padding-block-end", P_PADDING_B },
     { "margin-inline-start", P_MARGIN_L },   { "margin-inline-end", P_MARGIN_R },
     { "margin-block-start", P_MARGIN_T },    { "margin-block-end", P_MARGIN_B },
+    { "border-top", P_BORDER_T }, { "border-block-start", P_BORDER_T },
+    { "border-right", P_BORDER_R }, { "border-inline-end", P_BORDER_R },
+    { "border-bottom", P_BORDER_B }, { "border-block-end", P_BORDER_B },
+    { "border-left", P_BORDER_L }, { "border-inline-start", P_BORDER_L },
     { "border-top-width", P_BORDER_T },
     { "border-right-width", P_BORDER_R },
     { "border-bottom-width", P_BORDER_B },
@@ -1886,48 +1890,22 @@ static inline void css_declare_body(csheet *s, const char *name, int nlen,
         css_add(s, second, v + st[np - 1], ln[np - 1]);
         return;
     }
-    if (w_same(lower, "border") || w_same(lower, "border-width")) {
-        /* A border is a width, a style and a colour in any order. The style
-           is not drawn, so what is taken is the width and the colour, and a
-           style of none means there is no border whatever the width says. */
-        int st[4], ln[4];
-        int np = css_parts(v, vlen, st, ln, 4);
-        int wpx = -1;
-        u32 col = 0;
-        int have_col = -1, none = 0;
-        for (int i = 0; i < np; i++) {
-            const char *pp = v + st[i];
-            if (w_starts_fold(pp, "none") || w_starts_fold(pp, "hidden")) none = 1;
-            else if (css_color(pp, &col)) have_col = i;
-            else {
-                clen L = css_len(pp);
-                if (L.unit != U_AUTO) wpx = L.v / 100;
-                else if (w_starts_fold(pp, "thin")) wpx = 1;
-                else if (w_starts_fold(pp, "medium")) wpx = 2;
-                else if (w_starts_fold(pp, "thick")) wpx = 4;
-            }
-        }
-        if (none) wpx = 0;
-        else if (wpx < 0) wpx = 1;                /* a border with no width */
-        char num[8];
-        int w = 0, q = wpx;
-        if (q == 0) num[w++] = '0';
-        else { char tmp[8]; int t = 0; while (q) { tmp[t++] = (char)('0' + q % 10); q /= 10; }
-               while (t) num[w++] = tmp[--t]; }
-        num[w] = 0;
-        css_add(s, P_BORDER_T, num, w);
-        css_add(s, P_BORDER_R, num, w);
-        css_add(s, P_BORDER_B, num, w);
-        css_add(s, P_BORDER_L, num, w);
-        /* The colour alone: the whole value is no colour, and every border
-           set by the shorthand was drawn in the default grey. */
-        if (have_col >= 0) css_add(s, P_BORDER_COLOR, v + st[have_col], ln[have_col]);
+    if (w_same(lower, "border-width")) {
+        css_shorthand4(s, v, vlen, P_BORDER_T, P_BORDER_R, P_BORDER_B, P_BORDER_L);
         return;
     }
-    if (w_same(lower, "border-top")) { css_add(s, P_BORDER_T, v, vlen); return; }
-    if (w_same(lower, "border-bottom")) { css_add(s, P_BORDER_B, v, vlen); return; }
-    if (w_same(lower, "border-left")) { css_add(s, P_BORDER_L, v, vlen); return; }
-    if (w_same(lower, "border-right")) { css_add(s, P_BORDER_R, v, vlen); return; }
+    /* Keep relative widths until the element's font size is available. */
+    if (w_same(lower, "border") || w_same(lower, "border-block") || w_same(lower, "border-inline")) {
+        if (!w_same(lower, "border-inline")) {
+            css_add(s, P_BORDER_T, v, vlen);
+            css_add(s, P_BORDER_B, v, vlen);
+        }
+        if (!w_same(lower, "border-block")) {
+            css_add(s, P_BORDER_R, v, vlen);
+            css_add(s, P_BORDER_L, v, vlen);
+        }
+        return;
+    }
     if (w_same(lower, "font")) {
         css_font_split(v, vlen, css_font_to_sheet, s);
         return;
@@ -4432,14 +4410,24 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             }
 
             if (prop >= P_BORDER_T && prop <= P_BORDER_L) {
-                /* border-top and friends carry a style and a colour too. */
-                if (w_starts_fold(v, "none") || w_starts_fold(v, "hidden")) px = 0;
-                else if (px < 0) px = 1;
-                u32 c;
-                int st2[4], ln2[4];
-                int np = css_parts(v, w_len(v), st2, ln2, 4);
-                for (int q = 0; q < np; q++)
-                    if (css_color(v + st2[q], &c)) { st->border_color = c; break; }
+                /* Width, style and colour can appear in any order. */
+                int start[4], size[4], hidden = 0;
+                int count = css_parts(v, w_len(v), start, size, 4);
+                px = 1;
+                for (int q = 0; q < count; q++) {
+                    const char *part = v + start[q];
+                    u32 color;
+                    if (w_starts_fold(part, "none") || w_starts_fold(part, "hidden")) hidden = 1;
+                    else if (w_starts_fold(part, "medium")) px = 2;
+                    else if (w_starts_fold(part, "thick")) px = 4;
+                    else if (css_color(part, &color)) st->border_color = color;
+                    else {
+                        clen width = css_len(part);
+                        if (width.unit != U_AUTO)
+                            px = css_px(width, st->font_px, root_px, pct_of);
+                    }
+                }
+                if (hidden) px = 0;
             }
             /* The four offsets are not lengths like the others.
              *

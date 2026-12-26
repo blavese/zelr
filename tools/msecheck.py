@@ -32,6 +32,7 @@ What going wrong would look or sound like:
   no sound, or the wrong rate           silence, or the wrong pitch
 
   python tools/msecheck.py [--keep]
+  python tools/msecheck.py --jump         seek with Ctrl+J and check resumed stereo output
   python tools/msecheck.py --long         90 seconds of pictures and stereo tone
   python tools/msecheck.py --serve PORT     (the page and segments, for the host browser)
 """
@@ -363,15 +364,20 @@ def serve(port=0):
     return httpd, frames, w, h, seconds
 
 
-def long_playback():
+def long_playback(jump=False):
     """Separate sustained playback from external service availability."""
     build_once()
     film, frames, samples, rate, _ = muxed_file("H264D_COLOURS", 10, 90, repeats=45)
     httpd, *_ = serve()
     Handler.files["/film/long.mp4"] = (film, "video/mp4")
-    Handler.files["/play.html"] = (b"""<title>long film</title><video id=v width=640 height=352></video>
+    events = b"""
+v.addEventListener('playing', function () { fetch('/mse-note?started'); });
+v.addEventListener('seeked', function () { fetch('/mse-note?at-' + Math.floor(v.currentTime)); });
+""" if jump else b""
+    Handler.files["/play.html"] = (b"""<title>long film</title><video controls id=v width=640 height=352></video>
 <script>
 var v = document.getElementById('v'), waits = 0;
+""" + events + b"""
 v.addEventListener('waiting', function () { if (v.currentTime > 0) waits++; });
 v.addEventListener('ended', function () {
   var q = v.getVideoPlaybackQuality();
@@ -388,11 +394,29 @@ v.play();
             vm.type("desktop\n")
             time.sleep(7)
             vm.type("browser http://10.0.2.2:%d/play.html\n" % httpd.server_address[1])
-            deadline = time.monotonic() + 150
+            deadline = time.monotonic() + (30 if jump else 150)
             while not NOTES and time.monotonic() < deadline:
                 time.sleep(0.25)
+            if jump:
+                if "started" not in NOTES:
+                    raise SystemExit("FAIL video did not start")
+                vm.monitor().send("sendkey ctrl-j", settle=0.4)
+                vm.type("1:12\n")
+                deadline = time.monotonic() + 15
+                while "at-72" not in NOTES and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                if "at-72" not in NOTES:
+                    raise SystemExit("FAIL expected a seek to 72 seconds, got %r" % NOTES)
+                time.sleep(4)
         finally:
             vm.stop()
+        if jump:
+            hz, left, right = read_stereo(WAV)
+            for channel in (left, right):
+                if not any(b - a >= 2 * hz for a, b in runs(channel[-3*hz:], hz, floor=500, quiet=0.1)):
+                    raise SystemExit("FAIL missing stereo audio after seek")
+            print("PASS Ctrl+J sought to 1:12 and both audio channels continued")
+            return
         if NOTES != ["%d_0_0" % frames]:
             raise SystemExit("FAIL expected %d frames, zero drops and waits, got %r" % (frames, NOTES))
         hz, left, right = read_stereo(WAV)
@@ -411,8 +435,8 @@ v.play();
 
 
 def main():
-    if "--long" in sys.argv:
-        return long_playback()
+    if "--long" in sys.argv or "--jump" in sys.argv:
+        return long_playback(jump="--jump" in sys.argv)
     if "--serve" in sys.argv:
         httpd, frames, w, h, seconds = serve(int(sys.argv[sys.argv.index("--serve") + 1]))
         print("http://127.0.0.1:%d/mse.html (%d pictures %dx%d, %.2fs of sound)"

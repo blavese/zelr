@@ -852,12 +852,14 @@ static void media_sound_step(media_t *m) {
     }
 }
 
-static void media_convert(media_t *m, const h264_picture *p) {
-    if (p->width <= 0 || p->height <= 0 || p->width > 4096 || p->height > 4096) return;
+static int media_convert(media_t *m, const h264_picture *p) {
+    if (p->width <= 0 || p->height <= 0 || p->width > 4096 || p->height > 4096) return 0;
     if (m->vw != p->width || m->vh != p->height || !m->frame) {
+        /* The DOM still displays the previous frame until conversion succeeds. */
+        u8 *next = (u8 *)malloc((u64)p->width * p->height * 3);
+        if (!next) return 0;
         if (m->frame) free(m->frame);
-        m->frame = (u8 *)malloc((u64)p->width * p->height * 3);
-        if (!m->frame) return;
+        m->frame = next;
         m->vw = p->width;
         m->vh = p->height;
     }
@@ -878,6 +880,7 @@ static void media_convert(media_t *m, const h264_picture *p) {
         }
     }
     m->frame_new = 1;
+    return 1;
 }
 
 /* Pictures: decode what is needed for one to be due, and show it when the
@@ -896,7 +899,7 @@ static int media_video_step(media_t *m) {
         }
         r->next++;
         if (m->on_picture) m->on_picture(m->on_ctx, p);
-        media_convert(m, p);
+        if (!media_convert(m, p)) { m->frames_dropped++; return 0; }
         m->seek_picture = 0;
         m->frames_shown++;
         return 1;
@@ -931,7 +934,7 @@ static int media_video_step(media_t *m) {
                 }
                 if (m->on_picture) m->on_picture(m->on_ctx, &p);
                 replay_keep(m, &p);
-                media_convert(m, &p);
+                if (!media_convert(m, &p)) { m->frames_dropped++; return 0; }
                 m->seek_picture = 0;
                 m->frames_shown++;
                 return 1;

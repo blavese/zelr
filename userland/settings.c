@@ -55,7 +55,7 @@ static int  nknobs;
 static u32 accent, ground, surface_c, ink;
 static int light = 1, look = 2, preset = 1, custom = 0;
 
-static int saved_at;
+static int saved_at, save_failed;
 static int reset_at;
 static int dirty, last_write;
 
@@ -291,8 +291,8 @@ static void save(void) {
     n = keep_unmanaged(out, n, (int)sizeof(out) - 1);
 
     out[n] = 0;
-    spit(CFG, out, n);
-    saved_at = ticks();
+    save_failed = spit(CFG, out, n) != n;
+    saved_at = save_failed ? 0 : ticks();
     last_write = ticks();
 }
 
@@ -661,7 +661,7 @@ static int page_behaviour(surface *s, ui_input *in, ui_theme *t,
     y += UI_GAP;
 
     ui_dim_label(s, t, x, y,
-                 "Escape leaves the desktop, which is how the console is reached.");
+                 "Use Ctrl+G to find a setting. Escape clears the search.");
     return y + 26;
 }
 
@@ -733,35 +733,60 @@ static int page_screen(surface *s, ui_input *in, ui_theme *t,
     return y;
 }
 
-/* Every setting there is, in the order the kernel lists them, whether or
-   not a page above has arranged it. This is the page that makes the answer
-   to "can I change that" yes rather than "if somebody wrote a control". */
+static char query[48];
+static ui_field search = { query, sizeof(query), 0, 0, 0, 0 };
+
+static int matches_setting(const char *text) {
+    if (!query[0]) return 1;
+    for (; *text; text++) {
+        int i = 0;
+        while (text[i] && query[i]) {
+            int a = text[i], b = query[i];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) break;
+            i++;
+        }
+        if (!query[i]) return 1;
+    }
+    return 0;
+}
+
+static void clear_search(void) {
+    query[0] = 0;
+    search.len = search.cursor = scroll = 0;
+}
+
 static int page_everything(surface *s, ui_input *in, ui_theme *t,
                            int x, int y, int w, int h) {
-    int top = y;
-    /* Room for the two lines under the list and for the status bar below
-       them, rather than as many rows as the window is tall: the note was
-       drawn over the last row and then clipped by the bar. */
-    int shown = (h - top - 86) / ROW_H;
+    int width = w - 72;
+    if (width < 60) width = 60;
+    ui_field_draw(s, in, t, x, y, width, &search,
+                  width >= 255 ? "Search settings by name or key" : "Find");
+    if (ui_button(s, in, t, x + width + UI_GAP, y, 66, "Clear")) {
+        clear_search();
+        search.focused = 1;
+    }
+    y += UI_BTN_H + UI_GAP;
+    int ids[MAX_KNOBS], total = 0;
+    for (int i = 0; i < nknobs; i++)
+        if (matches_setting(knobs[i].label) || matches_setting(knobs[i].key))
+            ids[total++] = i;
+    if (!total) {
+        ui_dim_label(s, t, x, y + UI_PAD, "No matching settings. Try a shorter name.");
+        return y + ROW_H;
+    }
+    int shown = (h - y - UI_ROW - UI_PAD) / ROW_H;
     if (shown < 1) shown = 1;
-    if (shown > nknobs) shown = nknobs;
-
-    if (scroll > nknobs - shown) scroll = nknobs - shown;
+    if (shown > total) shown = total;
+    if (scroll > total - shown) scroll = total - shown;
     if (scroll < 0) scroll = 0;
-
+    int top = y;
     for (int i = 0; i < shown; i++)
         y = knob_row(s, in, t, x, y, w - UI_SCROLL_W - UI_GAP,
-                     &knobs[scroll + i]);
-
-    ui_scrollbar(s, t, x + w - UI_SCROLL_W, top, shown * ROW_H,
-                 scroll, shown, nknobs);
-
-    y += UI_GAP;
-    ui_dim_label(s, t, x, y,
-                 "Every one of these is a line in /zelr.cfg, and the shell's");
-    y += 20;
-    ui_dim_label(s, t, x, y, "write command can set any of them too.");
-    return y + 24;
+                     &knobs[ids[scroll + i]]);
+    ui_scrollbar(s, t, x + w - UI_SCROLL_W, top, shown * ROW_H, scroll, shown, total);
+    return y;
 }
 
 /* Reads the live tree rather than keeping its own numbers, so what is shown
@@ -782,12 +807,12 @@ static int show_file(surface *s, ui_theme *t, int x, int y, int w,
         char was = buf[i];
         buf[i] = 0;
         if (buf[line_start]) {
-            text(s, x, y, buf + line_start, t->fg);
+            if (y <= bottom + 60) text(s, x, y, buf + line_start, t->fg);
             y += FONT_H + 2;
         }
         buf[i] = was;
         line_start = i + 1;
-        if (y > bottom) break;
+
     }
     (void)w;
     return y + UI_GAP;
@@ -811,7 +836,10 @@ static int page_file(surface *s, ui_input *in, ui_theme *t,
     buf[n] = 0;
 
     int cx = x, cy = y;
-    int bottom = h - 46;
+    int lines = 1;
+    for (int i = 0; i < n; i++) if (buf[i] == '\n') lines++;
+    int rows = w >= 450 ? (lines + 1) / 2 : lines;
+    int bottom = y + rows * (FONT_H + 2);
     int line_start = 0;
     for (int i = 0; i <= n; i++) {
         if (buf[i] != '\n' && buf[i] != 0) continue;
@@ -821,12 +849,13 @@ static int page_file(surface *s, ui_input *in, ui_theme *t,
             text(s, cx, cy, buf + line_start,
                  buf[line_start] == '#' ? t->dim : t->fg);
             cy += FONT_H + 2;
-            if (cy > bottom) { cy = y; cx += (w / 2); }
+            if (cy >= bottom) { cy = y; cx += (w / 2); }
         }
         buf[i] = was;
         line_start = i + 1;
     }
-    return h - 40;
+    (void)h;
+    return bottom;
 }
 
 /* --- wireless --------------------------------------------------------------
@@ -909,6 +938,18 @@ static void wifi_join_picked(void) {
     if (!wifi_pick[0]) return;
     wifi_join(wifi_pick, wifi_pass);
     wifi_field.focused = 0;
+}
+
+static void password_field(surface *s, ui_input *in, ui_theme *t, int x, int y, int w,
+                           ui_field *field, const char *hint) {
+    char stars[WIFI_PASS_MAX + 48];
+    ui_field shown = *field;
+    if (shown.len >= (int)sizeof(stars)) return;
+    memset(stars, '*', shown.len);
+    stars[shown.len] = 0;
+    shown.buf = stars;
+    ui_field_draw(s, in, t, x, y, w, &shown, hint);
+    field->focused = shown.focused;
 }
 
 static int page_wireless(surface *s, ui_input *in, ui_theme *t,
@@ -1022,13 +1063,7 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
             if (in->keys[k] == '\n' && wifi_field.focused) { wifi_join_picked(); continue; }
             ui_field_key(&wifi_field, in->keys[k]);
         }
-        char stars[WIFI_PASS_MAX];
-        for (int k = 0; k < wifi_field.len; k++) stars[k] = '*';
-        stars[wifi_field.len] = 0;
-        ui_field shown = wifi_field;
-        shown.buf = stars;
-        ui_field_draw(s, in, t, x, y, 260, &shown, "password");
-        wifi_field.focused = shown.focused;
+        password_field(s, in, t, x, y, 260, &wifi_field, "Password");
         fx = x + 270;
     }
     if (ui_button_primary(s, in, t, fx, y, 100, "join")) wifi_join_picked();
@@ -1446,15 +1481,15 @@ static int page_lock(surface *s, ui_input *in, ui_theme *t, int x, int y, int w)
         if (in->keys[ki] == '\n') lock_set();
         else ui_field_key(&lock_field, in->keys[ki]);
     }
-    ui_field_draw(s, in, t, x, y, 240, &lock_field, "a new password");
+    password_field(s, in, t, x, y, 240, &lock_field, "New password");
     if (ui_button_primary(s, in, t, x + 240 + UI_GAP, y, 90, "set")) lock_set();
-    if (ui_button(s, in, t, x + 240 + UI_GAP + 90 + UI_GAP, y, 110, "take away")) lock_clear();
+    if (ui_button(s, in, t, x + 240 + UI_GAP + 90 + UI_GAP, y, 110, "Remove")) lock_clear();
     y += UI_BTN_H + UI_GAP * 2;
     int set = lock_is_set();
     ui_label(s, t, x, y, set ? "A password is set." : "No password: the lock opens with return.");
     y += 24 + UI_GAP;
     y = row(s, in, t, x, y, w, "lock_after");
-    ui_dim_label(s, t, x, y, "Nought never locks it by itself. Sound playing counts as somebody there.");
+    ui_dim_label(s, t, x, y, "Set to 0 to disable automatic locking. Audio keeps the screen awake.");
     const char *state = set ? "a password is set" : "no password";
     if (strcmp(state, lock_said)) {
         strcpy(lock_said, state);
@@ -1491,6 +1526,7 @@ int main(int argc, char **argv) {
     int win = win_create("Settings", 700, 580);
     if (win < 0) exit(1);
     win_allow_resize(win);
+    win_want_escape(win);
 
     knobs_load();
     colours_load();
@@ -1498,7 +1534,7 @@ int main(int argc, char **argv) {
 
     ui_input in;
     memset(&in, 0, sizeof(in));
-    int since_reload = 0;
+    int since_reload = 0, side = 0, offset = 0, max_offset = 0;
 
     for (;;) {
         int w = win_width(win), h = win_height(win);
@@ -1517,18 +1553,42 @@ int main(int argc, char **argv) {
             if (ev.type == WIN_EV_CLOSE) { closing = 1; break; }
             ui_feed(&in, &ev);
         }
-        if (closing) break;
-
-        /* Every key of the frame: the desktop hands over all that are
-           waiting at once. */
+        if (closing) { flush(0); break; }
+        int old_page = page;
+        int visible = (h - UI_ROW - UI_PAD) / (UI_ROW + 2);
+        if (visible < 1) visible = 1;
+        if (visible > N_PAGES) visible = N_PAGES;
         for (int ki = 0; ki < in.nkeys; ki++) {
-            if (in.keys[ki] == KEY_UP && page > 0) page--;
-            if (in.keys[ki] == KEY_DOWN && page < N_PAGES - 1) page++;
+            u32 k = in.keys[ki];
+            if (KEY_CTRL(k) && key_ctrl_letter(k) == 'g') {
+                page = 8;
+                clear_search();
+                search.focused = 1;
+            } else if (k == KEY_PAGE_UP || k == KEY_PAGE_DOWN) {
+                int step = k == KEY_PAGE_UP ? -1 : 1;
+                if (page == 8) scroll += step * (h > 120 ? (h - 90) / ROW_H : 1);
+                else if (page == 6) zone_top += step * 5;
+                else offset += step * (h > 100 ? h - 80 : ROW_H);
+            } else if (page == 8 && (search.focused || k == 27)) {
+                if (k == 27) { clear_search(); search.focused = 0; }
+                else if (k == '\n') search.focused = 0;
+                else if (k == KEY_UP || k == KEY_DOWN) scroll += k == KEY_UP ? -1 : 1;
+                else { ui_field_key(&search, k); scroll = 0; }
+            } else if (k == KEY_UP && page > 0) page--;
+            else if (k == KEY_DOWN && page < N_PAGES - 1) page++;
+        }
+        if (page != old_page) {
+            if (page < side) side = page;
+            if (page >= side + visible) side = page - visible + 1;
         }
         if (in.scroll) {
-            if (page == 6 && zone_top >= 0) zone_top += in.scroll;
-            else scroll += in.scroll;
+            if (in.mx < SIDEBAR_W && visible < N_PAGES) side += in.scroll;
+            else if (page == 6 && zone_top >= 0) zone_top += in.scroll;
+            else if (page == 8) scroll += in.scroll;
+            else offset += in.scroll * ROW_H;
         }
+        if (side > N_PAGES - visible) side = N_PAGES - visible;
+        if (side < 0) side = 0;
 
         /* The volume can change from the dock while this window is open,
            and a knob table read once at startup would then be showing a
@@ -1549,8 +1609,8 @@ int main(int argc, char **argv) {
            rather than one long column of controls. */
         rect(&s, 0, 0, SIDEBAR_W, h, t.panel);
         rect(&s, SIDEBAR_W - 1, 0, 1, h, t.line);
-        for (int i = 0; i < N_PAGES; i++) {
-            int iy = UI_PAD + i * (UI_ROW + 2);
+        for (int i = side; i < side + visible; i++) {
+            int iy = UI_PAD + (i - side) * (UI_ROW + 2);
             if (ui_row(&s, &in, &t, 0, iy, SIDEBAR_W - 1, PAGES[i], 0,
                        i == page) == 1)
                 page = i;
@@ -1558,7 +1618,17 @@ int main(int argc, char **argv) {
 
         int x = SIDEBAR_W + UI_PAD * 2;
         int cw = w - x - UI_PAD * 2;
-        int y = UI_PAD;
+        if (old_page != page) {
+            offset = max_offset = 0;
+            if (page != 8) search.focused = 0;
+            if (page != 7) wifi_field.focused = 0;
+            if (page != 12) lock_field.focused = 0;
+            in.nkeys = 0;
+        }
+        if (in.my >= h - UI_ROW) in.released = in.pressed = 0;
+        if (offset > max_offset) offset = max_offset;
+        if (offset < 0) offset = 0;
+        int y = UI_PAD - offset;
 
         switch (page) {
         case 0: y = page_colours(&s, &in, &t, x, y, cw); break;
@@ -1577,9 +1647,11 @@ int main(int argc, char **argv) {
         default: y = page_about(&s, &in, &t, x, y, cw, h); break;
         }
 
+        max_offset = page == 6 || page == 8 ? 0 : y + offset + UI_ROW + UI_PAD - h;
+        if (offset && offset > max_offset) ui_due(ticks() + 1);
         flush(in.down);
 
-        const char *msg = "changes apply as you make them";
+        const char *msg = save_failed ? "Could not save /zelr.cfg" : "Changes apply immediately. Ctrl+G to find settings.";
         if (saved_at && ticks() - saved_at < 90) { msg = "saved to /zelr.cfg"; ui_due(saved_at + 90); }
         ui_statusbar(&s, &t, w, h, msg, PAGES[page]);
 
