@@ -1970,7 +1970,11 @@ static void draw_chrome(window_t *w, bool focused) {
         if (t->look == LOOK_GLASS) {
             u32 dot = order[i] == BTN_CLOSE ? 0xff605b : order[i] == BTN_MAX ? 0x30c764 : 0xffbb36;
             int d = hot ? 16 : 13;
-            fb_round_rect_aa(bx+(BTN_W-d)/2, by+(BTN_H-d)/2, d, d, d/2, dot, focused || hot ? 255 : 155);
+            int dx = bx + (BTN_W-d)/2, dy = by + (BTN_H-d)/2;
+            fb_round_rect_aa(dx-1, dy-1, d+2, d+2, d/2+1, 0x182336, focused || hot ? 65 : 32);
+            fb_round_rect_aa(dx, dy, d, d, d/2, dot, focused || hot ? 255 : 155);
+            if (focused && !hot)
+                fb_round_rect_aa(dx+3, dy+2, d-6, 3, 1, 0xffffff, 85);
             if (!hot) continue;
             mark = 0x302535;
         } else if (t->look != LOOK_BUILT) {
@@ -2207,6 +2211,17 @@ static void draw_panel(int x, int y, int w, int h, int r, int alpha, bool inset)
     if (inset) fb_round_rect_aa(x+1, y+1, w-2, h-2, r-1, t->overlay, 252);
 }
 
+static void menu_highlight(int x, int y, int w, int alpha) {
+    const theme_t *t = theme();
+    if (t->look == LOOK_GLASS) {
+        fb_round_rect_aa(x, y+1, w, MENU_ITEM-2, 12, t->accent, alpha+20);
+        fb_round_rect_aa(x+1, y+2, w-2, MENU_ITEM-4, 11, t->surface, 68);
+        fb_round_rect_aa(x+10, y+2, w-20, 1, 0, 0xffffff, 98);
+    } else {
+        fb_round_rect_aa(x, y+1, w, MENU_ITEM-2, 8, t->accent, alpha);
+    }
+}
+
 static void draw_menu(void) {
     if (!menu_open) return;
     const theme_t *t = theme();
@@ -2275,8 +2290,7 @@ static void draw_menu(void) {
             bool on = item_light(MENU_RIGHT + j) > ANIM_FULL / 2;
 
             if (t->look != LOOK_BUILT) {
-                if (on) fb_round_rect_aa(qx, iy + 1, qw, MENU_ITEM - 2, 8,
-                                         t->accent, 42);
+                if (on) menu_highlight(qx, iy, qw, 42);
                 face_text(qx + 12,
                           iy + (MENU_ITEM - face_height(FACE_BODY)) / 2,
                           hit[j]->label, t->text, FACE_BODY);
@@ -2302,8 +2316,7 @@ static void draw_menu(void) {
         bool lit  = item_light(i) > ANIM_FULL / 2;
 
         if (t->look != LOOK_BUILT) {
-            if (here)     fb_round_rect_aa(rx, iy + 1, rw, MENU_ITEM - 2, 8,
-                                           t->accent, 58);
+            if (here)     menu_highlight(rx, iy, rw, 58);
             else if (lit) fb_round_rect_aa(rx, iy + 1, rw, MENU_ITEM - 2, 8,
                                            t->text, 20);
 
@@ -2315,7 +2328,7 @@ static void draw_menu(void) {
                                  t->accent, 255);
 
             face_text(rx + 14, iy + (MENU_ITEM - face_height(FACE_BODY)) / 2,
-                      MCAT[i].name, here ? t->text : t->text_dim, FACE_BODY);
+                      MCAT[i].name, here || t->look == LOOK_GLASS ? t->text : t->text_dim, FACE_BODY);
 
             /* How many are in it, set small and against the far edge. A
                category is worth choosing partly for how much is behind it,
@@ -2357,8 +2370,7 @@ static void draw_menu(void) {
                keeps its margin and the highlight reads as a thing being
                pointed at rather than a row being filled in. */
             if (on)
-                fb_round_rect_aa(ix, iy + 1, iw, MENU_ITEM - 2, 8,
-                                 t->accent, 42);
+                menu_highlight(ix, iy, iw, 42);
 
             /* Full strength, all of them: dimming the ones the kernel
                handles made four working commands look unavailable. */

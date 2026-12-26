@@ -462,8 +462,16 @@ int main(void) {
     }
 
     {
-        const char *src = "<style>#hero{width:320px;aspect-ratio:16/9;object-fit:cover}"
-            "#portrait{max-height:90px}#banner{width:500px;max-width:220px;height:64px}"
+        lay("<style>#panel{width:120px;height:80px;box-shadow:0 4px 12px -2px #11223380}</style>"
+            "<div id=panel></div>", 640);
+        const litem *panel = box_of(by_id("panel"));
+        ok("a transparent panel can cast a soft translucent outer shadow",
+           panel && panel->shadow.rgba == 0x80112233 && panel->shadow.y == 4 &&
+           panel->shadow.blur == 12 && panel->shadow.spread == -2);
+    }
+    {
+        const char *src = "<style>#hero{width:320px;aspect-ratio:16/9;object-fit:cover;object-position:top right}"
+            "#portrait{max-height:90px;object-position:12px 30%}#banner{width:500px;max-width:220px;height:64px}"
             "</style><img id=hero src=/a><img id=portrait src=/b><img id=banner src=/c>";
         nfake = 0;
         lay(src, 820);
@@ -472,6 +480,11 @@ int main(void) {
         picture_at("banner", 500, 200);
         lay(src, 820);
         const litem *a = image_of(by_id("hero")), *b = image_of(by_id("portrait")), *c = image_of(by_id("banner"));
+        ok("cover crop follows the requested top right focal point",
+           a && a->obj_pos.xp && a->obj_pos.yp && a->obj_pos.x == 100 && a->obj_pos.y == 0);
+        ok("object position keeps lengths distinct from percentages",
+           b && !b->obj_pos.xp && b->obj_pos.x == 12 && b->obj_pos.yp && b->obj_pos.y == 30);
+        ok("unspecified picture position stays centred", c && c->obj_pos.x == 50 && c->obj_pos.y == 50);
         ok("a square photo fills a widescreen card", a && a->w == 320 && a->h == 180);
         ok("max-height scales an image's auto width", b && b->w == 45 && b->h == 90);
         ok("max-width leaves an explicit height intact", c && c->w == 220 && c->h == 64);

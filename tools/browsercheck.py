@@ -320,6 +320,18 @@ def main():
                 "br-reset", lambda w, h, p: region(p, w, PAGE) == first, timeout=6)
             c.add("Ctrl+0 restores the original layout", normal, shot)
             if "--find-only" in sys.argv:
+                # Exercise both right-hand toolbar buttons without public network access.
+                right = INNER_X + WIN_CW - UI_PAD
+                mon.click(right - 40 - UI_GAP - 35, BAR[1])
+                _, _, _, shot, changed = mon.wait_screen(
+                    "br-history", lambda w, h, p: region(p, w, PAGE) != first, timeout=8)
+                c.add("History opens from the toolbar", changed, shot)
+                mon.send("sendkey ctrl-l", settle=0.3)
+                vm.type("http://%s/" % srv.host)
+                mon.click(right - 20, BAR[1])
+                _, _, _, shot, returned = mon.wait_screen(
+                    "br-go", lambda w, h, p: region(p, w, PAGE) == first, timeout=15)
+                c.add("Go loads the typed URL", returned, shot)
                 return c.report(keep=keep)
 
             # --- a link, found where it is drawn ---------------------------

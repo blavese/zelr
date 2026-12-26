@@ -85,6 +85,7 @@ enum {
     P_OVERFLOW_WRAP, P_WORD_BREAK,
     P_LETTER_SPACING,
     P_COLUMN_COUNT, P_COLUMN_WIDTH, P_COLUMNS,
+    P_OBJECT_POS, P_BOX_SHADOW,
     P_COUNT
 };
 
@@ -164,6 +165,19 @@ typedef struct {
 } clen;
 
 typedef struct {
+    short x, y;
+    unsigned char xp, yp;   /* percentages of the remaining space */
+} cposition;
+
+typedef struct {
+    u32 rgba;
+    signed char x, y, spread;
+    unsigned char blur;
+} cshadow;
+
+typedef struct {
+    cposition obj_pos;
+    cshadow shadow;
     u32 color, background, border_color;
     short font_px;
     short font_up;                       /* the parent's, which an em of a font size is of */
@@ -1030,7 +1044,8 @@ static const cprop CSS_PROPS[] = {
     { "-webkit-mask", P_MASK_LAYER },
     { "-webkit-mask-image", P_MASK },
     { "background-image", P_BG_IMAGE },
-    { "object-fit", P_OBJECT_FIT },
+    { "object-fit", P_OBJECT_FIT }, { "object-position", P_OBJECT_POS },
+    { "box-shadow", P_BOX_SHADOW }, { "-webkit-box-shadow", P_BOX_SHADOW },
     { "background-size", P_BG_SIZE },
     { "background-position", P_BG_POS },
     { "background-repeat", P_BG_REPEAT },
@@ -3154,6 +3169,8 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->floated = st->clear = st->flow_root = st->cv_hidden = 0;
     st->masked = 0;
     st->obj_fit = 0;
+    st->obj_pos = (cposition){50, 50, 1, 1};
+    st->shadow = (cshadow){0};
     st->bg_img = 0;
     st->bg_grad = 0;
     st->bg_grad_under = 0;
@@ -3325,10 +3342,10 @@ static inline int css_bg_one_pos(const char *t, int font_px, int root_px, short 
     return 3;
 }
 
-static inline void css_bg_pos(char tok[][48], int n, cstyle *st, int root_px) {
+static inline cposition css_position(char tok[][48], int n, const cstyle *st, int root_px) {
     short x = 50, y = 50;
     unsigned char xp = 1, yp = 1;
-    if (n == 0) { st->bg_px = st->bg_py = 0; st->bg_ppx = st->bg_ppy = 1; return; }
+    if (!n) return (cposition){0, 0, 1, 1};
     short a = 0, b = 0;
     unsigned char ap = 1, bp = 1;
     int ka = css_bg_one_pos(tok[0], st->font_px, root_px, &a, &ap);
@@ -3343,8 +3360,13 @@ static inline void css_bg_pos(char tok[][48], int n, cstyle *st, int root_px) {
         if (ka) { x = a; xp = ap; }
         if (kb) { y = b; yp = bp; }
     }
-    st->bg_px = x; st->bg_ppx = xp;
-    st->bg_py = y; st->bg_ppy = yp;
+    return (cposition){x, y, xp, yp};
+}
+
+static inline void css_bg_pos(char tok[][48], int n, cstyle *st, int root_px) {
+    cposition pos = css_position(tok, n, st, root_px);
+    st->bg_px = pos.x; st->bg_ppx = pos.xp;
+    st->bg_py = pos.y; st->bg_ppy = pos.yp;
 }
 
 static inline void css_bg_size(char tok[][48], int n, cstyle *st, int root_px) {
@@ -4100,6 +4122,35 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             break;
         }
         case P_BG_REPEAT: st->bg_rep = (unsigned char)css_bg_repeat_of(v); break;
+        case P_OBJECT_POS: {
+            char tok[4][48];
+            int n = css_bg_tokens(v, tok, 4);
+            st->obj_pos = css_position(tok, n, st, root_px);
+            break;
+        }
+        case P_BOX_SHADOW: {
+            /* First outer shadow. Limit the raster footprint per box. */
+            char tok[6][48];
+            int n = css_bg_tokens(v, tok, 6), count = 0, px[4] = {0};
+            u32 rgba = 0xff000000u | st->color;
+            st->shadow = (cshadow){0};
+            for (int i = 0; i < n; i++) {
+                u32 rgb;
+                if (w_same_fold(tok[i], "currentcolor")) continue;
+                if (css_color(tok[i], &rgb)) {
+                    rgba = ((u32)css_last_alpha << 24) | (css_last_alpha < 255 ? css_last_raw : rgb);
+                    continue;
+                }
+                clen len = css_len_at(tok[i], st->font_px, root_px, 0);
+                if (len.unit == U_AUTO || len.unit == U_PCT || count == 4 ||
+                    w_same_fold(tok[i], "inset")) { count = 0; break; }
+                int size = css_px(len, st->font_px, root_px, 0);
+                px[count++] = size < -96 ? -96 : size > 96 ? 96 : size;
+            }
+            if (count >= 2 && px[2] >= 0)
+                st->shadow = (cshadow){rgba, px[0], px[1], px[3], px[2]};
+            break;
+        }
         case P_OBJECT_FIT:
             st->obj_fit = w_starts_fold(v, "contain") ? 1 : w_starts_fold(v, "cover") ? 2
                         : w_starts_fold(v, "none") ? 3 : w_starts_fold(v, "scale-down") ? 4 : 0;

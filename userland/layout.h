@@ -66,6 +66,7 @@ static int lay_show_hidden;
 
 typedef struct {
     int x, y, w, h;               /* y is down the document, not the window */
+    union { cposition obj_pos; cshadow shadow; };
     int at;                       /* LK_TEXT: the string */
     u32 color, bg, border;
     short face;
@@ -497,6 +498,7 @@ static inline litem *lay_item(lctx *L) {
     it->bt = it->br = it->bb = it->bl = 0;
     it->has_bg = 0;
     it->ofit = 0;
+    it->shadow = (cshadow){0};
     it->bgt = 0;
     it->bgi = -1;
     it->zc = (unsigned short)L->z_ctx;
@@ -2229,7 +2231,7 @@ static inline void lay_inline_open(lctx *L, int node, const cstyle *st,
     *top = L->line_top;
     *slot = -1;
 
-    if (st->has_bg || st->bt || st->br || st->bb || st->bl) {
+    if (st->has_bg || (st->shadow.rgba >> 24) || st->bt || st->br || st->bb || st->bl) {
         litem *bg = lay_item(L);
         if (bg) {
             *slot = L->out->nitems - 1;
@@ -2259,6 +2261,11 @@ static inline void lay_inline_close(lctx *L, const cstyle *st, int x0,
     if (bg->w < 0) bg->w = 0;
     bg->bg = st->background;
     bg->has_bg = st->has_bg;
+    bg->shadow = st->shadow;
+    if (st->has_bg && st->bg_a < 255) {
+        bg->bg = st->bg_raw;
+        bg->bgt = (unsigned char)(255 - st->bg_a);
+    }
     bg->border = st->border_color;
     bg->bt = (unsigned char)(st->bt > 255 ? 255 : st->bt);
     bg->br = (unsigned char)(st->br > 255 ? 255 : st->br);
@@ -2450,7 +2457,7 @@ static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
             L->out->links[L->out->nlinks].href = lay_put(L, src, w_len(src));
             it->link = L->out->nlinks++;
         }
-        it->ofit = st->obj_fit;
+        it->ofit = st->obj_fit; it->obj_pos = st->obj_pos;
         it->radius = (unsigned char)(st->radius > 255 ? 255 : st->radius < 0 ? 0 : st->radius);
         it->color = st->color;
         it->bg = st->background;
@@ -2717,7 +2724,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                         it->link = L->cur_link;
                         /* How it fills a box of another shape, and its
                            corners: the browser draws both. */
-                        it->ofit = st.obj_fit;
+                        it->ofit = st.obj_fit; it->obj_pos = st.obj_pos;
                         it->radius = (unsigned char)(st.radius > 255 ? 255 : st.radius < 0 ? 0 : st.radius);
                         L->pen += iw;
                         /* A hundred per cent of its own height. The second
@@ -5530,7 +5537,7 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
     /* A mask that is a picture keeps the colour to paint through it; any
        other mask leaves the box's colour out (css.h, masked). */
     if (st.masked && !(st.bg_img && st.bg_mask)) st.has_bg = 0;
-    if (st.has_bg || st.bt || st.br || st.bb || st.bl || st.bg_img || st.bg_grad) {
+    if (st.has_bg || (st.shadow.rgba >> 24) || st.bt || st.br || st.bb || st.bl || st.bg_img || st.bg_grad) {
         litem *bg = lay_item(L);
         if (bg) {
             slot = L->out->nitems - 1;
@@ -6044,6 +6051,7 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
             bg->bg = st.bg_raw;
             bg->bgt = (unsigned char)(255 - st.bg_a);
         }
+        bg->shadow = st.shadow;
         bg->border = st.border_color;
         bg->bt = (unsigned char)(st.bt > 255 ? 255 : st.bt);
         bg->br = (unsigned char)(st.br > 255 ? 255 : st.br);

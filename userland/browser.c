@@ -5310,6 +5310,65 @@ static void sel_copy(void) {
     puts(" characters\n");
 }
 
+/* Width cut away at each end of a rounded scanline. */
+static int web_inset(int row, int w, int h, int radius) {
+    if (radius > w/2) radius = w/2;
+    if (radius > h/2) radius = h/2;
+    int edge = row < h-1-row ? row : h-1-row;
+    if (edge >= radius) return 0;
+    int x = radius, y = radius-edge;
+    while (x > 0 && x*x + y*y > radius*radius) x--;
+    return radius-x;
+}
+
+/* Interpolate a soft edge with nested rounded silhouettes. Exclude the
+   original box even when it has no background. Work only on visible rows. */
+static void web_shadow(surface *s, const litem *it, int x, int y, int w, int top, int bottom) {
+    cshadow sh = it->shadow;
+    int alpha = sh.rgba >> 24, h = it->h;
+    if (!alpha || w <= 0 || h <= 0) return;
+    int layers = sh.blur > 0 ? 6 : 1;
+    int remain = 255;
+    for (int k = 0; k < layers; k++) {
+        int spread = sh.spread + sh.blur * (layers-1-2*k) / 6;
+        int sx = x+sh.x-spread, sy = y+sh.y-spread;
+        int sw = w+2*spread, height = h+2*spread;
+        if (sw <= 0 || height <= 0) break;
+        int weight = layers == 1 ? 255 : (int[]){9, 34, 84, 171, 221, 255}[k];
+        int target = 255 - (alpha*weight+127)/255;
+        int clear = remain ? target*255/remain : 255;
+        remain = target;
+        if (clear == 255) continue;
+        int r = it->radius + spread;
+        for (int j = sy > top ? sy : top; j < sy+height && j < bottom; j++) {
+            int inset = web_inset(j-sy, sw, height, r);
+            int a = sx+inset, b = sx+sw-inset;
+            if (j < y || j >= y+h) {
+                if (b > a) see_through_rect(s, a, j, b-a, 1, 0, sh.rgba, clear);
+                continue;
+            }
+            int hole = web_inset(j-y, w, h, it->radius);
+            int l = x+hole < b ? x+hole : b, right = x+w-hole > a ? x+w-hole : a;
+            if (l > a) see_through_rect(s, a, j, l-a, 1, 0, sh.rgba, clear);
+            if (b > right) see_through_rect(s, right, j, b-right, 1, 0, sh.rgba, clear);
+        }
+    }
+}
+
+static void web_border(surface *s, int x, int y, int w, int h, int r, int t, u32 color) {
+    for (int j = y < 0 ? -y : 0; j < h && y+j < s->h; j++) {
+        int outer = web_inset(j, w, h, r);
+        if (j < t || j >= h-t || 2*t >= w) {
+            if (w > 2*outer) rect(s, x+outer, y+j, w-2*outer, 1, color);
+        } else {
+            int inner = t + web_inset(j-t, w-2*t, h-2*t, r-t);
+            if (inner <= outer) continue;
+            rect(s, x+outer, y+j, inner-outer, 1, color);
+            rect(s, x+w-inner, y+j, inner-outer, 1, color);
+        }
+    }
+}
+
 static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
     /* In the order the layout worked out from z-indexes (lay_z_order). */
     for (int k = 0; k < page.nitems; k++) {
@@ -5322,14 +5381,16 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
            a box laid out again drew its words twice. */
         if (!it->kind) continue;
         int y = it->y - scroll;
-        if (y + it->h < -8 || y > vh + 8) continue;
+        int margin = it->kind == LK_BOX && (it->shadow.rgba >> 24) ? 280 : 8;
+        if (y + it->h < -margin || y > vh + margin) continue;
         int x = ox + it->x;
         int sy = oy + y;
-        if (x + it->w < draw_x0 || x > draw_x1) continue;
+        if (x + it->w + margin < draw_x0 || x - margin > draw_x1) continue;
 
         if (it->kind == LK_BOX) {
             int w = it->w, h = it->h;
             if (w > vw) w = vw;
+            if (it->shadow.rgba >> 24) web_shadow(s, it, x, sy, w, oy, oy+vh);
             /* A mask's colour is painted only through its picture. */
             int masked = it->bgi >= 0 && page.bgs[it->bgi].mask;
             if (it->has_bg && !masked && it->bgt) see_through_rect(s, x, sy, w, h, it->radius, it->bg, it->bgt);
@@ -5338,6 +5399,10 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                 else rect(s, x, sy, w, h, it->bg);
             }
             if (it->bgi >= 0) draw_background(s, it, x, sy, ox, oy, vw, vh);
+            if (it->radius && it->bt && it->bt == it->bb && it->bt == it->bl && it->bt == it->br) {
+                web_border(s, x, sy, w, h, it->radius, it->bt, it->border);
+                continue;
+            }
             if (it->bt) rect(s, x, sy, w, it->bt, it->border);
             if (it->bb) rect(s, x, sy + h - it->bb, w, it->bb, it->border);
             if (it->bl) rect(s, x, sy, it->bl, h, it->border);
@@ -5366,7 +5431,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                    difference is a page that draws now against one that
                    draws in a moment.
 
-                   Drawn at tw by th inside the box, centred, as object-fit
+                   Drawn at tw by th inside the box, sized as object-fit
                    says: stretched to it; its shape kept and all of it
                    showing (contain) or all of the box covered (cover); its
                    own size; or the smaller of that and contain. Stretched,
@@ -5382,7 +5447,9 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                     if (tw < 1) tw = 1;
                     if (th < 1) th = 1;
                 }
-                int x0 = (it->w - tw) / 2, y0 = (it->h - th) / 2;
+                cposition pos = it->obj_pos;
+                int x0 = pos.xp ? (int)((long long)(it->w-tw)*pos.x/100) : pos.x;
+                int y0 = pos.yp ? (int)((long long)(it->h-th)*pos.y/100) : pos.y;
                 int rad = it->radius;
                 if (rad * 2 > it->w) rad = it->w / 2;
                 if (rad * 2 > it->h) rad = it->h / 2;
@@ -5391,7 +5458,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                     if (dy < oy || dy >= oy + vh || dy < 0 || dy >= s->h) continue;
                     int ty = row - y0;
                     if (ty < 0 || ty >= th) continue;
-                    int src_y = ty * p->h / th;
+                    int src_y = (int)((long long)ty * p->h / th);
                     for (int col = 0; col < it->w; col++) {
                         int dx = x + col;
                         if (dx < ox || dx >= ox + vw) continue;
@@ -5404,7 +5471,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                             int cy = row < rad ? rad - row : row >= it->h - rad ? row - (it->h - rad - 1) : 0;
                             if (cx && cy && cx * cx + cy * cy > rad * rad) continue;
                         }
-                        int at = src_y * p->w + tx * p->w / tw;
+                        int at = src_y * p->w + (int)((long long)tx * p->w / tw);
                         const u8 *q = p->rgb + at * 3;
                         u32 *d = &s->px[(u32)dy * s->w + dx];
                         int al = alpha ? alpha[at] : 255;
@@ -6133,7 +6200,9 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
         /* Ask the player for more while there are still seconds left.
            A single late timeupdate used to arrive after the audio ran dry. */
         watch_end = tail ? m->duration : end - 2.5;
-        watch_until = now + (tail ? 1200 : 50);
+        /* Keep progress events and completed fetches moving even when
+           the entire current clip is buffered. */
+        watch_until = now + (jd_requests_under_way() ? 8 : 20);
         watch_owner = slot;
     }
     if (now >= watch_until || m->position >= watch_end || jd_mq_n > JD_MQ / 2) return 0;
@@ -6334,8 +6403,9 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
         x += bw + 3;
     }
     if (w - x >= 150) {
-        int show_info = w - x >= 290;
-        int left = x + (show_info ? 204 : 10), span = w - left - 14;
+        int info_w = d->m.duration >= 3600 ? 246 : 204;
+        int show_info = w - x >= info_w + 86;
+        int left = x + (show_info ? info_w : 10), span = w - left - 14;
         double duration = d->m.duration, at = jd_media_now(player);
         int seekable = !d->error && span >= 72 && duration > 0 && duration < 3600000;
         int hit = ui_hit(in, left - 4, y, span + 9, UI_ROW);
@@ -6366,6 +6436,13 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             info[n++] = ' ';
             if (i) info[n++] = '/';
             info[n++] = ' ';
+            if (sec >= 3600) {
+                number_into(value, sec / 3600);
+                for (char *p = value; *p; p++) info[n++] = *p;
+                info[n++] = ':';
+                sec %= 3600;
+                if (sec < 600) info[n++] = '0';
+            }
             number_into(value, sec / 60);
             for (char *p = value; *p; p++) info[n++] = *p;
             info[n++] = ':';
@@ -7342,28 +7419,59 @@ int main(int argc, char **argv) {
         /* --- the toolbar --------------------------------------------------- */
         ui_toolbar(&s, &t, w, TOOLBAR_H);
         int bx = UI_PAD;
-        if (ui_button(&s, &in, &t, bx, UI_PAD, 34, "<") && visit_history(-1)) want_load = 1;
-        bx += 34 + 4;
-        if (ui_button(&s, &in, &t, bx, UI_PAD, 34, ">") && visit_history(1)) want_load = 1;
-        bx += 34 + UI_GAP;
-        if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload") && visit_history(0)) {
-            site_readers_off = in.shift;
-            reader_once = !in.shift;
-            want_load = 1;
+        if (w >= 260) {
+            if (ui_button(&s, &in, &t, bx, UI_PAD, 34, "<") && visit_history(-1)) want_load = 1;
+            bx += 34 + 4;
+            if (ui_button(&s, &in, &t, bx, UI_PAD, 34, ">") && visit_history(1)) want_load = 1;
+            bx += 34 + UI_GAP;
         }
-        bx += 62 + UI_GAP;
+        if (w >= 340) {
+            if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload") && visit_history(0)) {
+                site_readers_off = in.shift;
+                reader_once = !in.shift;
+                want_load = 1;
+            }
+            bx += 62 + UI_GAP;
+        }
 
         int finding = find_field.focused;
         int go_w = finding ? 58 : 40;
         int field_w = w - bx - go_w - UI_GAP - UI_PAD;
-        if (field_w < 80) field_w = 80;
+        int history_button = !finding && w >= 660;
+        if (history_button) field_w -= 70 + UI_GAP;
+        if (field_w < 40) field_w = 40;
         sg_bar_x = bx;
         sg_bar_w = field_w;
-        if (find_field.focused) {
-            ui_field_draw(&s, &in, &t, bx, UI_PAD, field_w, &find_field, "Find on this page");
-        } else if (ui_field_draw(&s, &in, &t, bx, UI_PAD, field_w, &bar,
-                          "type an address"))
-            bar_fresh = 1;
+        if (finding) {
+            ui_field_draw(&s, &in, &t, bx, UI_PAD, field_w, &find_field,
+                          field_w >= 160 ? "Find on this page" : "Find");
+        } else {
+            /* Keep the origin visible when the field is idle. */
+            ui_field display = bar;
+            if (!bar.focused || bar_fresh) display.cursor = 0;
+            if (ui_field_draw(&s, &in, &t, bx, UI_PAD, field_w, &display,
+                              field_w >= 196 ? "Search or enter address" : "URL"))
+                bar_fresh = 1;
+            bar.focused = display.focused;
+            if (bar.focused && bar_fresh && bar.len) {
+                int ty = UI_PAD + (UI_BTN_H - face_h(UI_FACE_BODY)) / 2;
+                int width = face_w(address, UI_FACE_BODY);
+                if (width > field_w - UI_PAD * 2) width = field_w - UI_PAD * 2;
+                rect(&s, bx + 2, ty - 2, field_w - 4, face_h(UI_FACE_BODY) + 4, t.well);
+                rect(&s, bx + UI_PAD - 2, ty - 2, width + 4, face_h(UI_FACE_BODY) + 4, t.soft);
+                face_draw_clip(&s, bx + UI_PAD, ty, bx + 2, bx + field_w - 2,
+                               address, t.fg, UI_FACE_BODY);
+            }
+        }
+        if (history_button) {
+            if (ui_button(&s, &in, &t, bx + field_w + UI_GAP, UI_PAD, 70, "History")) {
+                suggest_clear();
+                set_address(HISTORY_ADDRESS);
+                push_history(address);
+                want_load = 1;
+            }
+            bx += 70 + UI_GAP;
+        }
         if (ui_button_primary(&s, &in, &t, bx + field_w + UI_GAP, UI_PAD,
                               go_w, finding ? "Next" : "Go")) {
             if (finding) {
@@ -7371,6 +7479,8 @@ int main(int argc, char **argv) {
                 find_word(1, view_h);
                 dirty = 1;
             } else {
+                suggest_clear();
+                go_or_search(address);
                 push_history(address);
                 want_load = 1;
             }
