@@ -85,7 +85,7 @@ enum {
     P_OVERFLOW_WRAP, P_WORD_BREAK,
     P_LETTER_SPACING,
     P_COLUMN_COUNT, P_COLUMN_WIDTH, P_COLUMNS,
-    P_OBJECT_POS, P_BOX_SHADOW,
+    P_OBJECT_POS, P_BOX_SHADOW, P_TEXT_SHADOW,
     P_COUNT
 };
 
@@ -177,7 +177,7 @@ typedef struct {
 
 typedef struct {
     cposition obj_pos;
-    cshadow shadow;
+    cshadow shadow, text_shadow[2];
     u32 color, background, border_color;
     short font_px;
     short font_up;                       /* the parent's, which an em of a font size is of */
@@ -864,7 +864,11 @@ static inline int css_plain_color(const char *s, u32 *out) {
         while (*s && *s != ')' && n < 4) {
             while (*s == ' ' || *s == ',') s++;
             int v = 0, any = 0, frac = 0, fdiv = 1;
-            while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; any = 1; }
+            while (*s >= '0' && *s <= '9') {
+                if (v < 256) v = v * 10 + (*s - '0');
+                s++;
+                any = 1;
+            }
             /* `.5` with no nought in front is how most sheets write a half:
                read as no number, the alpha was lost and a faint shadow
                colour was drawn solid black. */
@@ -1092,6 +1096,7 @@ static const cprop CSS_PROPS[] = {
     { "-webkit-mask-image", P_MASK },
     { "background-image", P_BG_IMAGE },
     { "object-fit", P_OBJECT_FIT }, { "object-position", P_OBJECT_POS },
+    { "text-shadow", P_TEXT_SHADOW },
     { "box-shadow", P_BOX_SHADOW }, { "-webkit-box-shadow", P_BOX_SHADOW },
     { "background-size", P_BG_SIZE },
     { "background-position", P_BG_POS },
@@ -3293,6 +3298,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->op_hidden = 0;
     st->wbreak = 0;
     st->lspace = 0;
+    st->text_shadow[0] = st->text_shadow[1] = (cshadow){0};
     st->col_n = st->col_w = 0;
     st->flex_dir = FD_ROW;
     st->justify = JC_START;
@@ -3383,6 +3389,8 @@ static inline void css_inherit(cstyle *child, const cstyle *parent) {
     child->white = parent->white;
     child->wbreak = parent->wbreak;
     child->lspace = parent->lspace;
+    child->text_shadow[0] = parent->text_shadow[0];
+    child->text_shadow[1] = parent->text_shadow[1];
     /* text-indent is inherited: the Sydney Morning Herald hides its name
        behind its masthead with -9999px on the link, and the words are in an
        h1 inside it, which drew them over the picture. */
@@ -4283,27 +4291,56 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             st->obj_pos = css_position(tok, n, st, root_px);
             break;
         }
+        case P_TEXT_SHADOW:
         case P_BOX_SHADOW: {
-            /* First outer shadow. Limit the raster footprint per box. */
-            char tok[6][48];
-            int n = css_bg_tokens(v, tok, 6), count = 0, px[4] = {0};
-            u32 rgba = 0xff000000u | st->color;
-            st->shadow = (cshadow){0};
-            for (int i = 0; i < n; i++) {
-                u32 rgb;
-                if (w_same_fold(tok[i], "currentcolor")) continue;
-                if (css_color_at(tok[i], &rgb, st->color, 0)) {
-                    rgba = ((u32)css_last_alpha << 24) | (css_last_alpha < 255 ? css_last_raw : rgb);
-                    continue;
+            /* Two text layers (a crisp outline and a glow are common),
+               or one outer box shadow. Text has no spread, so use that
+               byte to defer currentColor until the cascade has finished. */
+            int text = prop == P_TEXT_SHADOW;
+            if (text && (w_same_fold(v, "inherit") || w_same_fold(v, "unset"))) break;
+            cshadow parsed[2] = {{0}, {0}};
+            for (int layer = 0; layer < (text ? 2 : 1); layer++) {
+                char tok[6][48];
+                int n = css_bg_tokens(v, tok, 6), count = 0, px[4] = {0}, color = 0;
+                u32 rgba = 0xff000000u | st->color;
+                if (n == 1 && (w_same_fold(tok[0], "none") || css_reset_word(tok[0]))) break;
+                for (int i = 0; i < n; i++) {
+                    u32 rgb;
+                    if (w_same_fold(tok[i], "currentcolor")) {
+                        if (color) return;
+                        color = 1;
+                        continue;
+                    }
+                    if (css_color_at(tok[i], &rgb, st->color, 0)) {
+                        if (color) return;
+                        color = 2;
+                        rgba = ((u32)css_last_alpha << 24) | (css_last_alpha < 255 ? css_last_raw : rgb);
+                        continue;
+                    }
+                    clen len = css_len_at(tok[i], st->font_px, root_px, 0);
+                    if (len.unit == U_AUTO || len.unit == U_PCT || count >= (text ? 3 : 4) ||
+                        w_same_fold(tok[i], "inset")) return;
+                    int size = css_px(len, st->font_px, root_px, 0);
+                    int limit = text && count < 2 ? 127 : 96;
+                    px[count++] = size < -limit ? -limit : size > limit ? limit : size;
                 }
-                clen len = css_len_at(tok[i], st->font_px, root_px, 0);
-                if (len.unit == U_AUTO || len.unit == U_PCT || count == 4 ||
-                    w_same_fold(tok[i], "inset")) { count = 0; break; }
-                int size = css_px(len, st->font_px, root_px, 0);
-                px[count++] = size < -96 ? -96 : size > 96 ? 96 : size;
+                if (count < 2 || px[2] < 0) return;
+                parsed[layer] = (cshadow){rgba, px[0], px[1], text ? color != 2 : px[3], px[2]};
+                if (!text || layer) break;
+                int depth = 0;
+                while (*v) {
+                    if (*v == ',' && !depth) break;
+                    if (*v == '(') depth++;
+                    if (*v == ')' && depth) depth--;
+                    v++;
+                }
+                if (!*v) break;
+                v++;
             }
-            if (count >= 2 && px[2] >= 0)
-                st->shadow = (cshadow){rgba, px[0], px[1], px[3], px[2]};
+            if (text) {
+                st->text_shadow[0] = parsed[0];
+                st->text_shadow[1] = parsed[1];
+            } else st->shadow = parsed[0];
             break;
         }
         case P_OBJECT_FIT:

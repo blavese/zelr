@@ -496,6 +496,18 @@ int main(void) {
            logical->bl == 4 && logical->br == 4 && !logical->bb);
     }
     {
+        lay("<style>.title{text-shadow:rgba(255,0,0,.5) 3px -4px 6px, -1px 2px #224466}"
+            ".flat{text-shadow:none}.auto{text-shadow:2px 1px;color:#336699}"
+            ".hiddenink{color:transparent;text-shadow:0 2px blue}</style>"
+            "<div class=title>Title <span>Child</span> <span class=flat>Flat</span></div>"
+            "<div class=auto>Auto</div><div class=hiddenink>Glow</div>", 600);
+        const litem *child = word("Child"), *flat = word("Flat"), *aut = word("Auto"), *glow = word("Glow");
+        ok("text shadows inherit offsets, blur, alpha and both layers",
+           child && child->shadow.rgba == 0x7fff0000 && child->shadow.x == 3 && child->shadow.y == -4 &&
+           child->shadow.blur == 6 && child->second_shadow.rgba == 0xff224466 && child->second_shadow.x == -1);
+        ok("none clears inherited text shadows", flat && !flat->shadow.rgba && !flat->second_shadow.rgba);
+        ok("the default text shadow colour follows later colour declarations", aut && aut->shadow.rgba == 0xff336699);
+        ok("an explicit shadow survives transparent ink", glow && !(glow->text_rgba >> 24) && glow->shadow.rgba == 0xff0000ff);
         lay("<style>#panel{width:120px;height:80px;box-shadow:0 4px 12px -2px #11223380}</style>"
             "<div id=panel></div>", 640);
         const litem *panel = box_of(by_id("panel"));

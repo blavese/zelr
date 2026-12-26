@@ -1685,9 +1685,11 @@ Custom properties (`--brand` and `var(--brand, fallback)`, inherited from
 `:root`), `calc()`, `min()`, `max()` and `clamp()` are worked out, which is how
 most sites written this decade give every colour and size. Two-colour
 CSS `color-mix()` expressions support sRGB, linear sRGB and OKLab, including
-nested mixes and percentage weights. Translucent text uses the background
-of the element where it appears, including when the text colour comes
-from a parent. Up to ninety-six
+nested mixes and percentage weights. Translucent letters blend with the
+pixels behind them, including gradients and pictures. The browser paints
+the first two layers of CSS text shadows, with inherited colours, offsets
+and soft edges. Blur is approximated per glyph with a reusable 9 KiB mask.
+Up to ninety-six
 style sheets are read, each address once, with their `@import`s. What a page
 puts in `::before` and `::after` is drawn as a box of its own -- its words,
 an attribute's value, a block or a float with its own style -- though a

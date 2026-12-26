@@ -68,12 +68,13 @@ typedef struct {
     int x, y, w, h;               /* y is down the document, not the window */
     union { cposition obj_pos; cshadow shadow; };
     int at;                       /* LK_TEXT: the string */
-    u32 color, bg, border;
+    u32 color;
+    union { struct { u32 bg, border; }; cshadow second_shadow; };
     short face;
     int  node;                    /* which element this came from */
     int  link;                    /* into links, or -1 */
     unsigned char kind, under, strike, radius;
-    unsigned char bt, br, bb, bl;
+    union { struct { unsigned char bt, br, bb, bl; }; u32 text_rgba; };
     unsigned char has_bg;
     unsigned char ofit;           /* LK_IMAGE: its object-fit (css.h, cstyle.obj_fit) */
     short bgi;                    /* LK_BOX: its background picture in bgs, or -1 */
@@ -728,6 +729,19 @@ static inline int lay_word_w(const char *s, int n, int face, int ls) {
     return w;
 }
 
+/* Text does not need box colours or widths. Reuse those slots for the
+   other shadow and the uncomposited ink, without enlarging the item list. */
+static inline void lay_ink(lctx *L, litem *it, const cstyle *st, const char *s, int n) {
+    it->color = css_ink(st);
+    it->text_rgba = st->color | ((u32)st->ink_alpha << 24);
+    it->shadow = st->text_shadow[0];
+    it->second_shadow = st->text_shadow[1];
+    if (it->shadow.spread) it->shadow.rgba = it->text_rgba;
+    if (it->second_shadow.spread) it->second_shadow.rgba = it->text_rgba;
+    if (st->ink_alpha >= 13 || ((it->shadow.rgba | it->second_shadow.rgba) >> 24))
+        it->at = lay_put(L, s, n);
+}
+
 static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
                             int *y, int face) {
     if (n <= 0) return;
@@ -798,13 +812,12 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
     litem *it = lay_item(L);
     if (!it) return;
     it->kind = LK_TEXT;
-    it->at = st->ink_alpha < 13 ? -1 : lay_put(L, s, n);
     it->x = L->pen;
     it->w = w;
     it->ls = (signed char)st->lspace;
     it->h = tface_h(face);
     it->face = (short)face;
-    it->color = css_ink(st);
+    lay_ink(L, it, st, s, n);
     it->under = st->underline;
     it->strike = st->strike;
     it->link = L->cur_link;
@@ -835,12 +848,11 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 litem *it = lay_item(L);
                 if (!it) return;
                 it->kind = LK_TEXT;
-                it->at = lay_put(L, ls, ln);
                 it->x = L->pen;
                 it->w = w;
                 it->h = tface_h(face);
                 it->face = (short)face;
-                it->color = css_ink(st);
+                lay_ink(L, it, st, ls, ln);
                 it->link = L->cur_link;
                 it->node = L->word_node;
                 L->pen += w;
@@ -887,12 +899,11 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 litem *it = lay_item(L);
                 if (!it) return;
                 it->kind = LK_TEXT;
-                it->at = st->ink_alpha < 13 ? -1 : lay_put(L, cs, cn);
                 it->x = L->pen;
                 it->w = w;
                 it->h = tface_h(face);
                 it->face = (short)face;
-                it->color = css_ink(st);
+                lay_ink(L, it, st, cs, cn);
                 it->under = st->underline;
                 it->strike = st->strike;
                 it->link = L->cur_link;

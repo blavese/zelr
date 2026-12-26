@@ -5552,29 +5552,69 @@ static void tface_draw(surface *s, int x, int y, const char *str, u32 fg,
     tface_draw_sp(s, x, y, str, fg, which, 0);
 }
 
-/* With letter-spacing: that many pixels after each letter. */
-static void tface_draw_sp(surface *s, int x, int y, const char *str, u32 fg, int which, int spacing) {
+/* Separable running sums keep a wide blur linear in the mask size.
+   Only one glyph of scratch space is needed, independent of page width.
+   A second pass gives the soft shoulder of a text shadow. */
+static void glyph_blur(u8 *mask, int w, int h, int r) {
+    u8 line[96];
+    for (int pass = 0; pass < 4; pass++) {
+        int step = pass & 1 ? w : 1, rows = pass & 1 ? w : h, cols = pass & 1 ? h : w;
+        for (int j = 0; j < rows; j++) {
+            u8 *p = mask + j*(pass & 1 ? 1 : w);
+            int sum = 0;
+            for (int i = 0; i < cols; i++) line[i] = p[i*step];
+            for (int i = -r; i < cols; i++) {
+                if (i+r < cols) sum += line[i+r];
+                if (i > r) sum -= line[i-r-1];
+                if (i >= 0) p[i*step] = (u8)((sum+r)/(2*r+1));
+            }
+        }
+    }
+}
+
+static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int which, int spacing, int blur) {
+    int alpha = rgba >> 24;
+    if (!alpha) return;
+    u32 fg = rgba & 0xffffff;
     const face_t *f = tface_of(which);
     int baseline = y + (f->size * 4) / 5;
+    int r = blur > 18 ? 6 : (blur+2)/3;
     for (; *str; str++) {
         unsigned char c = (unsigned char)*str;
         if (c < FACE_FIRST || c > FACE_LAST) c = ' ';
         const face_glyph *g = &f->glyphs[c - FACE_FIRST];
-        const unsigned char *px = f->pixels + g->at;
-        for (int gy = 0; gy < g->h; gy++) {
-            int sy = baseline - g->top + gy;
+        int gx = x+g->left, gy = baseline-g->top;
+        int gw = g->w, gh = g->h;
+        x += g->advance+spacing;
+        if (!gw || !gh || gx+gw+2*r <= 0 || gx-2*r >= s->w || gy+gh+2*r <= 0 || gy-2*r >= s->h) continue;
+        const u8 *px = f->pixels+g->at;
+        if (r && gw+4*r <= 96 && gh+4*r <= 96) {
+            static u8 mask[96*96];
+            int stride = gw+4*r;
+            memset(mask, 0, stride*(gh+4*r));
+            for (int j = 0; j < gh; j++)
+                memcpy(mask+(j+2*r)*stride+2*r, px+j*gw, gw);
+            px = mask;
+            gx -= 2*r; gy -= 2*r;
+            gw = stride; gh += 4*r;
+            glyph_blur(mask, gw, gh, r);
+        }
+        for (int j = 0; j < gh; j++) {
+            int sy = gy+j;
             if (sy < 0 || sy >= s->h) continue;
-            for (int gx = 0; gx < g->w; gx++) {
-                unsigned char a = px[gy * g->w + gx];
-                if (!a) continue;
-                int sx = x + g->left + gx;
-                if (sx < 0 || sx >= s->w) continue;
-                u32 *slot = &s->px[(u32)sy * s->w + sx];
-                *slot = (a == 255) ? fg : mix(*slot, fg, a);
+            for (int i = 0; i < gw; i++) {
+                int a = px[j*gw+i], sx = gx+i;
+                if (!a || sx < 0 || sx >= s->w) continue;
+                if (alpha != 255) a = (a*alpha+127)/255;
+                u32 *slot = &s->px[(u32)sy*s->w+sx];
+                *slot = a == 255 ? fg : mix(*slot, fg, a);
             }
         }
-        x += g->advance + spacing;
     }
+}
+
+static void tface_draw_sp(surface *s, int x, int y, const char *str, u32 fg, int which, int spacing) {
+    glyph_run(s, x, y, str, fg | 0xff000000u, which, spacing, 0);
 }
 
 /* A player from another site, where the frame would be: dark, a play mark,
@@ -5847,6 +5887,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         if (!it->kind) continue;
         int y = it->y - scroll;
         int margin = it->kind == LK_BOX && (it->shadow.rgba >> 24) ? 280 : 8;
+        if (it->kind == LK_TEXT && ((it->shadow.rgba | it->second_shadow.rgba) >> 24)) margin = 148;
         if (y + it->h < -margin || y > vh + margin) continue;
         int x = ox + it->x;
         int sy = oy + y;
@@ -6122,7 +6163,13 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
            tracked by href rather than by which run it is. */
         if (it->link >= 0 && it->link == over_link) col = 0x0842A0;
 
-        tface_draw_sp(s, x, sy, str, col, it->face, it->ls);
+        cshadow back = it->second_shadow, front = it->shadow;
+        if (back.rgba >> 24) glyph_run(s, x+back.x, sy+back.y, str, back.rgba, it->face, it->ls, back.blur);
+        if (front.rgba >> 24) glyph_run(s, x+front.x, sy+front.y, str, front.rgba, it->face, it->ls, front.blur);
+        if (!(it->text_rgba >> 24)) continue;
+        if ((it->text_rgba >> 24) == 255 || col != it->color)
+            tface_draw_sp(s, x, sy, str, col, it->face, it->ls);
+        else glyph_run(s, x, sy, str, it->text_rgba, it->face, it->ls, 0);
 
         if (it->under || (it->link >= 0 && it->link == over_link)) {
             /* Carried across the space to the next word when that word is
