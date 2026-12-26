@@ -4346,6 +4346,15 @@ int main(void) {
         media_nseen = 0;
         load("<body><video id=v width=320></video><script>"
              "var v = document.getElementById('v'), log = [], ms = new MediaSource(), info = [], round = 0, first;"
+             "var seenFrames=0, frameErrors=0, canceled=0, counts=[], other=document.createElement('video');"
+             "function observe(now,md){"
+             " if(md.width!==176 || md.height!==144 || md.presentationTime>now || md.expectedDisplayTime<md.presentationTime"
+             " || md.presentedFrames!==seenFrames+1 || typeof md.mediaTime!=='number') frameErrors++;"
+             " counts.push(Math.round(md.mediaTime*30));seenFrames++;v.requestVideoFrameCallback(observe);}"
+             "var handle=v.requestVideoFrameCallback(observe);other.cancelVideoFrameCallback(handle);"
+             "v.requestVideoFrameCallback(function(){v.cancelVideoFrameCallback(later);});"
+             "var later=v.requestVideoFrameCallback(function(){canceled++;});"
+             "var gone=v.requestVideoFrameCallback(function(){canceled++;});v.cancelVideoFrameCallback(gone);"
              "['loadstart','durationchange','loadedmetadata','loadeddata','canplay','canplaythrough','play','playing',"
              " 'waiting','seeking','seeked','timeupdate','pause','ended','resize','error','emptied','abort'].forEach(function (e) {"
              " v.addEventListener(e, function () { if (e !== 'timeupdate' || log[log.length - 1] !== 'timeupdate') log.push(e); }); });"
@@ -4389,6 +4398,19 @@ int main(void) {
         for (int i = 0; i < media_nseen && inorder; i++) if (media_seen[i] != (i < 30 ? i : i - 15)) inorder = 0;
         ok("every picture it showed is Windows' decoding of it, in display order, and after the seek from the half on", inorder);
         if (!inorder) { puts("          seen:"); for (int i = 0; i < media_nseen; i++) { putc(' '); putn(media_seen[i]); } putc('\n'); }
+
+        const char *check_frames =
+            "seenFrames===45 && frameErrors===0 && counts[0]===0 && counts[29]===29 && counts[30]===15 && counts[44]===29";
+        jval result = js_undef();
+        ok("video callbacks give decoded timestamps, dimensions and frame counts across a seek",
+           js_eval_text(&jd_J, check_frames, (u32)strlen(check_frames), &result) && js_to_bool(result));
+        const char *check_cancel = "canceled===0";
+        ok("frame cancellation is scoped to the video and can cancel a later handler during dispatch",
+           js_eval_text(&jd_J, check_cancel, (u32)strlen(check_cancel), &result) && js_to_bool(result));
+        ok("the last subscription waits for another picture without a busy loop",
+           jd_video_count == 1 && !jd_video_due() && !jd_video_dispatch());
+        jsdom_close();
+        ok("navigation releases outstanding video callbacks", !jd_video_count && !jd_video_requests[0].id);
 
         /* What is not MP4 is an error, told as the standard tells it. */
         oks("before it is open a MediaSource takes no buffer and no duration",

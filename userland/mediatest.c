@@ -152,6 +152,35 @@ int main(void) {
     media_set_speed(&med, 5);
     ok("unsupported speeds leave the last working rate intact", med.speed == 0.5);
     media_close(&med);
+    media_open(&med);
+    med.test_clock = 0;
+    media_play(&med);
+    med.test_clock = 3;
+    media_seek(&med, 72);
+    med.test_clock = 5;
+    media_pause(&med);
+    ok("skipping ahead reports only the two played spans",
+       med.played_count == 2 && med.played[0] == 0 && med.played[1] == 3 &&
+       med.played[2] == 72 && med.played[3] == 74);
+    media_seek(&med, 2);
+    media_play(&med);
+    med.test_clock = 76;
+    media_pause(&med);
+    ok("playing across a gap joins the ranges", med.played_count == 1 && med.played[1] == 74);
+    for (int i = 0; i < MEDIA_PLAYED + 10; i++) {
+        media_seek(&med, 100 + i * 2);
+        media_play(&med);
+        med.test_clock++;
+        media_pause(&med);
+    }
+    media_seek(&med, 1);
+    media_play(&med);
+    med.test_clock++;
+    media_pause(&med);
+    int sorted = med.played_count == MEDIA_PLAYED && med.played[0] == 1 && med.played[1] == 2;
+    for (int i = 1; i < med.played_count * 2; i++) if (med.played[i] <= med.played[i-1]) sorted = 0;
+    ok("many disjoint seeks retain a bounded sorted set without inventing gaps as watched", sorted);
+    media_close(&med);
     /* 8-bit mono with a padded one-byte metadata chunk. */
     static u8 wave[] = {
         'R','I','F','F',50,0,0,0,'W','A','V','E','J','U','N','K',1,0,0,0,7,0,

@@ -114,6 +114,121 @@ static void jd_mq_add(jobj *to, int node, const char *type) {
 
 static void jd_media_tell(int s, const char *type) { jd_mq_add(0, jd_media[s].node, type); }
 
+/* A callback belongs to an element even before it has a media pipeline.
+   Keep the page's outstanding requests in registration order. A callback
+   and its closure are rooted until delivery, cancellation or navigation. */
+#define JD_VIDEO_CALLBACKS 128
+typedef struct {
+    jval fn;
+    u32 id;
+    int node, ready;
+    double presentation, pts;
+    int width, height, shown;
+} jd_video_request;
+
+static jd_video_request jd_video_requests[JD_VIDEO_CALLBACKS];
+static int jd_video_count;
+static u32 jd_video_id;
+
+static void jd_video_remove(int i) {
+    jd_video_count--;
+    for (; i < jd_video_count; i++) jd_video_requests[i] = jd_video_requests[i+1];
+    memset(&jd_video_requests[i], 0, sizeof(jd_video_requests[i]));
+}
+
+static jval nat_video_request(jctx *J, jval t, jval *a, int n) {
+    int node = jd_el_of(t);
+    if (node < 0 || jd_doc->nodes[node].tag != T_VIDEO) return jd_illegal(J);
+    jval fn = js_arg(a, n, 0);
+    if (!js_callable(fn)) return js_throw(J, JS_ERR_TYPE, "a video frame callback needs a function", J->error_line);
+    if (jd_video_count == JD_VIDEO_CALLBACKS)
+        return js_throw_dom(J, "QuotaExceededError", "too many video frame callbacks");
+    if (!++jd_video_id) jd_video_id++;
+    jd_video_requests[jd_video_count++] = (jd_video_request){ .node = node, .id = jd_video_id, .fn = fn };
+    return js_num(jd_video_id);
+}
+
+static jval nat_video_cancel(jctx *J, jval t, jval *a, int n) {
+    int node = jd_el_of(t);
+    if (node < 0 || jd_doc->nodes[node].tag != T_VIDEO) return jd_illegal(J);
+    u32 id = js_to_u32(J, js_arg(a, n, 0));
+    if (J->sig != JS_OK) return js_undef();
+    for (int i = 0; i < jd_video_count; i++)
+        if (jd_video_requests[i].node == node && jd_video_requests[i].id == id) {
+            jd_video_remove(i);
+            break;
+        }
+    return js_undef();
+}
+
+static void jd_video_new_source(int node) {
+    for (int i = 0; i < jd_video_count; i++)
+        if (jd_video_requests[i].node == node) jd_video_requests[i].ready = 0;
+}
+
+/* All three paths (regular pump, theatre and the decoder during scripts)
+   hand off pictures here. Never enter JavaScript from inside a decode.
+   If a long script spans several frames, retain the latest metadata. */
+static int jd_video_present(int s) {
+    jdmedia *d = &jd_media[s];
+    media_t *m = &d->m;
+    d->pic = m->frame;
+    d->pic_w = m->vw;
+    d->pic_h = m->vh;
+    double now = jd_video_count ? jd_now_ms() : 0;
+    for (int i = 0; i < jd_video_count; i++) {
+        jd_video_request *r = &jd_video_requests[i];
+        if (r->node != d->node || r->ready == 2) continue;
+        r->presentation = now;
+        r->pts = m->frame_time;
+        r->width = m->vw;
+        r->height = m->vh;
+        r->shown = m->frames_shown;
+        r->ready = 1;
+    }
+    if (m->vw == d->vw && m->vh == d->vh) return 0;
+    d->vw = m->vw;
+    d->vh = m->vh;
+    jd_media_tell(s, "resize");
+    jd_media_resized = jd_media_frames_new = 1;
+    return 1;
+}
+
+static int jd_video_due(void) {
+    for (int i = 0; i < jd_video_count; i++)
+        if (jd_video_requests[i].ready) return 1;
+    return 0;
+}
+
+static int jd_video_dispatch(void) {
+    /* Mark this batch first. Handlers can cancel other requests, register
+       again or change the video source while this loop is running. */
+    for (int i = 0; i < jd_video_count; i++)
+        if (jd_video_requests[i].ready) jd_video_requests[i].ready = 2;
+    int ran = 0;
+    while (!jd_spent()) {
+        int i = 0;
+        while (i < jd_video_count && jd_video_requests[i].ready != 2) i++;
+        if (i == jd_video_count) break;
+        jd_video_request r = jd_video_requests[i];
+        jobj *meta = js_object(&jd_J, JO_PLAIN);
+        if (!meta) break;
+        js_set(&jd_J, meta, "presentationTime", js_num(r.presentation));
+        js_set(&jd_J, meta, "expectedDisplayTime", js_num(r.presentation));
+        js_set(&jd_J, meta, "mediaTime", js_num(r.pts));
+        js_set(&jd_J, meta, "width", js_num(r.width));
+        js_set(&jd_J, meta, "height", js_num(r.height));
+        js_set(&jd_J, meta, "presentedFrames", js_num(r.shown));
+        if (jd_spent()) break;
+        jd_video_remove(i);
+        jval args[2] = {js_num(jd_now_ms()), js_from_obj(meta)};
+        jd_call(r.fn, js_undef(), args, 2);
+        js_drain(&jd_J);
+        ran++;
+    }
+    return ran;
+}
+
 static void jd_obj_simple(jobj *o, const char *type) {
     jobj *ev = jd_new_event(0, type, 0, 0);
     if (!ev) return;
@@ -805,6 +920,7 @@ static void jd_media_reset_slot(int s, int tell) {
         jd_media_tell(s, "emptied");
         d->paused = 1;
     }
+    jd_video_new_source(d->node);
     media_close(&d->m);
     media_open(&d->m);
     d->ready = JM_NOTHING;
@@ -1105,8 +1221,10 @@ static jval nat_media_seekable(jctx *J, jval t, jval *a, int n) {
 static jval nat_media_played(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int s = jd_media_of(t);
-    double r[2] = { 0, s < 0 ? 0 : jd_media_now(s) };
-    return jd_ranges(J, r, r[1] > 0);
+    if (s < 0) return jd_ranges(J, 0, 0);
+    media_t *m = &jd_media[s].m;
+    if (!jd_media[s].seeking) media_note_played(m, jd_media_now(s));
+    return jd_ranges(J, m->played, m->played_count);
 }
 
 static jval nat_media_volume(jctx *J, jval t, jval *a, int n) {
@@ -1496,6 +1614,7 @@ static int jd_media_pump(void) {
             double volume = d->m.volume, speed = d->m.speed;
             d->pic = 0;
             d->pic_w = d->pic_h = d->vw = d->vh = 0;
+            jd_video_new_source(d->node);
             media_close(&d->m);
             media_open(&d->m);
             d->m.volume = volume;
@@ -1531,16 +1650,8 @@ static int jd_media_pump(void) {
         d->m.no_sound = jd_media_sound_owner != s;
         int fresh = media_step(&d->m);
         if (fresh) {
-            d->pic_w = d->m.vw;
-            d->pic_h = d->m.vh;
-            d->pic = d->m.frame;
+            jd_video_present(s);
             jd_media_frames_new = 1;
-            if (d->m.vw != d->vw || d->m.vh != d->vh) {
-                d->vw = d->m.vw;
-                d->vh = d->m.vh;
-                jd_media_tell(s, "resize");
-                jd_media_resized = 1;
-            }
         }
         int now = ticks();
         if (d->m.playing && now - d->last_update >= 25) { d->last_update = now; jd_media_tell(s, "timeupdate"); }
@@ -1561,12 +1672,12 @@ static int jd_media_pump(void) {
         }
         if (jd_media_sound_owner == s) jd_media_release_card();
     }
-    return told;
+    return told + jd_video_dispatch();
 }
 
 /* How soon the page wants the next pass for its media: -1 for nothing. */
 static int jd_media_due(void) {
-    if (jd_mq_n) return 0;
+    if (jd_mq_n || jd_video_due()) return 0;
     for (int b = 0; b < JD_SBUFS; b++) if (jd_sb[b].self && jd_sb[b].updating) return 0;
     int best = -1;
     for (int s = 0; s < JD_MEDIA; s++) {
@@ -1597,6 +1708,8 @@ static void jd_media_reset(void) {
     }
     for (int i = 0; i < JD_MQ; i++) jd_mq[i].to = 0;
     jd_mq_head = jd_mq_n = 0;
+    memset(jd_video_requests, 0, sizeof(jd_video_requests));
+    jd_video_count = jd_video_id = 0;
     jd_media_frames_new = 0;
     jd_media_resized = 0;
     jd_media_sound_owner = -1;
@@ -1804,5 +1917,7 @@ static void jd_setup_media(jctx *J) {
         jd_accessor(J, p, "videoWidth", nat_media_vw, 0);
         jd_accessor(J, p, "videoHeight", nat_media_vh, 0);
         jd_method(J, p, "getVideoPlaybackQuality", nat_media_quality, 0);
+        jd_method(J, p, "requestVideoFrameCallback", nat_video_request, 1);
+        jd_method(J, p, "cancelVideoFrameCallback", nat_video_cancel, 1);
     }
 }

@@ -1778,6 +1778,11 @@ fields. Click the speed button on wider players to cycle through 0.5x to 2x,
 or use Ctrl+[ and Ctrl+] to slow down or speed up in quarter steps.
 The browser resamples audio with the video, so pitch changes with speed.
 Page scripts can set playbackRate from 0.25 to 4 and use fastSeek().
+The played ranges exclude skipped sections and retain up to 64 separate
+intervals. A video can notify scripts of each new picture through
+requestVideoFrameCallback(), with the decoded timestamp, dimensions and
+frame count. A busy page may receive only the newest picture. The display
+time estimate uses the handoff to the renderer.
 
 One player at a time has the sound card. Silent and muted videos
 leave it available. Direct MP4, M4A and WAVE links open with controls unless

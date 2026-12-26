@@ -5952,13 +5952,7 @@ static void movie_poll(void *context) {
         movie_credit -= elapsed;
     }
     if (!frame) return;
-    d->pic = m->frame;
-    d->pic_w = m->vw;
-    d->pic_h = m->vh;
-    if (m->vw != d->vw || m->vh != d->vh) {
-        d->vw = m->vw;
-        d->vh = m->vh;
-        jd_media_resized = jd_media_frames_new = 1;
+    if (jd_video_present(player)) {
         movie_slot = -1;
         return;
     }
@@ -6586,7 +6580,7 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
         watch_until = now + (jd_requests_under_way() ? 8 : 20);
         watch_owner = slot;
     }
-    if (now >= watch_until || m->position >= watch_end || jd_mq_n > JD_MQ / 2) return 0;
+    if (jd_video_due() || now >= watch_until || m->position >= watch_end || jd_mq_n > JD_MQ / 2) return 0;
     /* Drain in-flight sockets between frames. Network completion callbacks
        stay in the normal event loop, outside the decoder. */
     for (int i = 0; i < ASK_SLOTS; i++) {
@@ -6616,16 +6610,7 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
             credit_at = now;
             if (asks_made > 0) asks_made--;
         }
-        d->pic = m->frame;
-        d->pic_w = m->vw;
-        d->pic_h = m->vh;
-        if (m->vw != d->vw || m->vh != d->vh) {
-            d->vw = m->vw;
-            d->vh = m->vh;
-            jd_media_tell(slot, "resize");
-            jd_media_resized = jd_media_frames_new = 1;
-            return 0;
-        }
+        if (jd_video_present(slot)) return 0;
         u32 well = theater && watch_picture() ? 0 : ui_load_theme().well;
         if (draw_video_frames(s, win, x, y, w, h, well) <= 0) {
             jd_media_frames_new = 1;

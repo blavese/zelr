@@ -28,6 +28,7 @@
 
 #define MEDIA_SOURCES 4
 #define MEDIA_KEEP 30.0                  /* seconds kept behind the playing position */
+#define MEDIA_PLAYED 64
 #define MEDIA_QUEUE (48000 * 4)          /* four seconds of sound at 48 kHz, stereo */
 
 /* A single window-sized player can keep recently displayed pictures in
@@ -68,12 +69,15 @@ typedef struct {
     int playing, ended, seeking;
     int eos, flushed;                    /* the page said the stream has ended; the decoder emptied */
     double volume, speed;
+    double played_from, played[2 * MEDIA_PLAYED];
+    int played_count;
     int muted;
     int no_sound;                        /* another element has the card: played on the clock */
     /* Video. */
     h264_dec *vdec;
     int vw, vh;                          /* the size of the last frame */
     u8 *frame;                           /* the last frame shown, three bytes a pixel, vw x vh */
+    double frame_time;                   /* presentation timestamp of the converted picture */
     int frame_new;                       /* a new frame since it was last drawn */
     double vnext;                        /* the decoding time of the next video sample to feed */
     int need_key;                        /* at the start and after a seek: from a picture that needs no other */
@@ -715,7 +719,48 @@ static void replay_keep(media_t *m, const h264_picture *p) {
     }
 }
 
+/* The DOM's played ranges describe time actually traversed. Closing
+   an interval before a seek avoids counting the gap, and playing back
+   across a previous interval joins the two. No per-frame allocation. */
+static void media_note_played(media_t *m, double end) {
+    if (!m->playing) return;
+    if (end > m->duration) end = m->duration;
+    double start = m->played_from;
+    if (!(end > start)) return;
+    double *r = m->played;
+    int n = m->played_count, i = 0;
+    while (i < n && r[2*i+1] < start) i++;
+    int j = i;
+    while (j < n && r[2*j] <= end) {
+        if (r[2*j] < start) start = r[2*j];
+        if (r[2*j+1] > end) end = r[2*j+1];
+        j++;
+    }
+    if (i == j) {
+        /* At capacity forget a distant span instead of reporting unwatched
+           content as played. Keep the interval at the current position. */
+        if (n == MEDIA_PLAYED) {
+            if (i > n / 2) {
+                for (int k = 2; k < 2*n; k++) r[k-2] = r[k];
+                i--;
+            }
+            n--;
+        }
+        for (int k = 2*n; k > 2*i; k--) r[k+1] = r[k-1];
+        n++;
+    } else if (j > i + 1) {
+        int skip = j - i - 1;
+        for (int k = 2*j; k < 2*n; k++) r[k-2*skip] = r[k];
+        n -= skip;
+    }
+    r[2*i] = start;
+    r[2*i+1] = end;
+    m->played_count = n;
+}
+
 static void media_seek(media_t *m, double t) {
+    if (m->playing) media_note_played(m, media_clock(m));
+    m->played_from = t;
     media_drop_sound(m);
     m->position = t;
     m->clock_pos = t;
@@ -748,6 +793,7 @@ static void media_seek(media_t *m, double t) {
 static void media_play(media_t *m) {
     if (m->playing) return;
     m->playing = 1;
+    m->played_from = m->position;
     m->clock_pos = m->position;
     m->clock_at = media_seconds(m);
 }
@@ -755,6 +801,7 @@ static void media_play(media_t *m) {
 __attribute__((unused)) static void media_pause(media_t *m) {
     if (!m->playing) return;
     m->position = media_clock(m);
+    media_note_played(m, m->position);
     m->playing = 0;
     m->clock_pos = m->position;
     /* The sound starts again from here, not from where the queue had got
@@ -905,6 +952,7 @@ static int media_convert(media_t *m, const h264_picture *p) {
             o[3 * x + 2] = (u8)b;
         }
     }
+    m->frame_time = (double)p->pts / 1000000.0;
     m->frame_new = 1;
     return 1;
 }
@@ -1035,6 +1083,7 @@ static int media_step(media_t *m) {
         double now = media_clock(m);
         if (now > m->position) m->position = now;
         if (m->duration == m->duration && m->position >= m->duration - 0.02) {
+            media_note_played(m, m->duration);
             m->ended = 1;
             m->playing = 0;
             m->position = m->duration;           /* the end is where it stops */

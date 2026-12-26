@@ -373,6 +373,15 @@ def long_playback(jump=False, speed=False, slow=False):
     events = b"""
 v.addEventListener('playing', function () { fetch('/mse-note?started'); });
 v.addEventListener('seeked', function () { fetch('/mse-note?at-' + Math.floor(v.currentTime)); });
+var checkedRanges = false;
+v.addEventListener('timeupdate', function () {
+  if (checkedRanges || v.seeking || v.currentTime < 72.5) return;
+  checkedRanges = true;
+  var r = v.played;
+  var valid = r.length === 2 && r.start(0) === 0 && r.end(0) < 60 &&
+              Math.abs(r.start(1)-72) < .01 && r.end(1) >= 72.5;
+  fetch('/mse-note?' + (valid ? 'ranges-ok' : 'ranges-failed-' + r.length));
+});
 """ if jump else b""
     playback_rate = 0.75 if slow else 1.5 if speed else 1
     if playback_rate != 1:
@@ -382,11 +391,21 @@ v.addEventListener('seeked', function () { fetch('/mse-note?at-' + Math.floor(v.
     Handler.files["/play.html"] = (b"""<title>long film</title><video controls id=v width=640 height=352></video>
 <script>
 var v = document.getElementById('v'), waits = 0;
+var callbacks = 0, errors = 0, lastTime = -1;
+function onPicture(now, meta) {
+  callbacks++;
+  if (meta.presentedFrames !== callbacks || !(meta.mediaTime > lastTime) ||
+      meta.width !== v.videoWidth || meta.height !== v.videoHeight ||
+      !(meta.presentationTime <= now) || !(meta.expectedDisplayTime >= meta.presentationTime)) errors++;
+  lastTime = meta.mediaTime;
+  v.requestVideoFrameCallback(onPicture);
+}
+v.requestVideoFrameCallback(onPicture);
 """ + events + b"""
 v.addEventListener('waiting', function () { if (v.currentTime > 0) waits++; });
 v.addEventListener('ended', function () {
   var q = v.getVideoPlaybackQuality();
-  fetch('/mse-note?' + [q.totalVideoFrames, q.droppedVideoFrames, waits].join('_'));
+  fetch('/mse-note?' + [q.totalVideoFrames, q.droppedVideoFrames, waits, callbacks, errors].join('_'));
 });
 v.src = '/film/long.mp4';
 v.play();
@@ -420,6 +439,8 @@ v.play();
                 if "at-72" not in NOTES:
                     raise SystemExit("FAIL expected a seek to 72 seconds, got %r" % NOTES)
                 time.sleep(4)
+                if "ranges-ok" not in NOTES:
+                    raise SystemExit("FAIL expected separate played ranges, got %r" % NOTES)
         finally:
             vm.stop()
         if jump:
@@ -429,10 +450,11 @@ v.play();
                     raise SystemExit("FAIL stereo pitch after rate change and seek")
                 if not any(b - a >= 2 * hz for a, b in runs(channel[-3*hz:], hz, floor=500, quiet=0.1)):
                     raise SystemExit("FAIL missing stereo audio after seek")
-            print("PASS Ctrl+J sought to 1:12 and both audio channels continued")
+            print("PASS Ctrl+J sought to 1:12 with distinct played ranges and both audio channels")
             return
-        if NOTES != ["%d_0_0" % frames]:
-            raise SystemExit("FAIL expected %d frames, zero drops and waits, got %r" % (frames, NOTES))
+        if NOTES != ["%d_0_0_%d_0" % (frames, frames)]:
+            raise SystemExit("FAIL expected %d frames and callbacks, zero drops, waits and metadata errors, got %r"
+                             % (frames, NOTES))
         hz, left, right = read_stereo(WAV)
         expected = samples * 1024 / rate / playback_rate
         for channel, tone in [(left, 440), (right, 660)]:
@@ -441,7 +463,7 @@ v.play();
             spans = runs(channel, hz, floor=500, quiet=0.1)
             if len(spans) != 1 or abs((spans[0][1] - spans[0][0]) / hz - expected) > 0.3:
                 raise SystemExit("FAIL expected %.2fs continuous audio, got %r" % (expected, spans[:10]))
-        print("PASS %d frames, zero drops or waits, %.2fs stereo audio" % (frames, expected))
+        print("PASS %d frames and callbacks, zero drops or waits, %.2fs stereo audio" % (frames, expected))
     finally:
         httpd.shutdown()
         httpd.server_close()
