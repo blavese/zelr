@@ -3142,7 +3142,9 @@ static void title_take(void) {
 
 static unsigned page_loads;      /* moved on by every page built (build) */
 
+static int find_reflow;
 static void relayout(int width) {
+    find_reflow = 1;
     sheets_follow();
     restyle_changed();
     /* And the title, which a script may have written. */
@@ -7470,7 +7472,25 @@ static void browser_wait(int win) {
    change of style. A match selects the same words a drag would select. */
 static char find_text[128];
 static ui_field find_field = { find_text, sizeof(find_text), 0, 0, 0, 0 };
-static int find_index = -1;
+static int find_index = -1, find_current, find_total;
+
+static void find_close(void) {
+    find_field.focused = find_field.cursor = find_field.len = 0;
+    memset(find_text, 0, sizeof(find_text));
+    find_index = -1;
+    find_current = find_total = 0;
+    sel_on = 0;
+}
+
+static const char *find_status(void) {
+    static char label[48];
+    if (!find_text[0]) return "Find on this page";
+    if (!find_total) return "No match";
+    number_into(label, find_current);
+    strcpy(label + strlen(label), " of ");
+    number_into(label + strlen(label), find_total);
+    return label;
+}
 
 static int find_end(int i, const char *q) {
     if (page.items[i].kind != LK_TEXT || page.items[i].at < 0) return -1;
@@ -7482,11 +7502,30 @@ static int find_end(int i, const char *q) {
     return -1;
 }
 
+/* One stop per matching word, just as for a word selection. Count
+   only after edits or layout changes. Repeated Next/Previous need no
+   table of offsets, even on very long pages. */
 static void find_word(int direction, int height) {
     int i = find_index;
     sel_on = sel_all = 0;
-    find_index = -1;
-    if (!find_text[0]) return;
+    if (find_reflow || i < 0) {
+        find_reflow = 0;
+        find_total = find_current = 0;
+        int first = -1, last = -1;
+        if (find_text[0]) for (int n = 0; n < page.nitems; n++) {
+            if (find_end(n, find_text) < 0) continue;
+            if (first < 0) first = n;
+            last = n;
+            find_total++;
+            if (n <= i) find_current++;
+        }
+        if (!find_total) { find_index = -1; return; }
+        if (i < 0 || i >= page.nitems || find_end(i, find_text) < 0) {
+            i = direction < 0 ? last : first;
+            find_current = direction < 0 ? find_total : 1;
+            direction = 0;
+        }
+    }
     for (int n = 0; n < page.nitems; n++) {
         i += direction;
         if (i < 0) i = page.nitems - 1;
@@ -7494,12 +7533,17 @@ static void find_word(int direction, int height) {
         int end = find_end(i, find_text);
         if (end < 0) continue;
         find_index = i;
+        find_current += direction;
+        if (find_current < 1) find_current = find_total;
+        if (find_current > find_total) find_current = 1;
         const litem *a = &page.items[i], *b = &page.items[end];
         sel_ax = a->x + a->w / 2; sel_ay = a->y + a->h / 2;
         sel_bx = b->x + b->w / 2; sel_by = b->y + b->h / 2;
         sel_on = 1;
-        scroll = a->y - height / 3;
-        if (scroll < 0) scroll = 0;
+        if (height > 0) {
+            scroll = a->y - height / 3;
+            if (scroll < 0) scroll = 0;
+        }
         return;
     }
 }
@@ -8091,17 +8135,20 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'l' && find_field.focused) {
-                find_field.focused = 0;
-                sel_on = 0;
+                find_close();
             }
             if (find_field.focused) {
-                if (k == 27) { find_field.focused = 0; sel_on = 0; }
+                if (k == 27) find_close();
                 else if (k == '\n' || k == KEY_DOWN || k == KEY_UP)
                     find_word(k == KEY_UP || in.key_shift[ki] ? -1 : 1, view_h);
                 else {
+                    char prior[sizeof(find_text)];
+                    strcpy(prior, find_text);
                     ui_field_key(&find_field, raw);
-                    find_index = -1;
-                    find_word(1, view_h);
+                    if (strcmp(prior, find_text)) {
+                        find_index = -1;
+                        find_word(1, view_h);
+                    }
                 }
                 dirty = 1;
                 continue;
@@ -8449,6 +8496,7 @@ int main(int argc, char **argv) {
         }
         scroll -= scrolled * 48;
 
+        if (find_field.focused && find_reflow) find_word(0, 0);
         int limit = page.height - view_h;
         if (limit < 0) limit = 0;
         if (scroll > limit) scroll = limit;
@@ -8530,7 +8578,7 @@ int main(int argc, char **argv) {
             }
             scrub = -1;
             player = browser_player_next(-1);
-            find_field.focused = 0;
+            find_close();
 
             /* Where it landed, which is not always where it was sent: a
                redirect is a different address and the bar has to say so, or
@@ -8936,6 +8984,8 @@ int main(int argc, char **argv) {
         int finding = find_field.focused;
         int go_w = finding ? 58 : 40;
         int field_w = w - bx - go_w - UI_GAP - UI_PAD;
+        int find_buttons = finding && field_w >= 230;
+        if (find_buttons) field_w -= 58 + 34 + UI_GAP*2;
         int history_button = !finding && w >= 660;
         if (history_button) field_w -= 70 + UI_GAP;
         int extra = !finding && w >= 530;
@@ -8946,6 +8996,18 @@ int main(int argc, char **argv) {
         if (finding) {
             ui_field_draw(&s, &in, &t, bx, UI_PAD, field_w, &find_field,
                           field_w >= 160 ? "Find on this page" : "Find");
+            if (find_buttons) {
+                bx += 58 + UI_GAP;
+                if (ui_button(&s, &in, &t, bx + field_w - 58, UI_PAD, 58, "Prev")) {
+                    find_field.focused = 1;
+                    find_word(-1, view_h);
+                    dirty = 1;
+                }
+                if (ui_button(&s, &in, &t, bx + field_w + go_w + UI_GAP*2, UI_PAD, 34, "X")) {
+                    find_close();
+                    dirty = 1;
+                }
+            }
         } else {
             /* Keep the origin visible when the field is idle. */
             ui_field display = bar;
@@ -9017,7 +9079,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (find_field.focused)
-                ui_statusbar(&s, &t, w, h, find_text[0] && find_index < 0 ? "No match" : "Find on this page",
+                ui_statusbar(&s, &t, w, h, find_status(),
                              "Enter next  /  Up previous  /  Esc close");
             else if (player >= 0) {
                 if (player_bar(&s, &in, &t, w, h)) dirty = 1;

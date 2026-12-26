@@ -1879,6 +1879,8 @@ the server marks them as downloads. WAVE playback accepts uncompressed
 **Finding text.** Ctrl+F searches the desktop's sample of the page.
 Ctrl+G searches the entire laid-out page. Type a word or phrase, use Enter
 for the next match or Up for the previous one, and Escape to close.
+The status bar counts matching words. Use Prev and Next to wrap around
+the page or X to close the search in wider windows.
 Ctrl+R reloads the current page.
 
 **Alternate sources.** If a media file fails before metadata arrives,
