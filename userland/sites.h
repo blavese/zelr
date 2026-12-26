@@ -606,19 +606,52 @@ static inline int site_meta(const char *s, int from, int to, const char *key, co
     return 0;
 }
 
-/* A row: a picture on the left and words beside it. A flex row, because
-   this layout lays tables out as blocks, one cell under the next. The words
-   ask for half the width and grow into the rest, so a long title does not
-   squeeze the picture: a flex row shrinks what is in it in proportion to
-   what each asked for, and words ask for the whole line. */
+/* Shared media listings use ordinary page markup so resizing, keyboard
+   navigation, history and link actions stay with the browser. */
+static inline void sp_theme(site_page *p, int twitch) {
+    sp_raw(p, "<style>body{padding:0 16px 28px;font:15px sans-serif;color:#101014;background:#fff}"
+        "a{color:inherit;text-decoration:none}a:hover{color:#065fd4;text-decoration:underline}"
+        "header{display:flex;align-items:center;gap:18px;padding:12px 0 16px}"
+        ".brand{font-size:22px;font-weight:bold;white-space:nowrap}"
+        "form{flex:1;display:flex;align-items:center;max-width:560px}"
+        "input{height:36px;box-sizing:border-box;font-size:15px;padding:5px 12px;border:1px solid #c7c7cd}"
+        "input[type=text]{flex:1;min-width:60px;width:65%;border-radius:18px 0 0 18px}"
+        "input[type=submit]{width:86px;border-radius:0 18px 18px 0;background:#f5f5f6;color:#16161a}"
+        "h1{font-size:24px;margin:15px 0}h2{font-size:20px;margin:14px 0}"
+        "nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}"
+        "nav a{display:block;background:#f2f2f2;border-radius:8px;padding:7px 13px;font-size:14px;font-weight:bold}"
+        "nav a:hover{background:#e6e6e6;text-decoration:none}nav .home{background:#111;color:white}"
+        ".feed{display:grid;grid-template-columns:repeat(auto-fill,minmax(236px,1fr));gap:24px 16px}"
+        ".feed .row{min-width:0;overflow:hidden}.art img{max-width:100%;width:100%;height:auto;aspect-ratio:16/9;object-fit:cover;border-radius:12px}"
+        ".caption{padding:9px 0 0;font-size:15px;line-height:1.32}"
+        ".caption small{font-size:13px;color:#606064;line-height:1.45}"
+        ".caption a:hover{text-decoration:underline}.caption small a{color:inherit}"
+        ".summary{display:block;line-clamp:2;overflow:hidden;margin-top:6px}"
+        ".results .row{display:flex;gap:18px;margin:0 0 18px}.results .art{width:42%;max-width:420px}"
+        ".results .caption{flex:1;padding:2px 0;font-size:18px}.feed .summary{display:none}"
+        ".foot{color:#707077;font-size:13px;margin:24px 0}.comment{margin:16px 0}"
+        "@media(max-width:540px){.results .row{display:block}.results .art{width:100%}"
+        ".feed{grid-template-columns:1fr}header{flex-wrap:wrap;gap:8px}form{flex-basis:100%}}");
+    if (twitch) sp_raw(p,
+        "body{background:#0e0e10;color:#efeff1}header{background:#18181b;padding:12px 14px}"
+        ".brand,a:hover{color:#bf94ff}.caption small,.foot,small{color:#bdbdc6}"
+        "input[type=text]{border-radius:6px;background:#27272b;color:#fff;border:1px solid #55555d}"
+        "input[type=submit]{background:#9147ff;color:#fff;border-radius:6px;border:0;margin-left:5px}"
+        ".art img{border-radius:4px}.games{grid-template-columns:repeat(auto-fill,minmax(138px,1fr))}"
+        ".games img{aspect-ratio:3/4}.live{background:#eb0400;color:#fff;font-size:12px;"
+        "font-weight:bold;padding:3px 6px;border-radius:4px;position:absolute;left:8px;top:8px}"
+        ".art{position:relative}a[href^='play:']{display:inline-block;background:#9147ff;color:white;"
+        "border-radius:6px;padding:8px 18px;font-weight:bold}h1{color:#fff}");
+    sp_raw(p, "</style></head><body>\n");
+}
+
 static inline void sp_row_open(site_page *p, int pic_w) {
-    sp_raw(p, "<div class=\"row\" style=\"display:flex;margin:10px 0\"><div style=\"width:");
-    sp_num(p, pic_w + 12);
-    sp_raw(p, "px\">");
+    (void)pic_w;
+    sp_raw(p, "<div class=\"row\"><div class=\"art\">");
 }
 
 static inline void sp_row_words(site_page *p) {
-    sp_raw(p, "</div><div style=\"width:50%;flex:1\">");
+    sp_raw(p, "</div><div class=\"caption\">");
 }
 
 static inline void sp_row_close(site_page *p) {
@@ -779,8 +812,9 @@ static inline void yt_row(site_page *p, const char *href, const char *pic, const
         first = 0;
     }
     if (snippet && snippet[0]) {
-        sp_raw(p, "<br>");
+        sp_raw(p, "<span class=\"summary\">");
         sp_text(p, snippet);
+        sp_raw(p, "</span>");
     }
     sp_raw(p, "</small>");
     sp_row_close(p);
@@ -1443,6 +1477,7 @@ static inline int site_youtube_comments(const char *s, int n, char *out, int cap
 
 /* The channel a page asked the feed of, or nothing. */
 static char site_youtube_feed_for[32];
+static int yt_empty_home;
 
 /* A channel's id: UC and twenty-two of the characters ids are made of. */
 static inline int yt_channel_ok(const char *raw, char *out, int cap) {
@@ -1646,6 +1681,7 @@ static inline void yt_meta_video(const char *s, int n, char *who, int wcap, char
 /* The page, from YouTube's own. 0 when there is nothing in it to read. */
 static inline int site_youtube(const url_t *u, const char *s, int n, char *out, int cap) {
     site_youtube_feed_for[0] = 0;
+    yt_empty_home = 0;
     if (!site_is_youtube(u) || n <= 0 || w_starts_fold(u->path, "/embed/")) return 0;
     /* The data by the names it has had for years, or failing those any
        video's id at all: nothing below depends on what the data is called. */
@@ -1704,17 +1740,25 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
         sp_text(&p, title[0] ? title : q);
         sp_raw(&p, " - ");
     }
-    sp_raw(&p, "YouTube</title></head><body>\n");
-
-    sp_raw(&p, "<form action=\"/results\" method=\"get\"><b>YouTube</b> "
-               "<input type=\"text\" name=\"search_query\" size=\"40\" value=\"");
+    sp_raw(&p, "YouTube</title>");
+    sp_theme(&p, 0);
+    sp_raw(&p, "<header><a class=\"brand\" href=\"/\">"
+               "<svg width=\"31\" height=\"21\" viewBox=\"0 0 31 21\"><rect width=\"31\" height=\"21\" rx=\"6\" fill=\"#ff0033\"/>"
+               "<path d=\"M12 5 L22 10.5 L12 16 Z\" fill=\"white\"/></svg> YouTube</a>"
+               "<form action=\"/results\" method=\"get\">"
+               "<input type=\"text\" name=\"search_query\" placeholder=\"Search\" size=\"32\" value=\"");
     sp_text(&p, q);
-    sp_raw(&p, "\"> <input type=\"submit\" value=\"search\"></form>\n");
+    sp_raw(&p, "\"> <input type=\"submit\" value=\"Search\"></form></header>\n");
     if (vd >= 0 || bare)
-        sp_raw(&p, "<p><a href=\"#zelr-watch\"><b>Play on YouTube</b></a> "
-                   "<small>Experimental. Ctrl+R returns to this reader.</small></p>\n");
-    else sp_raw(&p, "<p><small>Read by zelr from the data in YouTube's page. "
-                    "Ctrl+U opens the original site.</small></p>\n");
+        sp_raw(&p, "<p><a href=\"#zelr-watch\"><b>Play on YouTube</b></a></p>\n");
+    else sp_raw(&p, "<nav><a class=\"home\" href=\"/\">Home</a>"
+        "<a href=\"/results?search_query=gaming\">Gaming</a>"
+        "<a href=\"/results?search_query=technology\">Technology</a>"
+        "<a href=\"/results?search_query=science\">Science</a>"
+        "<a href=\"/results?search_query=sports\">Sports</a>"
+        "<a href=\"/results?search_query=travel\">Travel</a>"
+        "<a href=\"/results?search_query=cooking\">Cooking</a>"
+        "<a href=\"/results?search_query=live\">Live</a></nav>");
 
     if (vd >= 0 || bare) {
         char clean[16];
@@ -1766,8 +1810,9 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
 
         if (text[0]) { sp_raw(&p, "<p>"); sp_text(&p, text); sp_raw(&p, "</p>\n"); }
 
-        sp_raw(&p, "<h2>more like it</h2>\n");
+        sp_raw(&p, "<h2>Up next</h2><div class=\"feed\">\n");
         if (!yt_videos(&p, s, n, 20, clean)) sp_raw(&p, "<p>nothing else was listed</p>\n");
+        sp_raw(&p, "</div>");
     } else {
         if (meta >= 0 || card) {
             if (meta >= 0) sj_field(s, meta, n, "description", text, sizeof(text));
@@ -1782,14 +1827,18 @@ static inline int site_youtube(const url_t *u, const char *s, int n, char *out, 
             sp_text(&p, q);
             sp_raw(&p, "</h2>\n");
         }
+        sp_raw(&p, q[0] ? "<div class=\"results\">" : "<div class=\"feed\">");
         int listed = yt_videos(&p, s, n, 24, 0);
+        sp_raw(&p, "</div>");
         /* A channel's uploads are in its feed as well, which the browser
            asks for when the page lists none (site_youtube_feed). */
         if (!listed && chan && yt_channel_id(s, n, site_youtube_feed_for, (int)sizeof(site_youtube_feed_for)))
             sp_raw(&p, "<p>YouTube's page did not list this channel's videos.</p>\n");
-        else if (!listed)
-            sp_raw(&p, "<p>YouTube did not list any videos here. It shows nothing on its front page "
-                       "to somebody who is not signed in: search for something above.</p>\n");
+        else if (!listed) {
+            yt_empty_home = w_same(u->path, "/") ? p.n : 0;
+            sp_raw(&p, "<p>YouTube did not list any videos here. Try a topic above.</p>\n");
+        }
+        sp_raw(&p, "<p class=\"foot\">Read by zelr from the data in YouTube's page. Ctrl+U opens the original site.</p>");
     }
     sp_raw(&p, "</body></html>\n");
     return p.n;
@@ -2012,6 +2061,7 @@ static inline int twitch_streams(site_page *p, const char *s, int n) {
         sp_raw(p, login);
         sp_raw(p, "\">");
         twitch_picture(p, pic, 240, 135);
+        sp_raw(p, "<span class=\"live\">LIVE</span>");
         sp_raw(p, "</a>");
         sp_row_words(p);
         sp_raw(p, "<a href=\"/");
@@ -2171,11 +2221,12 @@ static inline void twitch_frames(site_page *p, const char *base, const char *inf
 /* What every Twitch page says it is, and the way to the others. */
 #define TWITCH_NOT_PLAYED "A live channel plays in zelr's own player from the watch link its page has " \
                           "here when Twitch's API answers; past broadcasts are not played.</small></p>\n"
-#define TWITCH_NOTE "<p><small>Read by zelr from Twitch's public API, because Twitch's page is an " \
-                    "application this browser cannot run. " TWITCH_NOT_PLAYED
-#define TWITCH_NAV "<form action=\"/search\" method=\"get\"><p><a href=\"/\">live now</a> &middot; " \
-                   "<a href=\"/directory\">categories</a> &middot; <input type=\"text\" name=\"term\" " \
-                   "size=\"24\"> <input type=\"submit\" value=\"search\"></p></form>\n"
+#define TWITCH_NOTE "<p class=\"foot\">Read by zelr from Twitch's public API. " \
+                    "Live streams play from the watch link on a channel. Past broadcasts are preview only.</p>\n"
+#define TWITCH_NAV "<header><a class=\"brand\" href=\"/\">Twitch</a>" \
+                   "<a href=\"/\">Live</a><a href=\"/directory\">Browse</a>" \
+                   "<form action=\"/search\" method=\"get\"><input type=\"text\" name=\"term\" " \
+                   "placeholder=\"Search channels\" size=\"24\"><input type=\"submit\" value=\"Search\"></form></header>\n"
 
 /* The page, from the API's answer to twitch_query's question, and for a past
    broadcast the list of its frames (`info`, or nothing). A count the answer
@@ -2185,7 +2236,6 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
                               const char *info, int info_n, char *out, int cap) {
     site_page p = { out, 0, cap };
     const char *NOTE = TWITCH_NOTE;
-    const char *NAV = TWITCH_NAV;
 
     sp_raw(&p, "<html><head><title>");
     if (kind == TW_LIVE) sp_raw(&p, "Twitch");
@@ -2200,14 +2250,15 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
         sp_text(&p, vt[0] ? vt : name);
         sp_raw(&p, " - Twitch");
     }
-    sp_raw(&p, "</title></head><body>\n<h1>");
-    if (kind == TW_LIVE) sp_raw(&p, "Twitch: live now");
-    else if (kind == TW_CATEGORIES) sp_raw(&p, "Twitch: categories");
+    sp_raw(&p, "</title>");
+    sp_theme(&p, 1);
+    sp_raw(&p, TWITCH_NAV "<h1>");
+    if (kind == TW_LIVE) sp_raw(&p, "Live channels");
+    else if (kind == TW_CATEGORIES) sp_raw(&p, "Browse categories");
     else if (kind == TW_CATEGORY) sp_text(&p, name);
 
     if (kind == TW_SEARCH) {
-        sp_raw(&p, "Twitch: search</h1>\n");
-        sp_raw(&p, NAV);
+        sp_raw(&p, "Search results</h1><div class=\"results\">\n");
         int items = n > 0 ? sj_find(s, 0, n, "items") : -1;
         int shown = 0;
         if (items >= 0 && s[items] == '[') {
@@ -2270,6 +2321,7 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
                 shown++;
             }
         }
+        sp_raw(&p, "</div>");
         if (!name[0]) sp_raw(&p, "<p>Type what to look for in the box above.</p>\n");
         else if (!shown) sp_raw(&p, "<p>Twitch found no channel by that name.</p>\n");
         sp_raw(&p, NOTE);
@@ -2279,7 +2331,6 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
         int v = sj_find(s, 0, n, "video");
         if (v < 0 || s[v] != '{') {
             sp_raw(&p, "a past broadcast</h1>\n");
-            sp_raw(&p, NAV);
             sp_raw(&p, "<p>Twitch has no past broadcast by that number.</p>\n");
         } else {
             int ve = sj_skip(s, v, n);
@@ -2300,7 +2351,6 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
             if (g >= 0 && s[g] == '{') sj_field(s, g, ve, "name", game, sizeof(game));
             sp_text(&p, vt[0] ? vt : name);
             sp_raw(&p, "</h1>\n");
-            sp_raw(&p, NAV);
             sp_raw(&p, "<p>");
             twitch_picture(&p, pic, 640, 360);
             sp_raw(&p, "</p>\n<p>");
@@ -2324,15 +2374,15 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
         }
     } else if (kind == TW_LIVE || kind == TW_CATEGORY) {
         sp_raw(&p, "</h1>\n");
-        sp_raw(&p, NAV);
-        sp_raw(&p, NOTE);
+        sp_raw(&p, "<div class=\"feed\">");
         /* A category Twitch has no record of answers null, which lists
            nobody. */
         twitch_streams(&p, s, n);
+        sp_raw(&p, "</div>");
+        sp_raw(&p, NOTE);
     } else if (kind == TW_CATEGORIES) {
         sp_raw(&p, "</h1>\n");
-        sp_raw(&p, NAV);
-        sp_raw(&p, NOTE);
+        sp_raw(&p, "<div class=\"feed games\">");
         static char game[128], art[256], viewers[32];
         int shown = 0;
         for (int at = site_search(s, 0, n, "\"node\":{"); at >= 0;
@@ -2359,21 +2409,21 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
             sp_row_close(&p);
             shown++;
         }
+        sp_raw(&p, "</div>");
         if (!shown) sp_raw(&p, "<p>Twitch listed no categories</p>\n");
+        sp_raw(&p, NOTE);
     } else {
         static char shown_as[128], desc[1024], title[YT_FIELD], game[128], pic[256], viewers[32];
         int user = sj_find(s, 0, n, "user");
         if (user < 0 || s[user] != '{') {
             sp_text(&p, name);
             sp_raw(&p, "</h1>\n");
-            sp_raw(&p, NAV);
             sp_raw(&p, "<p>Twitch knows nobody by that name.</p>\n");
         } else {
             sj_field(s, user, n, "displayName", shown_as, sizeof(shown_as));
             sj_field(s, user, n, "description", desc, sizeof(desc));
             sp_text(&p, shown_as[0] ? shown_as : name);
             sp_raw(&p, "</h1>\n");
-            sp_raw(&p, NAV);
             int ue = sj_skip(s, user, n);
             int st = sj_find(s, user, ue, "stream");
             if (st >= 0 && s[st] == '{') {
@@ -2412,11 +2462,11 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
             int vids = sj_find(s, user, ue, "videos");
             if (vids >= 0 && s[vids] == '{') {
                 int at = p.n;
-                sp_raw(&p, "<h2>past broadcasts</h2>\n");
+                sp_raw(&p, "<h2>past broadcasts</h2><div class=\"feed\">\n");
                 if (!twitch_videos(&p, s, vids, sj_skip(s, vids, n))) {
                     p.n = at;                       /* a heading over nothing says nothing */
                     p.out[p.n] = 0;
-                }
+                } else sp_raw(&p, "</div>");
             }
         }
         sp_raw(&p, NOTE);
@@ -2566,10 +2616,11 @@ static inline int twitch_page_meta(const char *name, const char *s, int n, char 
     site_page p = { out, 0, cap };
     sp_raw(&p, "<html><head><title>");
     sp_text(&p, title[0] ? title : name);
-    sp_raw(&p, " - Twitch</title></head><body>\n<h1>");
+    sp_raw(&p, " - Twitch</title>");
+    sp_theme(&p, 1);
+    sp_raw(&p, TWITCH_NAV "<h1>");
     sp_text(&p, title[0] ? title : name);
     sp_raw(&p, "</h1>\n");
-    sp_raw(&p, TWITCH_NAV);
     if (pic[0]) {
         int at = p.n;
         sp_raw(&p, "<p>");

@@ -7263,7 +7263,7 @@ static int fake_conns(u8 nid, const u8 **list) {
     static const u8 MIXER[] = { 0x0b, 0x03 };
     static const u8 HEADPHONE[] = { 0x07 };
     static const u8 SELECTOR[] = { 0x04 };
-    if (codec_bare) return 0;
+    if (codec_bare == 1 || (codec_bare == 2 && nid == 0x0d)) return 0;
     switch (nid) {
         case 0x0d: *list = SPEAKER; return 5;
         case 0x0c: *list = MIXER; return 2;
@@ -7326,6 +7326,11 @@ static void test_codec_routes(void) {
        codec_was_told(0x0d, 0x707C0) && codec_was_told(0x0d, 0x70C02) && codec_was_told(0x0d, 0x3B040)
        && codec_was_told(0x03, 0x3B040));
 
+    ncodec_log = 0;
+    codec_bare = 2;
+    found = hda_test_route(fake_codec, &pin, &dac);
+    ok("a connected headphone path wins over a speaker with no connection list",
+       found && pin == 0x0a && dac == 0x04);
     ncodec_log = 0;
     codec_bare = 1;
     found = hda_test_route(fake_codec, &pin, &dac);

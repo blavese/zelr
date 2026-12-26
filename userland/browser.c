@@ -4435,8 +4435,8 @@ static void show_start(int width) {
         "<a href=\"about:history\">history</a>. Ctrl+G finds words on a page. Ctrl+R reloads.</small></p>"
         "<!--bookmarks-->"
         "<h2>sites</h2><ul>"
-        "<li><a href=\"https://www.youtube.com/results?search_query=music\">YouTube</a> "
-        "<small>search, channels, preview frames and a link to try the official player</small></li>"
+        "<li><a href=\"https://www.youtube.com/\">YouTube</a> "
+        "<small>browse videos, search and open the full player</small></li>"
         "<li><a href=\"https://www.twitch.tv/\">Twitch</a> "
         "<small>who is live, the categories and the channels, from Twitch's API; a live "
         "channel plays from its page's watch link</small></li>"
@@ -4568,7 +4568,7 @@ static void build_noted(const char *note, const char *html, int len, int width,
    next load only: YouTube's or Twitch's application, run as it is. */
 static int site_readers_off;
 static int youtube_reader;
-static int reader_once, watch_click, watch_start;
+static int reader_once, watch_click, watch_start, theater;
 
 /* The pictures, as many as have come and how many are still coming,
    between the halves load said. */
@@ -4599,7 +4599,7 @@ static void status_compose(void) {
 static void load(const char *address, int width, int keep_scroll) {
     int readers = !site_readers_off;
     int prefer_reader = reader_once, clicked = watch_click;
-    reader_once = watch_click = watch_start = 0;
+    reader_once = watch_click = watch_start = theater = 0;
     site_readers_off = 0;
     youtube_reader = 0;
     /* What was still coming for the last page is not this one's. */
@@ -4673,7 +4673,7 @@ static void load(const char *address, int width, int keep_scroll) {
         yt_watch_address(&u);
         if (yt_is_watch(&u) && !prefer_reader) {
             readers = 0;
-            watch_start = clicked;
+            watch_start = theater = clicked;
         }
     }
     url_copy(&here, &u);
@@ -4856,6 +4856,28 @@ static void load(const char *address, int width, int keep_scroll) {
            page carries for them, while the page is still in hand; and a
            channel whose page listed none of its videos has them in its feed. */
         static char extra[64 * 1024];
+        /* Signed-out home pages often contain no suggestions. Show a
+           labelled, non-personalized shelf using actual search results. */
+        if (yt_empty_home) {
+            url_t explore;
+            response_t results;
+            if (url_parse("https://www.youtube.com/results?search_query=nature+documentaries", &explore)
+                && web_get(&explore, big, SITE_SRC_MAX, &results) == 200) {
+                site_page cards = { extra, 0, sizeof(extra) };
+                sp_raw(&cards, "<h2>Explore nature documentaries</h2><div class=\"feed\">");
+                if (yt_videos(&cards, results.body, results.len, 12, 0)) {
+                    sp_raw(&cards, "</div>");
+                    int at = yt_empty_home;
+                    if (at < read_site) {
+                        site_page tail = { src, at, SRC_MAX };
+                        sp_raw(&tail, extra);
+                        sp_raw(&tail, "<p class=\"foot\">YouTube search results for nature documentaries. "
+                            "No personal recommendations were returned.</p></body></html>\n");
+                        read_site = tail.n;
+                    }
+                }
+            }
+        }
         if (w_starts_fold(here.path, "/watch")) {
             int cn = site_youtube_comments(reply.body, reply.len, extra, (int)sizeof(extra));
             if (cn > 0) read_site = site_append(src, read_site, SRC_MAX, extra, cn);
@@ -5604,7 +5626,40 @@ static u32 *frame_buf;
 static int frame_cap;
 static int frames_whole, frames_alone;        /* for the console, per page */
 
+static int player = -1, scrub = -1;
+
+static int watch_picture(void) {
+    if (!jd_open || player < 0 || youtube_reader || !yt_is_watch(&here)) return 0;
+    jdmedia *d = &jd_media[player];
+    return d->el && d->ms && !d->error && d->pic && d->pic_w > 0 && d->pic_h > 0;
+}
+
+/* One viewport for the live frame and its hit target. Leave page mode
+   available for the site's menus, captions and other controls. */
+static void theater_frame(surface *s, int x, int y, int w, int h) {
+    jdmedia *d = &jd_media[player];
+    if (x < 0 || y < 0 || x + w > s->w || y + h > s->h || w <= 0 || h <= 0) return;
+    rect(s, x, y, w, h, 0);
+    int dw = w, dh = (int)((long long)w * d->pic_h / d->pic_w);
+    if (dh > h) { dh = h; dw = (int)((long long)h * d->pic_w / d->pic_h); }
+    x += (w - dw) / 2;
+    y += (h - dh) / 2;
+    for (int j = 0; j < dh; j++) {
+        const u8 *row = d->pic + 3 * (j * d->pic_h / dh) * d->pic_w;
+        u32 *out = s->px + (y + j) * s->w + x;
+        for (int i = 0; i < dw; i++) {
+            const u8 *q = row + 3 * (i * d->pic_w / dw);
+            out[i] = ((u32)q[0] << 16) | ((u32)q[1] << 8) | q[2];
+        }
+    }
+}
+
 static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, int view_w, int view_h, u32 well) {
+    if (theater && watch_picture()) {
+        theater_frame(win_s, view_x, view_y, view_w + UI_SCROLL_W, view_h);
+        win_commit_rect(win, view_x, view_y, view_w + UI_SCROLL_W, view_h);
+        return 1;
+    }
     int drawn = 0;
     int ix0 = view_x + 2, ix1 = view_x + view_w + UI_SCROLL_W - 2;
     int iy0 = view_y + 2, iy1 = view_y + view_h - 2;
@@ -5970,8 +6025,6 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
         }
         (*frames)++;
     }
-    ui_due(ticks() + 1);
-    ui_wait(win);
     return 1;
 }
 
@@ -6029,7 +6082,22 @@ static void find_word(int direction, int height) {
 
 /* Media controls live below the page, so even an audio element with no
    layout box is reachable. The selected slot lasts only for this page. */
-static int player = -1;
+
+/* Sites with custom controls omit the HTML controls attribute. Keep a
+   browser-owned timeline for the watch page's connected video. */
+static int browser_player_next(int after) {
+    if (jd_open && !youtube_reader && yt_is_watch(&here)) {
+        int pick = -1;
+        for (int i = 0; i < JD_MEDIA; i++) {
+            jdmedia *d = &jd_media[i];
+            if (!d->el || !d->ms || !d->vw || d->error || !jd_connected(d->node)) continue;
+            if (i == jd_media_sound_owner) return i;
+            if (pick < 0 || (jd_media[pick].paused && !d->paused)) pick = i;
+        }
+        if (pick >= 0) return pick;
+    }
+    return jd_player_next(after);
+}
 static int player_key(u32 raw) {
     if (player < 0 || !KEY_CTRL(raw)) return 0;
     int key = KEY_CODE(raw);
@@ -6043,35 +6111,55 @@ static int player_key(u32 raw) {
 
 static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h) {
     jdmedia *d = &jd_media[player];
-    int next = jd_player_next(player);
+    int next = browser_player_next(player), mode = watch_picture(), changed = 0;
     const char *labels[] = { d->paused ? (d->m.ended ? "Replay" : "Play") : "Pause",
-                             d->m.muted ? "Unmute" : "Mute", "-", "+", "-10s", "+10s", "Next" };
+                             d->m.muted ? "Unmute" : "Mute", "-", "+", "-10s", "+10s", mode ? (theater ? "Page" : "Video") : "Next" };
     static const int widths[] = { 68, 78, 34, 34, 54, 54, 56 };
     int x = 4, y = h - UI_ROW;
     rect(s, 0, y, w, UI_ROW, t->panel);
     for (int i = 0; i < 7; i++) {
-        if (i == 6 && next == player) break;
+        if (i == 6 && !mode && next == player) break;
+        if (i >= 2 && w < 480) break;
+        if (i >= 4 && w < 620) break;
         int bw = widths[i];
         if (x + bw >= w) break;
         int over = ui_hit(in, x, y, bw, UI_ROW);
         rect(s, x, y + 1, bw, UI_ROW - 2, over ? t->accent : t->raised);
         face_centred(s, x, y, bw, UI_ROW, labels[i], t->fg, UI_FACE_BODY);
-        if (over && in->released) {
+        if (over && in->released && scrub < 0) {
             in->released = 0;
-            if (i == 6) player = next;
+            if (i == 6 && mode) theater = !theater;
+            else if (i == 6) player = next;
             else jd_player_command(player, i);
-            return 1;
+            changed = 1;
         }
         x += bw + 3;
     }
     if (w - x >= 150) {
+        int show_info = w - x >= 290;
+        int left = x + (show_info ? 204 : 10), span = w - left - 14;
+        double duration = d->m.duration, at = jd_media_now(player);
+        int seekable = !d->error && span >= 72 && duration > 0 && duration < 3600000;
+        int hit = ui_hit(in, left - 4, y, span + 9, UI_ROW);
+        if (seekable && hit && in->pressed) scrub = player;
+        if (seekable && (scrub == player || (hit && in->released))) {
+            int offset = in->mx - left;
+            at = duration * (offset <= 0 ? 0 : offset >= span ? 1 : (double)offset / span);
+            if (in->released) {
+                scrub = -1;
+                in->released = 0;
+                jval target = js_num(at);
+                nat_media_set_time(&jd_J, js_from_obj(d->el), &target, 1);
+                changed = 1;
+            }
+        }
         char info[80], value[16];
         int n = 0;
         number_into(value, (int)(100 * d->m.volume + 0.5));
         for (char *p = value; *p; p++) info[n++] = *p;
         info[n++] = '%';
         for (int i = 0; i < 2; i++) {
-            double seconds = i ? d->m.duration : jd_media_now(player);
+            double seconds = i ? duration : at;
             if (!(seconds >= 0 && seconds < 3600000)) break;
             int sec = (int)seconds;
             info[n++] = ' ';
@@ -6084,27 +6172,18 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             info[n++] = '0' + sec % 10;
         }
         info[n] = 0;
-        ui_label(s, t, x + 4, y + (UI_ROW - face_h(UI_FACE_BODY)) / 2,
+        if (show_info) ui_label(s, t, x + 4, y + (UI_ROW - face_h(UI_FACE_BODY)) / 2,
                  d->error ? "Cannot play media" : !media_have_sound ? "No sound card" :
                  d->waiting ? "Buffering..." : info);
-        int left = x + 204, span = w - left - 14;
-        double duration = d->m.duration;
-        if (!d->error && span >= 72 && duration > 0 && duration < 3600000) {
-            double at = jd_media_now(player);
+        if (seekable) {
             int fill = at >= duration ? span : at > 0 ? (int)(span * (at / duration)) : 0;
             int cy = y + UI_ROW / 2;
             rect(s, left, cy - 2, span, 4, t->stroke);
-            rect(s, left, cy - 2, fill, 4, t->accent);
+            rect(s, left, cy - 2, fill, 4, mode ? 0xe50025 : t->accent);
             rect(s, left + fill - 2, cy - 6, 5, 12, t->fg);
-            if (in->released && ui_hit(in, left, y, span + 1, UI_ROW)) {
-                in->released = 0;
-                jval target = js_num(duration * ((double)(in->mx - left) / span));
-                nat_media_set_time(&jd_J, js_from_obj(d->el), &target, 1);
-                return 1;
-            }
         }
     }
-    return 0;
+    return changed;
 }
 
 int main(int argc, char **argv) {
@@ -6208,8 +6287,18 @@ int main(int argc, char **argv) {
         if (!want_load && !want_width && !dirty && !in.nkeys && !scrolled && !in.down &&
             !in.released && !in.right_pressed && !in.middle_released && !menu_open &&
             in.mx == last_mx && in.my == last_my &&
-            watch_turn(win, &s, view_x, view_y, view_w, view_h, &frames_alone))
+            watch_turn(win, &s, view_x, view_y, view_w, view_h, &frames_alone)) {
+            static int bar_due;
+            if (player >= 0 && !find_field.focused && ticks() >= bar_due) {
+                ui_theme theme = ui_load_theme();
+                player_bar(&s, &in, &theme, w, h);
+                win_commit_rect(win, 0, h - UI_ROW, w, UI_ROW);
+                bar_due = ticks() + 10;
+            }
+            ui_due(ticks() + 1);
+            ui_wait(win);
             continue;
+        }
         watch_owner = -1;
 
         /* What a script asking about the window is told this pass. */
@@ -6276,7 +6365,12 @@ int main(int argc, char **argv) {
                 want_load = dirty = 1;
                 continue;
             }
-            if (!bar.focused && focus_node < 0 && player_key(raw)) {
+            if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 't' && watch_picture()) {
+                theater = !theater;
+                dirty = 1;
+                continue;
+            }
+            if (!bar.focused && (focus_node < 0 || theater) && player_key(raw)) {
                 dirty = 1;
                 continue;
             }
@@ -6550,7 +6644,8 @@ int main(int argc, char **argv) {
          * the chrome is drawn before the page rather than after it, so that
          * the half a frame anybody can catch is a window with its toolbar and
          * part of a page rather than a page with no window around it. */
-        int slot = jd_player_next(player < 0 ? -1 : player - 1);
+        int slot = browser_player_next(player < 0 ? -1 : player - 1);
+        if (slot != player || (!in.down && !in.released) || find_field.focused) scrub = -1;
         if (slot != player) { player = slot; dirty = 1; }
         if (player >= 0) {
             jdmedia *d = &jd_media[player];
@@ -6600,7 +6695,8 @@ int main(int argc, char **argv) {
             win_commit(win);
 
             load(address, view_w - UI_PAD * 2, 0);
-            player = jd_player_next(-1);
+            scrub = -1;
+            player = browser_player_next(-1);
             find_field.focused = 0;
 
             /* Where it landed, which is not always where it was sent: a
@@ -6644,7 +6740,14 @@ int main(int argc, char **argv) {
         int dy = in.my - view_y + scroll;
         over_link = -1;
         int node_under = -1;
-        if (in.my > view_y && in.my < view_y + view_h) {
+        if (theater && watch_picture() && ui_hit(&in, view_x, view_y, view_w + UI_SCROLL_W, view_h)) {
+            if (in.released && scrub < 0 && !menu_open && !(bar.focused && sg_n > 0)) {
+                jd_player_command(player, JM_TOGGLE);
+                in.released = 0;
+                dirty = 1;
+            }
+            in.pressed = in.right_pressed = 0;
+        } else if (in.my > view_y && in.my < view_y + view_h) {
             over_link = lay_link_at(&page, dx, dy);
             node_under = page_node(lay_node_at(&page, dx, dy));
         }
@@ -6813,6 +6916,12 @@ int main(int argc, char **argv) {
          * so, the link under the pointer is not followed. A browser that
          * navigated first would run the handler on a page that was already
          * leaving. */
+        if (scrub >= 0 && in.released) {
+            player_bar(&s, &in, &t, w, h);
+            in.released = 0;
+            scrub = -1;
+            dirty = 1;
+        }
         if (in.released && node_under >= 0 && jsdom_live()) {
             int stop = jsdom_click_with(node_under, dx, in.my - view_y, in.ctrl, in.shift);
 
@@ -6981,35 +7090,39 @@ int main(int argc, char **argv) {
             if (find_field.focused)
                 ui_statusbar(&s, &t, w, h, find_text[0] && find_index < 0 ? "No match" : "Find on this page",
                              "Enter next  /  Up previous  /  Esc close");
-            else if (player >= 0 && over_link < 0) {
+            else if (player >= 0) {
                 if (player_bar(&s, &in, &t, w, h)) dirty = 1;
             } else ui_statusbar(&s, &t, w, h, left, title[0] ? title : "zelr");
         }
 
         /* --- and the page under it ------------------------------------------ */
-        ui_well(&s, &t, view_x, view_y, view_w + UI_SCROLL_W, view_h, 0, 0, 0, 0);
-        if (page.has_canvas) {
-            /* The page's own background, behind everything on it, inside
-               the well's edge. */
-            if (t.modern) ui_round(&s, view_x + 1, view_y + 1, view_w + UI_SCROLL_W - 2, view_h - 2, 7,
-                                   page.canvas, 255);
-            else rect(&s, view_x + 2, view_y + 2, view_w + UI_SCROLL_W - 4, view_h - 4, page.canvas);
+        if (theater && watch_picture()) {
+            theater_frame(&s, view_x, view_y, view_w + UI_SCROLL_W, view_h);
+        } else {
+            ui_well(&s, &t, view_x, view_y, view_w + UI_SCROLL_W, view_h, 0, 0, 0, 0);
+            if (page.has_canvas) {
+                /* The page's own background, behind everything on it, inside
+                   the well's edge. */
+                if (t.modern) ui_round(&s, view_x + 1, view_y + 1, view_w + UI_SCROLL_W - 2, view_h - 2, 7,
+                                       page.canvas, 255);
+                else rect(&s, view_x + 2, view_y + 2, view_w + UI_SCROLL_W - 4, view_h - 4, page.canvas);
+            }
+            {
+                /* Drawn into a surface that is only the rows inside the well, so
+                   everything is clipped at both edges by the surface's own. It
+                   used to start at the top of the window and stop at the bottom
+                   of the well, with the bevel put back over the top afterwards --
+                   but a line or a box half scrolled off the top, which is always
+                   drawn, landed on the toolbar above the bevel. */
+                surface pg = { px + (u32)(view_y + 2) * (u32)w, w, view_h - 4 };
+                sel_range();
+                draw_page(&pg, view_x + UI_PAD, 0, view_w, view_h - 4);
+            }
+            ui_sunken(&s, &t, view_x, view_y, view_w + UI_SCROLL_W, view_h);
+            ui_scrollbar(&s, &t, view_x + view_w + 2, view_y + 2, view_h - 4,
+                         scroll, view_h,
+                         page.height < view_h ? view_h : page.height);
         }
-        {
-            /* Drawn into a surface that is only the rows inside the well, so
-               everything is clipped at both edges by the surface's own. It
-               used to start at the top of the window and stop at the bottom
-               of the well, with the bevel put back over the top afterwards --
-               but a line or a box half scrolled off the top, which is always
-               drawn, landed on the toolbar above the bevel. */
-            surface pg = { px + (u32)(view_y + 2) * (u32)w, w, view_h - 4 };
-            sel_range();
-            draw_page(&pg, view_x + UI_PAD, 0, view_w, view_h - 4);
-        }
-        ui_sunken(&s, &t, view_x, view_y, view_w + UI_SCROLL_W, view_h);
-        ui_scrollbar(&s, &t, view_x + view_w + 2, view_y + 2, view_h - 4,
-                     scroll, view_h,
-                     page.height < view_h ? view_h : page.height);
         /* Over everything, under the bar. */
         if (sg_n > 0 && bar.focused) draw_suggestions(&s, &t);
         /* And the right button's menu over that: drawn only, since what it

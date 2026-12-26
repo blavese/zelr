@@ -68,7 +68,7 @@ typedef struct {
     double vnext;                        /* the decoding time of the next video sample to feed */
     int need_key;                        /* at the start and after a seek: from a picture that needs no other */
     double show_from;                    /* pictures before this are decoded, not shown (a seek's) */
-    int frames_shown, frames_dropped;
+    int frames_shown, frames_dropped, seek_picture;
     /* Sound. */
     aac_dec *adec;
     int a_open, a_rate, a_chans;
@@ -638,6 +638,7 @@ static void media_seek(media_t *m, double t) {
     m->vnext = t;
     m->need_key = 1;
     m->show_from = t;
+    m->seek_picture = 1;
     m->ended = 0;
     m->flushed = 0;
     if (m->vdec) { h264_close(m->vdec); h264_open(m->vdec); }
@@ -800,7 +801,7 @@ static int media_video_step(media_t *m) {
                     h264_frame(m->vdec, &p);
                     continue;
                 }
-                if (m->playing ? tp > now + 0.01 : (m->frames_shown && tp > m->position + 0.01)) return 0;
+                if (m->playing ? tp > now + 0.01 : (m->frames_shown && !m->seek_picture && tp > m->position + 0.01)) return 0;
                 h264_frame(m->vdec, &p);
                 long long np;
                 if (m->playing && tp < now - 0.1 && h264_peek(m->vdec, &np) && (double)np / 1000000.0 <= now) {
@@ -809,6 +810,7 @@ static int media_video_step(media_t *m) {
                 }
                 if (m->on_picture) m->on_picture(m->on_ctx, &p);
                 media_convert(m, &p);
+                m->seek_picture = 0;
                 m->frames_shown++;
                 return 1;
             }

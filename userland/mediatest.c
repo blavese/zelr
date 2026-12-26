@@ -192,6 +192,14 @@ int main(void) {
     int rest = nseen == 15;
     for (int i = 0; i < nseen && rest; i++) if (seen[i] != 15 + i) rest = 0;
     okn("and the rest follow in order", rest, nseen);
+    /* Between pictures, a paused seek must refresh the old still without
+       starting the clock or continuing to show more pictures. */
+    media_pause(&med);
+    nseen = 0;
+    media_seek(&med, 0.51);
+    for (int i = 0; i < 8; i++) media_step(&med);
+    okn("a paused seek between frames shows the next picture once",
+        !med.playing && nseen == 1 && seen[0] == 16, nseen ? seen[0] : -1);
     media_remove(&med, 0, 0, 0.5);
     nr = media_buffered(&med, 0, r, 4);
     okn("taking out the first half leaves what is buffered starting there (ms)", nr == 1 && r[0] > 0.49 && r[0] < 0.51,

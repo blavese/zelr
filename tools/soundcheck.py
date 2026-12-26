@@ -11,6 +11,7 @@ and every one of those steps will report success. The only thing that cannot
 be faked is a waveform at the frequency that was asked for.
 
   python tools/soundcheck.py
+  python tools/soundcheck.py --ac97
 """
 import os
 import struct
@@ -160,14 +161,19 @@ def main():
         if os.path.exists(stale):
             os.remove(stale)
 
-    vm = Guest(DISK, memory=256, machine="q35", extra=AUDIO)
+    ac97 = "--ac97" in sys.argv
+    audio = AUDIO[:2] + ["-device", "AC97,audiodev=a0"] if ac97 else AUDIO
+    vm = Guest(DISK, memory=256, machine="q35", extra=audio)
     boot = ""
     try:
         vm.wait_boot()
         boot = vm.serial()
-        c.add("an hd audio controller is found", "sound   hda" in boot)
-        c.add("and a route out of the codec", "converter" in boot
-              and "into pin" in boot)
+        if ac97:
+            c.add("an Intel AC97 controller is found", "sound   ac97" in boot)
+        else:
+            c.add("an hd audio controller is found", "sound   hda" in boot)
+            c.add("and a route out of the codec", "converter" in boot
+                  and "into pin" in boot)
 
         out = vm.run("beep %d %d" % (LOW_HZ, NOTE_MS), timeout=40)
         c.add("a note is played without complaint", "done" in out)

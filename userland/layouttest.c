@@ -461,6 +461,23 @@ int main(void) {
                      img->w);
     }
 
+    {
+        const char *src = "<style>#hero{width:320px;aspect-ratio:16/9;object-fit:cover}"
+            "#portrait{max-height:90px}#banner{width:500px;max-width:220px;height:64px}"
+            "</style><img id=hero src=/a><img id=portrait src=/b><img id=banner src=/c>";
+        nfake = 0;
+        lay(src, 820);
+        picture_at("hero", 200, 200);
+        picture_at("portrait", 100, 200);
+        picture_at("banner", 500, 200);
+        lay(src, 820);
+        const litem *a = image_of(by_id("hero")), *b = image_of(by_id("portrait")), *c = image_of(by_id("banner"));
+        ok("a square photo fills a widescreen card", a && a->w == 320 && a->h == 180);
+        ok("max-height scales an image's auto width", b && b->w == 45 && b->h == 90);
+        ok("max-width leaves an explicit height intact", c && c->w == 220 && c->h == 64);
+        nfake = 0;
+    }
+
     /* --- what a width means -----------------------------------------------
      *
      * border-box is what nearly every page written this decade sets on

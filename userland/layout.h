@@ -2413,8 +2413,12 @@ static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
     if (w < 0) w = (int)((long long)h * rw / rh);
     else if (h < 0) h = (int)((long long)w * rh / rw);
     if (st->max_width >= 0 && w > st->max_width && !(L->measuring && st->width_pct)) {
-        h = (int)((long long)h * st->max_width / (w > 0 ? w : 1));
+        if (st->height < 0) h = (int)((long long)h * st->max_width / (w > 0 ? w : 1));
         w = st->max_width;
+    }
+    if (st->max_height >= 0 && h > st->max_height) {
+        if (st->width < 0) w = (int)((long long)w * st->max_height / h);
+        h = st->max_height;
     }
     if (w > L->line_width && L->line_width > 0) {
         h = (int)((long long)h * L->line_width / w);
@@ -2658,12 +2662,21 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                     int rw = iw, rh = ih;
                     int cw_ = (L->measuring && st.width_pct) ? -1 : st.width;
                     int ch_ = st.height;
+                    if (st.ratio_w > 0 && st.ratio_h > 0) {
+                        rw = st.ratio_w;
+                        rh = st.ratio_h;
+                        if (cw_ < 0 && ch_ < 0) cw_ = iw;
+                    }
                     if (cw_ > 0 && ch_ > 0) { iw = cw_; ih = ch_; }
                     else if (cw_ > 0) { ih = (int)((long long)rh * cw_ / (rw > 0 ? rw : 1)); iw = cw_; }
                     else if (ch_ > 0) { iw = (int)((long long)rw * ch_ / (rh > 0 ? rh : 1)); ih = ch_; }
                     if (st.max_width >= 0 && iw > st.max_width && !(L->measuring && st.width_pct)) {
-                        ih = (int)((long long)ih * st.max_width / (iw > 0 ? iw : 1));
+                        if (ch_ < 0) ih = (int)((long long)ih * st.max_width / (iw > 0 ? iw : 1));
                         iw = st.max_width;
+                    }
+                    if (st.max_height >= 0 && ih > st.max_height) {
+                        if (cw_ < 0) iw = (int)((long long)iw * st.max_height / ih);
+                        ih = st.max_height;
                     }
 
                     /* A positioned one is as big as it says, however wide the
@@ -2672,7 +2685,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                        window and centred by a translate. */
                     if (iw > L->line_width && iw > 0
                         && st.position != POS_ABSOLUTE && st.position != POS_FIXED) {
-                        ih = ih * L->line_width / iw;
+                        ih = (int)((long long)ih * L->line_width / iw);
                         iw = L->line_width;
                     }
                     if (ih < 1) ih = 1;
@@ -2728,6 +2741,10 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                     const char *ah = dom_attr(d, at, "height");
                     int fw = st.width >= 0 ? st.width : aw ? lay_number(aw) : 0;
                     int fh = st.height >= 0 ? st.height : ah ? lay_number(ah) : 0;
+                    if (st.ratio_w > 0 && st.ratio_h > 0) {
+                        if (fw > 0 && st.height < 0) fh = (int)((long long)fw * st.ratio_h / st.ratio_w);
+                        else if (fh > 0 && st.width < 0) fw = (int)((long long)fh * st.ratio_w / st.ratio_h);
+                    }
                     if (fw > L->line_width) { if (fh > 0) fh = fh * L->line_width / fw; fw = L->line_width; }
                     const char *alt = dom_attr(d, at, "alt");
                     if (fw >= 24 && fh >= 16) {

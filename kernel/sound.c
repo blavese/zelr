@@ -15,6 +15,7 @@
 #include "sound.h"
 #include "hda.h"
 #include "ens.h"
+#include "ac97.h"
 #include "heap.h"
 #include "string.h"
 #include "printf.h"
@@ -34,39 +35,33 @@
    overwrite the sample the hardware is reading at that instant. */
 #define GUARD_FRAMES 256
 
-/* Which controller answered.
- *
- * Two, and they have nothing in common but the shape of the problem: a
- * buffer that plays forever and a position to stay ahead of. HD Audio is
- * what every machine made this century has and what QEMU offers; the
- * Ensoniq is what VMware gives a guest whose kind it does not recognise,
- * which is this one. Picking between them here rather than inside each
- * driver means everything below is written once. */
-typedef enum { SND_NONE, SND_HDA, SND_ENS } snd_dev_t;
+/* All drivers expose a circular stereo PCM buffer and a byte cursor. */
+typedef enum { SND_NONE, SND_HDA, SND_ENS, SND_AC97 } snd_dev_t;
 static snd_dev_t device;
 
 static u32 snd_rate(void) {
-    return device == SND_HDA ? hda_rate() : device == SND_ENS ? ens_rate() : 0;
+    return device == SND_HDA ? hda_rate() : device == SND_ENS ? ens_rate() : device == SND_AC97 ? 48000 : 0;
 }
 static u32 snd_channels(void) {
     return device == SND_HDA ? hda_channels()
-         : device == SND_ENS ? ens_channels() : 0;
+         : device == SND_ENS ? ens_channels() : device == SND_AC97 ? 2 : 0;
 }
 static u32 snd_frame_bytes(void) {
     return device == SND_HDA ? hda_frame_bytes()
-         : device == SND_ENS ? ens_frame_bytes() : 0;
+         : device == SND_ENS ? ens_frame_bytes() : device == SND_AC97 ? 4 : 0;
 }
 static u32 snd_position(void) {
     return device == SND_HDA ? hda_position()
-         : device == SND_ENS ? ens_position() : 0;
+         : device == SND_ENS ? ens_position() : device == SND_AC97 ? ac97_position() : 0;
 }
 static const char *snd_name(void) {
     return device == SND_HDA ? hda_describe()
-         : device == SND_ENS ? ens_describe() : "none";
+         : device == SND_ENS ? ens_describe() : device == SND_AC97 ? "ac97 Intel ICH" : "none";
 }
 static bool snd_start(void *buf, u32 bytes, u32 rate) {
     return device == SND_HDA ? hda_start(buf, bytes, rate)
-         : device == SND_ENS ? ens_start(buf, bytes, rate) : false;
+         : device == SND_ENS ? ens_start(buf, bytes, rate)
+         : device == SND_AC97 && ac97_start(buf, bytes);
 }
 
 static bool  ready;
@@ -394,15 +389,7 @@ bool sound_init(void) {
     ready = false;
     device = SND_NONE;
 
-    /* HD Audio first, because a machine that has both has the better one.
-       Nothing here depends on the order beyond that. */
-    if (hda_init())      device = SND_HDA;
-    else if (ens_init()) device = SND_ENS;
-    else return false;
-
-    frame_bytes = snd_frame_bytes();
-    if (!frame_bytes) { device = SND_NONE; return false; }
-    ring_bytes = RING_FRAMES * frame_bytes;
+    ring_bytes = RING_FRAMES * 4;
 
     /* On a 128-byte boundary: HD Audio's buffer descriptors must start on
        one, and the heap gives eight. QEMU reads from anywhere; a controller
@@ -417,7 +404,14 @@ bool sound_init(void) {
        and cannot produce this one at all. sound_rate reports what happened
        rather than what was wanted, and everything that makes a sound reads
        it. */
-    if (!snd_start(ring, ring_bytes, 48000)) { device = SND_NONE; return false; }
+    for (snd_dev_t try = SND_HDA; try <= SND_AC97; try++) {
+        if (!(try == SND_HDA ? hda_init() : try == SND_ENS ? ens_init() : ac97_init())) continue;
+        device = try;
+        frame_bytes = snd_frame_bytes();
+        if (frame_bytes == 4 && snd_start(ring, ring_bytes, 48000)) break;
+        device = SND_NONE;
+    }
+    if (device == SND_NONE) { kfree(raw); ring = 0; return false; }
 
     played = written = zeroed = 0;
     last_pos = snd_position() % ring_bytes;

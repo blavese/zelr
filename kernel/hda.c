@@ -343,12 +343,12 @@ static void route_open(void) {
 }
 
 /* The audio function group, and every widget under it. */
-static bool find_route(void) {
+static bool find_route(int minimum) {
     u32 sub = param(0, P_NODE_COUNT);
     u8 first_fg = (u8)((sub >> 16) & 0xFF);
     u8 n_fg = (u8)(sub & 0xFF);
 
-    for (u8 fg = first_fg; fg < first_fg + n_fg; fg++) {
+    for (unsigned fg = first_fg; fg < first_fg + n_fg && fg < 256; fg++) {
         if ((param(fg, P_FUNC_TYPE) & 0xFF) != 1) continue;   /* not audio */
 
         afg_nid = fg;
@@ -360,23 +360,37 @@ static bool find_route(void) {
         u8 n_w = (u8)(wsub & 0xFF);
         if (!n_w || n_w > MAX_WIDGETS) n_w = MAX_WIDGETS;
 
-        int best = 0;
-        u8 best_pin = 0;
-        for (u8 w = first_w; w < first_w + n_w; w++) {
-            int s = pin_score(w);
-            if (s > best) { best = s; best_pin = w; }
+        /* Prefer a proven path over guessing that the first DAC feeds
+           the highest ranked pin. Some laptops expose unwired speakers. */
+        int scores[MAX_WIDGETS], best = 0;
+        u8 best_pin = 0, dac = 0;
+        if (first_w + n_w > 256) n_w = 256 - first_w;
+        for (int i = 0; i < n_w; i++) {
+            int score = scores[i] = pin_score(first_w + i);
+            if (score > best) { best = score; best_pin = first_w + i; }
         }
-        if (!best_pin) continue;
-
-        u8 dac = 0;
-        route_n = 0;
-        if (route_from(best_pin, 0)) dac = route[route_n - 1];
-        else {
+        if (!best_pin || best < minimum) continue;
+        while (best >= minimum) {
+            int next = 0;
+            for (int i = 0; i < n_w; i++) {
+                if (scores[i] == best && route_from(first_w + i, 0)) {
+                    best_pin = first_w + i;
+                    dac = route[route_n - 1];
+                    break;
+                }
+                if (scores[i] < best && scores[i] > next) next = scores[i];
+            }
+            if (dac) break;
+            best = next;
+        }
+        if (!dac) {
+            if (minimum > 1) continue;
+            through[0] = 0;
             /* No connection list worth following. Some codecs wire a single
                converter straight to the pin and do not describe it, so take
                the first converter there is. (QEMU's does describe it: its
                pin 3 names converter 2.) */
-            for (u8 w = first_w; w < first_w + n_w; w++)
+            for (unsigned w = first_w; w < first_w + n_w; w++)
                 if (widget_type(w) == WIDGET_DAC) { dac = w; break; }
             route[0] = best_pin;
             route[1] = dac;
@@ -489,15 +503,18 @@ bool hda_init(void) {
 
     if (!start_rings()) { bb_log("hda: rings would not start"); return false; }
 
-    /* Whichever codec answered. There is usually one. */
+    /* A display codec can answer before the analog speaker codec. */
     u16 answered = r16(STATESTS);
-    if (!answered) { bb_log("hda: no codec answered, statests 0"); return false; }
-    for (u8 i = 0; i < 15; i++)
-        if (answered & (1u << i)) { codec_addr = i; break; }
-
+    bool found = false;
+    for (int pass = 0; pass < 2 && !found; pass++) {
+        for (u8 i = 0; i < 15; i++) {
+            if (!(answered & (1u << i))) continue;
+            codec_addr = i;
+            if (find_route(pass ? 1 : 80)) { found = true; break; }
+        }
+    }
+    if (!found) { bb_log("hda: no output route, statests %x", (u32)answered); return false; }
     u32 vendor = param(0, P_VENDOR);
-    if (!find_route()) { bb_log("hda: codec %d vendor %x, no route out", (u32)codec_addr, vendor); return false; }
-
     present = true;
     kformat(described, sizeof described,
             "hda codec %x:%x, converter %d into pin %d",
@@ -585,7 +602,7 @@ bool hda_test_route(bool (*fn)(u8 nid, u32 payload, u32 *out), u8 *pin, u8 *dac)
     test_codec = fn;
     codec_addr = 0;
     pin_nid = dac_nid = 0;
-    bool found = find_route();
+    bool found = find_route(1);
     *pin = pin_nid;
     *dac = dac_nid;
     test_codec = was;

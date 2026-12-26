@@ -87,8 +87,8 @@ runs on the machine zelr boots.
 
 ## running it on Windows
 
-To run 0.232.4, download **zelr.iso** from the
-[release page](https://github.com/blavese/zelr/releases/tag/v0.232.4)
+To run 0.232.5, download **zelr.iso** from the
+[release page](https://github.com/blavese/zelr/releases/tag/v0.232.5)
 and boot it as a virtual DVD in QEMU. Give the machine at least 512 MiB
 for browsing and attach Intel HD Audio for sound. From the directory
 where the ISO is saved, with QEMU on the path, run
@@ -458,7 +458,7 @@ stopping, and a program asks how much room there is and how much is still
 queued (`sound_info`), so the music player keeps only a third of a second in
 it and its Stop is still heard to stop.
 
-There is a second controller, because HD Audio is not what a virtual machine
+There is also an Ensoniq driver, because HD Audio is not what a virtual machine
 necessarily offers: VMware hands a guest whose kind it does not recognise an
 Ensoniq AudioPCI, and it does not recognise a system written from scratch. The
 ES1370 and the ES1371 are one design with the front end swapped — the same
@@ -468,6 +468,11 @@ QEMU has only the ES1370, so the ES1371's start-up is run in the self test
 against a chip simulated from its manual.
 One of them plays the buffer and never says how far through it is, so when the
 position register does not move the kernel keeps time for it instead.
+
+Zelr also supports Intel 82801AA AC'97 (8086:2415) stereo output at 48 kHz.
+Enable an emulated sound card and host audio output in the VM settings.
+The kernel tries HD Audio, Ensoniq and then AC'97 until a stream starts.
+Run `python tools/soundcheck.py --ac97` to measure its output in QEMU.
 
 **Storage** is NVMe, AHCI and ATA. NVMe is what a laptop bought this decade
 has instead of the other two, and it is reached the way the specification
@@ -1711,7 +1716,7 @@ pages that do both from the host, and checks what the element told, the
 colours in its box and the sound at the card.
 
 **Media controls.** A page's audio or video element with `controls` gets a
-bar below the page. Click the timeline to seek. Next switches between players. Ctrl+K plays or pauses,
+bar below the page. Click or drag the timeline to seek. Next switches between players. Ctrl+K plays or pauses,
 Ctrl+M mutes, Ctrl+Left and Ctrl+Right move ten seconds, and Ctrl+Up and
 Ctrl+Down change the volume. Use the shortcuts with the cursor outside text
 fields. One player at a time has the sound card. Silent and muted videos
@@ -1732,6 +1737,14 @@ while waiting for the first frame.
 **YouTube playback is experimental.** Click a video title or thumbnail to
 load the full watch page directly. Zelr requests playback once when the
 player has video metadata. If YouTube waits for input, click Play.
+Videos opened from the feed or search fill the browser window once decoded.
+Click the picture to pause or resume. Use Page and Video, or Ctrl+T, to
+switch between the site and the window-sized picture.
+The bottom bar shows Zelr's own playback controls. Click or drag the
+timeline to jump, or use Ctrl+Left and Ctrl+Right for ten-second steps.
+A jump outside the buffered range can wait for YouTube to supply more data.
+When the home page has no recommendations, a labeled shelf shows real
+search results for nature documentaries.
 Ctrl+R opens the reader for descriptions and comments. Ctrl+U returns
 to the original site. Use 1 GiB of guest RAM and Intel HD Audio as above.
 

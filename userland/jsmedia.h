@@ -1549,7 +1549,7 @@ static int jd_media_due(void) {
         else if (d->m.file && media_file_want(&d->m, &from, &len)) return 0;
         if (d->m.playing) return 1;
         /* An audio-only element will never have a first picture. */
-        if (d->ready >= JM_METADATA && !d->m.frames_shown && best < 0)
+        if (d->ready >= JM_METADATA && (!d->m.frames_shown || (d->m.seek_picture && d->vw && d->ready >= JM_CURRENT && !d->m.ended)) && best < 0)
             for (int k = 0; k < MEDIA_SOURCES; k++)
                 if (d->m.src[k].kind & MP4_VIDEO) best = 2;
     }
