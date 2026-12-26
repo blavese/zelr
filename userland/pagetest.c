@@ -1590,6 +1590,31 @@ int main(void) {
                " for (var j = 0; j < 1000; j++) if (customElements.get('x-el-' + j)) made++;"
                " document.title = made + ' ' + (document.createElement('x-el-999') instanceof HTMLElement);</script></body>"),
         "1000 true");
+    {
+        load("<body><video id=v></video><script>var v=document.getElementById('v');"
+             "v.onratechange=function(){document.title='rate';v.volume=.5};"
+             "v.onvolumechange=function(){document.title+=' then volume'};</script>");
+        char err[128];
+        run_scripts(&page, err, sizeof(err), 0);
+        int node = dom_by_id(&page, "v");
+        jd_mq_add(0, node, "ratechange");
+        for (int i = 1; i < JD_MQ; i++) jd_mq_add(0, node, "");
+        jd_J.ran_out = 1;
+        jd_media_pump();
+        jd_J.ran_out = 0;
+        ok("media events survive a spent script turn", jd_mq_n == JD_MQ);
+        jd_media_pump();
+        ok("a full media queue keeps the handler's new event for the next turn",
+           jd_mq_n == 1 && page.title >= 0 && same_text(page.arena + page.title, "rate"));
+        jd_media_pump();
+        oks("queued media handlers run once in order",
+            page.title >= 0 ? page.arena + page.title : "", "rate then volume");
+    }
+    oks("media playback rates and fastSeek are available before loading",
+        titled("<body><video id=v></video><script>var v=document.getElementById('v');"
+               "v.playbackRate=1.5; var reason=''; try{v.playbackRate=-2}catch(e){reason=e.name}"
+               "document.title=[v.playbackRate,v.defaultPlaybackRate,typeof v.fastSeek,reason].join(' ');</script>"),
+        "1.5 1 function NotSupportedError");
     oks("new Audio makes an <audio>, which says what it can play",
         titled("<body><script>var a = new Audio(); document.title = [a.tagName, a instanceof HTMLAudioElement,"
                " a.preload, a.paused, a.canPlayType('audio/mp4; codecs=\"mp4a.40.2\"'), a.canPlayType('audio/ogg'),"
@@ -4346,7 +4371,7 @@ int main(void) {
              "v.addEventListener('ended', function () { var q = v.getVideoPlaybackQuality();"
              " var line = info.join(' ') + '|' + log.join(',') + '|' + [v.currentTime.toFixed(2), v.paused, v.ended,"
              " q.totalVideoFrames, q.droppedVideoFrames].join(' ');"
-             " if (++round === 1) { first = line; log = []; info = []; v.currentTime = 0.5; v.play(); return; }"
+             " if (++round === 1) { first = line; log = []; info = []; v.fastSeek(0.5); v.play(); return; }"
              " document.title = 'done|' + first + '#' + line; });"
              "v.src = URL.createObjectURL(ms);"
              "</script></body>");

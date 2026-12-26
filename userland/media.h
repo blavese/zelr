@@ -67,7 +67,7 @@ typedef struct {
     double position;                     /* the playing position, seconds */
     int playing, ended, seeking;
     int eos, flushed;                    /* the page said the stream has ended; the decoder emptied */
-    double volume;
+    double volume, speed;
     int muted;
     int no_sound;                        /* another element has the card: played on the clock */
     /* Video. */
@@ -135,6 +135,7 @@ static void media_open(media_t *m) {
     for (int i = 0; i < (int)sizeof(*m); i++) ((volatile u8 *)m)[i] = 0;
     m->duration = 0.0 / 0.0;
     m->volume = 1;
+    m->speed = 1;
     m->test_clock = -1;
     m->need_key = 1;                     /* the parameter sets go in before the first picture */
     media_sound_setup();
@@ -654,14 +655,14 @@ static double media_clock(media_t *m) {
         int queued = sound_info(&snd) == 0 ? (int)snd.queued : 0;
         /* Two interpolation samples alone can never reach the device. */
         if (m->qlen > 2 || queued > 0) {
-            double t = m->a_end - (double)m->qlen / m->a_rate - (media_dev_rate ? (double)queued / media_dev_rate : 0);
+            double t = m->a_end - (double)m->qlen / m->a_rate - (media_dev_rate ? (double)queued * m->speed / media_dev_rate : 0);
             if (t < m->position) t = m->position;
             m->clock_pos = t;
             m->clock_at = now;
             return t;
         }
     }
-    return m->clock_pos + (now - m->clock_at);
+    return m->clock_pos + (now - m->clock_at) * m->speed;
 }
 
 static void replay_keep(media_t *m, const h264_picture *p) {
@@ -765,6 +766,27 @@ __attribute__((unused)) static void media_pause(media_t *m) {
     m->a_end = m->position;
 }
 
+/* Source frames consumed per device frame, in 16.16 fixed point.
+   Resampling changes pitch along with speed. The device queue is measured
+   in wall time, while the decode queue remains in source samples. */
+static u32 media_sample_step(const media_t *m) {
+    int output = media_dev_rate ? media_dev_rate : m->a_rate;
+    if (!output) return 65536;
+    double step = 65536.0 * m->a_rate * m->speed / output;
+    return step < 1 ? 1 : (u32)(step + 0.5);
+}
+
+static inline void media_set_speed(media_t *m, double speed) {
+    if (!(speed >= 0.25 && speed <= 4) || speed == m->speed) return;
+    /* Freeze at the audible sample before discarding any output committed
+       with the old step. Keep the decoder, picture and buffered ranges. */
+    int resume = m->playing;
+    if (resume) media_pause(m);
+    m->speed = speed;
+    if (m->a_open) m->step = media_sample_step(m);
+    if (resume) media_play(m);
+}
+
 /* Sound up to a little ahead of the clock, from every audio source. */
 static void media_sound_step(media_t *m) {
     if (!media_have_sound || m->test_clock >= 0 || m->no_sound) return;
@@ -787,7 +809,7 @@ static void media_sound_step(media_t *m) {
                 m->a_chans = m->adec->channels;
             }
             m->a_open = 1;
-            m->step = (u32)(((u64)m->a_rate << 16) / (u32)(media_dev_rate ? media_dev_rate : m->a_rate));
+            m->step = media_sample_step(m);
             m->a_end = m->position;
         }
         static short pcm[1024 * AAC_MAX_CH];
@@ -844,7 +866,11 @@ static void media_sound_step(media_t *m) {
             }
             made++;
             m->frac += m->step;
-            while (m->frac >= 0x10000) { m->frac -= 0x10000; m->qhead = (m->qhead + 1) % MEDIA_QUEUE; m->qlen--; }
+            int consumed = (int)(m->frac >> 16);
+            m->frac &= 0xffff;
+            if (consumed > m->qlen) consumed = m->qlen;
+            m->qhead = (m->qhead + consumed) % MEDIA_QUEUE;
+            m->qlen -= consumed;
         }
         if (!made) break;
         sound_write(out, made);

@@ -132,6 +132,26 @@ static void on_pes(void *ctx, int type, long long pts, const u8 *p, int n) {
 }
 
 int main(void) {
+    media_open(&med);
+    med.test_clock = 10;
+    media_play(&med);
+    med.test_clock = 11;
+    media_set_speed(&med, 2);
+    ok("a rate change preserves the playhead", media_clock(&med) == 1 && med.playing);
+    med.test_clock = 12;
+    ok("two seconds of media pass in one second", media_clock(&med) == 3);
+    media_pause(&med);
+    media_set_speed(&med, 0.5);
+    med.test_clock = 18;
+    ok("a paused speed change stays paused", media_clock(&med) == 3 && !med.playing);
+    media_seek(&med, 72);
+    media_play(&med);
+    med.test_clock = 20;
+    ok("a seek retains half speed", media_clock(&med) == 73);
+    media_set_speed(&med, 0);
+    media_set_speed(&med, 5);
+    ok("unsupported speeds leave the last working rate intact", med.speed == 0.5);
+    media_close(&med);
     /* 8-bit mono with a padded one-byte metadata chunk. */
     static u8 wave[] = {
         'R','I','F','F',50,0,0,0,'W','A','V','E','J','U','N','K',1,0,0,0,7,0,

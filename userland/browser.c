@@ -6580,7 +6580,7 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
         int tail = m->duration > 0 && end >= m->duration - 0.1;
         /* Ask the player for more while there are still seconds left.
            A single late timeupdate used to arrive after the audio ran dry. */
-        watch_end = tail ? m->duration : end - 2.5;
+        watch_end = tail ? m->duration : end - 2.5 * (m->speed > 1 ? m->speed : 1);
         /* Keep progress events and completed fetches moving even when
            the entire current clip is buffered. */
         watch_until = now + (jd_requests_under_way() ? 8 : 20);
@@ -6787,9 +6787,38 @@ static void jump_key(u32 k) {
     jump_text[jump_len] = jump_error = 0;
 }
 
+/* Use the same setter as the page so a site's controls see ratechange.
+   A click cycles through the presets. Brackets stop at either end. */
+static void player_speed(int direction) {
+    jdmedia *d = &jd_media[player];
+    int quarter = (int)(d->m.speed * 4 + 0.5);
+    if (!direction) quarter = quarter >= 8 ? 2 : quarter + 1;
+    else quarter += direction;
+    if (quarter < 2) quarter = 2;
+    if (quarter > 8) quarter = 8;
+    jval rate = js_num(quarter / 4.0);
+    nat_media_set_rate(&jd_J, js_from_obj(d->el), &rate, 1);
+}
+
+static void player_speed_label(double speed, char *label) {
+    int n = 0, value = (int)(speed * 100 + 0.5);
+    label[n++] = '0' + value / 100;
+    if (value % 100) {
+        label[n++] = '.';
+        label[n++] = '0' + value / 10 % 10;
+        if (value % 10) label[n++] = '0' + value % 10;
+    }
+    label[n++] = 'x';
+    label[n] = 0;
+}
+
 static int player_key(u32 raw) {
     if (player < 0 || !KEY_CTRL(raw)) return 0;
     int key = KEY_CODE(raw);
+    if (key == '[' || key == ']') {
+        player_speed(key == '[' ? -1 : 1);
+        return 1;
+    }
     int cmd = key_ctrl_letter(raw) == 'k' ? JM_TOGGLE : key_ctrl_letter(raw) == 'm' ? JM_MUTE :
               key == KEY_LEFT ? JM_BACK : key == KEY_RIGHT ? JM_FORWARD :
               key == KEY_UP ? JM_MORE : key == KEY_DOWN ? JM_LESS : -1;
@@ -6832,8 +6861,21 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
         }
         x += bw + 3;
     }
+    int info_w = d->m.duration >= 3600 ? 246 : 204;
+    if (w - x >= info_w + 150) {
+        char label[8];
+        player_speed_label(d->m.speed, label);
+        int over = ui_hit(in, x, y, 60, UI_ROW);
+        rect(s, x, y + 1, 60, UI_ROW - 2, over ? t->accent : t->raised);
+        face_centred(s, x, y, 60, UI_ROW, label, t->fg, UI_FACE_BODY);
+        if (over && in->released && scrub < 0) {
+            in->released = 0;
+            player_speed(0);
+            changed = 1;
+        }
+        x += 63;
+    }
     if (w - x >= 150) {
-        int info_w = d->m.duration >= 3600 ? 246 : 204;
         int show_info = w - x >= info_w + 86;
         int left = x + (show_info ? info_w : 10), span = w - left - 14;
         double duration = d->m.duration, at = jd_media_now(player);
@@ -6957,7 +6999,7 @@ int main(int argc, char **argv) {
     int last_hover = -2;
     int dirty = 1;              /* something changed and a frame is owed */
     int video_due = 0;          /* a video has a new frame (draw_video_frames) */
-    int player_stamp = -1;
+    int player_stamp = -1, speed_stamp = -1;
 
     /* Started on something, which may equally be an address or a thing to
        look for: `browser an operating system` should search for one. */
@@ -7528,7 +7570,12 @@ int main(int argc, char **argv) {
             int stamp = (pos >= 0 && pos < 3600000 ? (int)pos : 0) * 256 +
                         d->paused + 2 * d->m.muted + 4 * d->waiting + 8 * !!d->error +
                         16 * (int)(d->m.volume * 10);
-            if (player_stamp != stamp) { dirty = 1; player_stamp = stamp; }
+            int speed = (int)(d->m.speed * 100 + 0.5);
+            if (player_stamp != stamp || speed_stamp != speed) {
+                dirty = 1;
+                player_stamp = stamp;
+                speed_stamp = speed;
+            }
         }
         if (in.mx != last_mx || in.my != last_my) dirty = 1;
         if (in.nkeys || in.pressed || in.released || in.middle_pressed || in.middle_released || in.right_pressed

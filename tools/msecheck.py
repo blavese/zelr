@@ -32,8 +32,8 @@ What going wrong would look or sound like:
   no sound, or the wrong rate           silence, or the wrong pitch
 
   python tools/msecheck.py [--keep]
-  python tools/msecheck.py --jump         seek with Ctrl+J and check resumed stereo output
-  python tools/msecheck.py --long         90 seconds of pictures and stereo tone
+  python tools/msecheck.py --jump [--speed]   seek with Ctrl+J and check resumed stereo output
+  python tools/msecheck.py --long [--speed | --slow]   90 seconds of pictures and stereo tone
   python tools/msecheck.py --serve PORT     (the page and segments, for the host browser)
 """
 import http.server
@@ -364,7 +364,7 @@ def serve(port=0):
     return httpd, frames, w, h, seconds
 
 
-def long_playback(jump=False):
+def long_playback(jump=False, speed=False, slow=False):
     """Separate sustained playback from external service availability."""
     build_once()
     film, frames, samples, rate, _ = muxed_file("H264D_COLOURS", 10, 90, repeats=45)
@@ -374,6 +374,11 @@ def long_playback(jump=False):
 v.addEventListener('playing', function () { fetch('/mse-note?started'); });
 v.addEventListener('seeked', function () { fetch('/mse-note?at-' + Math.floor(v.currentTime)); });
 """ if jump else b""
+    playback_rate = 0.75 if slow else 1.5 if speed else 1
+    if playback_rate != 1:
+        events += ("v.playbackRate = %s;\n" % playback_rate).encode("ascii")
+        if jump:
+            events += b"v.onratechange = function () { fetch('/mse-note?speed-' + v.playbackRate); };\n"
     Handler.files["/play.html"] = (b"""<title>long film</title><video controls id=v width=640 height=352></video>
 <script>
 var v = document.getElementById('v'), waits = 0;
@@ -395,11 +400,18 @@ v.play();
             time.sleep(7)
             vm.type("browser http://10.0.2.2:%d/play.html\n" % httpd.server_address[1])
             deadline = time.monotonic() + (30 if jump else 150)
-            while not NOTES and time.monotonic() < deadline:
+            while (("started" not in NOTES) if jump else not NOTES) and time.monotonic() < deadline:
                 time.sleep(0.25)
             if jump:
                 if "started" not in NOTES:
                     raise SystemExit("FAIL video did not start")
+                if speed:
+                    vm.monitor().send("sendkey ctrl-bracket_right", settle=0.6)
+                    deadline = time.monotonic() + 6
+                    while "speed-1.75" not in NOTES and time.monotonic() < deadline:
+                        time.sleep(0.2)
+                    if "speed-1.75" not in NOTES:
+                        raise SystemExit("FAIL speed shortcut " + repr(NOTES))
                 vm.monitor().send("sendkey ctrl-j", settle=0.4)
                 vm.type("1:12\n")
                 deadline = time.monotonic() + 15
@@ -412,7 +424,9 @@ v.play();
             vm.stop()
         if jump:
             hz, left, right = read_stereo(WAV)
-            for channel in (left, right):
+            for channel, tone in [(left, 440), (right, 660)]:
+                if speed and not close_to(pitch_of(channel[-3*hz:], hz), tone * 1.75, 0.03):
+                    raise SystemExit("FAIL stereo pitch after rate change and seek")
                 if not any(b - a >= 2 * hz for a, b in runs(channel[-3*hz:], hz, floor=500, quiet=0.1)):
                     raise SystemExit("FAIL missing stereo audio after seek")
             print("PASS Ctrl+J sought to 1:12 and both audio channels continued")
@@ -420,8 +434,10 @@ v.play();
         if NOTES != ["%d_0_0" % frames]:
             raise SystemExit("FAIL expected %d frames, zero drops and waits, got %r" % (frames, NOTES))
         hz, left, right = read_stereo(WAV)
-        expected = samples * 1024 / rate
-        for channel in (left, right):
+        expected = samples * 1024 / rate / playback_rate
+        for channel, tone in [(left, 440), (right, 660)]:
+            if playback_rate != 1 and not close_to(pitch_of(channel, hz), tone * playback_rate, 0.03):
+                raise SystemExit("FAIL pitch at %sx" % playback_rate)
             spans = runs(channel, hz, floor=500, quiet=0.1)
             if len(spans) != 1 or abs((spans[0][1] - spans[0][0]) / hz - expected) > 0.3:
                 raise SystemExit("FAIL expected %.2fs continuous audio, got %r" % (expected, spans[:10]))
@@ -436,7 +452,9 @@ v.play();
 
 def main():
     if "--long" in sys.argv or "--jump" in sys.argv:
-        return long_playback(jump="--jump" in sys.argv)
+        if "--slow" in sys.argv and ("--jump" in sys.argv or "--speed" in sys.argv):
+            raise SystemExit("--slow is for the long test alone")
+        return long_playback(jump="--jump" in sys.argv, speed="--speed" in sys.argv, slow="--slow" in sys.argv)
     if "--serve" in sys.argv:
         httpd, frames, w, h, seconds = serve(int(sys.argv[sys.argv.index("--serve") + 1]))
         print("http://127.0.0.1:%d/mse.html (%d pictures %dx%d, %.2fs of sound)"

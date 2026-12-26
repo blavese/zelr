@@ -1774,7 +1774,12 @@ colours in its box and the sound at the card.
 bar below the page. Click or drag the timeline to seek. Next switches between players. Ctrl+K plays or pauses,
 Ctrl+M mutes, Ctrl+Left and Ctrl+Right move ten seconds, and Ctrl+Up and
 Ctrl+Down change the volume. Use the shortcuts with the cursor outside text
-fields. One player at a time has the sound card. Silent and muted videos
+fields. Click the speed button on wider players to cycle through 0.5x to 2x,
+or use Ctrl+[ and Ctrl+] to slow down or speed up in quarter steps.
+The browser resamples audio with the video, so pitch changes with speed.
+Page scripts can set playbackRate from 0.25 to 4 and use fastSeek().
+
+One player at a time has the sound card. Silent and muted videos
 leave it available. Direct MP4, M4A and WAVE links open with controls unless
 the server marks them as downloads. WAVE playback accepts uncompressed
 8-bit or 16-bit PCM, mono or stereo, at 8–48 kHz.

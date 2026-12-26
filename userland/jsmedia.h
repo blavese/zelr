@@ -28,8 +28,7 @@
  * blob: or data: address holds.
  *
  * Not done: sequence mode (taken, and played as segments), append windows
- * (kept, not applied), a playbackRate other than 1 (kept, not applied), and
- * text tracks. */
+ * (kept, not applied), pitch preservation and text tracks. */
 #include "aac.h"
 #include "h264.h"
 #include "media.h"
@@ -89,7 +88,7 @@ static jdsbuf jd_sb[JD_SBUFS];
 /* What is to be told on the next pass: an event for an element (node) or an
    object (to). Static, so what it holds is seen by the collector. */
 static struct { jobj *to; int node; const char *type; } jd_mq[JD_MQ];
-static int jd_mq_n;
+static int jd_mq_head, jd_mq_n;
 static int jd_media_frames_new;     /* a frame the browser has not drawn */
 static int jd_media_resized;        /* a size the layout has not had */
 
@@ -106,9 +105,10 @@ static void jd_media_say(const char *why) {
 
 static void jd_mq_add(jobj *to, int node, const char *type) {
     if (jd_mq_n >= JD_MQ) return;
-    jd_mq[jd_mq_n].to = to;
-    jd_mq[jd_mq_n].node = node;
-    jd_mq[jd_mq_n].type = type;
+    int at = (jd_mq_head + jd_mq_n) % JD_MQ;
+    jd_mq[at].to = to;
+    jd_mq[at].node = node;
+    jd_mq[at].type = type;
     jd_mq_n++;
 }
 
@@ -855,6 +855,8 @@ static void jd_media_load(int node) {
     if (keep_playing) d->paused = 0;
     d->m.muted = jd_attr(node, "muted") != 0;
     jval vol = jd_kept(d->el, jd_k_mvol), mu = jd_kept(d->el, jd_k_mmuted);
+    jval speed = jd_kept(d->el, jd_k_mrate);
+    if (speed.t == JS_NUM) media_set_speed(&d->m, speed.num);
     if (vol.t == JS_NUM) d->m.volume = vol.num;
     if (mu.t == JS_BOOL) d->m.muted = mu.b;
     const char *src = jd_attr(node, "src");
@@ -1162,8 +1164,14 @@ static jval jd_media_set_rate(jctx *J, jval t, jval *a, int n, jstr *key) {
     double v = js_to_num(J, js_arg(a, n, 0));
     if (J->sig != JS_OK) return js_undef();
     if (v != v || v - v != 0) return js_throw(J, JS_ERR_TYPE, "a rate is a finite number", J->error_line);
+    if (v < 0.25 || v > 4)
+        return js_throw_dom(J, "NotSupportedError", "playback speed must be between 0.25 and 4");
     jval was = jd_media_rate(t, key);
     jd_keep(t.obj, key, js_num(v));
+    if (key == jd_k_mrate) {
+        int s = jd_media_of_node(node);
+        if (s >= 0) media_set_speed(&jd_media[s].m, v);
+    }
     if (was.num != v) jd_mq_add(0, node, "ratechange");
     return js_undef();
 }
@@ -1445,7 +1453,14 @@ static int jd_media_pump(void) {
     int told = 0;
     /* What was queued, in order; what that queues waits for the next pass. */
     int count = jd_mq_n;
-    for (int i = 0; i < count && !jd_spent(); i++) {
+    /* Retire only delivered events. A script exhausting its turn used to
+       discard every remaining notification, including play settlements.
+       Release the slot before calling the page so even a full queue can
+       accept the next event raised by its handler. */
+    while (told < count && jd_mq_n && !jd_spent()) {
+        int i = jd_mq_head;
+        jd_mq_head = (i + 1) % JD_MQ;
+        jd_mq_n--;
         jobj *to = jd_mq[i].to;
         int node = jd_mq[i].node;
         const char *type = jd_mq[i].type;
@@ -1460,8 +1475,6 @@ static int jd_media_pump(void) {
         js_drain(&jd_J);
         told++;
     }
-    for (int i = count; i < jd_mq_n; i++) { jd_mq[i - count] = jd_mq[i]; jd_mq[i].to = 0; }
-    jd_mq_n -= count;
     for (int b = 0; b < JD_SBUFS && !jd_spent(); b++)
         if (jd_sb[b].self && jd_sb[b].updating) { jd_sb_work(b); js_drain(&jd_J); told++; }
     jd_media_release_card();
@@ -1480,12 +1493,13 @@ static int jd_media_pump(void) {
             }
             jd_media_ask_end(d);
             int muted = d->m.muted;
-            double volume = d->m.volume;
+            double volume = d->m.volume, speed = d->m.speed;
             d->pic = 0;
             d->pic_w = d->pic_h = d->vw = d->vh = 0;
             media_close(&d->m);
             media_open(&d->m);
             d->m.volume = volume;
+            media_set_speed(&d->m, speed);
             d->m.muted = muted;
             d->url[0] = 0;
             d->bytes = 0;
@@ -1582,7 +1596,7 @@ static void jd_media_reset(void) {
         for (int i = 0; i < (int)sizeof(jd_sb[b]); i++) ((volatile u8 *)&jd_sb[b])[i] = 0;
     }
     for (int i = 0; i < JD_MQ; i++) jd_mq[i].to = 0;
-    jd_mq_n = 0;
+    jd_mq_head = jd_mq_n = 0;
     jd_media_frames_new = 0;
     jd_media_resized = 0;
     jd_media_sound_owner = -1;
@@ -1769,6 +1783,7 @@ static void jd_setup_media(jctx *J) {
         jd_accessor(J, p, "played", nat_media_played, 0);
         jd_accessor(J, p, "srcObject", nat_media_src_object, nat_nothing_js);
         jd_method(J, p, "canPlayType", nat_media_can_play, 1);
+        jd_method(J, p, "fastSeek", nat_media_set_time, 1);
         jd_method(J, p, "play", nat_media_play, 0);
         jd_method(J, p, "pause", nat_media_pause, 0);
         jd_method(J, p, "load", nat_media_load, 0);

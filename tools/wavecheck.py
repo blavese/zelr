@@ -35,6 +35,7 @@ a.addEventListener('canplay', function(){ note('ready'); });
 a.addEventListener('playing', function(){ note('playing'); });
 a.addEventListener('pause', function(){ note('pause'); });
 a.addEventListener('seeked', function(){ if (a.paused && a.currentTime > 7) note('seek'); });
+a.addEventListener('ratechange', function(){ note('speed' + Math.round(100*a.playbackRate)); });
 a.addEventListener('volumechange', function(){ note(a.muted ? 'quiet' : 'gain' + Math.round(100*a.volume)); });
 </script>"""
 
@@ -81,6 +82,11 @@ def main():
             checks.add("Ctrl+K pauses", heard('pause'))
             mon.click(INNER_X + WIN_CW - 48, y)
             checks.add("clicking the timeline seeks while paused", heard('seek'))
+            # The speed control follows six buttons in the single player.
+            mon.click(INNER_X + 374, y)
+            checks.add("the speed button selects 1.25x while paused", heard('speed125'))
+            mon.send('sendkey ctrl-bracket_left', settle=0.4)
+            checks.add("Ctrl+[ restores normal speed", heard('speed100'))
             time.sleep(0.5)
     finally:
         try:
