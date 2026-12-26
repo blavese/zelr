@@ -161,7 +161,9 @@ static hist_t first_history[HIST_MAX];
 static hist_t *hist = first_history;
 static browser_tab tabs[TAB_MAX];
 static int tab_count = 1, tab_index, private_tab;
-enum { TAB_NEW = TAB_MAX, TAB_PRIVATE, TAB_CLOSE };
+enum { TAB_NEW = TAB_MAX, TAB_PRIVATE, TAB_CLOSE, TAB_REOPEN };
+/* Only the last public address and scroll position, never form data. */
+static hist_t closed_page;
 static int tab_request = -1;
 static char tab_url[URL_TEXT];
 static cookie_t spare_jar[CK_MAX];
@@ -4302,6 +4304,7 @@ static int hs_prev(int *e, hs_line *l) {
 
 static void hs_forget(void) {
     if (private_tab) return;
+    memset(&closed_page, 0, sizeof(closed_page));
     mkdir("/home");
     int fd = open(HISTORY, O_WRITE | O_CREATE | O_TRUNC);
     if (fd >= 0) close(fd);
@@ -4701,7 +4704,10 @@ static void browser_settings(int width) {
         remember_visits ? "Saving visits - pause" : "Paused - resume",
         "</a> &nbsp; <a href='about:history'>Manage history</a></div>"
         "<div><b>Tabs</b><p>Ctrl+T opens a tab. Ctrl+W closes it. Ctrl+Tab switches. "
+        "Ctrl+1 through Ctrl+8 select a tab. Ctrl+9 selects the last tab. "
         "Inactive tabs reload when selected. Save your work first.</p>"
+        "<p>Right-click a link to open it in a tab. Ctrl+Shift+T reopens the last closed "
+        "regular page while history is enabled.</p>"
         "<a href='about:settings?private'>New private tab</a> (Ctrl+Shift+P)"
         "<p>Private tabs share temporary cookies until the last private tab closes. "
         "Bookmarks and saved files remain. Sites and your network can still see visits.</p></div>"
@@ -5124,6 +5130,8 @@ static void load(const char *address, int width, int keep_scroll) {
 
 static void push_history(const char *address) {
     if (hist_at >= 0 && hist_at < hist_n) hist[hist_at].scroll = scroll;
+    /* A new branch drops Forward before deciding whether Back is full. */
+    hist_n = hist_at + 1;
     if (hist_n >= HIST_MAX) {
         for (int i = 1; i < HIST_MAX; i++) {
             for (int k = 0; k < URL_TEXT; k++)
@@ -6037,7 +6045,9 @@ static int follow_link(const char *href, const char *joined) {
     if (w_starts_fold(href, "about:") && hist_at >= 0 && w_starts_fold(hist[hist_at].text, "about:")) {
         if (w_same_fold(hist[hist_at].text, OPTIONS_ADDRESS)) {
             if (w_same(href, OPTIONS_ADDRESS "?cookies")) { ck_partitioned = !ck_partitioned; return 1; }
-            if (w_same(href, OPTIONS_ADDRESS "?visits")) { remember_visits = !remember_visits; return 1; }
+            if (w_same(href, OPTIONS_ADDRESS "?visits")) { remember_visits = !remember_visits;
+                memset(&closed_page, 0, sizeof(closed_page));
+                return 1; }
             if (w_same(href, OPTIONS_ADDRESS "?private")) { tab_request = TAB_PRIVATE; return 0; }
         }
         set_address(href);
@@ -6067,12 +6077,12 @@ static int follow_link(const char *href, const char *joined) {
  * link; ...") and what a row did once chosen ("browser menu: copied ..."),
  * which is how menucheck.py finds a row and knows what it did. */
 
-enum { MA_LINK_OPEN, MA_LINK_WINDOW, MA_LINK_COPY, MA_LINK_SAVE,
+enum { MA_LINK_OPEN, MA_LINK_WINDOW, MA_LINK_COPY, MA_LINK_SAVE, MA_LINK_TAB,
        MA_PIC_OPEN, MA_PIC_COPY, MA_PIC_SAVE,
        MA_BACK, MA_FORWARD, MA_RELOAD, MA_PAGE_SAVE, MA_PAGE_COPY,
        MA_SEL_COPY, MA_SEL_LOOKUP, MA_COUNT };
 static const char *const MENU_LABEL[MA_COUNT] = {
-    "open the link", "open it in a new window", "copy the link's address", "save what it links to",
+    "open the link", "open it in a new window", "copy the link's address", "save what it links to", "open in a new tab",
     "open the picture", "copy the picture's address", "save the picture",
     "back", "forward", "reload", "save the page", "copy the page's address",
     "copy", "look it up",
@@ -6117,9 +6127,10 @@ static void menu_build(int li, int node, int x, int y) {
         int play = w_starts_fold(menu_href, "play:"), about = w_starts_fold(menu_href, "about:");
         if (play || menu_link[0]) menu_add(MA_LINK_OPEN);
         if (!play && !about && menu_link[0]) {
-            menu_add(MA_LINK_WINDOW);
+            if (!private_tab) menu_add(MA_LINK_WINDOW);
             menu_add(MA_LINK_COPY);
             menu_add(MA_LINK_SAVE);
+            menu_add(MA_LINK_TAB);
         }
     }
     /* The picture the page draws there, from the source it chose (srcset,
@@ -6224,6 +6235,10 @@ static int menu_do(int act) {
     switch (act) {
     case MA_LINK_OPEN:   return follow_link(menu_href, menu_link);
     case MA_LINK_WINDOW: open_window(menu_link); return 0;
+    case MA_LINK_TAB:
+        tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
+        w_copy(tab_url, URL_TEXT, menu_link, URL_TEXT);
+        return 0;
     case MA_LINK_COPY:   menu_copy("the link's address", menu_link); return 0;
     case MA_LINK_SAVE:   save_address(menu_link); return 0;
     case MA_PIC_OPEN:    return follow_link(menu_pic, menu_pic);
@@ -6279,7 +6294,12 @@ static void tab_dispose_store(jstore *store) {
    its session storage and a title. Never replay POST bodies on activation. */
 static int tab_activate(int request) {
     if (request < 0 || request == tab_index) return 0;
-    int create = request == TAB_NEW || request == TAB_PRIVATE;
+    int reopen = request == TAB_REOPEN;
+    if (reopen && (private_tab || !closed_page.text[0])) {
+        say("No recently closed tab available", 0);
+        return 0;
+    }
+    int create = request == TAB_NEW || request == TAB_PRIVATE || reopen;
     if (create && tab_count >= TAB_MAX) { say("Close a tab before opening another", 0); return 0; }
     if (request == TAB_CLOSE && tab_count == 1) return -1;
     if (request < TAB_MAX && request >= tab_count) return 0;
@@ -6306,6 +6326,8 @@ static int tab_activate(int request) {
         tabs[request] = (browser_tab){ .entries = entries, .at = -1, .priv = priv };
     } else if (request == TAB_CLOSE) {
         if (private_tab) private_count--;
+        else if (remember_visits && hist_at >= 0 && !w_starts_fold(hist[hist_at].text, "about:"))
+            memcpy(&closed_page, &hist[hist_at], sizeof(closed_page));
         tab_dispose_store(&old->session);
         if (hist == first_history) memset(hist, 0, sizeof(first_history));
         else free(hist);
@@ -6338,7 +6360,11 @@ static int tab_activate(int request) {
     hist_n = next->count;
     hist_at = next->at;
     scroll = 0;
-    if (create) push_history(tab_url[0] ? tab_url : START_ADDRESS);
+    if (reopen) {
+        push_history(closed_page.text);
+        hist[hist_at].scroll = closed_page.scroll;
+        memset(&closed_page, 0, sizeof(closed_page));
+    } else if (create) push_history(tab_url[0] ? tab_url : START_ADDRESS);
     set_address(hist[hist_at].text);
     nav_from[0] = page_referrer[0] = web_referrer_from[0] = 0;
     want_go = hist_go = go_is_post = load_post = go_replace = go_is_refresh = 0;
@@ -6903,7 +6929,10 @@ int main(int argc, char **argv) {
             u32 k = KEY_CODE(raw);
             if (KEY_CTRL(raw)) {
                 int letter = key_ctrl_letter(raw);
-                if (letter == 't' && !watch_picture()) tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
+                if (letter == 't' && in.key_shift[ki]) tab_request = TAB_REOPEN;
+                else if (k == '9') tab_request = tab_count - 1;
+                else if (k >= '1' && k <= '8' && (int)(k - '1') < tab_count) tab_request = k - '1';
+                else if (letter == 't' && !watch_picture()) tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
                 else if (letter == 'p' && in.key_shift[ki]) tab_request = TAB_PRIVATE;
                 else if (letter == 'w') tab_request = TAB_CLOSE;
                 else if (k == '\t') tab_request = (tab_index + (in.key_shift[ki] ? tab_count-1 : 1)) % tab_count;

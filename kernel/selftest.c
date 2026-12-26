@@ -6890,7 +6890,7 @@ static void test_clock(void) {
  * Each check sets a zone and the one the machine was in is put back. */
 static void test_time_zones(void) {
     char was[40];
-    strncpy(was, zone_name(), sizeof(was) - 1);
+    strncpy(was, zone_setting(), sizeof(was) - 1);
     was[sizeof(was) - 1] = 0;
 
     rtc_time_t t = { 2026, 10, 17, 12, 34, 56, 0 };
@@ -6898,8 +6898,10 @@ static void test_time_zones(void) {
     rtc_time_t leap = { 2000, 2, 29, 12, 0, 0, 0 };
     ok("through a leap day", zone_utc_of(&leap) == 951825600);
 
+    ok("automatic zone is a persistent setting", zone_set("auto") && !strcmp(zone_setting(), "auto"));
+    zone_set(was);
     ok("a zone it does not know is refused", !zone_set("Mars/Olympus"));
-    ok("and leaves the zone as it was", !strcmp(zone_name(), was));
+    ok("and leaves the zone as it was", !strcmp(zone_setting(), was));
     ok("a zone is found by its name in any case",
        zone_set("europe/london") && !strcmp(zone_name(), "Europe/London"));
     ok("and GMT is UTC", zone_set("GMT") && !strcmp(zone_name(), "UTC"));
@@ -7208,7 +7210,7 @@ static bool when_is(const rtc_time_t *t, u32 y, u8 mo, u8 d, u8 h, u8 mi, u8 s) 
 static void test_file_times(void) {
     if (!fat_mounted()) { kprintf("  SKIP  no disk mounted\n"); return; }
     char was[40];
-    strncpy(was, zone_name(), sizeof(was) - 1);
+    strncpy(was, zone_setting(), sizeof(was) - 1);
     was[sizeof(was) - 1] = 0;
     const char *f = "/st-when.txt", *g = "/st-when2.txt", *d = "/st-whend";
     vfs_delete(f);

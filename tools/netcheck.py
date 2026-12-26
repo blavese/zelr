@@ -10,7 +10,7 @@ Two machines, because the interesting states are what it does with a card
 and what it does without one, and a panel that says the same thing either
 way is a panel that is not reading anything.
 
-  python tools/netcheck.py [--keep]
+  python tools/netcheck.py [--keep] [--isolated]
 """
 import os
 import re
@@ -18,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import (Guest, Checks, build_once, count_near, face_width,
+from harness import (Guest, Checks, build_once, face_width,
                      FACE_HEAD, ROOT)    # noqa: E402
 
 DISK = os.path.join(ROOT, "netcheck.%d.img" % os.getpid())
@@ -66,13 +66,6 @@ POP_X = min(NET_X + NET_W // 2 - NETPOP_W // 2,
 POP_Y = PANEL_Y - 8 - NETPOP_H
 POP_RECT = (POP_X, POP_Y, POP_X + NETPOP_W, POP_Y + NETPOP_H)
 BUTTON = (POP_X + 14 + 120, POP_Y + NETPOP_H - 14 - 13)
-
-# What the panel is tinted with before the wallpaper behind it shows through.
-# It is laid down at an alpha of 248 out of 255, so a trace of what is behind
-# comes with it and the count below has to allow for that.
-OVERLAY = (0xF4, 0xF4, 0xF7)
-OVERLAY_TOL = 6
-
 
 def region(px, w, rect):
     """The bytes inside a rectangle, so two pictures can be compared over
@@ -172,8 +165,9 @@ def use_desktop(vm, c, wired):
     before = region(px, w, POP_RECT)
     w, h, px, shot, opened = mon.click_for(
         NET_ICON[0], NET_ICON[1], "net-panel",
-        lambda w, h, px: count_near(px, w, POP_RECT, OVERLAY,
-                                    OVERLAY_TOL) > 4000,
+        # Compare against the actual wallpaper under the translucent panel.
+        lambda w, h, px: sum(abs(a - b) > 32 for a, b in
+                             zip(before, region(px, w, POP_RECT))) > 12000,
         timeout=20)
     c.add("clicking it opens the network panel", opened, shot)
     c.add("which is drawn over what was there",
@@ -206,7 +200,9 @@ def main():
     icons = {}
 
     # --- a machine with a card ---------------------------------------------
-    vm = Guest(DISK, memory=128, extra=RTC)
+    isolated = "--isolated" in sys.argv
+    nic = ["-nic", "user,restrict=on"] if isolated else []
+    vm = Guest(DISK, memory=128, extra=RTC + nic)
     try:
         mon, icons["wired"], _, shot = use_desktop(vm, c, True)
         leave_desktop(vm, mon)
@@ -216,8 +212,9 @@ def main():
         # anything here, which is what makes it worth checking.
         c.add("the address came from the dhcp server",
               got == "10.0.2.15")
-        c.add("and a router to send everything else to",
-              vm.run("net").find("10.0.2.2") >= 0)
+        # Restricted user networking deliberately omits the default route.
+        gateway = "0.0.0.0" if isolated else "10.0.2.2"
+        c.add("the gateway matches the DHCP network", "gateway  " + gateway in vm.fresh("net"))
 
         # The button is still there, and pressing it on a machine that
         # already has one has to leave it with one. Asking twice is the
@@ -266,7 +263,7 @@ def main():
                 extra=RTC + ["-nic", "none",
                        "-device", "qemu-xhci",
                        "-device", "usb-net,netdev=u1",
-                       "-netdev", "user,id=u1"])
+                       "-netdev", "user,id=u1" + (",restrict=on" if isolated else "")])
     try:
         vm3.wait_boot()
         c.add("a usb adapter is found and is the card",

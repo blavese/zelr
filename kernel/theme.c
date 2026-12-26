@@ -611,7 +611,7 @@ bool theme_save(void) {
     /* The zone too: a volume change on the dock writes this file whole, and
        a zone it left out went back to UTC at the next boot. */
     n = put_key(out, n, "zone");
-    for (const char *p = zone_name(); *p; p++) out[n++] = *p;
+    for (const char *p = zone_setting(); *p; p++) out[n++] = *p;
     out[n++] = '\n';
     /* Only one somebody chose: the default is the default for a reason,
        and a file that names it would keep it if the default moved. */

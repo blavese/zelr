@@ -124,7 +124,7 @@ def main():
         print(r.stdout[-800:], r.stderr[-800:])
         return c.report(keep=keep)
 
-    vm = Guest(IMAGE, memory=256, reuse=True, keep=True)
+    vm = Guest(IMAGE, memory=512, reuse=True, keep=True, extra=["-nic", "none", "-audio", "none"])
     try:
         vm.wait_boot()
         vm.type("desktop\n")
@@ -187,7 +187,7 @@ def main():
         link = centre(TO_N)
         rows = menu_at(link, "menu-link") or []
         want = ["open the link", "open it in a new window", "copy the link's address", "save what it links to",
-                "reload", "copy the page's address"]
+                "open in a new tab", "reload", "copy the page's address"]
         c.add("the right button on a link offers its rows and the page's (no back yet, no saving a file)",
               rows == want, "; ".join(rows))
 
@@ -202,6 +202,16 @@ def main():
         _, _, _, shot, back = page_whole("menu-m2", GREY)
         c.add("and page m is still there after", back and times_said(mark, "browser: file:///home/menu/m.htm --") == 0,
               shot)
+
+        link = centre(TO_N)
+        rows = menu_at(link, "menu-link-tab") or []
+        if "open in a new tab" in rows:
+            choose(link, rows, "open in a new tab")
+            _, _, _, shot, blue = page_whole("menu-tab-n", BLUE)
+            c.add("the link opens in a new tab", blue, shot)
+            mon.send("sendkey ctrl-w", settle=1.0)
+            _, _, _, shot, grey = page_whole("menu-tab-m", GREY)
+            c.add("closing the tab returns to page m", grey, shot)
 
         # Copy the link's address, then paste it into the bar.
         link = centre(TO_N)

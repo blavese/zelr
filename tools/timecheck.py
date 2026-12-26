@@ -44,7 +44,7 @@ from setcheck import (PAGES, IN_X, IN_Y, PAGE_X, UI_PAD, UI_ROW, CTX_X, CTX_Y,  
 
 DISK = os.path.join(ROOT, "timecheck.%d.img" % os.getpid())
 
-TERMINAL = (0x10, 0x14, 0x1A)          # the terminal's default background
+TERMINAL = (242, 238, 228)  # theme saved by the zone command
 NAMED = {" ": "spc", "/": "slash", ".": "dot", "-": "minus", "\n": "ret"}
 
 # The console's ground (fbcon.c PALETTE[0]): behind every character it draws,
@@ -62,10 +62,10 @@ def crop(px, w, rect):
 
 # The Time page as settings.c lays it out: a section heading is 34 high, the
 # time and the zone below it 22 and 30, the clock's two switches 30 each, what
-# the time server said 22 and a gap of 6, then the list's heading, then rows
+# the time server said 22 and a gap of 6, then the list heading and Automatic button, then rows
 # of 28. The list opens at the zone in use.
 UI_TITLE = 34
-LIST_Y = IN_Y + UI_PAD + UI_TITLE + 22 + 30 + 30 + 30 + 22 + 6 + UI_TITLE
+LIST_Y = IN_Y + UI_PAD + UI_TITLE + 22 + 30 + 30 + 30 + 22 + 6 + UI_TITLE + 36
 
 
 def sidebar(name):
@@ -242,6 +242,7 @@ def main():
                   % (said, ground), said == 14 and ground < 64, shot)
 
         # The file and the date, from the console: escape hands it back.
+        mon.send("sendkey alt-q", settle=0.8)
         mon.send("sendkey esc", settle=1.0)
         time.sleep(2.0)
         vm.wait_prompt(timeout=30)

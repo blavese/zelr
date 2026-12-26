@@ -86,8 +86,20 @@ def main():
         while time.time() < end and "address  10.77.0.2" not in out:
             out = vm.fresh("net")
         c.add("an address comes over the air by itself once joined", "address  10.77.0.2" in out)
+        st = vm.fresh("cat /sys/time")
+        c.add("automatic time zone follows a DHCP option 101 reply",
+              "zone      Australia/Brisbane" in st and "zonefrom  DHCP" in st and "offset    600" in st)
+        vm.fresh("zone Asia/Tokyo")
         out = vm.fresh("dhcp", timeout=60)
         c.add("and asking again by dhcp gets it again", "got 10.77.0.2" in out)
+        st = vm.fresh("cat /sys/time")
+        c.add("a manual zone survives DHCP renewal",
+              "zone      Asia/Tokyo" in st and "zonefrom  manual" in st)
+        vm.fresh("zone auto")
+        cfg = vm.fresh("cat /zelr.cfg")
+        c.add("automatic mode returns to the lease without saving the router name",
+              "zone auto" in cfg and "Australia/Brisbane" not in cfg and
+              "zone Australia/Brisbane" in vm.fresh("zone"))
         out = vm.fresh("ping 10.77.0.1", timeout=60)
         replies = len(re.findall(r"(?m)^reply from 10\.77\.0\.1", out))
         c.add("and the access point answers every ping (%d of 4)" % replies, replies == 4)
@@ -104,6 +116,7 @@ def main():
         got = len(re.findall(r"(?m)^reply from", out2))
         c.add("after leaving, the address is forgotten and nothing gets through (%d replies)" % got,
               "left" in out and got == 0 and "no address yet" in out2)
+        c.add("leaving forgets the router zone", "zone UTC (UTC fallback)" in vm.fresh("zone"))
     finally:
         vm.stop()
         if not keep:

@@ -1343,6 +1343,19 @@ static int page_time(surface *s, ui_input *in, ui_theme *t,
     y += 22 + UI_GAP;
 
     y = ui_section(s, t, x, y, w, "Time zone");
+    int automatic = !zone_in_use[0] || zone_same(zone_in_use, "auto");
+    char source[32];
+    sys_value(buf, "zonefrom", source, sizeof(source));
+    if (ui_button(s, in, t, x, y, 152, automatic ? "Use fixed zone" : "Use automatic")) {
+        copy_into(zone_in_use, sizeof(zone_in_use), automatic ? zone : "auto", sizeof(zone_in_use));
+        save();
+        zone_top = -1;
+    }
+    const char *hint = !automatic ? "Manual selection" : !strcmp(source, "DHCP")
+        ? "Automatic from the router" : !strcmp(source, "local clock")
+        ? "Local clock needs a fixed zone" : "Automatic, using UTC until detected";
+    ui_dim_label(s, t, x + 164, y + 6, hint);
+    y += UI_BTN_H + UI_GAP;
     int total = zone_count();
     int top = y;
     int shown = (h - top - 60) / (UI_ROW + 2);
@@ -1350,19 +1363,19 @@ static int page_time(surface *s, ui_input *in, ui_theme *t,
     if (shown > total) shown = total;
     /* The list opens at the zone in use, so the one chosen is in view. */
     if (zone_top < 0) {
-        int in_use = zone_find(zone_in_use[0] ? zone_in_use : "UTC");
+        int in_use = zone_find(automatic ? zone : zone_in_use);
         zone_top = in_use > 0 ? in_use : 0;
     }
     if (zone_top > total - shown) zone_top = total - shown;
     if (zone_top < 0) zone_top = 0;
     int lw = w - UI_SCROLL_W - UI_GAP;
-    int picked = zone_find(zone_in_use[0] ? zone_in_use : "UTC");
+    int picked = zone_find(automatic ? zone : zone_in_use);
     for (int i = 0; i < shown; i++) {
         int z = zone_top + i;
         /* The offset outside summer: the one a zone is known by. */
         char right[12];
         offset_text(ZONES[z].offset, right);
-        if (ui_row(s, in, t, x, y, lw, ZONES[z].name, right, z == picked) == 1 && z != picked) {
+        if (ui_row(s, in, t, x, y, lw, ZONES[z].name, right, z == picked) == 1 && (automatic || z != picked)) {
             copy_into(zone_in_use, sizeof(zone_in_use), ZONES[z].name, sizeof(zone_in_use));
             save();
         }

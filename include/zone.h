@@ -10,7 +10,8 @@
  * the dock. A zone is a line in /zelr.cfg ("zone Europe/Paris", read by
  * theme.c and chosen on Settings' Time page); the names and the summer rules
  * are userland/zones.h, the same table the browser's Intl keeps, so the dock
- * and a page cannot disagree. A machine nobody has told is in UTC.
+ * and a page cannot disagree. Automatic mode uses a known
+ * zone from DHCP on UTC clocks and otherwise falls back to UTC.
  *
  * A clock that keeps local time instead, as Windows sets the clock of a
  * machine it shares and some virtual machines set theirs, is the theme's
@@ -28,6 +29,12 @@ typedef struct {
 /* By the name IANA gives it, in any case. False, and the zone left as it
    was, for a name this does not know. */
 bool zone_set(const char *name);
+
+/* A user choice ("auto" or a fixed zone) is distinct from the active
+   zone. A DHCP hint lasts only for this network and is never saved. */
+const char *zone_setting(void);
+const char *zone_source(void);
+void zone_network(const char *name);
 
 /* The zone's name as the table writes it ("UTC" until one is set). */
 const char *zone_name(void);

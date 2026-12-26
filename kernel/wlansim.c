@@ -305,9 +305,13 @@ static void dhcp_answer(const u8 *ip, u32 len) {
     const u8 *b = ip + ihl + 8;
     u32 blen = len - ihl - 8;
     if (b[0] != 1 || b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99) return;
-    int type = 0;
+    int type = 0, requested_zone = 0;
     for (u32 at = 240; at + 2 <= blen && b[at] != 255; at += b[at] == 0 ? 1 : 2 + b[at + 1])
-        if (b[at] == 53 && b[at + 1] == 1) type = b[at + 2];
+        if (b[at] && at + 2 + b[at + 1] <= blen) {
+            if (b[at] == 53 && b[at + 1] == 1) type = b[at + 2];
+            if (b[at] == 55) for (int i = 0; i < b[at + 1]; i++)
+                if (b[at + 2 + i] == 101) requested_zone = 1;
+        }
     if (type != 1 && type != 3) return;
     static u8 pkt[20 + 8 + 300];
     memset(pkt, 0, sizeof(pkt));
@@ -325,6 +329,11 @@ static void dhcp_answer(const u8 *ip, u32 len) {
     r[o++] = 1;  r[o++] = 4; r[o++] = 255; r[o++] = 255; r[o++] = 255; r[o++] = 0;
     r[o++] = 3;  r[o++] = 4; memcpy(r + o, AP_IP, 4); o += 4;
     r[o++] = 6;  r[o++] = 4; memcpy(r + o, AP_IP, 4); o += 4;
+    if (type == 3 && requested_zone) {
+        static const char zone[] = "Australia/Brisbane";
+        r[o++] = 101; r[o++] = sizeof(zone) - 1;
+        memcpy(r + o, zone, sizeof(zone) - 1); o += sizeof(zone) - 1;
+    }
     r[o++] = 255;
     u32 ulen = 8 + o, tlen = 20 + ulen;
     u8 *h = pkt;

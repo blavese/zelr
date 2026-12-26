@@ -184,8 +184,8 @@ part with a $ before it ($A$1, A$1); one moved off the sheet says #ref. A
 cut and paste keeps its references where they were. Drag a title bar to move a
 window; the three buttons at its right put it away, fill the screen, or
 close it.
-Drag the bottom right corner to resize, or drag a title bar to an edge to
-snap. Alt and tab walks the windows while alt is held and leaves you on the
+Drag any edge or corner of a resizable window to change its size. Drag a
+title bar to an edge to snap. Alt and tab walks the windows while alt is held and leaves you on the
 one you let go at, alt and an arrow snaps, alt and m puts the window away,
 alt and f fills the screen with it, alt and q closes it, alt and d clears
 the desktop, and shaking a window sends the others away. Escape puts away
@@ -232,13 +232,24 @@ kernel's own list of them rather than written by hand -- so there is nothing
 in the file that the window cannot set, and nothing the window sets that the
 file does not hold.
 
-The clock on the dock is told in the machine's time zone, chosen on Settings'
-Time page from the seventy one the browser's Intl knows, or with the shell's
-`zone`, and kept as one more line in that file. The zones and their summer
-rules are one table that the kernel and the browser share, so the dock and a
-page's dates agree: `/sys/time` gives the time there beside UTC, `date` (in
-the shell and in the terminal) says it in words, and a page's `Date` is
-local in it. A file says
+**Personalize the desktop.** Drag shortcuts across the wallpaper. Right-click
+a launcher entry or a running app on the dock to toggle its pin. Settings >
+Colours lets you switch from Glass to Modern or Built. Press Ctrl+G in
+Settings to search for a control. Sound lets you test each speaker separately.
+Network shows your adapter, IP address, router and DNS server. Select Wireless
+to scan for nearby networks with a supported radio.
+
+**Time zone.** On a fresh system, Settings > Time uses the time zone supplied
+by your router if it sends DHCP option 101 and Zelr recognizes the name.
+No location service is contacted. Otherwise the dock shows UTC. Choose a city
+to override the router, or choose Use automatic to follow the network again.
+A hardware clock set to local time needs a fixed zone. Existing manual choices
+are preserved, including UTC. The shell commands `zone`, `zone list`,
+`zone Asia/Tokyo` and `zone auto` show the current source, list supported
+zones, choose a fixed zone and restore automatic mode. See `/sys/time` for
+the local time, UTC, offset and source.
+
+A file says
 when it was written and made, in that same local time as FAT keeps it: the
 shell's and the terminal's `ls -l` show it, and so does Files beside the
 file chosen. Delete in Files puts a thing in the trash (`/home/trash`, in
@@ -1740,6 +1751,20 @@ the browser tries the next compatible source listed by the page. It keeps
 the volume and mute settings. Video boxes use the page's CSS aspect ratio
 while waiting for the first frame.
 
+**Browser tabs and privacy.** Ctrl+T opens a tab outside video view.
+Right-click a link to open it in another tab. Ctrl+Tab cycles through tabs,
+Ctrl+1 through Ctrl+8 select by position, and Ctrl+9 selects the last tab.
+Ctrl+W closes the current tab. Ctrl+Shift+T reopens the last closed regular
+page with its scroll position while history is enabled. Only the active tab
+runs. Switching back reloads the page, so save unfinished work before
+switching.
+
+Ctrl+Shift+P opens a private tab. Private tabs share temporary cookies until
+the last one closes. Private visits stay out of history and closed-tab
+recovery. Bookmarks and downloaded files remain. Websites and network
+operators can still see traffic. Open `about:settings` to pause history
+or adjust cross-site cookie protection for this window.
+
 **YouTube playback is experimental.** Click a video title or thumbnail to
 load the full watch page directly. Zelr prioritizes the player script and
 requests playback once. If YouTube is still showing its poster without
@@ -1754,6 +1779,9 @@ Click the picture to pause or resume. Use Page and Video, or Ctrl+T, to
 switch between the site and the window-sized picture.
 The bottom bar shows Zelr's own playback controls. Click or drag the
 timeline to jump, or use Ctrl+Left and Ctrl+Right for ten-second steps.
+Ctrl+J accepts seconds, minutes and seconds (1:12) or hours, minutes
+and seconds (1:02:03). YouTube may request browser verification after
+about a minute, which can interrupt playback and prevent further seeks.
 Recent pictures can be replayed without decoding again. Video view keeps
 up to 64 MiB of pictures in memory, reducing the limit to 16 MiB or turning
 it off when memory is low. A thin line under the timeline marks the cached

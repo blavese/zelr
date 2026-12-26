@@ -367,6 +367,7 @@ static u32 render_time(char *b, u32 cap) {
         put(&o, "local     %04d-%02d-%02d %02d:%02d:%02d\n", z.local.year, z.local.month,
             z.local.day, z.local.hour, z.local.minute, z.local.second);
     put(&o, "zone      %s\n", zone_name());
+    put(&o, "zonefrom  %s\n", zone_source());
     if (known) {
         put(&o, "offset    %d\n", z.offset);
         put(&o, "summer    %d\n", z.summer ? 1 : 0);

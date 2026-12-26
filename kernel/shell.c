@@ -113,7 +113,7 @@ static void cmd_help(void) {
             "  cpus            processors found and started\n"
             "  uptime          time since boot\n"
             "  date            the date and time where the machine is\n"
-            "  zone [NAME | list]   the time zone, or set it\n"
+            "  zone [auto | NAME | list]   the time zone, or set it\n"
             "  timesync [SERVER]    set the clock from a time server\n"
             "  uname           kernel identity\n"
             "  echo TEXT       print text\n"
@@ -246,7 +246,7 @@ static void cmd_date(void) {
 /* Set here, the zone is written into /zelr.cfg at once, as Settings' Time
    page writes it, so it is still the zone after a reboot. */
 static void cmd_zone(int argc, char **argv) {
-    if (argc < 2) { kprintf("zone %s\n", zone_name()); return; }
+    if (argc < 2) { kprintf("zone %s (%s)\n", zone_name(), zone_source()); return; }
     if (!strcmp(argv[1], "list")) {
         int col = 0;
         for (int i = 0; zone_name_at(i); i++) {

@@ -5,7 +5,30 @@
 #include "../userland/zones.h"
 
 /* Into ZONES; 0 is UTC. */
-static int current;
+static int configured = -1;
+static int offered = -1;
+
+/* A router may suggest how to display UTC. It must never change the UTC
+   reading itself, including on a machine that stores local time in CMOS. */
+static int active_zone(void) {
+    if (configured >= 0) return configured;
+    return offered >= 0 && !theme()->clock_local ? offered : 0;
+}
+
+const char *zone_setting(void) {
+    return configured < 0 ? "auto" : ZONES[configured].name;
+}
+
+const char *zone_source(void) {
+    if (configured >= 0) return "manual";
+    if (theme()->clock_local) return "local clock";
+    return offered >= 0 ? "DHCP" : "UTC fallback";
+}
+
+void zone_network(const char *name) {
+    offered = name ? zone_find(name) : -1;
+}
+
 static i64 fixed = -1;               /* see zone_test_fix */
 static i64 adjust;                   /* see zone_set_adjust */
 
@@ -13,13 +36,14 @@ void zone_set_adjust(i64 seconds) { adjust = seconds; }
 i64 zone_adjust(void) { return adjust; }
 
 bool zone_set(const char *name) {
+    if (zone_same(name, "auto")) { configured = -1; return true; }
     int i = zone_find(name);
     if (i < 0) return false;
-    current = i;
+    configured = i;
     return true;
 }
 
-const char *zone_name(void) { return ZONES[current].name; }
+const char *zone_name(void) { return ZONES[active_zone()].name; }
 
 const char *zone_name_at(int i) {
     return i >= 0 && i < zone_count() ? ZONES[i].name : 0;
@@ -46,7 +70,7 @@ static void civil(i64 t, rtc_time_t *out) {
 }
 
 void zone_at(i64 utc, zone_time_t *out) {
-    const zone_t *z = &ZONES[current];
+    const zone_t *z = &ZONES[active_zone()];
     int off = zone_offset_at(z, utc);
     civil(utc + off * 60, &out->local);
     civil(utc, &out->at_utc);
@@ -60,7 +84,7 @@ void zone_test_fix(i64 utc) { fixed = utc; }
 void zone_from_reading(const rtc_time_t *reading, zone_time_t *out) {
     i64 r = zone_utc_of(reading);
     if (theme()->clock_local) {
-        const zone_t *z = &ZONES[current];
+        const zone_t *z = &ZONES[active_zone()];
         i64 summer = r - (z->offset + 60) * 60;
         if (z->rule != TZR_NONE && zone_offset_at(z, summer) == z->offset + 60) r = summer;
         else r -= z->offset * 60;

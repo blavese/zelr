@@ -19,6 +19,7 @@
 #include "wait.h"
 #include "theme.h"
 #include "timesync.h"
+#include "zone.h"
 
 #define ETH_P_IP   0x0800
 #define ETH_P_ARP  0x0806
@@ -263,6 +264,7 @@ static volatile bool  dhcp_offer_got, dhcp_ack_got;
 static volatile ipv4_t dhcp_offer_ip, dhcp_server_ip;
 static volatile ipv4_t dhcp_mask, dhcp_gw, dhcp_dns;
 static u32 dhcp_xid;
+static char dhcp_zone[40];
 
 static volatile bool  dns_got;
 static volatile ipv4_t dns_result;
@@ -297,15 +299,16 @@ static void handle_icmp(const ip_t *ip, const u8 *p, u16 len) {
     }
 }
 
-static const u8 *dhcp_option(const dhcp_t *d, u8 want, u8 *len_out) {
+static const u8 *dhcp_option(const dhcp_t *d, u16 len, u8 want, u8 *len_out) {
     const u8 *o = d->options;
-    const u8 *end = d->options + sizeof(d->options);
+    /* Replies often use less than the full options array. */
+    const u8 *end = (const u8 *)d + len;
     while (o < end && *o != 0xFF) {
         u8 code = *o++;
         if (code == 0) continue;
         if (o >= end) break;
         u8 l = *o++;
-        if (o + l > end) break;
+        if (end - o < l) break;
         if (code == want) { if (len_out) *len_out = l; return o; }
         o += l;
     }
@@ -315,27 +318,37 @@ static const u8 *dhcp_option(const dhcp_t *d, u8 want, u8 *len_out) {
 static void handle_dhcp(const u8 *p, u16 len) {
     if (len < 240) return;
     const dhcp_t *d = (const dhcp_t *)p;
-    if (d->xid != dhcp_xid) return;
+    if (d->xid != dhcp_xid || d->op != 2 || d->htype != 1 || d->hlen != 6 ||
+        d->cookie != hl(0x63825363u) || memcmp(d->chaddr, my_mac, 6)) return;
 
     u8 l = 0;
-    const u8 *t = dhcp_option(d, 53, &l);
+    const u8 *t = dhcp_option(d, len, 53, &l);
     if (!t || l < 1) return;
 
-    if (t[0] == 2) {                          /* OFFER */
+    if (t[0] == 2 && !dhcp_offer_got && d->yiaddr) { /* OFFER */
         dhcp_offer_ip = hl(d->yiaddr);
-        const u8 *sid = dhcp_option(d, 54, &l);
+        const u8 *sid = dhcp_option(d, len, 54, &l);
         dhcp_server_ip = (sid && l >= 4)
             ? ((ipv4_t)sid[0] << 24 | (ipv4_t)sid[1] << 16 | (ipv4_t)sid[2] << 8 | sid[3])
             : hl(d->siaddr);
         dhcp_offer_got = true;
-    } else if (t[0] == 5) {                   /* ACK */
-        dhcp_offer_ip = hl(d->yiaddr);
-        const u8 *m = dhcp_option(d, 1, &l);
+    } else if (t[0] == 5 && dhcp_offer_got && !dhcp_ack_got &&
+               hl(d->yiaddr) == dhcp_offer_ip) { /* ACK */
+        const u8 *m = dhcp_option(d, len, 1, &l);
         if (m && l >= 4) dhcp_mask = (ipv4_t)m[0] << 24 | (ipv4_t)m[1] << 16 | (ipv4_t)m[2] << 8 | m[3];
-        const u8 *g = dhcp_option(d, 3, &l);
+        const u8 *g = dhcp_option(d, len, 3, &l);
         if (g && l >= 4) dhcp_gw = (ipv4_t)g[0] << 24 | (ipv4_t)g[1] << 16 | (ipv4_t)g[2] << 8 | g[3];
-        const u8 *n = dhcp_option(d, 6, &l);
+        const u8 *n = dhcp_option(d, len, 6, &l);
         if (n && l >= 4) dhcp_dns = (ipv4_t)n[0] << 24 | (ipv4_t)n[1] << 16 | (ipv4_t)n[2] << 8 | n[3];
+        /* RFC 4833 option 101 is a TZ database name, without a NUL.
+           Ignore binary, oversized and unknown names. */
+        const u8 *tz = dhcp_option(d, len, 101, &l);
+        dhcp_zone[0] = 0;
+        if (tz && l && l < sizeof(dhcp_zone)) {
+            u8 i = 0;
+            while (i < l && tz[i] >= 33 && tz[i] <= 126) i++;
+            if (i == l) { memcpy(dhcp_zone, tz, l); dhcp_zone[l] = 0; }
+        }
         dhcp_ack_got = true;
     }
 }
@@ -350,7 +363,11 @@ static void handle_udp(const ip_t *ip, const u8 *p, u16 len) {
     const u8 *body = p + sizeof(udp_t);
     u16 blen = (u16)(len - sizeof(udp_t));
 
-    if (dport == 68) handle_dhcp(body, blen);
+    if (dport == 68) {
+        u16 size = hs(u->len);
+        if (hs(u->sport) == 67 && size >= sizeof(udp_t) && size <= len)
+            handle_dhcp(body, (u16)(size - sizeof(udp_t)));
+    }
     else if (dport >= 39000 && dport < 40000) handle_sntp_reply(dport, body, blen);
     else if (dport >= 40000) handle_dns_reply(body, blen);
 }
@@ -601,6 +618,7 @@ static void net_follow_wireless(void) {
     if (!now && joined) {
         wanted = false;
         my_ip = my_mask = my_gw = my_dns = 0;
+        zone_network(0);
         bound = false;
         memset(arp_cache, 0, sizeof(arp_cache));
     }
@@ -682,7 +700,7 @@ static void dhcp_build(dhcp_t *d, u8 type, ipv4_t req_ip, ipv4_t server) {
         *o++ = (u8)(server >> 24); *o++ = (u8)(server >> 16);
         *o++ = (u8)(server >> 8);  *o++ = (u8)server;
     }
-    *o++ = 55; *o++ = 3; *o++ = 1; *o++ = 3; *o++ = 6;   /* mask, router, dns */
+    *o++ = 55; *o++ = 4; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 101;
     *o++ = 0xFF;
 }
 
@@ -718,6 +736,7 @@ bool net_dhcp(u32 timeout_ms) {
     my_mask = dhcp_mask ? dhcp_mask : 0xFFFFFF00u;
     my_gw   = dhcp_gw;
     my_dns  = dhcp_dns;
+    zone_network(dhcp_zone);
     bound = true;
     return true;
 }
