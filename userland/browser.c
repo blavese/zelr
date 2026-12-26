@@ -1048,7 +1048,102 @@ static int activate_choice(int el, int kind) {
     return 1;
 }
 
+static int field_anchor = -1, field_first;
+
+static int field_limit(int el) {
+    const char *p = dom_attr(&doc, el, "maxlength");
+    int cap = (int)sizeof(focus_buf)-1;
+    if (!p) return cap;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p == '+') p++;
+    if (*p < '0' || *p > '9') return cap;
+    int n = 0;
+    while (*p >= '0' && *p <= '9') {
+        n = 10*n + (*p++ - '0');
+        if (n >= cap) return cap;
+    }
+    return n;
+}
+
+/* A selection belongs to the current editor. Never send a selected password
+   to the clipboard. Compare bytes too, since replacing text can keep its length. */
+static int field_key(u32 raw, int shift) {
+    ui_field *f = &focus_field;
+    if (!f->focused) return 0;
+    int pos = f->cursor, lo = pos, hi = pos;
+    if (field_anchor >= 0 && field_anchor < pos) lo = field_anchor;
+    if (field_anchor > pos) hi = field_anchor;
+    int ctrl = KEY_CTRL(raw), letter = ctrl ? key_ctrl_letter(raw) : 0;
+    int locked = dom_attr(&doc, focus_node, "readonly") != 0;
+    if (letter == 'a') {
+        field_anchor = 0;
+        f->cursor = f->len;
+        return 0;
+    }
+    if (!ctrl && (raw == KEY_LEFT || raw == KEY_RIGHT || raw == KEY_HOME || raw == KEY_END)) {
+        if (!shift && lo < hi && (raw == KEY_LEFT || raw == KEY_RIGHT))
+            f->cursor = raw == KEY_LEFT ? lo : hi;
+        else ui_field_key(f, raw);
+        if (!shift) field_anchor = -1;
+        else if (field_anchor < 0) field_anchor = pos;
+        return 0;
+    }
+    if (letter == 'c' || letter == 'x') {
+        if (f->secret || lay_control_kind(&doc, focus_node) == CTL_PASSWORD || lo == hi) return 0;
+        clip_set(f->buf + lo, hi - lo);
+        if (letter == 'c') return 0;
+    } else if (ctrl ? letter != 'v' : raw != '\b' && raw != KEY_DELETE &&
+               (raw < 32 || KEY_IS_SPECIAL(raw))) return 0;
+    if (locked) return 0;
+    int erase = letter == 'x' || raw == '\b' || raw == KEY_DELETE;
+    int limit = field_limit(focus_node);
+    if (!erase && f->len - (hi-lo) >= limit) return 0;
+    char old[sizeof(focus_buf)];
+    w_copy(old, sizeof(old), f->buf, sizeof(old));
+    if (hi > lo) {
+        for (int j = hi; j <= f->len; j++) f->buf[lo+j-hi] = f->buf[j];
+        f->len -= hi-lo;
+        f->cursor = lo;
+    }
+    if (!erase || lo == hi) {
+        f->cap = limit + 1;
+        ui_field_key(f, raw);
+        f->cap = sizeof(focus_buf);
+        if (letter == 'v' && f->cursor == lo && hi > lo) {
+            w_copy(focus_buf, sizeof(focus_buf), old, sizeof(old));
+            f->len = w_len(old);
+            f->cursor = pos;
+            return 0;
+        }
+    }
+    field_anchor = -1;
+    return !w_same(old, focus_buf);
+}
+
+static void field_click(int el, int x, int shift) {
+    for (int i = 0; i < page.nitems; i++) {
+        const litem *it = &page.items[i];
+        if (it->kind != LK_FIELD || it->node != el) continue;
+        int offset = x-it->x-5, used = 0;
+        int j = field_first;
+        for (; j < focus_field.len; j++) {
+            char c = focus_buf[j];
+            if (focus_field.secret) c = '*';
+            else if (c == '\n' || c == '\r') c = ' ';
+            int advance = tface_wn(&c, 1, it->face);
+            if (used + advance > it->w-10 || offset < used + (advance+1)/2) break;
+            used += advance;
+        }
+        if (!shift) field_anchor = -1;
+        else if (field_anchor < 0) field_anchor = focus_field.cursor;
+        focus_field.cursor = j;
+        return;
+    }
+}
+
 static void focus_control(int el) {
+    field_anchor = -1;
+    field_first = 0;
     focus_node = el;
     focus_field.focused = 0;
     focus_buf[0] = 0;
@@ -1065,6 +1160,45 @@ static void focus_control(int el) {
     focus_field.cursor = focus_field.len;
     focus_field.focused = 1;
     focus_field.secret = ck == CTL_PASSWORD;
+}
+
+/* Page handlers can rewrite the value (for example, formatting a phone
+   number). A later edit or copy must start from the visible value. */
+static void field_sync(void) {
+    if (focus_node < 0 || !focus_field.focused) return;
+    int ck = lay_control_kind(&doc, focus_node);
+    if (ck != CTL_TEXT && ck != CTL_AREA && ck != CTL_PASSWORD) {
+        focus_control(-1);
+        return;
+    }
+    if (!w_same(field_value(focus_node, ck), focus_buf)) {
+        char buf[sizeof(focus_buf)];
+        w_copy(buf, sizeof(buf), field_value(focus_node, ck), sizeof(buf));
+        if (!w_same(buf, focus_buf)) focus_control(focus_node);
+    }
+    focus_field.secret = ck == CTL_PASSWORD;
+}
+
+static int field_word_class(unsigned char c) {
+    if (c <= ' ') return 0;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_' || c >= 128) return 1;
+    return 2;
+}
+
+static void field_word(int all) {
+    int start = focus_field.cursor, end = focus_field.len;
+    if (!end) return;
+    if (all || focus_field.secret) start = 0;
+    else {
+        if (start == end) start--;
+        int group = field_word_class(focus_buf[start]);
+        end = start+1;
+        while (start && field_word_class(focus_buf[start-1]) == group) start--;
+        while (end < focus_field.len && field_word_class(focus_buf[end]) == group) end++;
+    }
+    field_anchor = start;
+    focus_field.cursor = end;
 }
 
 /* --- being searchable ------------------------------------------------------
@@ -1266,7 +1400,7 @@ static int form_query(int form, char *out, int cap) {
 
         int ck = lay_control_kind(&doc, i);
         if (ck == CTL_NONE || ck == CTL_BUTTON) continue;
-        if (form_of(i) != form) continue;
+        if (form_of(i) != form || dom_attr(&doc, i, "disabled")) continue;
 
         const char *name = dom_attr(&doc, i, "name");
         if (!name || !*name) continue;
@@ -5815,6 +5949,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             /* Read out of the document now rather than held from when the
                page was laid out, because typing changes it and typing does
                not lay the page out again. */
+            if (focused) field_sync();
             const char *val = field_value(it->node, ck);
             const char *hint = !*val && ck != CTL_BUTTON ? dom_attr(&doc, it->node, "placeholder") : 0;
             if (hint) val = hint;
@@ -5837,6 +5972,13 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                 before += advance;
                 from--;
             }
+            /* Preserve the viewport when moving left inside a long value. */
+            if (focused && field_first > from && field_first <= caret) {
+                while (from < field_first) {
+                    before -= tface_wn(shown+from, 1, it->face);
+                    from++;
+                }
+            }
             int used = before;
             while (end < n) {
                 int advance = tface_wn(shown+end, 1, it->face);
@@ -5844,13 +5986,36 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                 used += advance;
                 end++;
             }
+            if (focused) {
+                while (end == n && from > 0) {
+                    int advance = tface_wn(shown+from-1, 1, it->face);
+                    if (used+advance > room) break;
+                    used += advance;
+                    before += advance;
+                    from--;
+                }
+                field_first = from;
+            }
             shown[end] = 0;
             int th = tface_h(it->face);
             int ty = ck == CTL_AREA ? sy+4 : sy+(h-th)/2;
             int tx = ck == CTL_BUTTON ? x+(w-used)/2 : x+5;
             u32 ink = it->color;
             if (hint) ink = ((ink & 0xfefefe) >> 1) + ((inside & 0xfefefe) >> 1);
-            tface_draw(s, tx, ty, shown+from, ink, it->face);
+            if (focused && !hint && field_anchor >= 0 && field_anchor != caret) {
+                int lo = field_anchor < caret ? field_anchor : caret;
+                int hi = field_anchor > caret ? field_anchor : caret;
+                if (lo < from) lo = from;
+                if (hi > end) hi = end;
+                int left = tx + tface_wn(shown+from, lo-from, it->face);
+                int width = tface_wn(shown+lo, hi-lo, it->face);
+                rect(s, left, ty, width, th, 0x265AC4);
+                tface_draw(s, left+width, ty, shown+hi, ink, it->face);
+                shown[hi] = 0;
+                tface_draw(s, left, ty, shown+lo, 0xffffff, it->face);
+                shown[lo] = 0;
+                tface_draw(s, tx, ty, shown+from, ink, it->face);
+            } else tface_draw(s, tx, ty, shown+from, ink, it->face);
             if (focused && ck != CTL_BUTTON)
                 rect(s, tx+before, ty, 1, th, it->color);
             continue;
@@ -5926,21 +6091,23 @@ static void give_focus(int el) {
    or the last is passed. Where it is drawn, so the page can be scrolled to
    it, or -1 when the page has none. Buttons and lists are passed over:
    nothing here presses one from the keyboard yet. */
-static int tab_next(void) {
-    int from = focus_node >= 0 ? focus_node : page_active;
-    for (int pass = 0; pass < 2; pass++) {
-        int start = pass ? 0 : from + 1, stop = pass ? from + 1 : doc.count;
-        for (int i = start < 0 ? 0 : start; i < stop && i < doc.count; i++) {
-            int ck = lay_control_kind(&doc, i);
-            if (ck != CTL_TEXT && ck != CTL_PASSWORD && ck != CTL_AREA && ck != CTL_CHECK && ck != CTL_RADIO)
-                continue;
-            if (dom_attr(&doc, i, "disabled")) continue;
-            for (int k = 0; k < page.nitems; k++)
-                if (page.items[k].node == i) {
-                    give_focus(i);
-                    return page.items[k].y;
-                }
-        }
+static int tab_next(int backwards) {
+    int i = focus_node >= 0 ? focus_node : page_active;
+    if (i < 0 || i >= doc.count) i = backwards ? 0 : -1;
+    for (int left = doc.count; left; left--) {
+        i += backwards ? -1 : 1;
+        if (i < 0) i = doc.count-1;
+        if (i >= doc.count) i = 0;
+        int ck = lay_control_kind(&doc, i);
+        if (ck != CTL_TEXT && ck != CTL_PASSWORD && ck != CTL_AREA && ck != CTL_CHECK && ck != CTL_RADIO)
+            continue;
+        const char *tab = dom_attr(&doc, i, "tabindex");
+        if (dom_attr(&doc, i, "disabled") || (tab && *tab == '-')) continue;
+        for (int k = 0; k < page.nitems; k++)
+            if (page.items[k].kind == LK_FIELD && page.items[k].node == i) {
+                give_focus(i);
+                return page.items[k].y;
+            }
     }
     return -1;
 }
@@ -7575,15 +7742,16 @@ int main(int argc, char **argv) {
                keyboard, which then takes the key, as in a browser. */
             int kept = jsdom_live() && jsdom_key_down(raw);
             if (follow_page_focus()) dirty = 1;
+            field_sync();
             if (kept) {
                 dirty = 1;
             } else if (k == '\t') {
-                int at = tab_next();
+                int at = tab_next(in.key_shift[ki]);
                 if (at >= 0 && (at < scroll || at > scroll + view_h - 40)) scroll = at - view_h / 3;
                 dirty = 1;
             } else if (focus_node >= 0) {
                 int ck = lay_control_kind(&doc, focus_node);
-                if (k == 27) {
+                if (k == 27 || dom_attr(&doc, focus_node, "disabled")) {
                     give_focus(-1);
                 } else if (k == '\n' && ck != CTL_AREA) {
                     /* Return in a field sends the form it is in, which is
@@ -7599,13 +7767,9 @@ int main(int argc, char **argv) {
                         jsdom_toggled(focus_node);
                         relayout(view_w - UI_PAD * 2);    /* as a click does */
                     }
-                } else {
-                    int previous_len = focus_field.len;
-                    ui_field_key(&focus_field, raw);
-                    if (previous_len != focus_field.len) {
-                        field_set_value(focus_node, focus_buf);
-                        jsdom_typed(focus_node);
-                    }
+                } else if (field_key(raw, in.key_shift[ki])) {
+                    field_set_value(focus_node, focus_buf);
+                    jsdom_typed(focus_node);
                 }
                 dirty = 1;
             } else if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'c') {
@@ -8013,6 +8177,7 @@ int main(int argc, char **argv) {
            press and a release in place is a click, and puts a selection
            away. */
         static int sel_press, sel_drag, sel_px, sel_py, sel_kept;
+        static int drag_field = -1;
         /* Presses counted while each comes within half a second of the last
            and where it was: the second selects the word under the pointer,
            the third its paragraph, and the release after either keeps it. */
@@ -8031,7 +8196,10 @@ int main(int argc, char **argv) {
             sel_px = dx;
             sel_py = dy;
             sel_kept = 0;
-            int wd = clicks >= 2 ? word_at(dx, dy) : -1;
+            int type = lay_control_kind(&doc, node_under);
+            drag_field = (type == CTL_TEXT || type == CTL_AREA || type == CTL_PASSWORD)
+                       && !dom_attr(&doc, node_under, "disabled") ? node_under : -1;
+            int wd = clicks >= 2 && drag_field < 0 ? word_at(dx, dy) : -1;
             if (wd >= 0) {
                 if (clicks == 2) sel_words(wd, wd);
                 else sel_paragraph(wd);
@@ -8043,12 +8211,27 @@ int main(int argc, char **argv) {
         if (sel_press && in.down && !sel_drag
             && (dx - sel_px) * (dx - sel_px) + (dy - sel_py) * (dy - sel_py) >= 25) {
             sel_drag = 1;
-            sel_on = 1;
+            if (drag_field >= 0 && drag_field < doc.count) {
+                bar.focused = 0;
+                if (focus_node != drag_field) give_focus(drag_field);
+                field_sync();
+                if (focus_node == drag_field) field_click(drag_field, sel_px, 0);
+            }
+            sel_on = drag_field < 0;
             sel_all = 0;
             sel_ax = sel_px;
             sel_ay = sel_py;
         }
-        if (sel_drag) {
+        if (sel_drag && drag_field >= 0) {
+            if (drag_field == focus_node && focus_field.focused) {
+                field_click(drag_field, dx, 1);
+                dirty = 1;
+            }
+            if (in.released || !in.down) {
+                in.released = sel_press = sel_drag = 0;
+                drag_field = -1;
+            }
+        } else if (sel_drag) {
             sel_bx = dx;
             sel_by = dy;
         }
@@ -8115,6 +8298,14 @@ int main(int argc, char **argv) {
             scrub = -1;
             dirty = 1;
         }
+        if (in.released) {
+            for (int up = node_under; up >= 0; up = doc.nodes[up].parent) {
+                if (lay_control_kind(&doc, up) != CTL_NONE && dom_attr(&doc, up, "disabled")) {
+                    in.released = 0;
+                    break;
+                }
+            }
+        }
         if (in.released && node_under >= 0 && jsdom_live()) {
             int stop = jsdom_click_with(node_under, dx, in.my - view_y, in.ctrl, in.shift);
 
@@ -8180,7 +8371,13 @@ int main(int argc, char **argv) {
                         && !jsdom_submitting(f))
                         submit_form(f);
                 } else {
-                    give_focus(node_under);
+                    int same = focus_node == node_under && focus_field.focused;
+                    if (!same) give_focus(node_under);
+                    field_sync();
+                    if (focus_field.focused && focus_node == node_under) {
+                        field_click(node_under, dx, same && in.shift);
+                        if (clicks >= 2 && !in.shift) field_word(clicks > 2);
+                    }
                 }
                 if (toggled | (jsdom_live() && jsdom_changed())) {
                     relayout(view_w - UI_PAD * 2);

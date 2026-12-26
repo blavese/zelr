@@ -161,7 +161,7 @@ def main():
     c = Checks("forms")
 
     with Server() as srv:
-        vm = Guest(DISK, memory=256, extra=srv.qemu_args())
+        vm = Guest(DISK, memory=256, extra=srv.qemu_args() + ["-audio", "none"])
         try:
             vm.wait_boot()
             vm.run("dhcp", timeout=25)
@@ -421,6 +421,7 @@ def main():
                 time.sleep(0.5)
             sent = srv.received()
             pairs = pairs_of(sent[0][1]) if sent else set()
+            c.add("Disabled fields stay out of the request", bool(sent) and "skip=private" not in pairs)
             c.add("Space selects only the new radio in its group",
                   "pick=new" in pairs and "pick=old" not in pairs)
             c.add("Space keeps a selected radio checked", "keep=yes" in pairs)

@@ -20,8 +20,10 @@ def main():
         page = Path(folder, "input.htm")
         page.write_text("<title>fields</title><style>input{width:220px;height:44px;"
                         "background:#102040;color:#3ad698}</style>"
-                        "<input placeholder='Find a word'><p><input type=password "
-                        "placeholder='Enter a password'></p><input value='"+"i"*240+"MMMMMMMM'>",
+                        "<input maxlength=3 placeholder='Find a word'><p><input type=password "
+                        "placeholder='Enter a password'></p>"
+                        "<p><input readonly value='mmmm'></p>"
+                        "<p><input disabled value='mm'></p><input value='"+"i"*240+"MMMMMMMM'>",
                         encoding="ascii")
         subprocess.run([sys.executable, os.path.join(ROOT, "tools", "mkfat.py"),
                         disk, "32768", str(page)+":home/input.htm"], check=True,
@@ -47,8 +49,12 @@ def main():
             mon.click(x+35, y+18)
             mon.move_to(750, 535)
 
+            def send(key):
+                mon.send("sendkey "+key, settle=0.35)
+
             def sample(key):
-                mon.send("sendkey "+key, settle=0.65)
+                send(key)
+                time.sleep(0.3)
                 return mon.screen("fields-"+key)[2]
 
             px = sample("m")
@@ -58,6 +64,82 @@ def main():
             if count_in(px, w, first, HINT) < 10:
                 raise SystemExit("FAIL hint after erasing")
             print("PASS typing hides the hint and erasing restores it")
+
+            def pixels(data, area=first):
+                x0, y0, x1, y1 = area
+                return b"".join(data[(row*w+x0)*3:(row*w+x1)*3] for row in range(y0, y1))
+
+            one = sample("m")
+            mon.click(x+5, y+18)
+            mon.move_to(750, 535)
+            left = sample("i")
+            send("home")
+            if pixels(left) != pixels(sample("right")):
+                raise SystemExit("FAIL placing caret")
+            send("home")
+            if pixels(sample("delete")) != pixels(sample("home")):
+                raise SystemExit("FAIL delete")
+            if pixels(sample("end")) != pixels(one):
+                raise SystemExit("FAIL click did not insert before the m")
+            send("shift-left")
+            if pixels(sample("i")) == pixels(one):
+                raise SystemExit("FAIL same-length replacement")
+            send("ctrl-a")
+            if pixels(sample("m")) != pixels(one):
+                raise SystemExit("FAIL select all and replace")
+            print("PASS mouse caret and keyboard selection with same-length replacement")
+
+            send("ctrl-a")
+            send("ctrl-c")
+            send("tab")
+            send("i")
+            send("ctrl-a")
+            send("ctrl-c")
+            send("shift-tab")
+            send("ctrl-a")
+            if pixels(sample("ctrl-v")) != pixels(one):
+                raise SystemExit("FAIL reverse Tab or password copied")
+            send("tab")
+            send("tab")
+            send("ctrl-a")
+            send("ctrl-c")
+            send("i")
+            send("ctrl-a")
+            send("ctrl-c")
+            send("shift-tab")
+            send("shift-tab")
+            send("ctrl-a")
+            three = sample("ctrl-v")
+            if pixels(three) == pixels(one) or pixels(three) != pixels(sample("i")):
+                raise SystemExit("FAIL read-only value or maxlength")
+            send("ctrl-a")
+            send("m")
+            send("m")
+            if pixels(sample("m")) != pixels(three):
+                raise SystemExit("FAIL clipped paste differs from typing")
+            print("PASS read-only, secret clipboard protection, typing and paste limits")
+            send("shift-tab")
+            send("shift-tab")
+            send("ctrl-a")
+            send("ctrl-c")
+            send("tab")
+            send("tab")
+            send("ctrl-a")
+            if pixels(sample("ctrl-v")) != pixels(three):
+                raise SystemExit("FAIL disabled field in Tab order")
+            print("PASS Tab wraps and skips disabled controls in both directions")
+            mon.drag((x+5, y+18), (x+90, y+18))
+            mon.move_to(750, 535)
+            if pixels(sample("m")) != pixels(one):
+                raise SystemExit("FAIL drag replacement")
+            send("i")
+            send("i")
+            send("shift-left")
+            send("shift-left")
+            send("ctrl-x")
+            if pixels(sample("end")) != pixels(one):
+                raise SystemExit("FAIL cutting just the selection")
+            print("PASS pointer drag replacement and cutting only the selected text")
             mon.click(x+35, bottom-18)
             mon.move_to(750, 535)
             start = sample("home")

@@ -1254,6 +1254,14 @@ page would have written it in, so the layout, the drawing, a script asking
 `el.value` and what is submitted are all one answer rather than four that
 agree until somebody types.
 
+Click to place the caret or drag to select text. Double-click a word or use
+Ctrl+A for the whole field. Shift with the arrows, Home or End extends the
+selection. Ctrl+C and Ctrl+X act on the selection and leave passwords off the
+clipboard. Ctrl+V respects the field length limit. Tab and Shift+Tab move
+between editable fields, read-only text and checkboxes or radio buttons.
+Disabled controls are skipped and left out of the request. The editor still
+uses a single line and a 1,023-byte buffer.
+
 `GET` puts the fields in the address and `POST` puts them in a body, which
 is the whole difference between a form and a password in a server's log. A
 redirect after a `POST` is followed with `GET` for 301, 302 and 303 and with
