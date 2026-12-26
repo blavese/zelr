@@ -45,7 +45,23 @@ def main():
                 mon.send("sendkey esc", settle=0.4)
                 mon.send("mouse_button 0", settle=0.4)
 
+            def mode(width, height):
+                vm.type("write /zelr.cfg width %d\n" % width)
+                vm.type("append /zelr.cfg height %d\n" % height)
+                verify("mode-%dx%d" % (width, height), lambda w, h, px: (w, h) == (width, height))
+
             verify("original", original)
+            mode(640, 480)
+            verify("smaller-workspace", lambda w, h, px:
+                   count_in(px, w, (5, 40, 635, 405), PAGE) > 216000)
+            mode(800, 600)
+            mode(1024, 768)
+            verify("size-and-position-restored", original)
+            mode(640, 480)
+            alt(mon, "left")
+            mode(1024, 768)
+            alt(mon, "down")
+            verify("snap-retains-unconstrained-geometry", original)
             cancel(WIN_X+170, WIN_Y+17)
             verify("cancel-move", original)
             for i in range(4):
@@ -74,9 +90,27 @@ def main():
             vm.type("write /zelr.cfg dock_h 100\n")
             verify("after-dock-change", tile(3, 654))
             mon.drag((515, 440), (420, 440))
-            verify("resize-detaches", lambda w, h, px: count_in(px, w, (425, 380, 504, 636), PAGE) > 18000)
+            # The mode commands leave several rows of text in the terminal.
+            # Measure both sides of the new boundary, allowing for that ink.
+            verify("resize-detaches", lambda w, h, px:
+                   count_in(px, w, (425, 380, 504, 636), PAGE) > 14500 and
+                   count_in(px, w, (390, 380, 414, 636), PAGE) < 50)
             alt(mon, "down")
             verify("minimize", lambda w, h, px: count_in(px, w, (420, 380, 1000, 636), PAGE) < 1000)
+            alt(mon, "tab")
+            mode(640, 480)
+            # The taller dock is still in effect. Use the last visible
+            # terminal row to find the grip independent of dock height.
+            w, h, px, _ = mon.screen("tiles-grip")
+            bottom = max(y for y in range(h) if count_in(px, w, (420, y, 630, y+1), PAGE) > 150)
+            mon.drag((637, bottom-2), (540, bottom-22))
+            verify("manual-shrink", lambda w, h, px:
+                   count_in(px, w, (70, 142, 530, 337), PAGE) > 66000 and
+                   count_in(px, w, (560, 40, 625, 337), PAGE) < 50)
+            mode(1024, 768)
+            verify("manual-size-wins", lambda w, h, px:
+                   count_in(px, w, (70, 142, 530, 337), PAGE) > 66000 and
+                   count_in(px, w, (560, 40, 930, 530), PAGE) < 50)
         finally:
             vm.stop()
 

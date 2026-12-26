@@ -446,6 +446,7 @@ static const struct {
     { "Personalise",       "/bin/settings" },
     { "Close all windows", 0 },
     { "System info",       0 },
+    { "Arrange icons",     0 },
 };
 #define CTX_N ((int)(sizeof(CTX) / sizeof(CTX[0])))
 #define CTX_H (CTX_N * CTX_ITEM + CTX_PAD * 2)
@@ -1303,8 +1304,23 @@ static struct {
     u32 moved;
     u16 x[DESK_N], y[DESK_N];
 } desk_layout;
-static int desk_drag = -1, desk_ax, desk_ay, desk_ox, desk_oy;
+static int desk_drag = -1, desk_ax, desk_ay;
 static bool desk_moving;
+static int desk_x[DESK_N], desk_y[DESK_N];
+static bool desk_keep_group;
+static void desk_pin(int i, int mx, int my);
+
+static bool over_dock(int x, int y) {
+    return x >= dock_x() && x < dock_x()+dock_w() &&
+           y >= taskbar_y() && y < taskbar_y()+TASKBAR_H;
+}
+
+static void desk_cancel(void) {
+    desk_drag = -1;
+    desk_moving = false;
+    desk_last_click = -1;
+    need_frame();
+}
 
 static int desk_limit(int v, int high) {
     if (high < 4 || v < 4) return 4;
@@ -1327,42 +1343,64 @@ static void draw_desk_icons(void) {
     if (!theme()->desk_icons) return;
     for (int i = 0; i < DESK_N; i++) {
         int x, y, w, h;
+        if (desk_moving && desk_is_sel(i)) continue;
         desk_icon_rect(i, &x, &y, &w, &h);
         if (!fb_clip_misses(x-16, y-12, w+32, h+24))
             draw_desk_icon(i, x, y, desk_is_sel(i));
     }
 }
 
+static void save_desktop_positions(void) {
+    vfs_mkdir("/cfg");
+    if (!vfs_write("/cfg/desktop.pos", &desk_layout, sizeof(desk_layout)))
+        wm_notice("Desktop positions could not be saved");
+}
+
 static void desk_move(int mx, int my, bool held) {
-    int i = desk_drag;
     int dx = mx - desk_ax, dy = my - desk_ay;
     if (dx < -4 || dx > 4 || dy < -4 || dy > 4) desk_moving = true;
-    if (desk_moving) {
-        desk_last_click = -1;
-        int x = desk_limit(desk_ox + dx, (int)fb_width() - ICON_CELL_W - 4);
-        int y = desk_limit(desk_oy + dy, work_h() - ICON_CELL_H + 2);
-        bool free = true;
-        for (int j = 0; j < DESK_N; j++) {
-            if (j == i) continue;
-            int px, py, w, h;
-            desk_icon_rect(j, &px, &py, &w, &h);
-            if (x < px+w && px < x+w && y < py+h && py < y+h) free = false;
-        }
-        if (held || free) {
-            desk_layout.x[i] = x;
-            desk_layout.y[i] = y;
-        } else {
-            desk_layout.x[i] = desk_ox;
-            desk_layout.y[i] = desk_oy;
-        }
-        desk_layout.moved |= 1u << i;
+    if (!desk_moving) {
         if (!held) {
-            vfs_mkdir("/cfg");
-            vfs_write("/cfg/desktop.pos", &desk_layout, sizeof(desk_layout));
+            if (!desk_keep_group) desk_sel = 1u << desk_drag;
+            desk_drag = -1;
+            need_frame();
         }
-        need_frame();
+        return;
     }
-    if (!held) desk_drag = -1;
+    desk_last_click = -1;
+    /* Clamp the group as a unit so the icons keep their spacing. Nothing
+       is written until every destination is clear. */
+    int w, h;
+    for (int i = 0; i < DESK_N; i++) {
+        desk_icon_rect(i, &desk_x[i], &desk_y[i], &w, &h);
+        if (!desk_is_sel(i)) continue;
+        dx = desk_limit(desk_x[i]+dx, (int)fb_width()-w-4) - desk_x[i];
+        dy = desk_limit(desk_y[i]+dy, work_h()-h-4) - desk_y[i];
+    }
+    for (int i = 0; i < DESK_N; i++) if (desk_is_sel(i)) {
+        desk_x[i] += dx;
+        desk_y[i] += dy;
+    }
+    if (held) { need_frame(); return; }
+    int source = desk_drag;
+    desk_cancel();
+    if (over_dock(mx, my)) {
+        desk_pin(source, mx, my);
+        return;
+    }
+    for (int i = 0; i < DESK_N; i++) if (desk_is_sel(i)) {
+        for (int j = 0; j < DESK_N; j++) if (!desk_is_sel(j)) {
+            if (desk_x[i] < desk_x[j]+w && desk_x[j] < desk_x[i]+w &&
+                desk_y[i] < desk_y[j]+h && desk_y[j] < desk_y[i]+h) return;
+        }
+    }
+    if (!dx && !dy) return;
+    for (int i = 0; i < DESK_N; i++) if (desk_is_sel(i)) {
+        desk_layout.x[i] = desk_x[i];
+        desk_layout.y[i] = desk_y[i];
+        desk_layout.moved |= 1u << i;
+    }
+    save_desktop_positions();
 }
 
 /* The band, in the order a rectangle wants rather than the order it was
@@ -2154,7 +2192,7 @@ bool wm_resize(window_t *w, int cw, int ch) {
    the first of a run of these counts: snapping a maximised window and then
    restoring it should give back where it was before any of it. */
 static void remember_place(window_t *w) {
-    if (w->snap_zone != SNAP_NONE) return;
+    if (w->snap_zone != SNAP_NONE || w->constrained) return;
     w->restore_x = dragging == w ? drag_start_x : w->x;
     w->restore_y = dragging == w ? drag_start_y : w->y;
     w->restore_cw = w->want_cw ? w->want_cw : w->cw;
@@ -2198,7 +2236,10 @@ static void apply_snap(window_t *w, snap_t zone) {
     remember_place(w);
     int x, y, cw, ch;
     snap_rect(zone, &x, &y, &cw, &ch);
-    if (place(w, x, y, cw, ch)) w->snap_zone = zone;
+    if (place(w, x, y, cw, ch)) {
+        w->snap_zone = zone;
+        w->constrained = false;
+    }
 }
 
 static bool restore_place(window_t *w) {
@@ -2213,6 +2254,8 @@ static bool restore_place(window_t *w) {
     if (y + ch > maxh) y = maxh - ch;
     if (!place(w, x < 0 ? 0 : x, y < 0 ? 0 : y, cw, ch)) return false;
     w->snap_zone = SNAP_NONE;
+    w->constrained = w->restore_cw > maxw || w->restore_ch > maxh ||
+                     w->restore_x > x || w->restore_y > y;
     return true;
 }
 
@@ -2225,6 +2268,7 @@ static void toggle_maximize(window_t *w) {
 static void set_minimized(window_t *w, bool yes) {
     if (w->minimized == yes) return;
     w->minimized = yes;
+    w->hidden_by_desktop = false;
     if (!yes) wm_raise(w);
     need_frame();
 }
@@ -3145,6 +3189,7 @@ static u64 last_touch;
 static void lock_screen(void) {
     if (locked) return;
     locked = true;
+    desk_cancel();
     pin_held = -1;
     lock_n = 0;
     lock_typed[0] = 0;
@@ -3870,7 +3915,7 @@ static void draw_taskbar(void) {
         if (slot.pin >= 0) {
             int cx = x+tw/2;
             fb_round_rect_aa(x, by, tw, bh, 10, t->surface, over ? 245 : 165);
-            if (pin_held >= 0 && (over || pin_held == slot.pin))
+            if ((pin_held >= 0 && (over || pin_held == slot.pin)) || (desk_moving && over))
                 fb_round_frame(x, by, tw, bh, 9, t->accent);
             dock_symbol(pins[slot.pin], "", cx, by+bh/2, t->accent);
             if (slot.win >= 0) fb_round_rect_aa(cx-6, by+bh-3, 12, 3, 1,
@@ -4196,6 +4241,12 @@ static void draw_scene(void) {
     draw_snap_preview();
     draw_resize_preview();
     draw_taskbar();
+    if (desk_moving && desk_drag >= 0) {
+        for (int i = 0; i < DESK_N; i++) if (desk_is_sel(i))
+            draw_desk_icon(i, desk_x[i], desk_y[i], true);
+        if (over_dock(last_mx, last_my) && !DESK[desk_drag].arg)
+            fb_round_frame(dock_x(), taskbar_y(), dock_w(), TASKBAR_H, DOCK_R, theme()->accent);
+    }
     draw_volume_panel();
     draw_find_bar();
     draw_notice();
@@ -4451,6 +4502,10 @@ static void ctx_choose(int i) {
         desk_sel = (DESK_N >= 32) ? 0xFFFFFFFFu : (1u << DESK_N) - 1u;
     } else if (!strcmp(CTX[i].label, "Close all windows")) {
         while (nwin > 0) wm_close(stack[nwin - 1]);
+    } else if (!strcmp(CTX[i].label, "Arrange icons")) {
+        memset(&desk_layout, 0, sizeof(desk_layout));
+        desk_sel = 0;
+        save_desktop_positions();
     } else if (!strcmp(CTX[i].label, "System info")) {
         app_about();
     }
@@ -4491,7 +4546,8 @@ static void screen_changed(void) {
     if (dx < 0 || dy > 0) mouse_inject(dx < 0 ? dx : 0, dy > 0 ? dy : 0, mouse_buttons());
     dragging = resizing = 0;
     snap_preview = SNAP_NONE;
-    desk_drag = -1;
+    desk_cancel();
+    pin_held = -1;
     band_on = false;
 
     for (int i = 0; i < nwin; i++) {
@@ -4503,9 +4559,14 @@ static void screen_changed(void) {
             if (place(w, x, y, cw, ch)) continue;
             w->snap_zone = SNAP_NONE;
         }
+        /* Repeated resize events (including an intermediate VM size)
+           must never replace the original geometry with a clamped one. */
+        remember_place(w);
+        w->x = w->restore_x;
+        w->y = w->restore_y;
         if (w->resizable) {
-            int cw = w->want_cw ? w->want_cw : w->cw;
-            int ch = w->want_ch ? w->want_ch : w->ch;
+            int cw = w->restore_cw;
+            int ch = w->restore_ch;
             int limit_w = (int)fb_width() - WM_BORDER * 2;
             int limit_h = work_h() - WM_TOP - WM_BORDER;
             if (cw > limit_w) cw = limit_w;
@@ -4518,6 +4579,9 @@ static void screen_changed(void) {
         if (w->y + oh > work_h()) w->y = work_h() - oh;
         if (w->x < 0) w->x = 0;
         if (w->y < 0) w->y = 0;
+        w->constrained = w->x != w->restore_x || w->y != w->restore_y ||
+                         ow != w->restore_cw + 2*WM_BORDER ||
+                         oh != w->restore_ch + WM_TOP + WM_BORDER;
     }
     need_frame();
 }
@@ -4599,6 +4663,40 @@ static dock_slot dock_at(int mx, int my) {
         }
     }
     return (dock_slot){-1, -1, 0, 0};
+}
+
+/* Dropping a desktop app over a pin inserts it there. Dropping it
+   elsewhere on the dock appends it once, never toggles an existing pin. */
+static void desk_pin(int i, int mx, int my) {
+    const mitem_t *app = dock_app(DESK[i].program);
+    if (desk_sel != (1u << i)) {
+        /* Existing pins stay where they are. Only append if the entire
+           selection of new applications fits. The Trash is a folder. */
+        const mitem_t *batch[DESK_N];
+        int n = 0;
+        for (int j = 0; j < DESK_N; j++) if (desk_is_sel(j) && !DESK[j].arg) {
+            const mitem_t *item = dock_app(DESK[j].program);
+            if (item && pin_index(item) < 0) batch[n++] = item;
+        }
+        if (!n) return;
+        if (npins+n > PIN_COUNT) { wm_notice("Not enough space for those pins"); return; }
+        for (int j = 0; j < n; j++) pins[npins++] = batch[j];
+        save_pins();
+        return;
+    }
+    if (!app || DESK[i].arg) { wm_notice("Only applications can be pinned"); return; }
+    int at = dock_at(mx, my).pin;
+    int from = pin_index(app);
+    if (from >= 0) {
+        if (at >= 0) move_pin(from, at);
+        return;
+    }
+    if (npins >= PIN_COUNT) { wm_notice("The dock holds up to ten pins"); return; }
+    if (at < 0) at = npins;
+    for (int k = npins; k > at; k--) pins[k] = pins[k-1];
+    pins[at] = app;
+    npins++;
+    save_pins();
 }
 
 static void dock_activate(int chip) {
@@ -5063,6 +5161,12 @@ static void handle_mouse(int mx, int my, u8 buttons) {
            press instead would snap a window somebody was only dragging
            past the edge on the way somewhere else. */
         if (dragging && snap_preview != SNAP_NONE) apply_snap(dragging, snap_preview);
+        else if (dragging && dragging->constrained &&
+                 (dragging->x != drag_start_x || dragging->y != drag_start_y)) {
+            /* The new location is deliberate. Keep the preferred size. */
+            dragging->restore_x = dragging->x;
+            dragging->restore_y = dragging->y;
+        }
         snap_preview = SNAP_NONE;
 
         /* A resize is one swap, on release. Following the pointer would
@@ -5071,8 +5175,10 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         if (resizing) {
             resize_from_pointer(mx, my, &resize_cw, &resize_ch);
             if ((resize_cw != resizing->cw || resize_ch != resizing->ch) &&
-                place(resizing, resize_x, resize_y, resize_cw, resize_ch))
+                place(resizing, resize_x, resize_y, resize_cw, resize_ch)) {
                 resizing->snap_zone = SNAP_NONE;
+                resizing->constrained = false;
+            }
         }
         shake_reset();
 
@@ -5228,19 +5334,25 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         int icon = desk_icon_at(mx, my);
         if (icon >= 0) {
             u64 now = timer_ticks();
-            bool again = pressed_now && (icon == desk_last_click)
+            desk_keep_group = pressed_now && kbd_ctrl();
+            if (desk_keep_group && desk_is_sel(icon)) {
+                desk_sel &= ~(1u << icon);
+                desk_last_click = -1;
+                need_frame();
+                return;
+            }
+            bool again = pressed_now && !desk_keep_group && (icon == desk_last_click)
                       && (now - desk_last_tick)
                          < timer_hz() * (u64)theme()->dblclick_ms / 1000;
-            desk_sel = 1u << icon;
-            desk_last_click = pressed_now ? icon : -1;
+            if (desk_keep_group) desk_sel |= 1u << icon;
+            else if (!desk_is_sel(icon) || right_now) desk_sel = 1u << icon;
+            desk_last_click = pressed_now && !desk_keep_group ? icon : -1;
             desk_last_tick = now;
             if (again) {
                 launch_with(DESK[icon].program, DESK[icon].arg);
                 desk_last_click = -1;
             }
             if (pressed_now && !again) {
-                int width, height;
-                desk_icon_rect(icon, &desk_ox, &desk_oy, &width, &height);
                 desk_drag = icon;
                 desk_moving = false;
                 desk_ax = mx;
@@ -5350,7 +5462,7 @@ static void cycle_show(int k, bool yes) {
     need_frame();
 }
 
-static void cycle_windows(void) {
+static void cycle_windows(bool reverse) {
     if (cyc_at < 0) {
         ncyc = 0;
         for (int i = nwin - 1; i >= 0; i--) {
@@ -5358,16 +5470,24 @@ static void cycle_windows(void) {
             cyc_was_min[ncyc] = stack[i]->minimized;
             ncyc++;
         }
-        if (ncyc < 2) { ncyc = 0; return; }
+        if (!ncyc) return;
         /* It starts from the window being used, which is not the top of
            the stack when the top is put away. With every window put away,
            the first tab brings back the one on top. */
         cyc_at = -1;
         for (int k = 0; k < ncyc && cyc_at < 0; k++)
             if (!cyc_was_min[k]) cyc_at = k;
-        if (cyc_at < 0) { cyc_at = 0; cycle_show(0, true); return; }
+        if (cyc_at < 0) {
+            cyc_at = reverse ? ncyc-1 : 0;
+            cycle_show(cyc_at, true);
+            return;
+        }
     }
-    int next = (cyc_at + 1) % ncyc;
+    int next = cyc_at;
+    do {
+        next = (next + (reverse ? ncyc-1 : 1)) % ncyc;
+    } while (!cyc[next] && next != cyc_at);
+    if (next == cyc_at) return;
     cycle_show(cyc_at, false);
     cyc_at = next;
     cycle_show(cyc_at, true);
@@ -5392,8 +5512,20 @@ static void cycle_forget(window_t *w) {
     if (cyc_at >= 0 && !cyc[cyc_at]) cycle_end();
 }
 
-static void minimize_all(void) {
-    for (int i = 0; i < nwin; i++) set_minimized(stack[i], true);
+static void toggle_desktop(void) {
+    /* The stack stays in order. Windows already put away by the user
+       must not reappear, and closing a hidden window needs no cleanup. */
+    bool hiding = focus_index() >= 0;
+    for (int i = 0; i < nwin; i++) {
+        window_t *w = stack[i];
+        if (hiding) {
+            w->hidden_by_desktop = !w->minimized;
+            w->minimized = true;
+        } else if (w->hidden_by_desktop) {
+            w->minimized = w->hidden_by_desktop = false;
+        }
+    }
+    need_frame();
 }
 
 /* True when the key was a shortcut and should not reach a window.
@@ -5425,11 +5557,20 @@ static bool handle_shortcut(int key) {
 
     /* The rest act on the window being used, not the top of the stack,
        which may be put away. */
+    if ((key & KEY_MOD_CTRL) && c >= '0' && c <= '9') {
+        int slot = c == '0' ? 9 : c-'1';
+        if (slot < npins) {
+            int win = pin_window(slot);
+            if (win < 0) launch(pins[slot]->program);
+            else dock_activate(win);
+        }
+        return true;
+    }
     window_t *top = focused_window();
     switch (c) {
-    case '\t': cycle_windows(); return true;      /* alt+tab */
+    case '\t': cycle_windows(key & KEY_MOD_SHIFT); return true;      /* alt+tab */
     case 'd': case 'D':                            /* alt+d, show the desktop */
-        minimize_all();
+        toggle_desktop();
         return true;
     case 'm': case 'M':
         if (top) set_minimized(top, true);
@@ -5496,6 +5637,12 @@ static bool wm_key(int c) {
     if (KEY_CODE(c) == 27) {
         if (c & KEY_MOD_ALT) return false;
         cycle_end();
+        if (desk_drag >= 0 || pin_held >= 0 || band_on) {
+            band_on = false;
+            desk_cancel();
+            pin_held = -1;
+            return true;
+        }
         /* A cancelled resize has only drawn an outline. A title drag
            has already moved the window and may have detached a tile. */
         if (dragging || resizing) {
@@ -5888,7 +6035,7 @@ void wm_run(void) {
 
     theme_init();
     read_pins();
-    desk_drag = -1;
+    desk_cancel();
     if (vfs_read("/cfg/desktop.pos", (char *)&desk_layout, sizeof(desk_layout)) != (int)sizeof(desk_layout))
         desk_layout.moved = 0;
 

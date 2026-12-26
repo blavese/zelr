@@ -191,9 +191,11 @@ window will land. Press Escape while moving or resizing to cancel.
 Alt+1 and Alt+2 select the upper corners, left to right.
 Alt+3 and Alt+4 select the lower corners. Alt+Left and Alt+Right select
 halves. Alt+Up maximizes. Alt+Down restores the original size and position
-or minimizes a free window. Alt+Tab switches windows, Alt+M minimizes,
-alt and f fills the screen with it, alt and q closes it, alt and d clears
-the desktop, and shaking a window sends the others away. Escape puts away
+or minimizes a free window. Alt+Tab switches windows and Alt+Shift+Tab
+steps backwards. Alt+M minimizes, Alt+F fills the screen and Alt+Q closes
+the window. Alt+D shows the desktop. Press it again while the desktop is
+clear to restore the windows in order. Windows you had already minimized
+stay minimized. Shaking a window sends the others away. Escape puts away
 whatever the desktop has open, then goes to a program that has a use for it
 -- the browser, the file manager, the calculator, blackjack -- and otherwise
 returns to the shell; alt and Escape returns to the shell from anywhere.
@@ -243,9 +245,19 @@ kernel's own list of them rather than written by hand -- so there is nothing
 in the file that the window cannot set, and nothing the window sets that the
 file does not hold.
 
-**Personalize the desktop.** Drag shortcuts across the wallpaper. Right-click
-a launcher entry or a running app on the dock to toggle its pin. Drag a pin
-onto another to reorder the row. Ctrl+click an app to start another copy.
+**Personalize the desktop.** Drag shortcuts across the wallpaper. Draw a
+box around several or Ctrl+click them to select a group, then drag any
+selected icon to move them together. Escape cancels a drag. Dropping
+onto another shortcut leaves the whole group where it started. To go back
+to the original layout, right-click the wallpaper and choose Arrange icons.
+
+Drag a desktop app to the dock to pin it. Drop it over a pin to insert
+it there. Dragging a group to the dock adds the unpinned apps together.
+The Trash is a folder and stays on the desktop. Right-click a launcher
+entry or a running app on the dock to toggle its pin. Drag a pin onto
+another to reorder the row. Ctrl+click an app to start another copy.
+Ctrl+Alt+1 through Ctrl+Alt+9 activate the first nine pins. Ctrl+Alt+0
+activates the tenth. Some VM hosts reserve these key combinations.
 In Settings > Colours you can switch from Glass to Modern or Built.
 Press Ctrl+G in Settings to search for a control.
 
@@ -1327,7 +1339,9 @@ fallback is 1024 x 768. On cards with live mode switching, choose **Auto fit**
 in Settings > Screen to return to the detected size. Enter a custom width
 and height and press Apply for an unusual aspect ratio. Each side is limited
 to 4096 pixels and the total to 3840 x 2160 pixels. Windows snapped to the
-sides or corners follow the new screen edges and dock height.
+sides or corners follow the new screen edges and dock height. A free
+window that shrinks to fit a smaller screen recovers its previous size
+and position when space returns. A manual resize sets a new preference.
 On VMware Workstation with SVGA II, leave **Auto fit** selected and enable
 **View > Autosize > Autofit Guest** in Workstation. Zelr listens for
 single-display resizing requests from the host. The guest checks each

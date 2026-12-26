@@ -147,7 +147,8 @@ struct window {
 
     /* Where it was before it was maximised or snapped, so it has somewhere
        to go back to. */
-    bool minimized;
+    bool minimized, hidden_by_desktop;
+    bool constrained;   /* restore_* holds a free window before a temporary display shrink */
     snap_t snap_zone;
     int  restore_x, restore_y, restore_cw, restore_ch;
 };

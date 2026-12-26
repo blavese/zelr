@@ -84,7 +84,7 @@ PAINT_CANVAS = (300, 200, 700, 450)
 
 # The desktop's own menu, which the right button opens where it is pressed.
 CTX_W, CTX_ITEM, CTX_PAD = 204, 30, 8
-CTX_N = 6
+CTX_N = 7
 CTX_H = CTX_N * CTX_ITEM + CTX_PAD * 2
 CTX_CLOSE_ALL = 4        # the row that closes every window
 # Glass menus over the dark wallpaper selected for the launcher tests.

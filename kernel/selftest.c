@@ -2497,6 +2497,27 @@ static void test_wm_keys(void) {
             wm_test_poll();
             ok("and one tab on its own swaps the front two",
                wm_test_nth(0) == c && wm_test_nth(1) == a);
+            wm_test_key(KEY_MOD_ALT | KEY_MOD_SHIFT | '\t');
+            wm_test_poll();
+            ok("reverse switching reaches the bottom of the stack", wm_test_nth(0) == b);
+            wm_test_key(KEY_MOD_ALT | 'm');
+            wm_test_key(KEY_MOD_ALT | 'd');
+            ok("show desktop hides every visible window", a->minimized && b->minimized && c->minimized);
+            wm_test_key(KEY_MOD_ALT | 'd');
+            ok("restore keeps the prior order and leaves a manual minimize alone",
+               !a->minimized && b->minimized && !c->minimized &&
+               wm_test_nth(0) == b && wm_test_nth(1) == c && wm_test_nth(2) == a);
+            wm_test_key(KEY_MOD_ALT | 'd');
+            wm_close(c);
+            c = 0;
+            wm_test_key(KEY_MOD_ALT | 'd');
+            ok("restore ignores a window closed while hidden", !a->minimized && b->minimized);
+            wm_close(b);
+            b = 0;
+            wm_test_key(KEY_MOD_ALT | 'm');
+            wm_test_key(KEY_MOD_ALT | '\t');
+            wm_test_poll();
+            ok("Alt+Tab restores the only minimized window", !a->minimized);
         }
         keyboard_set_mods(false, false, false);
         wm_close(a);
