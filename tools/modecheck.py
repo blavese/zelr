@@ -54,6 +54,12 @@ def exercise(adapter):
             mon.click(866, 142)
             time.sleep(1)
             expect("snap-back", 1024, 768)
+            # Anchor both axes this time. The dock reserves 58 pixels.
+            mon.send("sendkey alt-4", settle=1.0)
+            mon.click(739, 178 + (768 - 58)//2)
+            expect("corner-wide", 1280, 720)
+            mon.click(866, 142 + (720 - 58)//2)
+            expect("corner-back", 1024, 768)
         finally:
             vm.stop()
 

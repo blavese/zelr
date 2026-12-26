@@ -228,7 +228,7 @@ static int chip_width(const window_t *w) {
 }
 
 static window_t *dragging;
-static int drag_off_x, drag_off_y;
+static int drag_off_x, drag_off_y, drag_start_x, drag_start_y;
 static window_t *mouse_capture;           /* gets moves until the button lifts */
 
 /* Anchor each moving edge to the original pointer press. */
@@ -240,8 +240,7 @@ static int resize_cw, resize_ch;      /* the size the outline is showing */
 /* Where a window would land if the drag ended now. Shown as an outline
    while the button is still down, which is the only way somebody can tell
    what is about to happen before it happens. */
-typedef enum { SNAP_NONE = 0, SNAP_LEFT, SNAP_RIGHT, SNAP_FULL } snap_t;
-static snap_t snap_preview;
+static snap_t snap_preview, drag_origin;
 
 /* Dragging a window quickly back and forth clears everything else out of
    the way. The positions are kept so the gesture can be recognised, which
@@ -711,6 +710,17 @@ void wm_raise(window_t *w) {
 void wm_push_event(window_t *w, const wm_event_t *ev) {
     if (!w) return;
 
+    /* When a resize is superseded before the owner polls, only the
+       latest size can match the surface the owner will receive. */
+    if (ev->type == WM_EV_RESIZE && w->q_head != w->q_tail) {
+        u32 last = (w->q_head + WM_EVENT_QUEUE - 1) % WM_EVENT_QUEUE;
+        if (w->queue[last].type == WM_EV_RESIZE) {
+            w->queue[last] = *ev;
+            wake_all(w);
+            return;
+        }
+    }
+
     /* A pointer that has only moved overwrites the last move rather than
        queueing behind it. Where the pointer is now is the only thing a
        program wants out of a move, and the walk across the screen that gets
@@ -826,7 +836,7 @@ static int taskbar_y(void) {
    maximised window does: everything else leaves the panel where it is. */
 static bool panel_in_the_way(void) {
     for (int i = 0; i < nwin; i++)
-        if (!stack[i]->minimized && stack[i]->maximized) return true;
+        if (!stack[i]->minimized && stack[i]->snap_zone == SNAP_FULL) return true;
     return false;
 }
 
@@ -860,7 +870,7 @@ bool wm_corner_taken(int x, int y) {
 static int covering_index(void) {
     for (int i = nwin - 1; i >= 0; i--) {
         window_t *w = stack[i];
-        if (w->minimized || !w->maximized) continue;
+        if (w->minimized || w->snap_zone != SNAP_FULL) continue;
 
         /* Measured rather than taken on trust. */
         if (w->x <= 0 && w->y <= 0
@@ -1890,7 +1900,7 @@ static button_t button_at(const window_t *w, int mx, int my) {
 
 /* Widen corners without taking the application's scrollbar. */
 static bool grip_axes(const window_t *w, int mx, int my, int *dx, int *dy) {
-    if (!w->resizable || w->maximized) return false;
+    if (!w->resizable || w->snap_zone == SNAP_FULL) return false;
     int l = mx - w->x, t = my - w->y;
     int r = wm_outer_w(w) - 1 - l, b = wm_outer_h(w) - 1 - t;
     if (l < 0 || r < 0 || t < 0 || b < 0) return false;
@@ -2078,7 +2088,7 @@ static void draw_chrome(window_t *w, bool focused) {
         switch (order[i]) {
         case BTN_CLOSE: mark_close(bx, by, mark); break;
         case BTN_MAX:
-            if (w->maximized) mark_restore(bx, by, mark);
+            if (w->snap_zone == SNAP_FULL) mark_restore(bx, by, mark);
             else              mark_maximise(bx, by, mark);
             break;
         default:        mark_minimise(bx, by, mark); break;
@@ -2101,7 +2111,7 @@ static void draw_chrome(window_t *w, bool focused) {
     /* Three short strokes in the corner, which is how a grip has looked for
        long enough that nobody needs to be told. Bevelled rather than drawn
        in one colour, so it belongs to the same surface as everything else. */
-    if (w->resizable && !w->maximized) {
+    if (w->resizable && w->snap_zone != SNAP_FULL) {
         int gx = w->x + ow - 4, gy = w->y + oh - 4;
         for (int i = 0; i < 3; i++) {
             int d = i * 4;
@@ -2125,9 +2135,8 @@ static void draw_chrome(window_t *w, bool focused) {
 
 bool wm_resize(window_t *w, int cw, int ch) {
     if (!w || cw < WM_MIN_CW || ch < WM_MIN_CH) return false;
-    if (w->cw == cw && w->ch == ch) return true;
-
     if (w->owned_by_user) return winsrv_resize_window(w, cw, ch);
+    if (w->cw == cw && w->ch == ch) return true;
 
     u32 *fresh = (u32 *)kmalloc((u32)(cw * ch) * 4);
     if (!fresh) return false;
@@ -2145,11 +2154,11 @@ bool wm_resize(window_t *w, int cw, int ch) {
    the first of a run of these counts: snapping a maximised window and then
    restoring it should give back where it was before any of it. */
 static void remember_place(window_t *w) {
-    if (w->maximized) return;
-    w->restore_x = w->x;
-    w->restore_y = w->y;
-    w->restore_cw = w->cw;
-    w->restore_ch = w->ch;
+    if (w->snap_zone != SNAP_NONE) return;
+    w->restore_x = dragging == w ? drag_start_x : w->x;
+    w->restore_y = dragging == w ? drag_start_y : w->y;
+    w->restore_cw = w->want_cw ? w->want_cw : w->cw;
+    w->restore_ch = w->want_ch ? w->want_ch : w->ch;
 }
 
 static bool place(window_t *w, int x, int y, int cw, int ch) {
@@ -2160,20 +2169,22 @@ static bool place(window_t *w, int x, int y, int cw, int ch) {
     return true;
 }
 
-/* The rectangle a snap zone corresponds to, in outer coordinates. */
+/* A tile always leaves room for the dock unless it auto-hides. Using
+   work_h() while leaving maximised mode would cover a newly visible dock. */
+static int tile_height(void) {
+    return theme()->dock_hide >= 2 ? (int)fb_height() : panel_rest_y();
+}
+
 static void snap_rect(snap_t zone, int *x, int *y, int *cw, int *ch) {
     int fw = (int)fb_width();
-
-    /* A maximised window gets the whole screen, because the panel tucks
-       itself away for one. A window snapped to a side does not: the panel
-       stays out beside it, so it stops above it. */
-    int fh = (zone == SNAP_FULL) ? (int)fb_height() : work_h();
-    switch (zone) {
-    case SNAP_LEFT:  *x = 0;      *y = 0; *cw = fw / 2 - WM_BORDER * 2; break;
-    case SNAP_RIGHT: *x = fw / 2; *y = 0; *cw = fw - fw / 2 - WM_BORDER * 2; break;
-    default:         *x = 0;      *y = 0; *cw = fw - WM_BORDER * 2;     break;
-    }
-    *ch = fh - WM_TOP - WM_BORDER;
+    int fh = zone == SNAP_FULL && theme()->dock_hide ? (int)fb_height() : tile_height();
+    bool right = zone == SNAP_RIGHT || zone == SNAP_TOP_RIGHT || zone == SNAP_BOTTOM_RIGHT;
+    bool bottom = zone == SNAP_BOTTOM_LEFT || zone == SNAP_BOTTOM_RIGHT;
+    bool top = zone == SNAP_TOP_LEFT || zone == SNAP_TOP_RIGHT;
+    *x = right ? fw / 2 : 0;
+    *y = bottom ? fh / 2 : 0;
+    *cw = (zone == SNAP_FULL || right ? fw : fw / 2) - *x - WM_BORDER * 2;
+    *ch = (top ? fh / 2 : fh) - *y - WM_TOP - WM_BORDER;
 }
 
 /* The flag follows what happened, not what was asked for. It used to be set
@@ -2187,28 +2198,28 @@ static void apply_snap(window_t *w, snap_t zone) {
     remember_place(w);
     int x, y, cw, ch;
     snap_rect(zone, &x, &y, &cw, &ch);
-    if (place(w, x, y, cw, ch)) w->maximized = (zone == SNAP_FULL);
+    if (place(w, x, y, cw, ch)) w->snap_zone = zone;
+}
+
+static bool restore_place(window_t *w) {
+    int maxw = (int)fb_width() - WM_BORDER * 2;
+    int maxh = tile_height() - WM_TOP - WM_BORDER;
+    int cw = w->restore_cw < WM_MIN_CW ? WM_MIN_CW : w->restore_cw;
+    int ch = w->restore_ch < WM_MIN_CH ? WM_MIN_CH : w->restore_ch;
+    if (cw > maxw) cw = maxw;
+    if (ch > maxh) ch = maxh;
+    int x = w->restore_x, y = w->restore_y;
+    if (x + cw > maxw) x = maxw - cw;
+    if (y + ch > maxh) y = maxh - ch;
+    if (!place(w, x < 0 ? 0 : x, y < 0 ? 0 : y, cw, ch)) return false;
+    w->snap_zone = SNAP_NONE;
+    return true;
 }
 
 static void toggle_maximize(window_t *w) {
     if (!w->resizable) return;
-    if (w->maximized) {
-        /* No smaller than a window may be resized to: one that opened
-           smaller had its restore refused, and could be maximised and never
-           brought back. */
-        int cw = w->restore_cw < WM_MIN_CW ? WM_MIN_CW : w->restore_cw;
-        int ch = w->restore_ch < WM_MIN_CH ? WM_MIN_CH : w->restore_ch;
-        if (cw > (int)fb_width() - WM_BORDER*2) cw = (int)fb_width() - WM_BORDER*2;
-        int maxh = panel_rest_y() - WM_TOP - WM_BORDER;
-        if (ch > maxh && maxh >= WM_MIN_CH) ch = maxh;
-        int rx = w->restore_x, ry = w->restore_y;
-        if (rx + cw + WM_BORDER*2 > (int)fb_width()) rx = 0;
-        if (ry + ch > maxh) ry = 0;
-        if (place(w, rx, ry, cw, ch))
-            w->maximized = false;
-    } else {
-        apply_snap(w, SNAP_FULL);
-    }
+    if (w->snap_zone == SNAP_FULL) restore_place(w);
+    else apply_snap(w, SNAP_FULL);
 }
 
 static void set_minimized(window_t *w, bool yes) {
@@ -2245,7 +2256,14 @@ static void resize_from_pointer(int mx, int my, int *cw_out, int *ch_out) {
 /* Which edge of the screen the pointer is close enough to for a snap. */
 static snap_t snap_zone_at(int mx, int my) {
     if (!theme()->snap) return SNAP_NONE;
-    const int EDGE = 12;
+    const int EDGE = 12, CORNER = 44;
+    bool left = mx < CORNER, right = mx >= (int)fb_width() - CORNER;
+    bool near_side = mx <= EDGE || mx >= (int)fb_width() - EDGE;
+    if ((left || right) && (near_side || my <= EDGE) && my < CORNER)
+        return left ? SNAP_TOP_LEFT : SNAP_TOP_RIGHT;
+    if ((left || right) && (near_side || my >= (int)fb_height() - EDGE)
+        && my >= tile_height() - CORNER)
+        return left ? SNAP_BOTTOM_LEFT : SNAP_BOTTOM_RIGHT;
     if (my <= EDGE) return SNAP_FULL;
     if (mx <= EDGE) return SNAP_LEFT;
     if (mx >= (int)fb_width() - EDGE) return SNAP_RIGHT;
@@ -2546,6 +2564,8 @@ static void draw_snap_preview(void) {
     snap_rect(snap_preview, &x, &y, &cw, &ch);
     int ow = cw + WM_BORDER * 2, oh = ch + WM_TOP + WM_BORDER;
 
+    if (t->look == LOOK_GLASS)
+        fb_round_rect_aa(x, y, ow, oh, t->corner, t->accent, 42);
     for (int i = 0; i < 3; i++)
         fb_round_frame(x + i, y + i, ow - i * 2, oh - i * 2, t->corner, t->accent);
     fb_rect((u32)(x + 3), (u32)(y + 3), (u32)(ow - 6), WM_TITLE_H - 3,
@@ -4463,7 +4483,7 @@ static void open_menu_at(int x, int y) {
  * fb_width and fb_height every frame, so the only work here is that the
  * windows do not know the ground moved under them.
  */
-static void screen_changed(int old_width, int old_work) {
+static void screen_changed(void) {
     /* A mode change can strand the pointer beyond the new right or
        bottom edge until the user moves it. Keep it reachable at once. */
     int dx = (int)fb_width() - 1 - mouse_x();
@@ -4477,46 +4497,27 @@ static void screen_changed(int old_width, int old_work) {
     for (int i = 0; i < nwin; i++) {
         window_t *w = stack[i];
 
-        snap_t zone = SNAP_NONE;
-        if (w->resizable && !w->maximized && w->y == 0 && wm_outer_h(w) == old_work) {
-            if (!w->x && wm_outer_w(w) == old_width/2) zone = SNAP_LEFT;
-            if (w->x == old_width/2 && wm_outer_w(w) == old_width-w->x) zone = SNAP_RIGHT;
-        }
-        if (zone != SNAP_NONE) {
+        if (w->snap_zone != SNAP_NONE) {
             int x, y, cw, ch;
-            snap_rect(zone, &x, &y, &cw, &ch);
+            snap_rect(w->snap_zone, &x, &y, &cw, &ch);
             if (place(w, x, y, cw, ch)) continue;
+            w->snap_zone = SNAP_NONE;
         }
-        if (w->maximized) {
-            /* Refitted rather than un-maximised and done again, so where it
-               would go back to is still where it came from. */
-            int x, y, cw, ch;
-            snap_rect(SNAP_FULL, &x, &y, &cw, &ch);
-            /* A new screen it cannot be made to fill leaves it an ordinary
-               window rather than one flagged as filling a screen it does
-               not. */
-            if (!place(w, x, y, cw, ch)) w->maximized = false;
-        } else {
-            int cw = w->cw, ch = w->ch;
-            if (cw > (int)fb_width() - 8) cw = (int)fb_width() - 8;
-            if (ch > work_h() - WM_TITLE_H - 8) ch = work_h() - WM_TITLE_H - 8;
-            if (cw < 160) cw = 160;
-            if (ch < 80) ch = 80;
-            if (cw != w->cw || ch != w->ch) wm_resize(w, cw, ch);
-
-            if (w->x + wm_outer_w(w) > (int)fb_width())
-                w->x = (int)fb_width() - wm_outer_w(w);
-            if (w->y + wm_outer_h(w) > work_h())
-                w->y = work_h() - wm_outer_h(w);
-            if (w->x < 0) w->x = 0;
-            if (w->y < 0) w->y = 0;
+        if (w->resizable) {
+            int cw = w->want_cw ? w->want_cw : w->cw;
+            int ch = w->want_ch ? w->want_ch : w->ch;
+            int limit_w = (int)fb_width() - WM_BORDER * 2;
+            int limit_h = work_h() - WM_TOP - WM_BORDER;
+            if (cw > limit_w) cw = limit_w;
+            if (ch > limit_h) ch = limit_h;
+            if (cw != w->cw || ch != w->ch || w->want_cw) wm_resize(w, cw, ch);
         }
-
-        /* Where it goes back to has to be somewhere it can be seen. */
-        if (w->restore_x + w->restore_cw > (int)fb_width())
-            w->restore_x = 0;
-        if (w->restore_y + w->restore_ch > work_h())
-            w->restore_y = 0;
+        int ow = (w->want_cw ? w->want_cw : w->cw) + 2 * WM_BORDER;
+        int oh = (w->want_ch ? w->want_ch : w->ch) + WM_TOP + WM_BORDER;
+        if (w->x + ow > (int)fb_width()) w->x = (int)fb_width() - ow;
+        if (w->y + oh > work_h()) w->y = work_h() - oh;
+        if (w->x < 0) w->x = 0;
+        if (w->y < 0) w->y = 0;
     }
     need_frame();
 }
@@ -4535,10 +4536,9 @@ static bool fit_guest(u32 w, u32 h) {
         return false;
     }
     if (w != fb_width() || h != fb_height()) {
-        int old_width = fb_width(), old_work = work_h();
         if (!fb_set_mode(w, h)) return false;
         fbcon_init();
-        screen_changed(old_width, old_work);
+        screen_changed();
         kprintf("vmfit: desktop %dx%d\n", w, h);
     }
     boot_w = w; boot_h = h;
@@ -4553,11 +4553,10 @@ static void apply_screen_size(void) {
     if (!w || !h) return;
     if (w == fb_width() && h == fb_height()) return;
     if (!fb_mode_settable()) return;
-    int old_width = fb_width(), old_work = work_h();
     if (!fb_set_mode(w, h)) return;
 
     fbcon_init();          /* the console behind this is a different shape */
-    screen_changed(old_width, old_work);
+    screen_changed();
 }
 
 /* --- input -------------------------------------------------------------- */
@@ -5071,7 +5070,9 @@ static void handle_mouse(int mx, int my, u8 buttons) {
            and a great deal more chances to catch the program mid-draw. */
         if (resizing) {
             resize_from_pointer(mx, my, &resize_cw, &resize_ch);
-            place(resizing, resize_x, resize_y, resize_cw, resize_ch);
+            if ((resize_cw != resizing->cw || resize_ch != resizing->ch) &&
+                place(resizing, resize_x, resize_y, resize_cw, resize_ch))
+                resizing->snap_zone = SNAP_NONE;
         }
         shake_reset();
 
@@ -5089,14 +5090,15 @@ static void handle_mouse(int mx, int my, u8 buttons) {
     }
 
     if (dragging) {
-        /* Dragging a maximised window pulls it back to its own size, under
-           the pointer, which is the only thing that can sensibly happen. */
-        if (dragging->maximized) {
-            dragging->maximized = false;
-            place(dragging, dragging->restore_x, dragging->restore_y,
-                  dragging->restore_cw, dragging->restore_ch);
-            drag_off_x = dragging->cw / 2;
-            drag_off_y = WM_TITLE_H / 2;
+        /* Keep the same fraction of the title bar under the pointer
+           when pulling a tile or maximised window out of its slot. */
+        if (dragging->snap_zone != SNAP_NONE) {
+            int old = wm_outer_w(dragging);
+            if (!restore_place(dragging)) return;
+            int width = dragging->want_cw ? dragging->want_cw : dragging->cw;
+            drag_off_x = drag_off_x * (width + WM_BORDER * 2) / old;
+            drag_start_x = dragging->x;
+            drag_start_y = dragging->y;
         }
 
         dragging->x = mx - drag_off_x;
@@ -5290,6 +5292,9 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         if (right_now) { toggle_maximize(w); return; }
 
         dragging = w;
+        drag_origin = w->snap_zone;
+        drag_start_x = w->x;
+        drag_start_y = w->y;
         held_button = 1;
         drag_off_x = mx - w->x;
         drag_off_y = my - w->y;
@@ -5446,11 +5451,15 @@ static bool handle_shortcut(int key) {
     /* Alt with an arrow snaps the front window to that side, which is the
        same thing dragging it there does. */
     if (top) {
+        if (c >= '1' && c <= '4') {
+            apply_snap(top, (snap_t)(SNAP_TOP_LEFT + c - '1'));
+            return true;
+        }
         if (c == KEY_LEFT)  { apply_snap(top, SNAP_LEFT);  return true; }
         if (c == KEY_RIGHT) { apply_snap(top, SNAP_RIGHT); return true; }
         if (c == KEY_UP)    { apply_snap(top, SNAP_FULL);  return true; }
         if (c == KEY_DOWN) {
-            if (top->maximized) toggle_maximize(top);
+            if (top->snap_zone != SNAP_NONE) restore_place(top);
             else                set_minimized(top, true);
             return true;
         }
@@ -5487,6 +5496,21 @@ static bool wm_key(int c) {
     if (KEY_CODE(c) == 27) {
         if (c & KEY_MOD_ALT) return false;
         cycle_end();
+        /* A cancelled resize has only drawn an outline. A title drag
+           has already moved the window and may have detached a tile. */
+        if (dragging || resizing) {
+            if (dragging) {
+                dragging->x = drag_start_x;
+                dragging->y = drag_start_y;
+                if (drag_origin != SNAP_NONE) apply_snap(dragging, drag_origin);
+            }
+            dragging = resizing = 0;
+            held_button = 0;
+            snap_preview = SNAP_NONE;
+            shake_reset();
+            need_frame();
+            return true;
+        }
         if (find_open)   { find_close(); return true; }
         if (menu_open)   { menu_open = false; need_frame(); return true; }
         if (ctx_open)    { ctx_open = false; need_frame(); return true; }
@@ -5581,7 +5605,7 @@ void wm_test_begin_resize(window_t *w) {
 
 bool wm_test_maximize(window_t *w) {
     toggle_maximize(w);
-    return w->maximized;
+    return w->snap_zone == SNAP_FULL;
 }
 
 bool wm_test_key(int key) { return wm_key(key); }
@@ -6002,6 +6026,9 @@ void wm_run(void) {
             if (memcmp(&applied, t, sizeof(applied))) {
                 if (applied.want_w != t->want_w || applied.want_h != t->want_h)
                     apply_screen_size();
+                if (applied.title_h != t->title_h || applied.border != t->border ||
+                    applied.dock_h != t->dock_h || applied.dock_gap != t->dock_gap ||
+                    applied.dock_hide != t->dock_hide) screen_changed();
                 applied = *t;
                 need_frame();
             }

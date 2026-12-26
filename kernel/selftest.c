@@ -2542,6 +2542,30 @@ static void test_wm_keys(void) {
         wm_close(small);
     }
 
+    {
+        window_t *w = wm_create("tile", 32, 38, 300, 180);
+        if (w) {
+            w->resizable = true;
+            int fw = (int)fb_width(), fh = wm_work_height();
+            wm_test_key(KEY_MOD_ALT | '1');
+            ok("the first quarter leaves its neighbours clear",
+               w->x == 0 && w->y == 0 && wm_outer_w(w) == fw/2 && wm_outer_h(w) == fh/2);
+            wm_test_key(KEY_MOD_ALT | '4');
+            ok("the last quarter reaches the right and bottom edges exactly",
+               w->x == fw/2 && w->y == fh/2 && w->x + wm_outer_w(w) == fw && w->y + wm_outer_h(w) == fh);
+            wm_test_key(KEY_MOD_ALT | KEY_LEFT);
+            wm_test_key(KEY_MOD_ALT | KEY_UP);
+            wm_test_key(KEY_MOD_ALT | '3');
+            wm_test_key(KEY_MOD_ALT | KEY_DOWN);
+            ok("restoring after repeated tiles and maximise returns to the first rectangle",
+               w->snap_zone == SNAP_NONE && !w->minimized && w->x == 32 && w->y == 38 &&
+               w->cw == 300 && w->ch == 180);
+            wm_test_key(KEY_MOD_ALT | KEY_DOWN);
+            ok("Alt+Down still minimises a free window", w->minimized);
+        } else ok("create a window for quarter placement", false);
+        wm_close(w);
+    }
+
     /* Find walks every match once, front to back as the windows stood when
        the word was typed. Going to a match raises its window, and the next
        return was numbered from the new front: it skipped the rest of that
@@ -2820,7 +2844,18 @@ static void test_window_lifetimes(void) {
             ok("on a 1920 wide screen a program's window maximises",
                w && wm_test_maximize(w) && w->want_cw > 1600);
             ok("and says it is maximised only because it is",
-               w && w->maximized == (w->want_cw > 1600));
+               w && (w->snap_zone == SNAP_FULL) == (w->want_cw > 1600));
+            if (w) {
+                wm_test_key(KEY_MOD_ALT | '2');
+                wm_test_key(KEY_MOD_ALT | KEY_DOWN);
+                ok("restoring before a program polls cancels its outstanding resize",
+                   w->snap_zone == SNAP_NONE && !w->want_cw && !w->want_ch && w->cw == 400 && w->ch == 300);
+                wm_event_t e;
+                int sizes = 0;
+                while (wm_pop_event(w, &e))
+                    if (e.type == WM_EV_RESIZE) sizes += e.x == 400 && e.y == 300 ? 1 : 10;
+                ok("consecutive resize events collapse to the final surface size", sizes == 1);
+            }
             winsrv_release(PID);
             fb_set_mode(ow, oh);
         } else {

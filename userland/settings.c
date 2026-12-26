@@ -588,7 +588,7 @@ static int page_dock(surface *s, ui_input *in, ui_theme *t,
 
 static int page_windows(surface *s, ui_input *in, ui_theme *t,
                         int x, int y, int w) {
-    y = ui_section(s, t, x, y, w, "Chrome");
+    y = ui_section(s, t, x, y, w, "Window appearance");
     y = row(s, in, t, x, y, w, "title_h");
     y = row(s, in, t, x, y, w, "border");
     y = row(s, in, t, x, y, w, "corner");
@@ -601,9 +601,13 @@ static int page_windows(surface *s, ui_input *in, ui_theme *t,
     y = row(s, in, t, x, y, w, "snap");
     y += UI_GAP;
 
-    ui_dim_label(s, t, x, y, "Alt and an arrow snaps the window in front.");
-    y += 20;
-    ui_dim_label(s, t, x, y, "Alt and tab walks the stack; alt and d clears it.");
+    y = ui_section(s, t, x, y, w, "Window shortcuts");
+    ui_dim_label(s, t, x, y, "Alt + Left or Right fills half the screen.");
+    ui_dim_label(s, t, x, y + 22, "Alt + 1 or 2 places a window in a top corner.");
+    ui_dim_label(s, t, x, y + 44, "Alt + 3 or 4 places it in a bottom corner.");
+    ui_dim_label(s, t, x, y + 66, "Alt + Up maximizes. Alt + Down restores or minimizes.");
+    ui_dim_label(s, t, x, y + 88, "Alt + Tab switches windows. Alt + D shows the desktop.");
+    y += 88;
     return y + 24;
 }
 

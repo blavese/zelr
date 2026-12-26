@@ -185,8 +185,13 @@ cut and paste keeps its references where they were. Drag a title bar to move a
 window; the three buttons at its right put it away, fill the screen, or
 close it.
 Drag any edge or corner of a resizable window to change its size. Drag a
-title bar to an edge to snap. Alt and tab walks the windows while alt is held and leaves you on the
-one you let go at, alt and an arrow snaps, alt and m puts the window away,
+title bar to the left or right edge for a half, to the top to maximize, or
+into a screen corner for a quarter. The highlighted area shows where the
+window will land. Press Escape while moving or resizing to cancel.
+Alt+1 and Alt+2 select the upper corners, left to right.
+Alt+3 and Alt+4 select the lower corners. Alt+Left and Alt+Right select
+halves. Alt+Up maximizes. Alt+Down restores the original size and position
+or minimizes a free window. Alt+Tab switches windows, Alt+M minimizes,
 alt and f fills the screen with it, alt and q closes it, alt and d clears
 the desktop, and shaking a window sends the others away. Escape puts away
 whatever the desktop has open, then goes to a program that has a use for it
@@ -1302,7 +1307,7 @@ fallback is 1024 x 768. On cards with live mode switching, choose **Auto fit**
 in Settings > Screen to return to the detected size. Enter a custom width
 and height and press Apply for an unusual aspect ratio. Each side is limited
 to 4096 pixels and the total to 3840 x 2160 pixels. Windows snapped to the
-sides follow the new screen edges.
+sides or corners follow the new screen edges and dock height.
 On VMware Workstation with SVGA II, leave **Auto fit** selected and enable
 **View > Autosize > Autofit Guest** in Workstation. Zelr listens for
 single-display resizing requests from the host. The guest checks each

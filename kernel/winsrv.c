@@ -452,10 +452,13 @@ bool winsrv_want_escape(u32 pid, int handle) {
 bool winsrv_resize_window(window_t *w, int cw, int ch) {
     if (!w) return false;
     if (cw < 32 || ch < 32 || cw > WINSRV_MAX_W || ch > WINSRV_MAX_H) return false;
-    if (w->cw == cw && w->ch == ch) return true;
-
-    w->want_cw = cw;
-    w->want_ch = ch;
+    if (w->want_cw == cw && w->want_ch == ch) return true;
+    /* Returning to the current size also cancels an unapplied resize.
+       Tell the owner the final size even when no swap is needed. */
+    bool same = w->cw == cw && w->ch == ch;
+    if (same && !w->want_cw) return true;
+    w->want_cw = same ? 0 : cw;
+    w->want_ch = same ? 0 : ch;
 
     wm_event_t ev = { WM_EV_RESIZE, cw, ch, 0, 0 };
     wm_push_event(w, &ev);

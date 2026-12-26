@@ -31,6 +31,13 @@ int wm_border(void);
 
 typedef struct window window_t;
 
+/* Keep placement independent of surface dimensions. A user program can
+   still be drawing at its previous size when the display changes again. */
+typedef enum {
+    SNAP_NONE = 0, SNAP_LEFT, SNAP_RIGHT, SNAP_FULL,
+    SNAP_TOP_LEFT, SNAP_TOP_RIGHT, SNAP_BOTTOM_LEFT, SNAP_BOTTOM_RIGHT
+} snap_t;
+
 /* What a window hands to whoever owns it. Fixed layout: a ring 3 program
    reads these straight out of a buffer the kernel filled in. */
 #define WM_EV_NONE   0
@@ -140,7 +147,8 @@ struct window {
 
     /* Where it was before it was maximised or snapped, so it has somewhere
        to go back to. */
-    bool minimized, maximized;
+    bool minimized;
+    snap_t snap_zone;
     int  restore_x, restore_y, restore_cw, restore_ch;
 };
 
