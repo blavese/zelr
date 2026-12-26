@@ -33,6 +33,8 @@
 #include "dom.h"
 #include "css.h"
 #include "layout.h"
+static void movie_poll(void *context);
+#define JS_PLAYBACK_POLL(J) movie_poll(J)
 #include "jsdom.h"
 #include "png.h"
 #include "jpeg.h"
@@ -5735,6 +5737,44 @@ static void theater_frame(surface *s, int x, int y, int w, int h) {
     }
 }
 
+/* A script can occupy the interpreter longer than the hardware audio
+   queue. Only service an already playing stream here. No events, page
+   callbacks, network operations or layout while JS is on the stack. */
+static int movie_win, movie_slot = -1, movie_due;
+static double movie_limit;
+
+static void movie_poll(void *context) {
+    if (movie_slot < 0 || context != &jd_J || movie_slot != player ||
+        player != jd_media_sound_owner || !theater || !watch_picture()) return;
+    int now = ticks();
+    if (now < movie_due) return;
+    movie_due = now + 3;
+    jdmedia *d = &jd_media[player];
+    media_t *m = &d->m;
+    if (!m->playing || d->paused || d->seeking || m->seek_picture || !m->a_open ||
+        m->on_picture || m->no_sound || m->ended || media_clock(m) >= movie_limit) return;
+    media_sound_step(m);
+    double at = media_clock(m);
+    if (at > m->position && at < movie_limit) m->position = at;
+    if (!media_video_step(m)) return;
+    d->pic = m->frame;
+    d->pic_w = m->vw;
+    d->pic_h = m->vh;
+    if (m->vw != d->vw || m->vh != d->vh) {
+        d->vw = m->vw;
+        d->vh = m->vh;
+        jd_media_resized = jd_media_frames_new = 1;
+        movie_slot = -1;
+        return;
+    }
+    int w = win_width(movie_win), h = win_height(movie_win);
+    surface s = { win_surface(movie_win), w, h };
+    int y = TOOLBAR_H + 3, height = h - y - UI_ROW - 3;
+    if (!s.px || w <= 6 || height <= 0) return;
+    theater_frame(&s, 3, y, w - 6, height);
+    win_commit_rect(movie_win, 3, y, w - 6, height);
+}
+
 static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, int view_w, int view_h, u32 well) {
     if (theater && watch_picture()) {
         theater_frame(win_s, view_x, view_y, view_w + UI_SCROLL_W, view_h);
@@ -6751,9 +6791,22 @@ int main(int argc, char **argv) {
         jd_timer_slice = theater ? 2 : 0;
         /* A completed response gets its turn before a delayed timeout
            can abort it. Only one request pump per pass. */
+        if (theater && watch_picture() && player == jd_media_sound_owner && jd_media[player].m.playing) {
+            double ranges[64], pos = jd_media[player].m.position;
+            int n = jd_media_buffered(player, ranges, 32);
+            for (int k = 0; k < n; k++) {
+                if (ranges[2*k] > pos + 0.05 || ranges[2*k+1] <= pos + 0.3) continue;
+                movie_slot = player;
+                movie_win = win;
+                movie_limit = ranges[2*k+1] - 0.15;
+                movie_due = ticks() + 4;
+                break;
+            }
+        }
         int early_network = theater && jsdom_live() && jd_requests_under_way();
         int page_changed = early_network && jsdom_requests() && jsdom_changed();
         if (jsdom_live() && jsdom_timers() && jsdom_changed()) page_changed = 1;
+        movie_slot = -1;
         if (page_changed) {
             relayout(view_w - UI_PAD * 2);
             dirty = 1;

@@ -168,6 +168,11 @@ public static class Emulator
         psi.ArgumentList.Add("-netdev"); psi.ArgumentList.Add("user,id=n0");
         psi.ArgumentList.Add("-device");  psi.ArgumentList.Add("rtl8139,netdev=n0");
 
+        // Give the guest a playback-only codec and route it to Windows.
+        psi.ArgumentList.Add("-audiodev"); psi.ArgumentList.Add("dsound,id=zelrout");
+        psi.ArgumentList.Add("-device");   psi.ArgumentList.Add("intel-hda");
+        psi.ArgumentList.Add("-device");   psi.ArgumentList.Add("hda-output,audiodev=zelrout");
+
         // no -serial stdio: that would pop a console window next to the machine
         return Process.Start(psi) ?? throw new InvalidOperationException("QEMU did not start.");
     }

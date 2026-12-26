@@ -466,13 +466,19 @@ block of memory, size, format and run bit, which is the whole of what makes a
 sound — so they are one driver with two ways of setting a rate and two mixers.
 QEMU has only the ES1370, so the ES1371's start-up is run in the self test
 against a chip simulated from its manual.
-One of them plays the buffer and never says how far through it is, so when the
-position register does not move the kernel keeps time for it instead.
+VMware Workstation's ES1371 needs the guest to acknowledge completed audio
+blocks. Zelr polls for completion every timer tick and acknowledges each
+1024-frame block while leaving the full playback buffer available. Both the
+ES1371 and HD Audio paths have been tested in Workstation on Windows.
+To check your VM, connect its sound card, leave the desktop with Escape
+and enter `beep 440 450` at the Zelr prompt.
 
 Zelr also supports Intel 82801AA AC'97 (8086:2415) stereo output at 48 kHz.
 Enable an emulated sound card and host audio output in the VM settings.
 The kernel tries HD Audio, Ensoniq and then AC'97 until a stream starts.
 Run `python tools/soundcheck.py --ac97` to measure its output in QEMU.
+Run `python tools/soundcheck.py --second-hda` to test a second HD Audio
+controller when the first one has no codec.
 
 **Storage** is NVMe, AHCI and ATA. NVMe is what a laptop bought this decade
 has instead of the other two, and it is reached the way the specification

@@ -468,14 +468,8 @@ static bool start_rings(void) {
     return true;
 }
 
-bool hda_init(void) {
-    present = false;
-
-    pci_dev_t dev;
-    /* Class 4 subclass 3 is HD Audio, and the interface byte is zero on every
-       controller that is one. AC'97 is subclass 1 and is not this. */
-    if (!pci_find_class(0x04, 0x03, 0x00, &dev)) { bb_log("hda: no pci class 4/3/0"); return false; }
-
+static bool try_controller(pci_dev_t dev, int minimum) {
+    if (dev.bar0 & 1) return false;
     u64 bar = dev.bar0 & 0xFFFFFFF0u;
     /* A memory window is allowed to be sixty four bits wide, in which case
        the top half is in the next register. Real controllers often are;
@@ -506,14 +500,17 @@ bool hda_init(void) {
     /* A display codec can answer before the analog speaker codec. */
     u16 answered = r16(STATESTS);
     bool found = false;
-    for (int pass = 0; pass < 2 && !found; pass++) {
-        for (u8 i = 0; i < 15; i++) {
-            if (!(answered & (1u << i))) continue;
-            codec_addr = i;
-            if (find_route(pass ? 1 : 80)) { found = true; break; }
-        }
+    for (u8 i = 0; i < 15; i++) {
+        if (!(answered & (1u << i))) continue;
+        codec_addr = i;
+        if (find_route(minimum)) { found = true; break; }
     }
-    if (!found) { bb_log("hda: no output route, statests %x", (u32)answered); return false; }
+    if (!found) {
+        w8(CORBCTL, 0);
+        w8(RIRBCTL, 0);
+        bb_log("hda: no matching output route, statests %x", (u32)answered);
+        return false;
+    }
     u32 vendor = param(0, P_VENDOR);
     present = true;
     kformat(described, sizeof described,
@@ -529,6 +526,23 @@ bool hda_init(void) {
         at += (u32)kformat(way + at, sizeof way - at, j ? " %d" : "%d", (u32)route[j]);
     bb_log("audio %s, by way of %s", described, way);
     return true;
+}
+
+bool hda_init(void) {
+    present = false;
+    /* Search all controllers for an analog route before accepting a
+       display codec. A controller with no codec may enumerate first. */
+    pci_dev_t cards[8];
+    u32 n = pci_list_class(4, 3, cards, 8);
+    if (n > 8) n = 8;
+    for (int pass = 0; pass < 2; pass++) {
+        for (u32 i = 0; i < n; i++) {
+            pci_dev_t *d = &cards[i];
+            if (pci_read32(d->bus, d->slot, d->func, 8) & 0xff00) continue;
+            if (try_controller(*d, pass ? 1 : 80)) return true;
+        }
+    }
+    return false;
 }
 
 bool hda_present(void)     { return present; }

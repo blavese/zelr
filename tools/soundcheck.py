@@ -12,6 +12,7 @@ be faked is a waveform at the frequency that was asked for.
 
   python tools/soundcheck.py
   python tools/soundcheck.py --ac97
+  python tools/soundcheck.py --second-hda
 """
 import os
 import struct
@@ -163,6 +164,11 @@ def main():
 
     ac97 = "--ac97" in sys.argv
     audio = AUDIO[:2] + ["-device", "AC97,audiodev=a0"] if ac97 else AUDIO
+    if "--second-hda" in sys.argv:
+        # No codec on the first card. Only the second can make sound.
+        audio = AUDIO[:2] + ["-device", "intel-hda,id=empty",
+                             "-device", "ich9-intel-hda,id=playback",
+                             "-device", "hda-duplex,bus=playback.0,audiodev=a0"]
     vm = Guest(DISK, memory=256, machine="q35", extra=audio)
     boot = ""
     try:

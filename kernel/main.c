@@ -573,7 +573,7 @@ void kmain(handoff_t *h) {
         u32 n = pci_list_class(0x04, 0x01, audio, 4);          /* multimedia */
         if (n < 4) n += pci_list_class(0x04, 0x03, audio + n, 4 - n);  /* hda */
 
-        for (u32 i = 0; i < n; i++)
+        for (u32 i = 0; i < n && i < 4; i++)
             kprintf("  sound   %04x:%04x at %d:%d.%d, no driver\n",
                     audio[i].vendor, audio[i].device,
                     audio[i].bus, audio[i].slot, audio[i].func);

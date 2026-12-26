@@ -47,6 +47,7 @@
 
 #define REG_CONTROL     0x00
 #define REG_STATUS      0x04
+#define STATUS_DAC2     (1u << 1)
 #define REG_MEM_PAGE    0x0C
 #define REG_1370_CODEC  0x10      /* the AK4531, one write port */
 #define REG_1371_SRC    0x10      /* the sample rate converter, same address */
@@ -427,6 +428,9 @@ bool ens_start(void *buffer, u32 bytes, u32 rate_hz) {
 
     u32 frames = bytes / ens_frame_bytes();
     u32 count = frames ? frames - 1 : 0;
+    /* VMware consumes one DAC2 period and waits for acknowledgement.
+       Keep the whole DMA ring, with a completion every 1024 frames. */
+    if (is_1371 && count > 1023) count = 1023;
     if (count > 0xFFFF) count = 0xFFFF;
 
     /* Stopped while it is pointed somewhere else. */
@@ -440,7 +444,7 @@ bool ens_start(void *buffer, u32 bytes, u32 rate_hz) {
     reg_write(REG_DAC2_SIZE, (bytes / 4) - 1);
     reg_write(REG_DAC2_COUNT, (count << 16) | count);
 
-    /* Sixteen bit stereo, no interrupt, not paused, and looping -- the loop
+    /* Sixteen bit stereo, not paused, and looping -- the loop
        select bit means stop at the end, which is the one thing a buffer that
        is meant to play forever must not do. */
     ser_shadow &= ~(SER_P2_END_INC(7) | SER_P2_ST_INC(7) | SER_P2_LOOP_SEL |
@@ -448,6 +452,7 @@ bool ens_start(void *buffer, u32 bytes, u32 rate_hz) {
                     SER_P2_FMT(3));
     ser_shadow |= SER_P2_END_INC(2) | SER_P2_ST_INC(0) |
                   SER_P2_FMT(FMT_16_STEREO);
+    if (is_1371) ser_shadow |= SER_P2_INT_EN;
     reg_write(REG_SERIAL, ser_shadow);
 
     ctl_shadow |= CTRL_DAC2_EN;
@@ -469,6 +474,12 @@ bool ens_start(void *buffer, u32 bytes, u32 rate_hz) {
 
 u32 ens_position(void) {
     if (!present) return 0;
+    /* The timer polls more frequently than a period. Acknowledge just
+       the DAC2 completion by pulsing its enable, leaving playback on. */
+    if (is_1371 && (reg_read(REG_STATUS) & STATUS_DAC2)) {
+        reg_write(REG_SERIAL, ser_shadow & ~SER_P2_INT_EN);
+        reg_write(REG_SERIAL, ser_shadow);
+    }
     /* The current word, in the top half of the size register. The page has
        to be selected first: the last four registers of the window are a
        pane onto whichever page was last chosen, and anything else that
@@ -516,6 +527,9 @@ bool ens_init(void) {
     reg_write(REG_LEGACY, 0);
 
     if (is_1371) {
+        /* Poll status without asserting a shared PCI interrupt line. */
+        u16 cmd = pci_read16(dev.bus, dev.slot, dev.func, 4);
+        pci_write16(dev.bus, dev.slot, dev.func, 4, cmd | (1u << 10));
         init_1371();
         bb_log("ens: es1371 at %04x, codec %08x, sections ready %x",
                io_base, codec_id, (u32)(codec_sections & 0x0F));

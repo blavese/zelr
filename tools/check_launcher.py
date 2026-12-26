@@ -28,6 +28,14 @@ def main():
         seen += 1
         if int(m.group(1)) < LEAST:
             bad.append("launcher/Emulator.cs: -m %s" % m.group(1))
+    args = re.findall(r'psi\.ArgumentList\.Add\("([^"]+)"\)', cs)
+    pairs = list(zip(args, args[1:]))
+    for pair in [("-audiodev", "dsound,id=zelrout"), ("-device", "intel-hda"),
+                 ("-device", "hda-output,audiodev=zelrout")]:
+        if pair not in pairs:
+            print("missing launcher audio argument", pair)
+            return 1
+    print("the launcher connects an HDA output to DirectSound")
     bat = open(os.path.join(ROOT, "zelr.bat"), encoding="utf-8").read()
     for line in bat.splitlines():
         if line.lstrip().lower().startswith("rem"):
