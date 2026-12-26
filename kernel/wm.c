@@ -42,6 +42,7 @@
 #include "net.h"
 #include "netdev.h"
 #include "wifi.h"
+#include "wlan.h"
 #include "io.h"
 #include "shot.h"
 #include "sha256.h"
@@ -163,12 +164,13 @@ static int taskbar_chips_end(void) {
 /* The volume button, left of the clock, and the little panel it opens. */
 #define VOL_W      30
 #define VOLPOP_W   208
-#define VOLPOP_H   40
+#define VOLPOP_H   78
+#define TRACK_ROW  40
 
 /* And the network, left of that. */
 #define NET_W      26
 #define NETPOP_W   268
-#define NETPOP_H   150
+#define NETPOP_H   202
 
 /* The launcher, in two columns.
  *
@@ -2953,14 +2955,41 @@ static void draw_speaker(int x, int y, u32 fg, int level) {
 
 /* Where the slider's track is, which the drawing and the dragging both
    need and neither should work out for itself. */
-static void volume_track(int *x, int *y, int *w) {
+/* Quick actions use the same rectangles for painting and input. */
+typedef struct { int x, y, w, h; } tray_rect;
+
+static bool tray_hit(tray_rect r, int x, int y) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+static void tray_action(tray_rect r, const char *label, bool enabled) {
+    const theme_t *t = theme();
+    if (t->look != LOOK_BUILT)
+        fb_round_rect_aa(r.x, r.y, r.w, r.h, 8, t->accent_soft, enabled ? 170 : 60);
+    button_face(r.x, r.y, r.w, r.h, false, enabled && tray_hit(r, last_mx, last_my));
+    face_text(r.x + (r.w - face_width(label, FACE_BODY)) / 2,
+              r.y + (r.h - face_height(FACE_BODY)) / 2,
+              label, enabled ? t->text : t->text_dim, FACE_BODY);
+}
+
+static tray_rect volume_panel(void) {
     int px = taskbar_volume_x() + VOL_W / 2 - VOLPOP_W / 2;
     if (px < TASKBAR_GAP) px = TASKBAR_GAP;
     if (px + VOLPOP_W > (int)fb_width() - TASKBAR_GAP)
         px = (int)fb_width() - TASKBAR_GAP - VOLPOP_W;
 
-    *x = px + 16;
-    *y = taskbar_y() - VOLPOP_H - 8 + VOLPOP_H / 2 - 3;
+    return (tray_rect){px, taskbar_y() - VOLPOP_H - 8, VOLPOP_W, VOLPOP_H};
+}
+
+static tray_rect volume_action(bool settings) {
+    tray_rect p = volume_panel();
+    return (tray_rect){p.x + (settings ? 88 : 10), p.y + 10, settings ? 110 : 72, 28};
+}
+
+static void volume_track(int *x, int *y, int *w) {
+    tray_rect p = volume_panel();
+    *x = p.x + 16;
+    *y = p.y + p.h - TRACK_ROW / 2 - 3;
     *w = VOLPOP_W - 32 - 40;
 }
 
@@ -2981,7 +3010,9 @@ static void draw_volume_panel(void) {
         raised(px, py, VOLPOP_W, VOLPOP_H);
     }
 
-    int level = theme()->volume;
+    int level = t->volume;
+    tray_action(volume_action(false), level ? "Mute" : "Unmute", true);
+    tray_action(volume_action(true), "Sound settings", true);
     int on = tw * level / 100;
 
     if (t->look != LOOK_BUILT) {
@@ -3000,7 +3031,7 @@ static void draw_volume_panel(void) {
 
     char num[8];
     kformat(num, sizeof(num), "%d", level);
-    face_text(tx + tw + 14, py + (VOLPOP_H - face_height(FACE_BODY)) / 2,
+    face_text(tx + tw + 14, ty + 3 - face_height(FACE_BODY) / 2,
               num, t->text, FACE_BODY);
 }
 
@@ -3502,15 +3533,7 @@ static bool on_net_button(int mx, int my) {
     return mx >= x && mx < x + NET_W;
 }
 
-/* Three arcs over a dot. Flat across the top with the ends dropping away
-   quickly, rather than an even curve: three even curves three rows apart
-   have each one's falling end level with the next one's rise, and what
-   that draws is a lattice.
- *
-   The arcs above the strength are drawn faintly rather than left out, so
-   the icon keeps its size and shape whatever it is saying. One that
-   changes outline as the signal moves is one the eye has to find again
-   every time it does. */
+/* Wireless status glyph. */
 static const char G_SIGNAL[] =
     "                "
     "                "
@@ -3552,10 +3575,13 @@ static const char G_PLUG[] =
 _Static_assert(sizeof(G_SIGNAL) == GLYPH * GLYPH + 1, "the signal is not 16 by 16");
 _Static_assert(sizeof(G_PLUG) == GLYPH * GLYPH + 1, "the plug is not 16 by 16");
 
-static void draw_signal(int x, int y, u32 on, u32 off, int bars) {
-    const u32 ink[4] = { bars >= 1 ? on : off, bars >= 2 ? on : off,
-                         bars >= 3 ? on : off, bars >= 4 ? on : off };
+/* An attached radio reports its own units, so show connection state
+   without presenting a made-up signal strength. */
+static void draw_signal(int x, int y, u32 fg, bool joined) {
+    const u32 ink[4] = { fg, fg, fg, fg };
     glyph(x, y, G_SIGNAL, ink, 0xF);
+    if (!joined)
+        for (int i = 0; i < 14; i++) fb_rect(x + 14 - i, y + 1 + i, 2, 1, fg);
 }
 
 static void draw_wired(int x, int y, u32 fg) {
@@ -3572,14 +3598,17 @@ static void net_panel_rect(int *px, int *py) {
     *py = taskbar_y() - NETPOP_H - 8;
 }
 
-/* The button in the panel that asks for an address. */
-static void dhcp_button_rect(int *bx, int *by, int *bw, int *bh) {
-    int px, py;
-    net_panel_rect(&px, &py);
-    *bw = NETPOP_W - 28;
-    *bh = 26;
-    *bx = px + 14;
-    *by = py + NETPOP_H - 14 - *bh;
+enum net_action { NET_RENEW, NET_SETTINGS, NET_WIRELESS };
+
+static tray_rect net_action_rect(enum net_action action) {
+    int x, y;
+    net_panel_rect(&x, &y);
+    x += 14;
+    y += NETPOP_H - 40;
+    int width = NETPOP_W - 28;
+    if (action == NET_RENEW) return (tray_rect){x, y, width, 26};
+    int half = (width - 8) / 2;
+    return (tray_rect){x + (action == NET_WIRELESS ? half + 8 : 0), y - 36, half, 28};
 }
 
 static void draw_net_panel(void) {
@@ -3606,11 +3635,14 @@ static void draw_net_panel(void) {
        reach anything: that needs an address, and the whole point of this
        panel is telling those two apart. */
     bool card = netdev_name()[0] != 0 && netdev_up();
-    bool addressed = net_ip() != 0;
+    bool radio = wlan_is_network();
+    bool joined = radio && wlan_state() == WLAN_CONNECTED;
+    bool addressed = net_ip() != 0 && (!radio || joined);
     char buf[64];
 
-    /* What the wire is. */
-    if (card) {
+    if (radio) {
+        face_text(tx, ty, joined ? "Wi-Fi connected" : "Wi-Fi disconnected", t->text, FACE_BODY);
+    } else if (card) {
         kformat(buf, sizeof(buf), "%s", netdev_name());
         face_text(tx, ty, buf, t->text, FACE_BODY);
     } else {
@@ -3621,7 +3653,7 @@ static void draw_net_panel(void) {
             kformat(buf, sizeof(buf), "%04x:%04x, no driver", uv, ud);
             face_text(tx, ty, buf, t->text_dim, FACE_BODY);
         } else {
-            face_text(tx, ty, "no wired card", t->text_dim, FACE_BODY);
+            face_text(tx, ty, "No wired adapter", t->text_dim, FACE_BODY);
         }
     }
     ty += line;
@@ -3642,32 +3674,36 @@ static void draw_net_panel(void) {
         face_text(tx, ty, net_dhcp_busy() ? "asking for an address"
                                        : "no address", t->text_dim, FACE_BODY);
         ty += line;
-        face_text(tx, ty, "nothing can be reached without one",
+        face_text(tx, ty, "Check the connection or choose Wi-Fi.",
                   t->text_dim, FACE_SMALL);
     }
     ty += line + 4;
 
     /* And the wireless situation, which on most machines is the reason
        somebody opened this panel. */
-    face_text(tx, ty, wifi_describe(), t->text_dim, FACE_SMALL);
-    ty += face_height(FACE_SMALL) + 4;
-    if (wifi_state() != WIFI_NONE) {
-        kformat(buf, sizeof(buf), "%s %04x:%04x", wifi_maker(),
-                wifi_vendor(), wifi_device());
+    if (radio) {
+        kformat(buf, sizeof(buf), "%s", joined ? wlan_ssid() :
+                wlan_state() == WLAN_SCANNING ? "Scanning..." :
+                wlan_state() == WLAN_FAILED ? "Could not join network" :
+                wlan_state() == WLAN_IDLE ? "Choose a network in Wi-Fi" : "Connecting...");
+        int len = (int)strlen(buf);
+        while (len && face_width(buf, FACE_SMALL) > NETPOP_W - 28) buf[--len] = 0;
         face_text(tx, ty, buf, t->text_dim, FACE_SMALL);
+    } else {
+        face_text(tx, ty, wifi_describe(), t->text_dim, FACE_SMALL);
+        if (wifi_state() != WIFI_NONE) {
+            kformat(buf, sizeof(buf), "%s %04x:%04x", wifi_maker(),
+                    wifi_vendor(), wifi_device());
+            face_text(tx, ty + face_height(FACE_SMALL) + 4, buf, t->text_dim, FACE_SMALL);
+        }
     }
 
-    int bx, by, bw, bh;
-    dhcp_button_rect(&bx, &by, &bw, &bh);
-    bool over = last_mx >= bx && last_mx < bx + bw
-             && last_my >= by && last_my < by + bh;
-    button_face(bx, by, bw, bh, false, over && !net_dhcp_busy());
-
-    const char *label = net_dhcp_busy() ? "asking..." : "ask for an address";
-    u32 label_colour = net_dhcp_busy() ? t->text_dim : t->text;
-    face_text(bx + bw / 2 - face_width(label, FACE_BODY) / 2,
-              by + (bh - face_height(FACE_BODY)) / 2,
-              label, label_colour, FACE_BODY);
+    bool renew = card && (!radio || joined);
+    tray_action(net_action_rect(NET_SETTINGS), "Network", true);
+    tray_action(net_action_rect(NET_WIRELESS), "Wi-Fi", true);
+    tray_action(net_action_rect(NET_RENEW), net_dhcp_busy() ? "Requesting address..."
+                : renew ? "Request IP address" : "No active connection",
+                renew && !net_dhcp_busy());
 }
 
 /* Asking takes seconds and happens in a task of its own, because the
@@ -3703,6 +3739,22 @@ static void volume_blip(void) {
     /* Short, and it does not block: sound_tone writes into a buffer that is
        a third of a second long and only waits when there is no room in it. */
     sound_tone(880, 70);
+}
+
+static void volume_mute(void) {
+    if (theme()->volume) {
+        volume_before_mute = theme()->volume;
+        theme_set_volume(0);
+    } else {
+        theme_set_volume(volume_before_mute);
+    }
+    need_frame();
+}
+
+static void volume_adjust(int steps) {
+    theme_set_volume(theme()->volume + steps * 5);
+    volume_blip();
+    need_frame();
 }
 
 /* Whether the level has moved since the last time it was written down. */
@@ -3933,10 +3985,14 @@ static void draw_taskbar(void) {
            at the cable. */
         bool link = netdev_up();
         bool reachable = net_ip() != 0;
-        u32 fg = reachable ? t->text : (link || t->look == LOOK_GLASS) ? t->text_dim : t->text_mute;
-
-        if (link) draw_wired(nx + (NET_W - 16) / 2, gy, fg);
-        else      draw_signal(nx + (NET_W - 16) / 2, gy, fg, t->text_mute, 0);
+        bool wifi = wlan_is_network();
+        if (link && !wifi) {
+            draw_wired(nx + (NET_W - 16) / 2, gy, reachable ? t->text : t->text_dim);
+        } else {
+            bool joined = wifi && wlan_state() == WLAN_CONNECTED;
+            draw_signal(nx + (NET_W - 16) / 2, gy,
+                        joined && reachable ? t->text : t->text_dim, joined);
+        }
     }
 
 }
@@ -4899,10 +4955,16 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         int px, py;
         net_panel_rect(&px, &py);
         if (mx >= px && mx < px + NETPOP_W && my >= py && my < py + NETPOP_H) {
-            int bx, by, bw, bh;
-            dhcp_button_rect(&bx, &by, &bw, &bh);
-            if (mx >= bx && mx < bx + bw && my >= by && my < by + bh)
+            bool wifi = tray_hit(net_action_rect(NET_WIRELESS), mx, my);
+            if (pressed_now && (wifi || tray_hit(net_action_rect(NET_SETTINGS), mx, my))) {
+                net_open = false;
+                launch_with("/bin/settings", wifi ? "Wireless" : "Network");
+                need_frame();
+            } else if (pressed_now && tray_hit(net_action_rect(NET_RENEW), mx, my)
+                       && netdev_up() && !net_dhcp_busy()
+                       && (!wlan_is_network() || wlan_state() == WLAN_CONNECTED)) {
                 start_dhcp();
+            }
             return;
         }
         if (!on_net_button(mx, my)) {
@@ -4913,13 +4975,20 @@ static void handle_mouse(int mx, int my, u8 buttons) {
     }
 
     if (volume_open && (pressed_now || right_now)) {
-        int tx, ty, tw;
-        volume_track(&tx, &ty, &tw);
-        int px = tx - 16, py = taskbar_y() - VOLPOP_H - 8;
-        if (mx >= px && mx < px + VOLPOP_W && my >= py && my < py + VOLPOP_H) {
-            volume_drag = true;
-            held_button = pressed_now ? 1 : 2;
-            volume_from_pointer(mx);
+        tray_rect panel = volume_panel();
+        if (tray_hit(panel, mx, my)) {
+            if (!pressed_now) return;
+            if (tray_hit(volume_action(true), mx, my)) {
+                volume_open = false;
+                launch_with("/bin/settings", "Sound");
+                need_frame();
+            } else if (tray_hit(volume_action(false), mx, my)) {
+                volume_mute();
+            } else if (my >= panel.y + panel.h - TRACK_ROW && mx < panel.x + panel.w - 32) {
+                volume_drag = true;
+                held_button = 1;
+                volume_from_pointer(mx);
+            }
             return;
         }
         if (!on_volume_button(mx, my)) {
@@ -5116,15 +5185,7 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         if (on_volume_button(mx, my)) {
             net_open = false;
             if (right_now) {
-                /* The right button is mute, which is the volume it was at
-                   kept somewhere so that unmuting is not a guess. */
-                if (theme()->volume) {
-                    volume_before_mute = theme()->volume;
-                    theme_set_volume(0);
-                } else {
-                    theme_set_volume(volume_before_mute);
-                }
-                volume_blip();
+                volume_mute();
             } else {
                 volume_open = !volume_open;
             }
@@ -5435,6 +5496,11 @@ static bool wm_key(int c) {
         window_t *top = focused_window();
         if (top && top->wants_escape) { deliver_key(top, c); return true; }
         return false;
+    }
+    if (volume_open && !volume_drag) {
+        if (c == KEY_UP || c == KEY_RIGHT) { volume_adjust(1); return true; }
+        if (c == KEY_DOWN || c == KEY_LEFT) { volume_adjust(-1); return true; }
+        if (c == 'm' || c == ' ') { volume_mute(); return true; }
     }
     if (handle_shortcut(c)) return true;          /* claimed by the desktop */
 
@@ -5883,15 +5949,22 @@ void wm_run(void) {
            wrong about it. */
         i32 wheel = mouse_take_scroll();
         if (wheel) last_touch = timer_ticks();
-        if (wheel && !locked && !menu_open && !ctx_open &&
+        /* Consume wheel events on the lock screen and over tray panels
+           before they can scroll an application behind the overlay. */
+        if (locked) wheel = 0;
+        if (wheel && net_open) {
+            int x, y;
+            net_panel_rect(&x, &y);
+            if (tray_hit((tray_rect){x, y, NETPOP_W, NETPOP_H}, last_mx, last_my)) wheel = 0;
+        }
+        if (wheel && !menu_open && !ctx_open &&
             last_my >= taskbar_y() && last_my < taskbar_y()+TASKBAR_H &&
             last_mx >= taskbar_chips_x() && last_mx < taskbar_chips_end()) {
             turn_dock(wheel < 0);
             if (pin_held >= 0) pin_moved = true;
-        } else if (wheel && on_volume_button(last_mx, last_my)) {
-            theme_set_volume(theme()->volume - wheel * 5);
-            volume_blip();
-            need_frame();
+        } else if (wheel && (on_volume_button(last_mx, last_my)
+                   || (volume_open && tray_hit(volume_panel(), last_mx, last_my)))) {
+            if (!volume_drag) volume_adjust(-wheel);
         } else if (wheel) {
             bool on_title = false;
             button_t btn = BTN_NONE;

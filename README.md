@@ -217,10 +217,16 @@ reach them: it cannot link to one. No page's scripts are given one, whether
 the page came from the web or from the disk, since a page saved from the
 web and opened here is a page on the disk.
 
-The wheel scrolls whatever is under the pointer, the speaker by the clock
-sets the volume, and the launcher can switch the machine off. Drag on the
-wallpaper to sweep a band over the icons; press the right button on it for
-the desktop's own menu.
+**Quick settings.** Click the speaker by the clock to adjust volume or open
+Sound settings. With the panel open, use the arrow keys or scroll wheel
+to adjust volume in steps of five. Press M or Space to mute and restore
+the previous level. Right-clicking the speaker also toggles mute.
+Click the network icon to open Network or Wi-Fi settings or request an IP
+address. Network > Copy details puts the local IPv4 configuration and
+traffic counters on the clipboard.
+
+Drag across the wallpaper to select icons. Right-click the wallpaper for
+the desktop menu. The launcher includes the power controls.
 
 Everything the desktop is drawn from is a setting. Not the colours and the
 wallpaper alone: the dock's height, the gap it floats clear of the edge by,

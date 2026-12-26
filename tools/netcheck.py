@@ -26,7 +26,7 @@ DISK = os.path.join(ROOT, "netcheck.%d.img" % os.getpid())
 SCREEN_W, SCREEN_H = 1024, 768
 TASKBAR_H, TASKBAR_GAP = 44, 14    # the dock floats clear of the edge
 DOCK_SIDE = 16
-NETPOP_W, NETPOP_H = 268, 150
+NETPOP_W, NETPOP_H = 268, 202
 
 PANEL_Y = SCREEN_H - TASKBAR_H - TASKBAR_GAP
 DOCK_RIGHT = DOCK_SIDE + (SCREEN_W - DOCK_SIDE * 2)

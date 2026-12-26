@@ -16,7 +16,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import (Guest, Checks, build_once, count_near, face_width,
+from harness import (Guest, Checks, build_once, count_in, face_width,
                      FACE_HEAD, ROOT)                          # noqa: E402
 from soundcheck import read_wav, loud_runs                     # noqa: E402
 
@@ -42,7 +42,7 @@ RTC = ["-rtc", "base=2026-01-01T12:54:05"]
 # it is set in changes.
 SCREEN_W, SCREEN_H = 1024, 768
 TASKBAR_H, TASKBAR_GAP, DOCK_SIDE = 44, 14, 16
-VOLPOP_W, VOLPOP_H = 208, 40
+VOLPOP_W, VOLPOP_H = 208, 78
 VOL_W = 30
 
 PANEL_Y = SCREEN_H - TASKBAR_H - TASKBAR_GAP
@@ -55,13 +55,13 @@ VOL_ICON = (VOLUME_X + VOL_W // 2, PANEL_Y + TASKBAR_H // 2)
 POP_X = min(max(VOLUME_X + VOL_W // 2 - VOLPOP_W // 2, TASKBAR_GAP),
             SCREEN_W - TASKBAR_GAP - VOLPOP_W)
 TRACK_X = POP_X + 16
-TRACK_Y = PANEL_Y - VOLPOP_H - 8 + VOLPOP_H // 2 - 3
+TRACK_Y = PANEL_Y - 8 - 20 - 3
 TRACK_W = VOLPOP_W - 32 - 40
 POP_Y = PANEL_Y - VOLPOP_H - 8
-POP_RECT = (POP_X, POP_Y, POP_X + VOLPOP_W, POP_Y + VOLPOP_H)
+TRACK_RECT = (TRACK_X - 8, TRACK_Y - 5, TRACK_X + TRACK_W + 8, TRACK_Y + 11)
 
-# What the panel is tinted with before the wallpaper behind it shows through.
-OVERLAY = (0xF4, 0xF4, 0xF7)
+# The slider is opaque. The panel itself varies with the wallpaper.
+ACCENT = (110, 138, 232)
 
 
 def peak_of(samples):
@@ -81,7 +81,7 @@ def main():
         if os.path.exists(stale):
             os.remove(stale)
 
-    vm = Guest(DISK, memory=256, extra=AUDIO + RTC)
+    vm = Guest(DISK, memory=256, extra=AUDIO + RTC + ["-nic", "none"])
     try:
         vm.wait_boot()
         c.add("the machine has a sound controller", "sound   " in vm.serial())
@@ -93,7 +93,7 @@ def main():
         # Open the panel on the dock.
         w, h, px, shot, opened = mon.click_for(
             VOL_ICON[0], VOL_ICON[1], "vol-panel",
-            lambda w, h, px: count_near(px, w, POP_RECT, OVERLAY, 6) > 3000,
+            lambda w, h, px: count_in(px, w, TRACK_RECT, ACCENT) > 450,
             timeout=20)
         c.add("clicking the speaker opens the volume panel", opened, shot)
 

@@ -1046,8 +1046,8 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
         ui_label(s, t, x, y, line);
         ui_dim_label(s, t, x, y + 22, state);
         ui_dim_label(s, t, x, y + 62, "In a VM, connect the host to Wi-Fi and use NAT.");
-        ui_dim_label(s, t, x, y + 84, "See Network for the virtual adapter and IP address.");
-        return y + 120;
+        if (ui_button(s, in, t, x, y + 94, 164, "Network settings")) page = 14;
+        return y + 140;
     }
     /* What the window shows in its first line, and the console too. */
     const char *head = is_joined ? "Joined " : looking ? "Looking for networks" : joining ? "Joining "
@@ -1226,7 +1226,7 @@ static int page_sound(surface *s, ui_input *in, ui_theme *t, int x, int y, int w
 
 static int page_network(surface *s, ui_input *in, ui_theme *t, int x, int y, int w) {
     char buf[2048], adapter[96], addr[32], val[96];
-    static int copied;
+    static int copied, details_copied;
     int n = slurp("/sys/devices", buf, sizeof(buf)-1);
     buf[n > 0 ? n : 0] = 0;
     sys_value(buf, "network", adapter, sizeof(adapter));
@@ -1243,6 +1243,13 @@ static int page_network(surface *s, ui_input *in, ui_theme *t, int x, int y, int
     if (ready && ui_button(s, in, t, x + 130, y, 156,
                           ticks() < copied ? "Copied" : "Copy IP address"))
         if (clip_set(addr, strlen(addr)) >= 0) copied = ticks() + 150;
+    if (addr[0]) {
+        int dx = ready ? 296 : 130;
+        if (w < dx + 140) { dx = 0; y += UI_BTN_H + 6; }
+        if (ui_button(s, in, t, x + dx, y, 140,
+                      ticks() < details_copied ? "Details copied" : "Copy details")
+            && clip_set(buf, strlen(buf)) >= 0) details_copied = ticks() + 150;
+    }
     y += UI_BTN_H + 16;
     if (!addr[0]) {
         ui_dim_label(s, t, x, y, "Connect a supported adapter or enable networking in your VM.");
@@ -1739,7 +1746,7 @@ int main(int argc, char **argv) {
 
     ui_input in;
     memset(&in, 0, sizeof(in));
-    int since_reload = 0, side = 0, offset = 0, max_offset = 0;
+    int since_reload = 0, side = 0, offset = 0, max_offset = 0, last_visible = 0;
 
     for (;;) {
         int w = win_width(win), h = win_height(win);
@@ -1782,7 +1789,8 @@ int main(int argc, char **argv) {
             } else if (k == KEY_UP && page > 0) page--;
             else if (k == KEY_DOWN && page < N_PAGES - 1) page++;
         }
-        if (page != old_page) {
+        if (page != old_page || visible != last_visible) {
+            last_visible = visible;
             if (page < side) side = page;
             if (page >= side + visible) side = page - visible + 1;
         }
@@ -1828,7 +1836,10 @@ int main(int argc, char **argv) {
             if (page != 8) search.focused = 0;
             if (page != 5) width_field.focused = height_field.focused = 0;
             if (page != 7) wifi_clear_password();
-            if (page != 12) lock_field.focused = 0;
+            if (old_page == 12) {
+                memset(lock_pass, 0, sizeof(lock_pass));
+                lock_field.len = lock_field.cursor = lock_field.focused = 0;
+            }
             in.nkeys = 0;
         }
         if (in.my >= h - UI_ROW) in.released = in.pressed = 0;
@@ -1836,6 +1847,7 @@ int main(int argc, char **argv) {
         if (offset < 0) offset = 0;
         int y = UI_PAD - offset;
 
+        int painted_page = page;
         switch (page) {
         case 0: y = page_colours(&s, &in, &t, x, y, cw); break;
         case 1: y = page_dock(&s, &in, &t, x, y, cw); break;
@@ -1853,12 +1865,17 @@ int main(int argc, char **argv) {
         case 13: y = page_sound(&s, &in, &t, x, y, cw); break;
         case 14:
             y = page_network(&s, &in, &t, x, y, cw);
-            if (page == 7) { side = offset = 0; if (visible <= 7) side = 7; ui_due(ticks() + 1); }
             break;
         default: y = page_about(&s, &in, &t, x, y, cw, h); break;
         }
 
-        max_offset = page == 6 || page == 8 ? 0 : y + offset + UI_ROW + UI_PAD - h;
+        /* Links between Network and Wireless navigate during painting.
+           Recompute the scroll range using the destination on the next frame. */
+        if (page != painted_page) {
+            if (painted_page == 7) wifi_clear_password();
+            offset = max_offset = last_visible = 0;
+            ui_due(ticks() + 1);
+        } else max_offset = page == 6 || page == 8 ? 0 : y + offset + UI_ROW + UI_PAD - h;
         if (offset && offset > max_offset) ui_due(ticks() + 1);
         flush(in.down);
 
