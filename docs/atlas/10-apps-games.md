@@ -236,11 +236,11 @@ desktop/surface/text 0xrrggbb                (custom==2)
 - The kernel's WM re-reads the file every `timer_hz()/4` = 25 ticks (`wm.c:3994-3996`, `theme_reload`). Keys it does not know are skipped. Values are clamped to the table's bounds (theme.c:159-165, 378-386).
 
 **`colours_load`** (:244-271).
-- It reads the palette from `/sys/theme`, with fallbacks: accent `UI_ACCENTS[1]`, desktop `0x102542`, surface `0xf4f4f7`, text `0x17181c`, light 1, look 0, preset 1.
+- It reads the palette from `/sys/theme`, with fallbacks: accent `UI_ACCENTS[1]`, desktop `0x102542`, surface `0xf4f4f7`, text `0x17181c`, light 1, look 2, preset 1.
 - It decides `custom` from what is **in the file** (`/zelr.cfg`): an `accent` key gives 1, a `surface` key gives 2. This is so that "a machine rebooted into a hand written palette has to come back to this window with the palette still in it".
 - An out-of-range preset becomes 1.
 
-**`reset_everything`** (:276-284): every knob back to its `def` from `/sys/settings` ("no second copy of them here to drift"); preset 1, light 1, look 0, custom 0; `save()`; `colours_load()`.
+**`reset_everything`** (:276-284): every knob back to its `def` from `/sys/settings` ("no second copy of them here to drift"); preset 1, light 1, look 2, custom 0; `save()`; `colours_load()`.
 
 **Widgets private to this program.**
 - `swatch` (:288-299): 34 px rounded square with a ring when chosen or hovered.
@@ -252,7 +252,7 @@ desktop/surface/text 0xrrggbb                (custom==2)
 
 | # | Page | Contents |
 |---|---|---|
-| 0 | Colours (:372-455) | **Accent**: 6 preset swatches (a click sets preset, `custom=0`, saves), a label (preset name or "set by hand"), and the "Any colour at all" RGB row (sets `custom=1`, touch). **Ground**: Light/Dark toggle (saves); **Modern / Built** buttons set `look` and also set `corner` to 12/0 and `shadows` to 1/0, "what this avoids is landing there without asking" (:404-414). **The rest of the palette**: "Set them by hand" (`custom=2`), then three colour rows (Behind everything = desktop, Window and dock = surface, Text) and "Work them out again" (`custom = accent==preset accent ? 0 : 1`; save; colours_load) |
+| 0 | Colours (:372-455) | **Accent**: 6 preset swatches (a click sets preset, `custom=0`, saves), a label (preset name or "set by hand"), and the "Any colour at all" RGB row (sets `custom=1`, touch). **Ground**: Light/Dark toggle (saves); **Modern / Built / Glass** buttons set `look`, `corner` (12/0/12) and `shadows` (1/0/1). **The rest of the palette**: "Set them by hand" (`custom=2`), then three colour rows (Behind everything = desktop, Window and dock = surface, Text) and "Work them out again" (`custom = accent==preset accent ? 0 : 1`; save; colours_load) |
 | 1 | Dock (:457-496) | dock_h, dock_gap, dock_side, dock_radius; dock_brand, dock_search, dock_search_w, dock_clock, clock_24; dock_hide as 3 buttons Never / When needed / Always (132 or 160 px), underline on the current one |
 | 2 | Windows (:498-517) | title_h, border, corner, button_w, button_h; shadows, snap; hint lines about alt+arrow / alt+tab / alt+d |
 | 3 | Desktop (:519-547) | 12 wallpaper buttons (4×3, 90 px; fallback index 11 = Bloom if the knob is missing), vignette, glows; desk_icons, icon_size, icon_gap |
@@ -284,7 +284,7 @@ desktop/surface/text 0xrrggbb                (custom==2)
 - The initialisers `light=1, look=0, preset=1` (:54)
 - `reset_everything` (:278-281)
 - The `colours_load` fallbacks (:249-255)
-- Wallpaper fallback 11 (:524), dock_hide fallback 1 (:479), Modern/Built corner 12/0 and shadows 1/0 (:412-413)
+- Wallpaper fallback 11 (:524), dock_hide fallback 1 (:479), Modern/Built/Glass corner 12/0/12 and shadows 1/0/1 (:412-413)
 
 Compared with the kernel: `theme_init` sets look MODERN, light true, preset 1 (theme.c:336-338), and KNOBS defaults are corner 12, shadows 1, wallpaper BLOOM (11), dock_hide 1. All of these agree **except** the desktop fallback `0x102542` against `MODERN_DESKTOP 0x10254A` (theme.c:59). Per-knob defaults are no longer duplicated at all. See §10 on `tools/defaultcheck.py`, which now compares nothing.
 

@@ -478,8 +478,8 @@ from bg).
 **Theme loading** `ui_load_theme()` (`:233-342`):
 1. `slurp("/zelr.cfg")` into 1024 bytes; `ui_cfg_int(text, key, fallback)` (`:207-231`) finds `key` at a line start
    followed by one space; decimal or `0x` hex; no negatives.
-2. `preset` (default 1, invalid → 0), `light` (default 1), `look` (default 0). **look 0 = modern, non-zero = bevelled
-   ("built")**: `t.modern = !look`. Defaults match the kernel (`kernel/theme.c:336-338`: modern, light, preset 1).
+2. `preset` (default 1, invalid to 0), `light` (default 1), `look` (default 2).
+   Modern (0) and Glass (2) share widgets. Only Built (1) uses bevels.
 3. `accent` from the file, else `UI_ACCENTS[preset]` (teal 2CC7A0, indigo 6E8AE8, amber E0A03C, rose E06A8C, slate
    8A9BB0, lime 9AD14A -- same order/values as `kernel/theme.c:25-32`); then overridden by `accent` in `/sys/theme`
    (192-byte buffer) when present, so hand-set accents follow the window manager.

@@ -976,6 +976,8 @@ typedef struct {
     u32 key;
 } win_event;
 
+/* WIN_EV_KEY also carries WIN_BTN_SHIFT in buttons, independent of Caps Lock. */
+
 /* Keys that are not characters arrive in the same field, above the range a
    character can occupy, so one value carries either. */
 #define KEY_UP        0x100

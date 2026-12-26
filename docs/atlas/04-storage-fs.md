@@ -495,7 +495,7 @@ Programs: `program_t {name, data, size}`, `programs[48]`, `n_programs`. `sysfs_a
 | /sys/screen | `render_screen` :290 | `width`, `height`, `settable 0/1`, `source <fb_backend>`, `frames`, `shared`, `lastkib`, `fullkib`, `sentkib` (for settings.c) |
 | /sys/settings | `render_settings` :321 | `# key value low high default label`, then one line per theme knob (`theme_knob_*`) |
 | /sys/storage | `render_storage` (0.174.0) | `disk      N KiB, M KiB free` or `disk      none`; `stick     N KiB, M KiB free` or `stick     none` (vfs.c `vfs_space` for "/" and "/usb", both asked before anything is put in the scratch buffer, since asking can wait for the filesystem). fat.c keeps the free count while `blk_writes()` has not moved and no entry was set (`fatvol_t.free_known`) |
-| /sys/theme | `render_theme` :339 | `accent 0x…`, `desktop`, `surface`, `text`, `text_dim`, `light 0/1`, `look 0/1` (1 = LOOK_BUILT), `preset N` |
+| /sys/theme | `render_theme` :339 | `accent 0x…`, `desktop`, `surface`, `text`, `text_dim`, `light 0/1`, `look 0/1/2` (Modern, Built, Glass), `preset N` |
 
 Readers in userland include settings.c (settings, theme, screen, memory, cpu, devices, version, uptime, net) and ui.h (/sys/theme).
 

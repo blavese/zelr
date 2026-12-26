@@ -727,6 +727,11 @@ class Guest:
         elif args:         cmd += ["-append", args]
         # args="" is the real thing: no command line at all, which is
         # what a machine booted from a disc or a stick has.
+        # Coordinate-based UI tests target a 1024x768 monitor. Keep the
+        # machine default independent of the QEMU version's EDID.
+        if not extra or ("-vga" not in extra and "-nodefaults" not in extra and
+                         not any("vga" in opt.lower() or "display" in opt.lower() for opt in extra)):
+            cmd += ["-vga", "none", "-device", "VGA,xres=1024,yres=768"]
         if extra:
             cmd += extra
 

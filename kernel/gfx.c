@@ -472,6 +472,70 @@ static int row_cover(int px, int x, int w, int r, int from_edge, bool *corner) {
     return corner_cover(i, 0, r * 8, (r - from_edge) * 8, r * 8);
 }
 
+/* Downsample the live backdrop in 8px tiles and interpolate between
+   their centres. Keep three tile rows so writes never feed the blur.
+   The compositor owns this scratch space, independent of window count. */
+void fb_glass(int x, int y, int w, int h, int r, u32 tint, int opacity, int band) {
+    static u32 tiles[3][512];
+    int l, top, right, bottom;
+    fb_clip_get(&l, &top, &right, &bottom);
+    if (l < x) l = x;
+    if (top < y) top = y;
+    if (right > x + w) right = x + w;
+    if (band <= 0 || band > h) band = h;
+    if (bottom > y + band) bottom = y + band;
+    if (right <= l || bottom <= top) return;
+    if (2*r > w) r = w/2;
+    if (2*r > h) r = h/2;
+    int cols = (right-l+7)/8, rows = (bottom-top+7)/8;
+    int sampled = -1;
+    for (int py = top; py < bottom; py++) {
+        int dy = py-top > 4 ? py-top-4 : 0;
+        int a = dy/8, b = a+1 < rows ? a+1 : a;
+        while (sampled < b && cols <= 512) {
+            int tile = ++sampled;
+            for (int i = 0; i < cols; i++) {
+                u32 rb = 0, g = 0, count = 0;
+                for (int j = top+8*tile; j < bottom && j < top+8*tile+8; j+=2) {
+                    u32 *src = fb_row(j);
+                    for (int k = l+8*i; k < right && k < l+8*i+8; k+=2) {
+                        rb += src[k] & 0xff00ff;
+                        g += (src[k] >> 8) & 255;
+                        count++;
+                    }
+                }
+                tiles[tile%3][i] = RGB((rb>>16)/count, g/count, (rb&65535)/count);
+            }
+        }
+        u32 *dst = fb_row(py);
+        int edge = py-y < y+h-1-py ? py-y : y+h-1-py;
+        int gloss = py-y < 16 ? (16-(py-y))*2 : 0;
+        u32 left = 0, next = 0;
+        int prev = -1;
+        for (int px = l; px < right; px++) {
+            bool corner;
+            int mask = row_cover(px,x,w,r,edge,&corner);
+            if (!mask) continue;
+            int dx = px-l > 4 ? px-l-4 : 0;
+            int i = dx/8;
+            u32 base = dst[px];
+            if (cols <= 512) {
+                if (prev != i) {
+                    int j = i+1 < cols ? i+1 : i;
+                    left = gfx_mix(tiles[a%3][i], tiles[b%3][i], (dy%8)*32);
+                    next = gfx_mix(tiles[a%3][j], tiles[b%3][j], (dy%8)*32);
+                    prev = i;
+                }
+                base = gfx_mix(left, next, (dx%8)*32);
+            }
+            int inner = edge ? row_cover(px,x+1,w-2,r ? r-1 : 0,edge-1,&corner) : 0;
+            u32 c = gfx_mix(base, tint, opacity);
+            c = gfx_mix(c, 0xffffff, gloss + (255-inner)/(py-y < h/2 ? 2 : 4));
+            dst[px] = mask == 255 ? c : gfx_mix(dst[px], c, mask);
+        }
+    }
+}
+
 /* What a window frame's hairline is: `edge` mixed at `alpha` over a rounded
    rectangle, then `fill` put back over the one inside it a pixel smaller.
  *

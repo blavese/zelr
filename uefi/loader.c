@@ -17,6 +17,7 @@
  * firmware's services exist any more and the machine belongs to the kernel.
  */
 #include "efi.h"
+#include "../include/display.h"
 #include "../include/handoff.h"
 
 static EFI_SYSTEM_TABLE *ST;
@@ -77,53 +78,64 @@ static void str_copy(char *d, const char *s, int cap) {
 
 /* --- the screen --------------------------------------------------------- */
 
-/* Picks the largest mode that is a plain 32-bit pixel format. The firmware
-   often starts in something small, and a mode with a bit mask or one that
-   only supports blitting has no linear framebuffer to draw into. */
+/* Ask the selected output, not an arbitrary second monitor. */
+static void panel_size(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, u32 *w, u32 *h) {
+    EFI_GUID graphics = EFI_GOP_GUID;
+    EFI_GUID active = {0xbd8c1056,0x9f36,0x44ec,{0x92,0xa8,0xa6,0x33,0x7f,0x81,0x79,0x86}};
+    struct { u32 size; u8 *data; } *edid;
+    EFI_HANDLE *handles = 0;
+    UINTN count = 0;
+    if (EFI_ERROR(BS->locate_handle_buffer(2, &graphics, 0, &count, &handles))) return;
+    for (UINTN i = 0; i < count; i++) {
+        void *output = 0;
+        if (EFI_ERROR(BS->handle_protocol(handles[i], &graphics, &output)) || output != gop)
+            continue;
+        if (!EFI_ERROR(BS->handle_protocol(handles[i], &active, (void **)&edid)) && edid &&
+            display_preferred(edid->data, edid->size, w, h)) break;
+    }
+    if (handles) BS->free_pool(handles);
+    /* A console splitter can expose the GOP on a different handle.
+       Only associate an unambiguous single EDID with that console. */
+    if (!*w && !EFI_ERROR(BS->locate_handle_buffer(2, &active, 0, &count, &handles))) {
+        if (count == 1 && !EFI_ERROR(BS->handle_protocol(handles[0], &active, (void **)&edid)) && edid)
+            display_preferred(edid->data, edid->size, w, h);
+        if (handles) BS->free_pool(handles);
+    }
+}
+
 static void setup_graphics(handoff_t *h) {
     EFI_GUID gop_guid = EFI_GOP_GUID;
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = 0;
 
-    EFI_STATUS s = BS->locate_protocol(&gop_guid, 0, (void **)&gop);
+    EFI_STATUS s = BS->handle_protocol(ST->console_out_handle, &gop_guid, (void **)&gop);
+    if (EFI_ERROR(s) || !gop)
+        s = BS->locate_protocol(&gop_guid, 0, (void **)&gop);
     if (EFI_ERROR(s) || !gop) {
         print(u"  no graphics protocol; running without a screen\r\n");
         return;
     }
 
+    u32 pw = 0, ph = 0;
+    panel_size(gop, &pw, &ph);
     u32 best = gop->mode->mode;
-    u32 best_pixels = 0;
-    u32 smallest = gop->mode->mode;
-    u32 smallest_pixels = 0xFFFFFFFFu;
-
+    u64 best_score = 0, smallest = ~0ull;
     for (u32 i = 0; i < gop->mode->max_mode; i++) {
-        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
+        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = 0;
         UINTN size;
-        if (EFI_ERROR(gop->query_mode(gop, i, &size, &info))) continue;
-        if (info->pixel_format != PixelRedGreenBlueReserved8BitPerColor &&
-            info->pixel_format != PixelBlueGreenRedReserved8BitPerColor) continue;
-
-        u32 pixels = info->horizontal_resolution * info->vertical_resolution;
-        if (pixels < smallest_pixels) { smallest_pixels = pixels; smallest = i; }
-
-        /* Bigger is better, up to what the kernel can afford a back buffer
-           for. The heap grows to fit the mode chosen here, so this is the
-           ceiling on that rather than a property of any particular panel. */
-        if (info->horizontal_resolution > 3840) continue;
-        if (info->vertical_resolution > 2160) continue;
-
-        if (pixels > best_pixels) { best_pixels = pixels; best = i; }
+        if (EFI_ERROR(gop->query_mode(gop, i, &size, &info)) || !info) continue;
+        u32 w = info->horizontal_resolution, height = info->vertical_resolution;
+        u32 format = info->pixel_format;
+        BS->free_pool(info);
+        if (!w || !height || (format != PixelRedGreenBlueReserved8BitPerColor &&
+            format != PixelBlueGreenRedReserved8BitPerColor)) continue;
+        u64 score = display_score(w, height, pw, ph);
+        if (score > best_score || (!best_score && (u64)w*height < smallest)) {
+            best = i;
+            best_score = score;
+            smallest = (u64)w*height;
+        }
     }
-
-    /* Nothing this machine offers is small enough. Keeping the mode the
-       firmware happens to be in is the wrong answer, because that is usually
-       the panel's own resolution and therefore the largest of the lot: the
-       one that was just rejected. Take the smallest instead. */
-    if (!best_pixels && smallest_pixels != 0xFFFFFFFFu) {
-        best = smallest;
-        best_pixels = smallest_pixels;
-    }
-
-    if (best_pixels && best != gop->mode->mode) {
+    if (best != gop->mode->mode) {
         EFI_STATUS r = gop->set_mode(gop, best);
         if (EFI_ERROR(r)) print(u"  could not change mode, keeping the current one\r\n");
     }

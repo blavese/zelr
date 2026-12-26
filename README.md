@@ -344,6 +344,11 @@ otherwise. The right button opens a menu of what can be done with what is
 under it: a link opened, opened in a window of its own, its address copied
 or what it links to saved; a picture opened, its address copied or saved;
 and the page itself, back, forward, reloaded, saved or its address copied.
+Ctrl+G starts a page search and repeats it. Ctrl+Shift+G goes back a match.
+Escape closes the search. F5 or Ctrl+R reloads the current page even if you
+have started typing a different address. Back and Forward restore your
+scroll position where the new page height allows it.
+
 A page that draws a menu of its own is told first (`contextmenu`) and may
 keep the button for it. Dragging across a page selects its words, whole
 words from where the button went down to where the pointer is; ctrl+C
@@ -391,8 +396,8 @@ disk is the internal drive. The boot log says which it decided and why.
 
 ### what to expect on a laptop made this decade
 
-It will boot and you will get a screen: UEFI hands over a framebuffer and the
-desktop draws on it at whatever resolution the firmware picked.
+Zelr asks UEFI for the preferred display mode at boot. It needs a usable
+linear framebuffer to show the desktop.
 
 Whether you can then *use* it depends on the machine, and this is the honest
 boundary.
@@ -1258,22 +1263,19 @@ are drawn: flat shapes in a thirty two unit square, scaled to whatever size
 the icons are set to, so a bigger icon is a bigger drawing rather than a
 small one in the corner of a large tile.
 
-**The screen, at whatever size.** Nothing on this desktop knows a
-resolution: every window, the panel, the launcher and each wallpaper is laid
-out from the width and height of the framebuffer, every frame. So the size
-can change while the machine is running. Pick one in the settings window and
-it is written into the same file the colours live in; the window manager
-reads that four times a second, asks the card for the mode, and refits the
-windows around what came back. A size the card will not take leaves the
-screen exactly as it was, because the new back buffer is allocated before
-the old one is let go and the card is asked what mode it is actually in
-rather than told.
+**Display sizing.** At boot the UEFI loader reads the monitor's preferred
+timing from EDID when available. It ranks the modes the firmware offers by
+fit and aspect ratio, with a pixel budget of 3840 x 2160 in either orientation.
+Without a preferred timing it chooses the largest supported mode in budget.
+A firmware-only framebuffer stays at its boot size until restart.
 
-Where the mode came from decides whether it can be changed at all, and the
-settings window says which it is rather than offering a list that does
-nothing: a mode this kernel set through the dispatch interface can be set
-again, and a framebuffer a UEFI machine handed over is the size the firmware
-chose for as long as the machine is on.
+QEMU standard VGA can also supply EDID directly. Zelr checks available
+memory and the actual mode the card accepted. A card that rejects an odd
+width gets a second try at the nearest lower multiple of eight. The BIOS
+fallback is 1024 x 768. On cards with live mode switching, choose **Auto fit**
+in Settings to return to the startup mode after a manual override.
+This selects a resolution at startup. It does not track monitor hotplug
+or changes to the size of a VM window.
 
 **The window server.** A program in ring 3 cannot touch the framebuffer and
 cannot be handed a kernel pointer, so a window's pixels are allocated on a page
@@ -1422,18 +1424,11 @@ a wheel answers 3. Above the driver it is one number, steps since somebody
 last looked, and the window manager hands it to the window under the pointer
 rather than the focused one.
 
-**Two looks, and both of them complete.**
-
-A surface can be said two ways, and this draws both. `look 0` is material:
-a soft corner measured rather than stepped, a hairline instead of an edge, a
-panel that lets the wallpaper through it, and light as a sheen across the top
-rather than a line down one side. `look 1` is built, which is everything
-described below. Neither is more correct than the other and the setting is
-one line in `/zelr.cfg`.
-
-Material is the default. The built look was, and having chosen it once the
-whole desktop was locked to a particular decade, which is a strange thing for
-a setting to decide on somebody's behalf.
+**Desktop appearance.** Glass is the default on a new machine. The title
+bars, menus and dock blur and tint the pixels underneath them. The contents
+of windows stay opaque. Choose Modern or Built in Settings for the earlier
+styles. Existing choices in `/zelr.cfg` keep their meaning. Modern is
+`look 0`, Built is `look 1` and Glass is `look 2`.
 
 What material actually costs is three routines in `gfx.c`: a rounded
 rectangle whose corners are measured with sixteen samples per pixel rather

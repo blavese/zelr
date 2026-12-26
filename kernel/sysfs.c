@@ -455,7 +455,7 @@ static u32 render_theme(char *b, u32 cap) {
     put(&o, "text 0x%06x\n", t->text);
     put(&o, "text_dim 0x%06x\n", t->text_dim);
     put(&o, "light %d\n", t->light ? 1 : 0);
-    put(&o, "look %d\n", t->look == LOOK_BUILT ? 1 : 0);
+    put(&o, "look %d\n", (int)t->look);
     put(&o, "preset %d\n", (u32)theme_current_preset());
     return o.len;
 }

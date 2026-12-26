@@ -58,7 +58,7 @@ def kernel_defaults():
     out = {}
     m = re.search(r"current\.look\s*=\s*(LOOK_[A-Z]+)\s*;", body)
     if m:
-        out["look"] = "0" if m.group(1) == "LOOK_MODERN" else "1"
+        out["look"] = {"LOOK_MODERN": "0", "LOOK_BUILT": "1", "LOOK_GLASS": "2"}[m.group(1)]
     m = re.search(r"current\.light\s*=\s*(true|false)\s*;", body)
     if m:
         out["light"] = "1" if m.group(1) == "true" else "0"

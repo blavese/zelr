@@ -207,7 +207,7 @@ u32 theme_preset_accent(int i) {
    surface, text and dim text, in that order. theme_save asks it whether the
    palette is still exactly a preset's. */
 static void preset_ground(int i, u32 out[4]) {
-    bool modern = current.look == LOOK_MODERN;
+    bool modern = current.look != LOOK_BUILT;
     if (current.light) {
         out[0] = modern ? MODERN_DESKTOP : LIGHT_DESKTOP;
         out[1] = modern ? MODERN_L_SURFACE : LIGHT_SURFACE;
@@ -335,7 +335,7 @@ static void derive(void) {
        smudge. Modern, it is not a coloured bar at all. It is the same
        material as the window under it, and what says which window is in
        front is the text and the shadow rather than a band of accent. */
-    if (current.look == LOOK_MODERN) {
+    if (current.look != LOOK_BUILT) {
         current.title_a  = current.raised;
         current.title_b  = current.raised;
         current.title_fg = current.text;
@@ -351,7 +351,7 @@ static void derive(void) {
        still a window somebody is reading, and a title bar that goes nearly
        black to say so is louder about being unfocused than the focused one
        is about being focused. */
-    if (current.look == LOOK_MODERN) {
+    if (current.look != LOOK_BUILT) {
         current.title_off_a  = current.surface;
         current.title_off_b  = current.surface;
         current.title_off_fg = current.text_dim;
@@ -365,18 +365,7 @@ static void derive(void) {
 const theme_t *theme(void) { return &current; }
 
 void theme_init(void) {
-    /* The modern look is what a machine with no settings file gets.
-     *
-       It was the built one, and the note here used to explain why: a bevel
-       already says which way is up, and a drop shadow on top of one is two
-       answers to the same question. That reasoning is still right about
-       bevels. It is the bevels that are the choice, and having made it once
-       the whole desktop was locked to a particular decade.
-
-       So the look is a setting now, and both sides of it are complete. A
-       machine set to BUILT gets exactly what this used to be, down to the
-       square corners and the absence of a shadow. */
-    current.look = LOOK_MODERN;
+    current.look = LOOK_GLASS;
     current.light = true;
     theme_apply_preset(1);
     theme_defaults();
@@ -436,7 +425,8 @@ static void apply(const char *key, const char *value) {
     else if (!strcmp(key, "look")) {
         /* The look changes what the palette is derived from, so the preset
            has to be applied again rather than only the flag being set. */
-        current.look = parse_dec(value) ? LOOK_BUILT : LOOK_MODERN;
+        int look = parse_dec(value);
+        current.look = look == LOOK_GLASS ? LOOK_GLASS : look == LOOK_BUILT ? LOOK_BUILT : LOOK_MODERN;
         ground_again();
     }
     else if (!strcmp(key, "preset"))  theme_apply_preset((int)parse_dec(value));
@@ -574,7 +564,7 @@ bool theme_save(void) {
        read the last word on a colour is the colour line itself. */
     int at = theme_current_preset();
     n = put_key(out, n, "look");
-    n += put_num(out + n, (u32)(current.look == LOOK_BUILT ? 1 : 0));
+    n += put_num(out + n, (u32)current.look);
     out[n++] = '\n';
     n = put_key(out, n, "light");
     n += put_num(out + n, current.light ? 1u : 0u);

@@ -4492,7 +4492,7 @@ static void show_start(int width) {
         "<form action=\"https://lite.duckduckgo.com/lite/\" method=\"get\">"
         "<input type=\"text\" name=\"q\" size=\"44\"> <input type=\"submit\" value=\"search\"></form>"
         "<p><small>or type an address, or words to look for, into the bar above; "
-        "<a href=\"about:history\">history</a>. Ctrl+G finds words on a page. Ctrl+R reloads.</small></p>"
+        "<a href=\"about:history\">history</a>. Ctrl+G finds the next match. Ctrl+Shift+G finds the previous one. F5 or Ctrl+R reloads.</small></p>"
         "<!--bookmarks-->"
         "<h2>sites</h2><ul>"
         "<li><a href=\"https://www.youtube.com/\">YouTube</a> "
@@ -5642,6 +5642,18 @@ static void set_address(const char *s) {
     bar.cursor = bar.len;
 }
 
+/* Navigation always starts from the committed page, even while an
+   unfinished search is in the address field. Zero reloads that entry. */
+static int visit_history(int delta) {
+    if (hist_at < 0 || delta < -hist_at || delta >= hist_n - hist_at) return 0;
+    hist[hist_at].scroll = scroll;
+    hist_at += delta;
+    set_address(hist[hist_at].text);
+    bar.focused = bar_fresh = 0;
+    suggest_clear();
+    return 1;
+}
+
 static void set_search(const char *what) {
     char q[URL_TEXT];
     url_escape(what, q, (int)sizeof(q));
@@ -6055,15 +6067,8 @@ static int menu_do(int act) {
     case MA_PIC_COPY:    menu_copy("the picture's address", menu_pic); return 0;
     case MA_PIC_SAVE:    save_address(menu_pic); return 0;
     case MA_BACK:
-    case MA_FORWARD: {
-        int to = hist_at + (act == MA_BACK ? -1 : 1);
-        if (to < 0 || to >= hist_n) return 0;
-        hist[hist_at].scroll = scroll;
-        hist_at = to;
-        set_address(hist[hist_at].text);
-        return 1;
-    }
-    case MA_RELOAD:      return 1;
+    case MA_FORWARD:     return visit_history(act == MA_BACK ? -1 : 1);
+    case MA_RELOAD:      return visit_history(0);
     case MA_PAGE_SAVE:   save_page(); return 0;
     case MA_PAGE_COPY:
         if (hist_at >= 0) menu_copy("the page's address", hist[hist_at].text);
@@ -6568,6 +6573,11 @@ int main(int argc, char **argv) {
             /* Ctrl+F is the desktop's search. Ctrl+G searches the entire
                page, including words beyond the desktop's 4 KiB sample. */
             if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'g') {
+                if (find_field.focused) {
+                    find_word(in.key_shift[ki] ? -1 : 1, view_h);
+                    dirty = 1;
+                    continue;
+                }
                 if (focus_node >= 0) give_focus(-1);
                 bar.focused = bar_fresh = 0;
                 suggest_clear();
@@ -6586,7 +6596,7 @@ int main(int argc, char **argv) {
             if (find_field.focused) {
                 if (k == 27) { find_field.focused = 0; sel_on = 0; }
                 else if (k == '\n' || k == KEY_DOWN || k == KEY_UP)
-                    find_word(k == KEY_UP || in.shift ? -1 : 1, view_h);
+                    find_word(k == KEY_UP || in.key_shift[ki] ? -1 : 1, view_h);
                 else {
                     ui_field_key(&find_field, raw);
                     find_index = -1;
@@ -6595,11 +6605,13 @@ int main(int argc, char **argv) {
                 dirty = 1;
                 continue;
             }
-            if (KEY_CTRL(raw) && (key_ctrl_letter(raw) == 'r' || key_ctrl_letter(raw) == 'u')) {
-                /* One reload with the original site's own scripts. */
-                site_readers_off = key_ctrl_letter(raw) == 'u';
-                reader_once = !site_readers_off;
-                want_load = dirty = 1;
+            if (k == KEY_F1 + 4 || (KEY_CTRL(raw) &&
+                (key_ctrl_letter(raw) == 'r' || key_ctrl_letter(raw) == 'u'))) {
+                if (visit_history(0)) {
+                    site_readers_off = in.key_shift[ki] || key_ctrl_letter(raw) == 'u';
+                    reader_once = !site_readers_off;
+                    want_load = dirty = 1;
+                }
                 continue;
             }
             if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 't' && watch_picture()) {
@@ -6745,16 +6757,8 @@ int main(int argc, char **argv) {
                     if (root_px < 28) { root_px += 2; want_width = 1; laid_for = -1; }
                 } else if (k == '-') {
                     if (root_px > 10) { root_px -= 2; want_width = 1; laid_for = -1; }
-                } else if (k == KEY_LEFT && hist_at > 0) {
-                    hist[hist_at].scroll = scroll;
-                    hist_at--;
-                    set_address(hist[hist_at].text);
-                    want_load = 1;
-                } else if (k == KEY_RIGHT && hist_at + 1 < hist_n) {
-                    hist[hist_at].scroll = scroll;
-                    hist_at++;
-                    set_address(hist[hist_at].text);
-                    want_load = 1;
+                } else if (k == KEY_LEFT || k == KEY_RIGHT) {
+                    if (visit_history(k == KEY_LEFT ? -1 : 1)) want_load = 1;
                 }
             }
             if (jsdom_live()) jsdom_key_up(raw);
@@ -6885,15 +6889,7 @@ int main(int argc, char **argv) {
         /* The history buttons, pressed by a script. */
         if (hist_go) {
             hist_go = 0;
-            int to = hist_at + want_hist;
-            if (want_hist == 0) {
-                want_load = 1;
-            } else if (to >= 0 && to < hist_n) {
-                hist[hist_at].scroll = scroll;
-                hist_at = to;
-                set_address(hist[hist_at].text);
-                want_load = 1;
-            }
+            if (visit_history(want_hist)) want_load = 1;
             dirty = 1;
         }
         if (address_moved) { address_moved = 0; dirty = 1; }
@@ -6979,7 +6975,12 @@ int main(int argc, char **argv) {
             ui_label(&s, &t, UI_PAD, TOOLBAR_H + 20, "fetching...");
             win_commit(win);
 
+            int restore = hist_at >= 0 ? hist[hist_at].scroll : 0;
             load(address, view_w - UI_PAD * 2, 0);
+            if (restore > 0) {
+                int max_scroll = page.height - view_h;
+                scroll = max_scroll <= 0 ? 0 : restore < max_scroll ? restore : max_scroll;
+            }
             scrub = -1;
             player = browser_player_next(-1);
             find_field.focused = 0;
@@ -7317,21 +7318,11 @@ int main(int argc, char **argv) {
         /* --- the toolbar --------------------------------------------------- */
         ui_toolbar(&s, &t, w, TOOLBAR_H);
         int bx = UI_PAD;
-        if (ui_button(&s, &in, &t, bx, UI_PAD, 34, "<") && hist_at > 0) {
-            hist[hist_at].scroll = scroll;
-            hist_at--;
-            set_address(hist[hist_at].text);
-            want_load = 1;
-        }
+        if (ui_button(&s, &in, &t, bx, UI_PAD, 34, "<") && visit_history(-1)) want_load = 1;
         bx += 34 + 4;
-        if (ui_button(&s, &in, &t, bx, UI_PAD, 34, ">") && hist_at + 1 < hist_n) {
-            hist[hist_at].scroll = scroll;
-            hist_at++;
-            set_address(hist[hist_at].text);
-            want_load = 1;
-        }
+        if (ui_button(&s, &in, &t, bx, UI_PAD, 34, ">") && visit_history(1)) want_load = 1;
         bx += 34 + UI_GAP;
-        if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload")) {
+        if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload") && visit_history(0)) {
             site_readers_off = in.shift;
             reader_once = !in.shift;
             want_load = 1;

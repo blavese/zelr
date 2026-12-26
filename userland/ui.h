@@ -240,11 +240,8 @@ static inline ui_theme ui_load_theme(void) {
     if (preset < 0 || preset >= UI_PRESETS) preset = 0;
     int light = ui_cfg_int(cfg, "light", 1);
 
-    /* Zero is modern, which is what a machine with no settings file gets.
-       The same default as the kernel's, and it has to stay the same one:
-       a window whose chrome disagrees with its contents about which look
-       it is reads as broken rather than as either. */
-    int built = ui_cfg_int(cfg, "look", 0);
+    /* Glass and Modern share the same client widgets. */
+    int built = ui_cfg_int(cfg, "look", 2) == 1;
 
     ui_theme t;
     t.modern = !built;
@@ -370,6 +367,7 @@ typedef struct {
     int  middle_pressed;  /* it went down this frame */
     int  middle_released; /* it came up this frame */
     int  ctrl, shift;     /* held as the last press began (WIN_BTN_CTRL, _SHIFT) */
+    u8 key_shift[UI_KEYS]; /* Shift for each queued keyboard event */
 } ui_input;
 
 /* --- waiting for the next frame --------------------------------------------
@@ -436,7 +434,10 @@ static inline void ui_feed(ui_input *in, const win_event *ev) {
            nothing else then acts on the key that arrived first, which is the
            one a person pressed first. */
         if (!in->nkeys) in->key = ev->key;
-        if (in->nkeys < UI_KEYS) in->keys[in->nkeys++] = ev->key;
+        if (in->nkeys < UI_KEYS) {
+            in->key_shift[in->nkeys] = (ev->buttons & WIN_BTN_SHIFT) != 0;
+            in->keys[in->nkeys++] = ev->key;
+        }
     } else if (ev->type == WIN_EV_SCROLL) {
         in->scroll += ev->y;
     }

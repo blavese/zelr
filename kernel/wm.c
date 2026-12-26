@@ -1040,7 +1040,7 @@ static u8   band_button;
 #define IS1(v) (IS(v) < 1 ? 1 : IS(v))
 
 static void icon_terminal(int x, int y) {
-    bool modern = theme()->look == LOOK_MODERN;
+    bool modern = theme()->look != LOOK_BUILT;
     if (modern) {
         fb_round_rect_aa(x, y, ICON_TILE, ICON_TILE, IS(8),
                          RGB(0x15, 0x19, 0x22), 255);
@@ -1071,7 +1071,7 @@ static void icon_terminal(int x, int y) {
 
 static void icon_folder(int x, int y) {
     u32 body = RGB(0xE2, 0xB8, 0x4E), edge = RGB(0x9A, 0x77, 0x22);
-    if (theme()->look == LOOK_MODERN) {
+    if (theme()->look != LOOK_BUILT) {
         /* Two tones and no outline: the back of the folder a shade darker
            than its front is the whole of what makes it read as a folder. */
         fb_round_rect_aa(x + IS(2), y + IS(6), IS1(13), IS1(8), IS(3),
@@ -1096,7 +1096,7 @@ static void icon_folder(int x, int y) {
 /* A bin with its lid on, the lines down its side lighter than it. */
 static void icon_trash(int x, int y) {
     u32 body = RGB(0x8C, 0x96, 0xA6), lid = RGB(0x6E, 0x78, 0x8A), line = RGB(0xB8, 0xC0, 0xCC);
-    if (theme()->look == LOOK_MODERN) {
+    if (theme()->look != LOOK_BUILT) {
         fb_round_rect_aa(x + IS(12), y + IS(3), IS1(8), IS1(4), IS(2), lid, 255);
         fb_round_rect_aa(x + IS(4), y + IS(6), ICON_TILE - IS(8), IS1(4), IS(2), lid, 255);
         fb_round_rect_aa(x + IS(6), y + IS(11), ICON_TILE - IS(12), IS1(18), IS(3), body, 255);
@@ -1113,7 +1113,7 @@ static void icon_trash(int x, int y) {
 }
 
 static void icon_page(int x, int y) {
-    if (theme()->look == LOOK_MODERN) {
+    if (theme()->look != LOOK_BUILT) {
         fb_round_rect_aa(x + IS(5), y + IS(2), IS1(22), IS1(28), IS(4),
                          RGB(0xFC, 0xFC, 0xFF), 255);
         /* The lines in two weights, because a page of writing is not five
@@ -1136,7 +1136,7 @@ static void icon_page(int x, int y) {
 
 static void icon_paint(int x, int y) {
     u32 ring = RGB(0xC8, 0x8A, 0x58);
-    if (theme()->look == LOOK_MODERN) {
+    if (theme()->look != LOOK_BUILT) {
         /* Five wells of colour on a rounded palette, and no rim: the
            colours are the picture. */
         fb_round_rect_aa(x + IS(3), y + IS(7), IS1(26), IS1(18), IS(6),
@@ -1170,7 +1170,7 @@ static void icon_paint(int x, int y) {
 
 static void icon_sliders(int x, int y) {
     const theme_t *t = theme();
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         /* Three rails and three knobs, on nothing. A panel behind them
            would be a second rectangle inside the tile that is already
            behind them. */
@@ -1214,7 +1214,7 @@ static void draw_desk_icon(int i, int x, int y, bool selected) {
      * gives them somewhere to sit, which is what every desktop that stopped
      * looking like 1998 did first — and it costs one rectangle.
      */
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         int pad = IS1(10), r = IS1(14);
         int bx = tx - pad, by = y - pad;
         int bw = ICON_TILE + pad * 2, bh = ICON_TILE + pad * 2;
@@ -1248,9 +1248,9 @@ static void draw_desk_icon(int i, int x, int y, bool selected) {
     const char *label = DESK[i].label;
     int lw = face_width(label, FACE_BODY);
     int lx = x + (ICON_CELL_W - lw) / 2;
-    int ly = y + ICON_TILE + (theme()->look == LOOK_MODERN ? 16 : 6);
+    int ly = y + ICON_TILE + (theme()->look != LOOK_BUILT ? 16 : 6);
 
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         /* White, with a soft dark copy underneath rather than a box behind.
            The wallpaper can be any colour at all, and one dark pixel offset
            by one is enough to keep the label readable on all of them
@@ -1330,7 +1330,7 @@ static void draw_band(void) {
     band_rect(&x, &y, &w, &h);
     if (w < 1 || h < 1) return;
 
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         /* A wash with a line round it. The wash alone is a smudge on the
            wallpaper and the line alone is a frame with a hole in it; the
            two together are the only thing a person reads as "everything
@@ -1364,6 +1364,38 @@ static int desk_icon_at(int mx, int my) {
     return -1;
 }
 
+/* A fold of light across the default Glass background. Coordinates
+   are normalised to keep the curves on portrait and wide screens. */
+static void glass_bloom(int w, int h) {
+    int l, top, right, bottom;
+    fb_clip_get(&l, &top, &right, &bottom);
+    for (int y = top; y < bottom; y++) {
+        u32 *row = fb_row(y);
+        int v = y*1024/h;
+        u32 sky = gfx_mix(0x14265c, 0x6960ec, v/4);
+        for (int x = l; x < right; x++) {
+            int u = x*1024/w;
+            int a = u-240, b = u-900;
+            int d = v-675 + a*a/1120;
+            int e = v-440 - b*b/1000;
+            u32 c = gfx_mix(sky, 0x45d5fc, u*u/4600);
+            if (d < 0 && d > -400) c = gfx_mix(c, 0xb7faff, (400+d)* (400+d)/820);
+            if (d >= 0) {
+                u32 fold = gfx_mix(0x132572, 0x128aff, d < 500 ? d/2 : 250);
+                c = d < 5 ? gfx_mix(0xb7faff, fold, 55+d*40) : fold;
+            }
+            if (e < 0 && e > -310) c = gfx_mix(c, 0xe2cfff, (310+e)*(310+e)/530);
+            if (e >= 0) {
+                u32 fold = gfx_mix(0x4135ae, 0xb882ff, e < 500 ? e/2 : 250);
+                c = e < 5 ? gfx_mix(0xe2cfff, fold, 55+e*40) : fold;
+            }
+            int f = v - 790 + (u-540)*260/1024;
+            if (f > 0) c = gfx_mix(c, 0x0b247c, f < 300 ? f*3/4 : 225);
+            row[x] = c;
+        }
+    }
+}
+
 /* The moment a moving wallpaper is drawn at: the tick of the last whole
    frame. A frame that draws only a rectangle paints it at the same moment,
    so what it draws meets what it leaves without a seam, and the wallpaper
@@ -1383,26 +1415,12 @@ static void paint_wallpaper(void) {
         break;
 
     case WALLPAPER_BLOOM: {
-        /* Depth, made of one gradient and four lights.
-         *
-         * A flat colour behind a desktop is honest and it is also the thing
-         * that makes a screenshot look like a diagram of a desktop rather
-         * than a desktop. What a background needs is somewhere for the eye
-         * to rest that is not a window, and the cheapest way to have one is
-         * light: a deep ground, a wash from a cooler top to a warmer
-         * bottom, and a few soft sources sitting well off centre.
-         *
-         * Off centre on purpose. Lights placed symmetrically read as a
-         * pattern; placed the way they are here they read as a photograph
-         * of something, which is what every desktop background of the last
-         * fifteen years has been trying to be. */
         int W = (int)fb_width();
-
-        /* A deep ground that is not quite black and not quite blue, warming
-           very slightly toward the bottom. The old one went from navy to a
-           lighter teal and the lighter end is what made it read as a
-           gradient: a background gets darker toward the bottom in every
-           photograph ever taken, because that is where the ground is. */
+        if (t->look == LOOK_GLASS && t->glows) {
+            glass_bloom(W, h);
+            if (t->vignette > 0) fb_vignette(t->vignette);
+            break;
+        }
         fb_vgradient(0, 0, W, h, RGB(0x0A, 0x0F, 0x2A), RGB(0x07, 0x0A, 0x1B));
 
         /* Two lights, not four. Four is a pattern; two is a time of day.
@@ -1655,7 +1673,7 @@ static void paint_wallpaper(void) {
 typedef struct {
     int  wallpaper, vignette;
     u32  desktop, w, h;
-    bool light, glows;
+    bool light, glows, glass;
 } wall_key_t;
 
 static u32 *wall_cache;
@@ -1724,7 +1742,7 @@ static void draw_wallpaper(void) {
     wall_key_t k;
     memset(&k, 0, sizeof(k));             /* compared whole, padding included */
     k.wallpaper = t->wallpaper; k.vignette = t->vignette;
-    k.desktop = t->desktop; k.light = t->light; k.glows = t->glows;
+    k.desktop = t->desktop; k.light = t->light; k.glows = t->glows; k.glass = t->look == LOOK_GLASS;
     k.w = fb_width(); k.h = fb_height();
 
     if (wall_cache && wall_valid && memcmp(&k, &wall_key, sizeof(k)) == 0) {
@@ -1759,14 +1777,7 @@ static void draw_wallpaper(void) {
 }
 
 /* The three buttons on a title bar, right to left: close, maximise,
-   minimise. A window nobody said can be resized has no maximise button,
-   because pressing it would do nothing.
-
-   Wider than they are tall, and bevelled like every other button on the
-   desktop, because that is what makes them read as things to press. The
-   round tinted dots that were here before said what they did by colour
-   alone, which is a convention rather than an affordance: they look the
-   same whether the machine is listening or not. */
+   minimise. A fixed-size window skips maximise. */
 static int btn_w(void) { int v = theme()->button_w; return v >= 12 ? v : 30; }
 static int btn_h(void) { int v = theme()->button_h; return v >= 10 ? v : 24; }
 
@@ -1833,7 +1844,7 @@ static void button_face(int x, int y, int w, int h, bool down, bool hot) {
        which is how every desktop of the last decade does it: a row of
        buttons that are each a raised slab is a row of boxes, and what
        somebody is actually looking at is the labels. */
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         int r = h / 3 > 8 ? 8 : h / 3;
         if (down)      fb_round_rect_aa(x, y, w, h, r, t->accent_soft, 235);
         else if (hot)  fb_round_rect_aa(x, y, w, h, r, t->sheen, 110);
@@ -1893,26 +1904,25 @@ static void draw_chrome(window_t *w, bool focused) {
        a shadow underneath saying which window is in front. The shadow is
        the whole of that job here, which is why an unfocused window gets a
        shallower one rather than a drained title bar. */
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         int r = t->corner;
         if (r > 0 && t->shadows)
             fb_shadow(w->x, w->y, ow, oh, r, focused ? 7 : 3);
-        fb_round_rect_aa(w->x, w->y, ow, oh, r, t->surface, 255);
-
-        /* The hairline is what separates a light window from a light
-           wallpaper, and there is no other edge doing it.
-         *
-           On the focused window it takes the accent. Without that, the only
-           thing saying which window is in front is the depth of its shadow,
-           and a shadow is not something anybody reads deliberately: two
-           overlapping windows of the same colour with the same flat title
-           bar are two windows, and which one the keyboard is talking to is
-           a question the screen has to answer. */
-        u32 edge = focused ? gfx_mix(t->stroke, t->accent, 190) : t->stroke;
-        /* The same pixels as the hairline mixed over the whole frame and the
-           surface put back inside it, visiting only the ring: two passes
-           over the whole window, every frame, for a line a pixel wide. */
-        fb_round_ring_aa(w->x, w->y, ow, oh, r, edge, focused ? 235 : 110, t->surface);
+        if (t->look == LOOK_GLASS) {
+            fb_glass(w->x, w->y, ow, oh, r, t->glass, focused ? 164 : 190, WM_TOP);
+            int l, top, right, bottom;
+            fb_clip_get(&l, &top, &right, &bottom);
+            int start = top > w->y + WM_TOP ? top : w->y + WM_TOP;
+            if (start < bottom) {
+                fb_clip(l, start, right-l, bottom-start);
+                fb_round_rect_aa(w->x, w->y, ow, oh, r, t->surface, 255);
+                fb_clip(l, top, right-l, bottom-top);
+            }
+        } else {
+            fb_round_rect_aa(w->x, w->y, ow, oh, r, t->surface, 255);
+            u32 edge = focused ? gfx_mix(t->stroke, t->accent, 190) : t->stroke;
+            fb_round_ring_aa(w->x, w->y, ow, oh, r, edge, focused ? 235 : 110, t->surface);
+        }
     } else {
         fb_rect((u32)w->x, (u32)w->y, (u32)ow, (u32)oh, t->surface);
         raised(w->x, w->y, ow, oh);
@@ -1923,7 +1933,7 @@ static void draw_chrome(window_t *w, bool focused) {
     int ty = w->y + WM_BORDER;
     int tw = ow - WM_BORDER * 2;
 
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         /* No band of colour. The title bar is the same material as the
            window, and the thing that says a window is in front is the
            shadow under it and the weight of its title. A coloured bar is a
@@ -1952,7 +1962,13 @@ static void draw_chrome(window_t *w, bool focused) {
                 && last_my >= by && last_my < by + BTN_H;
 
         u32 mark = t->text;
-        if (t->look == LOOK_MODERN) {
+        if (t->look == LOOK_GLASS) {
+            u32 dot = order[i] == BTN_CLOSE ? 0xff605b : order[i] == BTN_MAX ? 0x30c764 : 0xffbb36;
+            int d = hot ? 16 : 13;
+            fb_round_rect_aa(bx+(BTN_W-d)/2, by+(BTN_H-d)/2, d, d, d/2, dot, focused || hot ? 255 : 155);
+            if (!hot) continue;
+            mark = 0x302535;
+        } else if (t->look != LOOK_BUILT) {
             /* Nothing at rest, a patch under the pointer, and red under the
                pointer on close. Red on the one button that cannot be undone
                and on no other is the clearest thing a title bar does. */
@@ -1979,7 +1995,7 @@ static void draw_chrome(window_t *w, bool focused) {
     /* --- and the client area, sunk into the frame ------------------------- */
     int cx = w->x + WM_BORDER;
     int cy = w->y + WM_TOP;
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         /* A hairline rather than a well. Sinking the page into the frame is
            what a built surface does to say "this part is the program"; with
            no bevels anywhere else it reads as a groove nobody asked for. */
@@ -2175,6 +2191,17 @@ static u32 item_light(int i) {
     return 0;
 }
 
+static void draw_panel(int x, int y, int w, int h, int r, int alpha, bool inset) {
+    const theme_t *t = theme();
+    if (t->look == LOOK_GLASS) {
+        fb_glass(x, y, w, h, r, t->overlay, 194, 0);
+        return;
+    }
+    fb_round_rect_aa(x, y, w, h, r, t->overlay, alpha);
+    fb_round_rect_aa(x, y, w, h, r, t->stroke, 85);
+    if (inset) fb_round_rect_aa(x+1, y+1, w-2, h-2, r-1, t->overlay, 252);
+}
+
 static void draw_menu(void) {
     if (!menu_open) return;
     const theme_t *t = theme();
@@ -2186,18 +2213,12 @@ static void draw_menu(void) {
     int rise = (int)(((ANIM_FULL - p) * 8) / ANIM_FULL);
     int mx = menu_x, my = menu_top() + rise;
 
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         /* A floating panel, so it gets the deepest shadow on the desktop:
            it is the one thing that is genuinely above everything else and
            it is gone again in a moment. */
         if (t->shadows) fb_shadow(mx, my, MENU_W, h, 16, 12);
-        /* Flat, with no gloss on it. A menu is a list of words somebody is
-           reading right now, and a sheen across the top of one puts a
-           gradient behind the first two items and not behind the rest. The
-           gloss belongs on the bar, which is furniture. */
-        fb_round_rect_aa(mx, my, MENU_W, h, 16, t->overlay, 250);
-        fb_round_rect_aa(mx, my, MENU_W, h, 16, t->stroke, 85);
-        fb_round_rect_aa(mx + 1, my + 1, MENU_W - 2, h - 2, 15, t->overlay, 252);
+        draw_panel(mx, my, MENU_W, h, 16, 250, true);
     } else {
         fb_rect((u32)mx, (u32)my, MENU_W, (u32)h, t->surface);
         raised(mx, my, MENU_W, h);
@@ -2226,7 +2247,7 @@ static void draw_menu(void) {
         int cx = qx + 14 + face_width(menu_q, FACE_BODY);
         fb_rect((u32)cx, (u32)(qy + 7), 1, (u32)(MENU_ITEM - 14), t->accent);
 
-        if (t->look == LOOK_MODERN)
+        if (t->look != LOOK_BUILT)
             fb_round_rect_aa(qx + 8, qy + MENU_ITEM - 1, qw - 16, 1, 0,
                              t->stroke, 130);
         else
@@ -2248,7 +2269,7 @@ static void draw_menu(void) {
             int iy = qy + (j + 1) * MENU_ITEM;
             bool on = item_light(MENU_RIGHT + j) > ANIM_FULL / 2;
 
-            if (t->look == LOOK_MODERN) {
+            if (t->look != LOOK_BUILT) {
                 if (on) fb_round_rect_aa(qx, iy + 1, qw, MENU_ITEM - 2, 8,
                                          t->accent, 42);
                 face_text(qx + 12,
@@ -2275,7 +2296,7 @@ static void draw_menu(void) {
         bool here = (i == menu_cat);
         bool lit  = item_light(i) > ANIM_FULL / 2;
 
-        if (t->look == LOOK_MODERN) {
+        if (t->look != LOOK_BUILT) {
             if (here)     fb_round_rect_aa(rx, iy + 1, rw, MENU_ITEM - 2, 8,
                                            t->accent, 58);
             else if (lit) fb_round_rect_aa(rx, iy + 1, rw, MENU_ITEM - 2, 8,
@@ -2311,7 +2332,7 @@ static void draw_menu(void) {
 
     /* --- the rule between the columns -------------------------------------- */
     int sx = mx + MENU_PAD + MENU_RAIL - 4;
-    if (t->look == LOOK_MODERN)
+    if (t->look != LOOK_BUILT)
         fb_round_rect_aa(sx, my + MENU_PAD + 6, 1, h - MENU_PAD * 2 - 12, 0,
                          t->stroke, 110);
     else
@@ -2326,7 +2347,7 @@ static void draw_menu(void) {
         int iy = my + MENU_PAD + j * MENU_ITEM;
         bool on = item_light(MENU_RIGHT + j) > ANIM_FULL / 2;
 
-        if (t->look == LOOK_MODERN) {
+        if (t->look != LOOK_BUILT) {
             /* A rounded patch rather than a bar to the edges, so the panel
                keeps its margin and the highlight reads as a thing being
                pointed at rather than a row being filled in. */
@@ -2367,12 +2388,9 @@ static void draw_ctx(void) {
     int rise = (int)(((ANIM_FULL - p) * 6) / ANIM_FULL);
     int mx = ctx_x, my = ctx_y + rise;
 
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         if (t->shadows) fb_shadow(mx, my, CTX_W, CTX_H, 14, 12);
-        fb_round_rect_aa(mx, my, CTX_W, CTX_H, 14, t->overlay, 250);
-        fb_round_rect_aa(mx, my, CTX_W, CTX_H, 14, t->stroke, 85);
-        fb_round_rect_aa(mx + 1, my + 1, CTX_W - 2, CTX_H - 2, 13,
-                         t->overlay, 252);
+        draw_panel(mx, my, CTX_W, CTX_H, 14, 250, true);
     } else {
         fb_rect((u32)mx, (u32)my, CTX_W, CTX_H, t->surface);
         raised(mx, my, CTX_W, CTX_H);
@@ -2385,7 +2403,7 @@ static void draw_ctx(void) {
         int iy = my + CTX_PAD + i * CTX_ITEM;
         bool on = ctx_light(i) > ANIM_FULL / 2;
 
-        if (t->look == LOOK_MODERN) {
+        if (t->look != LOOK_BUILT) {
             if (on) fb_round_rect_aa(ix, iy + 1, iw, CTX_ITEM - 2, 7,
                                      t->accent, 42);
             face_text(ix + 12, iy + (CTX_ITEM - face_height(FACE_BODY)) / 2,
@@ -2398,7 +2416,7 @@ static void draw_ctx(void) {
 
         /* The rule between what opens something and what happens to what
            is already open. */
-        if (i == 4 && t->look == LOOK_MODERN)
+        if (i == 4 && t->look != LOOK_BUILT)
             fb_round_rect_aa(ix + 8, iy - 1, iw - 16, 1, 0, t->stroke, 120);
         else if (i == 4)
             fb_rect((u32)ix, (u32)iy, (u32)iw, 1, t->edge_shadow);
@@ -2501,7 +2519,7 @@ static int clock_slot_w(void) {
     if (!theme()->dock_clock) return 0;
     char clock[24];
     clock_text(clock, sizeof(clock));
-    return face_width(clock, theme()->look == LOOK_MODERN ? FACE_HEAD
+    return face_width(clock, theme()->look != LOOK_BUILT ? FACE_HEAD
                                                           : FACE_BODY);
 }
 
@@ -2621,13 +2639,11 @@ static void draw_volume_panel(void) {
     volume_track(&tx, &ty, &tw);
     int px = tx - 16, py = taskbar_y() - VOLPOP_H - 8;
 
-    if (t->look != LOOK_MODERN)
+    if (t->look == LOOK_BUILT)
         fb_rect((u32)px, (u32)py, VOLPOP_W, VOLPOP_H, t->surface);
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         if (t->shadows) fb_shadow(px, py, VOLPOP_W, VOLPOP_H, 10, 7);
-        fb_round_rect_aa(px, py, VOLPOP_W, VOLPOP_H, 10, t->overlay, 248);
-        fb_round_rect_aa(px, py, VOLPOP_W, VOLPOP_H, 10, t->stroke, 85);
-        fb_round_rect_aa(px + 1, py + 1, VOLPOP_W - 2, VOLPOP_H - 2, 9, t->overlay, 252);
+        draw_panel(px, py, VOLPOP_W, VOLPOP_H, 10, 248, true);
     } else {
         raised(px, py, VOLPOP_W, VOLPOP_H);
     }
@@ -2635,7 +2651,7 @@ static void draw_volume_panel(void) {
     int level = theme()->volume;
     int on = tw * level / 100;
 
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         fb_round_rect_aa(tx, ty, tw, 6, 3, t->well, 255);
         if (on > 0) fb_round_rect_aa(tx, ty, on, 6, 3, t->accent, 255);
         /* A disc, and a ring of the surface around it, so the knob stays
@@ -2819,10 +2835,9 @@ static void draw_find_bar(void) {
     if (x < TASKBAR_GAP) x = TASKBAR_GAP;
     int y = taskbar_y() - FINDBAR_H - 8;
 
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         if (t->shadows) fb_shadow(x, y, w, FINDBAR_H, 10, 7);
-        fb_round_rect_aa(x, y, w, FINDBAR_H, 10, t->overlay, 248);
-        fb_round_rect_aa(x, y, w, FINDBAR_H, 10, t->stroke, 85);
+        draw_panel(x, y, w, FINDBAR_H, 10, 248, false);
     } else {
         fb_rect((u32)x, (u32)y, (u32)w, FINDBAR_H, t->surface);
         raised(x, y, w, FINDBAR_H);
@@ -2915,11 +2930,9 @@ static void draw_notices(void) {
     const theme_t *t = theme();
     int px, py, h = notices_h();
     notices_rect(&px, &py);
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         if (t->shadows) fb_shadow(px, py, NOTICES_W, h, 10, 7);
-        fb_round_rect_aa(px, py, NOTICES_W, h, 10, t->overlay, 248);
-        fb_round_rect_aa(px, py, NOTICES_W, h, 10, t->stroke, 85);
-        fb_round_rect_aa(px + 1, py + 1, NOTICES_W - 2, h - 2, 9, t->overlay, 252);
+        draw_panel(px, py, NOTICES_W, h, 10, 248, true);
     } else {
         fb_rect((u32)px, (u32)py, NOTICES_W, (u32)h, t->surface);
         raised(px, py, NOTICES_W, h);
@@ -3126,10 +3139,9 @@ static void draw_notice(void) {
     const theme_t *t = theme();
     int x, y, w, h;
     notice_box(&x, &y, &w, &h);
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         if (t->shadows) fb_shadow(x, y, w, h, h / 2, 7);
-        fb_round_rect_aa(x, y, w, h, h / 2, t->overlay, 248);
-        fb_round_rect_aa(x, y, w, h, h / 2, t->stroke, 85);
+        draw_panel(x, y, w, h, h / 2, 248, false);
     } else {
         fb_rect((u32)x, (u32)y, (u32)w, (u32)h, t->surface);
         raised(x, y, w, h);
@@ -3243,13 +3255,11 @@ static void draw_net_panel(void) {
     int px, py;
     net_panel_rect(&px, &py);
 
-    if (t->look != LOOK_MODERN)
+    if (t->look == LOOK_BUILT)
         fb_rect((u32)px, (u32)py, NETPOP_W, NETPOP_H, t->surface);
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         if (t->shadows) fb_shadow(px, py, NETPOP_W, NETPOP_H, 10, 7);
-        fb_round_rect_aa(px, py, NETPOP_W, NETPOP_H, 10, t->overlay, 248);
-        fb_round_rect_aa(px, py, NETPOP_W, NETPOP_H, 10, t->stroke, 85);
-        fb_round_rect_aa(px + 1, py + 1, NETPOP_W - 2, NETPOP_H - 2, 9, t->overlay, 252);
+        draw_panel(px, py, NETPOP_W, NETPOP_H, 10, 248, true);
     } else {
         raised(px, py, NETPOP_W, NETPOP_H);
     }
@@ -3392,35 +3402,21 @@ static void draw_taskbar(void) {
        rather than walking every chip, button and clock to clip them away. */
     if (fb_clip_misses(0, y - 12, W, (int)fb_height() - (y - 12))) return;
 
-    /* Flush to the bottom edge and the full width of it, because a panel is
-       part of the machine rather than a card lying on the desktop. A
-       floating rounded one was tried here once and read as an app.
-     *
-       What changes with the modern look is not the shape but the material:
-       the same full width bar, tinted rather than filled, so the wallpaper
-       is still there underneath it and the bar belongs to the screen rather
-       than sitting on top of it. A hairline along the top instead of a
-       bevel, because a bevel on a translucent surface is a bevel on
-       nothing. */
-    if (t->look == LOOK_MODERN) {
+    if (t->look != LOOK_BUILT) {
         int dx = dock_x(), dw = dock_w();
 
         /* A shadow first, so the bar sits above the wallpaper rather than
            being a hole cut in it. */
         if (t->shadows) fb_shadow(dx, y, dw, TASKBAR_H, DOCK_R, 10);
 
-        /* Glass, twice: once for the tint and once for a hairline round the
-           edge. A single pass leaves the corners looking chewed, because
-           the antialiasing on the outside of a rounded rectangle is what
-           tells the eye where the edge is. */
-        fb_round_rect_aa(dx, y, dw, TASKBAR_H, DOCK_R, t->glass, 208);
-        fb_round_rect_aa(dx, y, dw, TASKBAR_H, DOCK_R, t->stroke, 70);
-        fb_round_rect_aa(dx + 1, y + 1, dw - 2, TASKBAR_H - 2, DOCK_R - 1,
-                         t->glass, 232);
-
-        /* And a light along the top edge, which is what every piece of
-           glass in the world has and no flat rectangle does. */
-        fb_sheen(dx, y, dw, TASKBAR_H, DOCK_R, 44);
+        if (t->look == LOOK_GLASS) {
+            fb_glass(dx, y, dw, TASKBAR_H, DOCK_R, t->glass, 126, 0);
+        } else {
+            fb_round_rect_aa(dx, y, dw, TASKBAR_H, DOCK_R, t->glass, 208);
+            fb_round_rect_aa(dx, y, dw, TASKBAR_H, DOCK_R, t->stroke, 70);
+            fb_round_rect_aa(dx+1, y+1, dw-2, TASKBAR_H-2, DOCK_R-1, t->glass, 232);
+            fb_sheen(dx, y, dw, TASKBAR_H, DOCK_R, 44);
+        }
     } else {
         fb_rect(0, (u32)y, (u32)W, TASKBAR_H, t->surface);
         fb_bevel_thin(0, y, W, TASKBAR_H + 2, t->edge_hi, t->edge_hi);
@@ -3462,7 +3458,7 @@ static void draw_taskbar(void) {
         bool over = last_mx >= x && last_mx < x + tw
                  && last_my >= by && last_my < by + bh;
 
-        if (t->look == LOOK_MODERN) {
+        if (t->look != LOOK_BUILT) {
             /* A pill, filled in the accent for whichever window is in
                front and in nothing at all for the rest until the pointer
                arrives. The bar is quiet when nothing is happening on it,
@@ -3511,7 +3507,7 @@ static void draw_taskbar(void) {
                              find_open ? t->accent : t->text,
                              find_open ? 120 : 22);
 
-        u32 ink = (fhot || find_open) ? t->text : t->text_dim;
+        u32 ink = (t->look == LOOK_GLASS || fhot || find_open) ? t->text : t->text_dim;
         int gx = fx + FIND_W / 2 - 1, gy = fy + TASKBAR_H / 2 - 1;
         static const int RING[5][2] = { {5,0}, {4,2}, {4,3}, {3,4}, {0,5} };
         for (int k = 0; k < 5; k++) {
@@ -3533,14 +3529,7 @@ static void draw_taskbar(void) {
 
     int tray_x = taskbar_net_x() - 6;
     int tray_w = W - tray_x - 2;
-    if (t->look == LOOK_MODERN) {
-        /* Nothing at all. A sunk well says "these are indicators rather
-           than buttons", which is true and which the bar no longer needs
-           said: with every button on it invisible until the pointer is over
-           it, a clock that is simply text is already not a button. Drawing
-           the well anyway leaves one bevelled box on an otherwise flat bar,
-           which is the only thing on it that looks out of place. */
-    } else {
+    if (t->look == LOOK_BUILT) {
         fb_rect((u32)tray_x, (u32)by, (u32)tray_w, (u32)bh, t->surface);
         sunken(tray_x, by, tray_w, bh);
     }
@@ -3549,7 +3538,7 @@ static void draw_taskbar(void) {
     clock_text(clock, sizeof(clock));
     if (!t->dock_clock) {
         /* Nothing, and nothing in its place. */
-    } else if (t->look == LOOK_MODERN) {
+    } else if (t->look != LOOK_BUILT) {
         /* Set larger than everything else on the bar, because it is the one
            thing on it that gets read rather than clicked. */
         face_text(dock_x() + dock_w() - 20 - face_width(clock, FACE_HEAD),
@@ -3570,7 +3559,7 @@ static void draw_taskbar(void) {
         int vx = taskbar_volume_x();
         bool vhot = volume_open || on_volume_button(last_mx, last_my);
         if (vhot) {
-            if (t->look == LOOK_MODERN)
+            if (t->look != LOOK_BUILT)
                 fb_round_rect_aa(vx - 3, by, VOL_W + 6, bh, bh / 2,
                                  t->text, volume_open ? 34 : 22);
             else
@@ -3585,7 +3574,7 @@ static void draw_taskbar(void) {
         int nx = taskbar_net_x();
         bool nhot = net_open || on_net_button(last_mx, last_my);
         if (nhot) {
-            if (t->look == LOOK_MODERN)
+            if (t->look != LOOK_BUILT)
                 fb_round_rect_aa(nx - 3, by, NET_W + 6, bh, bh / 2,
                                  t->text, net_open ? 34 : 22);
             else
@@ -3598,7 +3587,7 @@ static void draw_taskbar(void) {
            at the cable. */
         bool link = netdev_up();
         bool reachable = net_ip() != 0;
-        u32 fg = reachable ? t->text : link ? t->text_dim : t->text_mute;
+        u32 fg = reachable ? t->text : (link || t->look == LOOK_GLASS) ? t->text_dim : t->text_mute;
 
         if (link) draw_wired(nx + (NET_W - 16) / 2, gy, fg);
         else      draw_signal(nx + (NET_W - 16) / 2, gy, fg, t->text_mute, 0);
@@ -3689,6 +3678,48 @@ static int contents_holding_clip(void) {
     return -1;
 }
 
+/* Blur reads neighbouring pixels. Redraw a whole intersecting pane,
+   including panes underneath it, so clipped frames sample the same
+   backdrop as full frames. Ordinary client updates stay local. */
+static bool include_pane(int *l, int *top, int *right, int *bottom,
+                         int x, int y, int w, int h) {
+    int x1 = x+w, y1 = y+h;
+    if (x >= *right || y >= *bottom || x1 <= *l || y1 <= *top) return false;
+    bool grew = false;
+    if (x < *l) { *l = x; grew = true; }
+    if (y < *top) { *top = y; grew = true; }
+    if (x1 > *right) { *right = x1; grew = true; }
+    if (y1 > *bottom) { *bottom = y1; grew = true; }
+    return grew;
+}
+
+static void glass_bounds(int *l, int *top, int *right, int *bottom) {
+    if (theme()->look != LOOK_GLASS || *l >= *right || *top >= *bottom) return;
+    int W = (int)fb_width(), H = (int)fb_height();
+    if (menu_open || ctx_open || volume_open || net_open || notices_open || find_open) {
+        *l = *top = 0; *right = W; *bottom = H;
+        return;
+    }
+    bool grew;
+    do {
+        grew = include_pane(l,top,right,bottom,dock_x(),taskbar_y(),dock_w(),TASKBAR_H);
+        if (notice_until) {
+            int x,y,w,h;
+            notice_box(&x,&y,&w,&h);
+            grew |= include_pane(l,top,right,bottom,x,y,w,h);
+        }
+        for (int i = nwin-1; i >= 0; i--) {
+            window_t *win = stack[i];
+            if (!win->minimized)
+                grew |= include_pane(l,top,right,bottom,win->x,win->y,wm_outer_w(win),WM_TOP);
+        }
+    } while (grew);
+    if (*l < 0) *l = 0;
+    if (*top < 0) *top = 0;
+    if (*right > W) *right = W;
+    if (*bottom > H) *bottom = H;
+}
+
 /* Everything a frame shows but the pointer, drawn inside the clip: the whole
    screen, or only what changed (composite). */
 static void draw_scene(void) {
@@ -3701,7 +3732,7 @@ static void draw_scene(void) {
        filled flat instead of skipped entirely, because chrome blends with
        what is beneath it and what is beneath it would otherwise be the
        last frame, blended again, every frame. */
-    int cover = covering_index();
+    int cover = theme()->look == LOOK_GLASS ? -1 : covering_index();
     int held = contents_holding_clip();
     if (held >= 0) {
         /* Nothing under that window's contents: see above. */
@@ -3802,6 +3833,7 @@ static void composite(void) {
     int ox = under_x, oy = under_y;
     if (part) {
         put_back_under();
+        glass_bounds(&d0, &d1, &d2, &d3);
         fb_clip(d0, d1, d2 - d0, d3 - d1);
     } else {
         wall_now = timer_ticks();          /* a moving wallpaper moves on */
@@ -4920,17 +4952,13 @@ static bool handle_shortcut(int key) {
     return false;
 }
 
-/* A key for the window being used. Programs get the key plus the control
-   bit and nothing else. Shift is already folded into the character, so
-   passing it on would mean every capital letter arrived as a chord and no
-   program's comparison against a letter would match. Alt is the desktop's
-   own and a chord using it never reaches here. What is left is control,
-   which is what a program needs to tell copy from the letter c. */
+/* Keep the key word compatible with programs comparing it directly
+   to a character. Carry Shift separately, sampled when the key arrived. */
 static void deliver_key(window_t *top, int c) {
     if (!top) return;
     u32 out = (u32)KEY_CODE(c) | (u32)(c & KEY_MOD_CTRL);
     if (top->owned_by_user) {
-        wm_event_t ev = { WM_EV_KEY, 0, 0, 0, out };
+        wm_event_t ev = { WM_EV_KEY, 0, 0, (c & KEY_MOD_SHIFT) ? WM_BTN_SHIFT : 0, out };
         wm_push_event(top, &ev);
     } else if (top->on_key) {
         top->on_key(top, (char)KEY_CODE(c));
@@ -5070,9 +5098,36 @@ bool wm_test_wallpaper(u32 *out, bool fresh) {
 }
 
 void wm_test_draw_scene(int x, int y, int w, int h, bool clip) {
-    if (clip) fb_clip(x, y, w, h);
+    /* The test caller asks for an exact crop. Exercise the compositor's
+       expanded damage, then put back only the additional scratch pixels. */
+    int l = 0, t = 0, r = 0, b = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    u32 *saved = 0;
+    if (clip) {
+        fb_clip(x, y, w, h);
+        fb_clip_get(&x0, &y0, &x1, &y1);
+        l = x0; t = y0; r = x1; b = y1;
+        glass_bounds(&l, &t, &r, &b);
+        if (l != x0 || t != y0 || r != x1 || b != y1) {
+            saved = kmalloc((r-l)*(b-t)*sizeof(u32));
+            if (saved) {
+                fb_clip(l, t, r-l, b-t);
+                for (int j=t; j<b; j++) memcpy(saved+(j-t)*(r-l), fb_row(j)+l, (r-l)*4);
+            }
+        }
+    }
     draw_scene();
     fb_unclip();
+    if (saved) {
+        for (int j=t; j<b; j++) {
+            u32 *src = saved+(j-t)*(r-l), *row = fb_row(j);
+            if (j < y0 || j >= y1) memcpy(row+l, src, (r-l)*4);
+            else {
+                memcpy(row+l, src, (x0-l)*4);
+                memcpy(row+x1, src+x1-l, (r-x1)*4);
+            }
+        }
+        kfree(saved);
+    }
 }
 
 bool wm_test_forget_wallpaper(void) {

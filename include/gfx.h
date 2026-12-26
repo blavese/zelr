@@ -31,6 +31,8 @@ void fb_vgradient(int x, int y, int w, int h, u32 top, u32 bottom);
  * light, for a background that has depth in it. And the gloss along the top
  * of a pane, which is the one thing from that era of interfaces that still
  * reads as light. */
+/* A positive band limits the glass to the top of the rounded frame. */
+void fb_glass(int x, int y, int w, int h, int r, u32 tint, int opacity, int band);
 void fb_round_rect_aa(int x, int y, int w, int h, int r, u32 rgb, int alpha);
 
 /* A frame's hairline: `edge` at `alpha` over the rounded rectangle and then

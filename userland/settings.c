@@ -53,7 +53,7 @@ static int  nknobs;
    that list. `custom` says how much of it this window is responsible for:
    nothing, the accent alone, or the whole thing. */
 static u32 accent, ground, surface_c, ink;
-static int light = 1, look = 0, preset = 1, custom = 0;
+static int light = 1, look = 2, preset = 1, custom = 0;
 
 static int saved_at;
 static int reset_at;
@@ -78,6 +78,7 @@ static const char *const HIDE_NAMES[3] = {
    kernel's to set, and the card is asked rather than assumed: one it will
    not take leaves the screen exactly as it was. */
 static const struct { int w, h; const char *name; } MODES[] = {
+    {0, 0, "Auto fit"},
     {  800,  600, "800x600" },
     { 1024,  768, "1024x768" },
     { 1280,  720, "1280x720" },
@@ -343,7 +344,7 @@ static void colours_load(void) {
         surface_c = (u32)ui_cfg_int(buf, "surface", 0xf4f4f7);
         ink       = (u32)ui_cfg_int(buf, "text", 0x17181c);
         light     = ui_cfg_int(buf, "light", 1);
-        look      = ui_cfg_int(buf, "look", 0);
+        look      = ui_cfg_int(buf, "look", 2);
         preset    = ui_cfg_int(buf, "preset", 1);
     }
 
@@ -369,7 +370,7 @@ static void reset_everything(void) {
     for (int i = 0; i < nknobs; i++) knobs[i].value = knobs[i].def;
     preset = 1;
     light = 1;
-    look = 0;
+    look = 2;
     custom = 0;
     save();
     colours_load();
@@ -489,20 +490,14 @@ static int page_colours(surface *s, ui_input *in, ui_theme *t,
         if (light != was) save();
         y += 26;
 
-        static const char *const LOOKS[2] = { "Modern", "Built" };
-        for (int i = 0; i < 2; i++) {
+        static const char *const LOOKS[3] = { "Modern", "Built", "Glass" };
+        for (int i = 0; i < 3; i++) {
             if (ui_button(s, in, t, x + i * 108, y, 102, LOOKS[i])) {
                 look = i;
-                /* The two looks want different corners and different
-                   shadows, and leaving the old ones behind gives a modern
-                   desktop with square windows or a built one with a drop
-                   shadow on top of every bevel. Someone who wants square
-                   modern windows can still say so afterwards; what this
-                   avoids is landing there without asking. */
                 knob *c = K("corner");
                 knob *sh = K("shadows");
-                if (c) c->value = i ? 0 : 12;
-                if (sh) sh->value = i ? 0 : 1;
+                if (c) c->value = i == 1 ? 0 : 12;
+                if (sh) sh->value = i == 1 ? 0 : 1;
                 save();
             }
             if (i == look) rect(s, x + i * 108, y + UI_BTN_H - 2, 102, 2,
@@ -693,7 +688,7 @@ static int page_screen(surface *s, ui_input *in, ui_theme *t,
 
         if (!settable) {
             ui_dim_label(s, t, x, y + 4,
-                         "The firmware chose this one and it cannot be changed.");
+                         "Automatic at startup. This mode is fixed until reboot.");
             y += 26;
         } else {
             knob *kw = K("width"), *kh = K("height");
@@ -706,7 +701,7 @@ static int page_screen(surface *s, ui_input *in, ui_theme *t,
                     kh->value = MODES[i].h;
                     save();
                 }
-                if (MODES[i].w == now_w && MODES[i].h == now_h)
+                if (kw && kh && MODES[i].w == kw->value && MODES[i].h == kh->value)
                     rect(s, bx, by + UI_BTN_H - 2, 100, 2, t->accent);
             }
             y += (UI_BTN_H + UI_GAP)

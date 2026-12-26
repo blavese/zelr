@@ -11,7 +11,7 @@
 #include "fb.h"
 #include "io.h"
 #include "svga.h"
-#include "io.h"
+#include "display.h"
 #include "pci.h"
 #include "paging.h"
 #include "pmm.h"
@@ -148,39 +148,6 @@ u32  fb_height(void) { return height; }
 u32  fb_pitch(void)  { return pitch; }
 u8  *fb_pixels(void) { return back; }
 
-/* Adopts a screen the firmware already set up.
- *
- * On a UEFI machine there is no VBE and no way to change the mode after the
- * firmware is gone, so whatever the loader chose is what there is. The
- * aperture is wherever the firmware put it, which on a real machine is
- * usually a long way above where the kernel identity maps. */
-bool fb_adopt(u64 base, u32 w, u32 h, u32 pitch_pixels, u32 format) {
-    active = false;
-    via_svga = false;
-    adopted = true;
-    if (!base || !w || !h) return false;
-    rgb_card = format == HANDOFF_FB_RGBX;
-
-    width = w;
-    height = h;
-    pitch = pitch_pixels * 4;
-
-    u64 bytes = (u64)pitch * height;
-    /* Write combining rather than uncached. The whole screen is copied
-       through this aperture every time anything changes, and uncached made
-       that copy most of what a frame cost. */
-    if (!paging_map_wc(base, bytes)) return false;
-    lfb = (u8 *)base;
-
-    take_back_buffer(bytes);
-    take_sent(bytes);
-
-    active = true;
-    fb_clear(0);
-    fb_flush();
-    return true;
-}
-
 /* VMware's adapter, tried when there is no VBE to ask.
  *
  * Kept apart from fb_init below rather than folded into it: the two set a
@@ -258,6 +225,23 @@ static bool bga_mode(u32 w, u32 h) {
     return true;
 }
 
+/* Standard VGA exposes the monitor block in BAR2. Other Bochs-compatible
+   devices need not implement that MMIO layout. */
+static bool bga_preferred(const pci_dev_t *vga, u32 *w, u32 *h) {
+    if (vga->vendor != VGA_VENDOR) return false;
+    u32 bar = pci_read32(vga->bus, vga->slot, vga->func, 0x18);
+    if ((bar & 7) || bar < 0x100000) return false;
+    u64 addr = bar & 0xfffffff0u;
+    if (addr % PAGE_SIZE || !map_page(addr, addr, PTE_PRESENT | PTE_RW)) return false;
+    u8 edid[128];
+    for (int i = 0; i < 128; i++) edid[i] = ((volatile u8 *)addr)[i];
+    if (!display_preferred(edid, sizeof(edid), w, h)) return false;
+    u64 bytes = (u64)*w * *h * 4;
+    return display_score(*w, *h, 0, 0) &&
+           bytes <= (u64)vbe_read(0x0a)*65536 &&
+           bytes*2 + 16*1024*1024 <= heap_total() - heap_used();
+}
+
 bool fb_init(u32 w, u32 h) {
     active = false;
     via_svga = false;
@@ -265,13 +249,54 @@ bool fb_init(u32 w, u32 h) {
 
     pci_dev_t vga;
     if (!bga_present(&vga)) return init_svga(w, h);
-    if (!bga_mode(w, h)) return false;
-
-    if (!take_back_buffer((u64)pitch * height)) {
-        vbe_write(VBE_ENABLE, VBE_DISABLED);
-        return false;
+    u32 pw, ph;
+    bool preferred = bga_preferred(&vga, &pw, &ph);
+    /* Some VBE adapters truncate the width to an eight-pixel boundary.
+       Retry that width explicitly and verify both dimensions. */
+    if (!preferred || !(bga_mode(pw, ph) || ((pw & 7) && bga_mode(pw & ~7u, ph))) ||
+        !take_back_buffer((u64)pitch * height)) {
+        if (!bga_mode(w, h)) return false;
+        if (!take_back_buffer((u64)pitch * height)) {
+            vbe_write(VBE_ENABLE, VBE_DISABLED);
+            return false;
+        }
     }
     take_sent((u64)pitch * height);
+
+    active = true;
+    fb_clear(0);
+    fb_flush();
+    return true;
+}
+
+bool fb_adopt(u64 base, u32 w, u32 h, u32 pitch_pixels, u32 format) {
+    active = false;
+    via_svga = false;
+    adopted = true;
+    if (!base || !w || !h) return false;
+    /* A firmware GOP may omit EDID even when the adapter exposes it.
+       Only take over the same standard VGA aperture, never another GPU. */
+    pci_dev_t vga;
+    if (pci_find(VGA_VENDOR, VGA_DEVICE, &vga) &&
+        (vga.bar0 & 0xfffffff0u) == base && bga_present(&vga)) {
+        u32 pw, ph;
+        if (bga_preferred(&vga, &pw, &ph)) return fb_init(w, h);
+    }
+    rgb_card = format == HANDOFF_FB_RGBX;
+
+    width = w;
+    height = h;
+    pitch = pitch_pixels * 4;
+
+    u64 bytes = (u64)pitch * height;
+    /* Write combining rather than uncached. The whole screen is copied
+       through this aperture every time anything changes, and uncached made
+       that copy most of what a frame cost. */
+    if (!paging_map_wc(base, bytes)) return false;
+    lfb = (u8 *)base;
+
+    take_back_buffer(bytes);
+    take_sent(bytes);
 
     active = true;
     fb_clear(0);

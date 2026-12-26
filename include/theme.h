@@ -26,22 +26,11 @@ typedef enum {
     WALLPAPER_COUNT
 } wallpaper_t;
 
-/* Two ways of saying the same things about a surface.
- *
- * BUILT is chrome made out of edges: a lit side, a shaded side, and a hard
- * line where one surface meets the next. It is how a desktop said "this is
- * raised" when it could not afford to say it any other way, and it is exact
- * and legible and this project drew all of it.
- *
- * MODERN is chrome made out of material: a soft corner, a hairline, a pane
- * that lets what is behind it through, and light as a sheen across the top
- * rather than a line down one side.
- *
- * Neither is more correct. They are different centuries, and both are here
- * because somebody should be able to have the one they want. */
+/* Values are persisted in zelr.cfg. Glass shares Modern's widgets. */
 typedef enum {
     LOOK_MODERN = 0,
-    LOOK_BUILT
+    LOOK_BUILT,
+    LOOK_GLASS
 } look_t;
 
 /* True for a wallpaper that has to be redrawn to look right, which is what
@@ -108,7 +97,7 @@ typedef struct {
     /* A light ground rather than a dark one. The presets name an accent
        and the temperature of the dark palette; the light one is the same
        accent over near-white, and everything derived below already knows
-       which of the two it is looking at. */
+       which style it is looking at. */
     bool light;
 
     look_t look;

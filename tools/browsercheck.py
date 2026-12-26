@@ -289,6 +289,15 @@ def main():
                 "br-prev", lambda w, h, p: region(p, w, PAGE) == region(p1, w1, PAGE), timeout=12)
             c.add("Up returns to the previous match", prev, shot3)
             mon.send("sendkey ctrl-g", settle=0.4)
+            _, _, _, shot, again = mon.wait_screen(
+                "br-repeat", lambda w, h, p: region(p, w, PAGE) == region(p2, w2, PAGE), timeout=6)
+            c.add("Ctrl+G repeats the current search", again, shot)
+            mon.send("sendkey ctrl-shift-g", settle=0.4)
+            _, _, _, shot, back = mon.wait_screen(
+                "br-reverse", lambda w, h, p: region(p, w, PAGE) == region(p1, w1, PAGE), timeout=6)
+            c.add("Ctrl+Shift+G goes to the previous match", back, shot)
+            mon.send("sendkey esc", settle=0.3)
+            mon.send("sendkey ctrl-g", settle=0.4)
             vm.type("to another")
             _, _, _, shot4, phrase = mon.wait_screen(
                 "br-phrase", lambda w, h, p: count_in(p, w, PAGE, selected) > 350, timeout=12)
@@ -297,6 +306,11 @@ def main():
             _, _, _, shot5, cleared = mon.wait_screen(
                 "br-escape", lambda w, h, p: region(p, w, PAGE) == first, timeout=12)
             c.add("Escape leaves the page as it was", cleared, shot5)
+            mon.send("sendkey ctrl-l", settle=0.3)
+            vm.type("about:history")
+            mon.send("sendkey f5", settle=0.5)
+            reloaded, _, _, shot = page_settled(mon, "br-reload")
+            c.add("F5 reloads the committed page despite an unfinished address", reloaded == first, shot)
             if "--find-only" in sys.argv:
                 return c.report(keep=keep)
 
