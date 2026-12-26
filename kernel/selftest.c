@@ -2710,6 +2710,23 @@ static void test_window_lifetimes(void) {
     window_t *a = wm_create("held", 40, 40, 200, 120);
     ok("a window for the pointer to hold", a != 0);
     if (a) {
+        if (fb_active()) {
+            a->resizable = true;
+            wm_raise(a);
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                if (!dx && !dy) continue;
+                int x = a->x, y = a->y, width = a->cw, height = a->ch;
+                int mx = x + (dx < 0 ? 1 : dx ? wm_outer_w(a)-2 : width/2);
+                int my = y + (dy < 0 ? 1 : dy ? wm_outer_h(a)-2 : height/2);
+                wm_test_pointer(mx, my, 0);
+                wm_test_pointer(mx, my, 1);
+                wm_test_pointer(mx+dx*6, my+dy*6, 1);
+                wm_test_pointer(mx+dx*6, my+dy*6, 0);
+                ok("edge resize preserves the opposite edge",
+                   a->x == x - (dx < 0 ? 6 : 0) && a->y == y - (dy < 0 ? 6 : 0) &&
+                   a->cw == width + (dx ? 6 : 0) && a->ch == height + (dy ? 6 : 0));
+            }
+        }
         wm_test_begin_resize(a);
         ok("it can be the one being resized", wm_test_holds(a));
         wm_close(a);

@@ -223,11 +223,10 @@ static window_t *dragging;
 static int drag_off_x, drag_off_y;
 static window_t *mouse_capture;           /* gets moves until the button lifts */
 
-/* Resizing by the bottom right corner. The offset is from the corner rather
-   than the origin, so the window does not jump when the grab is not exactly
-   on the pixel the corner is at. */
+/* Anchor each moving edge to the original pointer press. */
 static window_t *resizing;
 static int resize_off_x, resize_off_y;
+static int resize_x, resize_y, resize_dx, resize_dy;
 static int resize_cw, resize_ch;      /* the size the outline is showing */
 
 /* Where a window would land if the drag ended now. Shown as an outline
@@ -1282,27 +1281,72 @@ static void draw_desk_icon(int i, int x, int y, bool selected) {
     face_text(lx, ly, label, RGB(0xF2, 0xF4, 0xF8), FACE_BODY);
 }
 
+/* Store only moved icons. Clamp for the current display without losing
+   their positions when a smaller screen is connected temporarily. */
+static struct {
+    u32 moved;
+    u16 x[DESK_N], y[DESK_N];
+} desk_layout;
+static int desk_drag = -1, desk_ax, desk_ay, desk_ox, desk_oy;
+static bool desk_moving;
+
+static int desk_limit(int v, int high) {
+    if (high < 4 || v < 4) return 4;
+    return v > high ? high : v;
+}
+
+static void desk_icon_rect(int i, int *x, int *y, int *w, int *h) {
+    *w = ICON_CELL_W;
+    *h = ICON_CELL_H - 6;
+    int rows = (work_h() - ICON_TOP) / ICON_CELL_H;
+    if (rows < 1) rows = 1;
+    bool moved = desk_layout.moved & (1u << i);
+    int px = moved ? desk_layout.x[i] : ICON_LEFT + (i / rows) * ICON_CELL_W;
+    int py = moved ? desk_layout.y[i] : ICON_TOP + (i % rows) * ICON_CELL_H;
+    *x = desk_limit(px, (int)fb_width() - *w - 4);
+    *y = desk_limit(py, work_h() - *h - 4);
+}
+
 static void draw_desk_icons(void) {
     if (!theme()->desk_icons) return;
-    /* The column, from the top of the screen (the tile behind an icon rises
-       above its cell) to the last label, and past the cell's right edge for
-       a label wider than it. Outside the clip, none of it is walked. */
-    if (fb_clip_misses(0, 0, ICON_LEFT + ICON_CELL_W + 16,
-                       ICON_TOP + DESK_N * ICON_CELL_H + 16)) return;
-    int y = ICON_TOP;
     for (int i = 0; i < DESK_N; i++) {
-        draw_desk_icon(i, ICON_LEFT, y, desk_is_sel(i));
-        y += ICON_CELL_H;
+        int x, y, w, h;
+        desk_icon_rect(i, &x, &y, &w, &h);
+        if (!fb_clip_misses(x-16, y-12, w+32, h+24))
+            draw_desk_icon(i, x, y, desk_is_sel(i));
     }
 }
 
-/* Where icon i is, as a rectangle, so that drawing it, clicking it and
-   sweeping a band over it all ask the same question. */
-static void desk_icon_rect(int i, int *x, int *y, int *w, int *h) {
-    *x = ICON_LEFT;
-    *y = ICON_TOP + i * ICON_CELL_H;
-    *w = ICON_CELL_W;
-    *h = ICON_CELL_H - 6;
+static void desk_move(int mx, int my, bool held) {
+    int i = desk_drag;
+    int dx = mx - desk_ax, dy = my - desk_ay;
+    if (dx < -4 || dx > 4 || dy < -4 || dy > 4) desk_moving = true;
+    if (desk_moving) {
+        desk_last_click = -1;
+        int x = desk_limit(desk_ox + dx, (int)fb_width() - ICON_CELL_W - 4);
+        int y = desk_limit(desk_oy + dy, work_h() - ICON_CELL_H + 2);
+        bool free = true;
+        for (int j = 0; j < DESK_N; j++) {
+            if (j == i) continue;
+            int px, py, w, h;
+            desk_icon_rect(j, &px, &py, &w, &h);
+            if (x < px+w && px < x+w && y < py+h && py < y+h) free = false;
+        }
+        if (held || free) {
+            desk_layout.x[i] = x;
+            desk_layout.y[i] = y;
+        } else {
+            desk_layout.x[i] = desk_ox;
+            desk_layout.y[i] = desk_oy;
+        }
+        desk_layout.moved |= 1u << i;
+        if (!held) {
+            vfs_mkdir("/cfg");
+            vfs_write("/cfg/desktop.pos", &desk_layout, sizeof(desk_layout));
+        }
+        need_frame();
+    }
+    if (!held) desk_drag = -1;
 }
 
 /* The band, in the order a rectangle wants rather than the order it was
@@ -1811,15 +1855,22 @@ static button_t button_at(const window_t *w, int mx, int my) {
     return BTN_NONE;
 }
 
-/* The grip in the bottom right corner. Only there on a window that can
-   actually be resized. */
-#define GRIP 16
+/* Widen corners without taking the application's scrollbar. */
+static bool grip_axes(const window_t *w, int mx, int my, int *dx, int *dy) {
+    if (!w->resizable || w->maximized) return false;
+    int l = mx - w->x, t = my - w->y;
+    int r = wm_outer_w(w) - 1 - l, b = wm_outer_h(w) - 1 - t;
+    if (l < 0 || r < 0 || t < 0 || b < 0) return false;
+    int edge = WM_BORDER > 4 ? WM_BORDER : 4;
+    int grip = (t < 12 || b < 16) && (l < 12 || r < 16) ? 16 : edge;
+    *dx = l < grip ? -1 : r < grip ? 1 : 0;
+    *dy = t < grip ? -1 : b < grip ? 1 : 0;
+    return *dx || *dy;
+}
 
 static bool on_grip(const window_t *w, int mx, int my) {
-    if (!w->resizable || w->maximized) return false;
-    int gx = w->x + wm_outer_w(w) - GRIP;
-    int gy = w->y + wm_outer_h(w) - GRIP;
-    return mx >= gx && mx < gx + GRIP && my >= gy && my < gy + GRIP;
+    int dx, dy;
+    return grip_axes(w, mx, my, &dx, &dy);
 }
 
 /* --- the pieces a built surface is made of --------------------------------
@@ -2132,16 +2183,22 @@ static void set_minimized(window_t *w, bool yes) {
    cannot be dragged smaller than something usable or off the work area. */
 static void resize_from_pointer(int mx, int my, int *cw_out, int *ch_out) {
     if (!resizing) return;
-    int cw = mx + resize_off_x - resizing->x - WM_BORDER * 2;
-    int ch = my + resize_off_y - resizing->y - WM_TOP - WM_BORDER;
-
-    if (cw < 160) cw = 160;
-    if (ch < 80)  ch = 80;
-    if (resizing->x + cw + WM_BORDER * 2 > (int)fb_width())
-        cw = (int)fb_width() - resizing->x - WM_BORDER * 2;
-    if (resizing->y + ch + WM_TOP + WM_BORDER > work_h())
-        ch = work_h() - resizing->y - WM_TOP - WM_BORDER;
-
+    int cw = resizing->cw, ch = resizing->ch;
+    int right = resizing->x + cw, bottom = resizing->y + ch;
+    if (resize_dx) {
+        int limit = resize_dx < 0 ? right : (int)fb_width() - resizing->x - WM_BORDER * 2;
+        cw += resize_dx * (mx - resize_off_x);
+        if (cw > limit) cw = limit;
+        if (cw < 160) cw = 160;
+    }
+    if (resize_dy) {
+        int limit = resize_dy < 0 ? bottom : work_h() - resizing->y - WM_TOP - WM_BORDER;
+        ch += resize_dy * (my - resize_off_y);
+        if (ch > limit) ch = limit;
+        if (ch < 80) ch = 80;
+    }
+    resize_x = resize_dx < 0 ? right - cw : resizing->x;
+    resize_y = resize_dy < 0 ? bottom - ch : resizing->y;
     *cw_out = cw;
     *ch_out = ch;
 }
@@ -2464,8 +2521,14 @@ static void draw_resize_preview(void) {
     const theme_t *t = theme();
     int ow = resize_cw + WM_BORDER * 2, oh = resize_ch + WM_TOP + WM_BORDER;
     for (int i = 0; i < 2; i++)
-        fb_round_frame(resizing->x + i, resizing->y + i,
+        fb_round_frame(resize_x + i, resize_y + i,
                        ow - i * 2, oh - i * 2, t->corner, t->accent);
+    char size[32];
+    kformat(size, sizeof(size), "%d x %d", resize_cw, resize_ch);
+    int width = face_width(size, FACE_BODY) + 24;
+    int x = resize_x + (ow - width) / 2, y = resize_y + oh / 2 - 15;
+    fb_round_rect_aa(x, y, width, 30, 12, t->surface, 244);
+    face_text(x + 12, y + (30 - face_height(FACE_BODY))/2, size, t->text, FACE_BODY);
 }
 
 /* --- the apps on the panel -----------------------------------------------
@@ -2477,6 +2540,92 @@ static void draw_resize_preview(void) {
  */
 
 
+
+/* Resolve saved names through the launcher before running anything. */
+#define PIN_STEP 40
+#define PIN_COUNT 10
+static const mitem_t *pins[PIN_COUNT];
+static int npins;
+
+static const mitem_t *dock_app(const char *app) {
+    if (!app || !*app) return 0;
+    for (int c=0; c<MCAT_N; c++)
+        for (int j=0; j<MCAT[c].n; j++) {
+            const mitem_t *it = &MCAT[c].items[j];
+            if (it->program && (!strcmp(app,it->program) || !strcmp(app,it->program+5))) return it;
+        }
+    return 0;
+}
+
+static int pin_index(const mitem_t *it) {
+    for (int i=0; i<npins; i++) if (pins[i]==it) return i;
+    return -1;
+}
+
+static void read_pins(void) {
+    char names[PIN_COUNT][32];
+    npins = 0;
+    int bytes = vfs_read("/cfg/dock.pins", (char *)names, sizeof(names));
+    for (int i=0; i<bytes/32 && i<PIN_COUNT; i++) {
+        names[i][31] = 0;
+        const mitem_t *it = dock_app(names[i]);
+        if (it && pin_index(it)<0) pins[npins++] = it;
+    }
+}
+
+static void toggle_pin(const mitem_t *it) {
+    if (!it || !it->program) return;
+    int slot = pin_index(it);
+    if (slot >= 0) {
+        for (int i=slot; i+1<npins; i++) pins[i] = pins[i+1];
+        npins--;
+    } else if (npins < PIN_COUNT) pins[npins++] = it;
+    else return;
+    char names[PIN_COUNT][32] = {{0}};
+    for (int i=0; i<npins; i++) strncpy(names[i],pins[i]->program,31);
+    vfs_mkdir("/cfg");
+    vfs_write("/cfg/dock.pins", names, sizeof(names));
+    need_frame();
+}
+
+static int visible_pins(void) {
+    int count = (taskbar_chips_end() - taskbar_chips_x() - 96) / PIN_STEP;
+    return count < 0 ? 0 : count > npins ? npins : count;
+}
+
+static int pin_window(int slot) {
+    for (int i=nwin-1; i>=0; i--) if (dock_app(stack[i]->app)==pins[slot]) return i;
+    return -1;
+}
+
+static bool pin_shows_window(int i) {
+    if (!npins) return false;
+    int slot = pin_index(dock_app(stack[i]->app));
+    return slot>=0 && slot<visible_pins() && pin_window(slot)==i;
+}
+
+static void draw_pins(int x, int by, int bh, int front) {
+    const theme_t *t = theme();
+    for (int i=0; i<visible_pins(); i++, x+=PIN_STEP) {
+        int which = pin_window(i);
+        bool over = last_mx>=x && last_mx<x+PIN_STEP && last_my>=by && last_my<by+bh;
+        int cx = x+17, cy = by+bh/2;
+        fb_round_rect_aa(x, by, 34, bh, 10, t->surface, over ? 245 : 165);
+        if (!strcmp(pins[i]->program, "/bin/browser")) {
+            fb_round_frame(cx-9, cy-9, 18, 18, 9, t->accent);
+            fb_round_frame(cx-4, cy-9, 8, 18, 4, t->accent);
+            fb_rect(cx-8, cy, 16, 1, t->accent);
+        } else if (!strcmp(pins[i]->program, "/bin/files")) {
+            fb_round_rect_aa(cx-10, cy-8, 10, 6, 2, 0xcd922d, 255);
+            fb_round_rect_aa(cx-10, cy-5, 20, 12, 3, 0xe6b445, 255);
+        } else {
+            char mark[3] = {pins[i]->label[0], pins[i]->label[1], 0};
+            face_text(cx-face_width(mark, FACE_BODY_BOLD)/2, cy-face_height(FACE_BODY_BOLD)/2,
+                      mark, t->text, FACE_BODY_BOLD);
+        }
+        if (which>=0) fb_round_rect_aa(cx-6, by+bh-3, 12, 3, 1, which==front ? t->accent : t->text_dim, 255);
+    }
+}
 
 /* The hour and minute where the machine is (zone.h): the clock read
    alone was UTC, the wrong hour for nearly everybody. */
@@ -3474,7 +3623,10 @@ static void draw_taskbar(void) {
     int x = taskbar_chips_x();
     int room_end = taskbar_chips_end();
     int front = focus_index();
+    draw_pins(x, by, bh, front);
+    x += visible_pins() * PIN_STEP;
     for (int i = 0; i < nwin; i++) {
+        if (pin_shows_window(i)) continue;
         window_t *w = stack[i];
         bool focused = i == front;
 
@@ -4189,8 +4341,9 @@ static int taskbar_chip_at(int mx, int my) {
     int y = taskbar_y();
     if (my < y + 7 || my >= y + TASKBAR_H - 7) return -1;
 
-    int x = taskbar_chips_x();
+    int x = taskbar_chips_x() + visible_pins() * PIN_STEP;
     for (int i = 0; i < nwin; i++) {
+        if (pin_shows_window(i)) continue;
         int tw = chip_width(stack[i]);
         if (x + tw > taskbar_chips_end()) break;
         if (mx >= x && mx < x + tw) return i;
@@ -4477,7 +4630,12 @@ static void handle_mouse(int mx, int my, u8 buttons) {
             need_frame();
         }
 
-        if (right_now) {           /* nothing to pin to any more */
+        if (right_now) {
+            int j = over - MENU_RIGHT;
+            if (j >= 0 && menu_qn) {
+                const mitem_t *hits[MENU_HITS];
+                if (j < menu_hits(hits, MENU_HITS)) toggle_pin(hits[j]);
+            } else if (j >= 0 && j < MCAT[menu_cat].n) toggle_pin(&MCAT[menu_cat].items[j]);
             menu_open = false;
             need_frame();
             return;
@@ -4555,6 +4713,11 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         }
     }
 
+    if (desk_drag >= 0) {
+        desk_move(mx, my, buttons & 1);
+        return;
+    }
+
     /* A band being dragged out. Handled before anything that cares which
        button went down, because from here until it is let go the only
        thing that matters is where the pointer is. */
@@ -4618,7 +4781,10 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         /* A resize is one swap, on release. Following the pointer would
            reallocate the surface on every mouse packet, which is both waste
            and a great deal more chances to catch the program mid-draw. */
-        if (resizing) wm_resize(resizing, resize_cw, resize_ch);
+        if (resizing) {
+            resize_from_pointer(mx, my, &resize_cw, &resize_ch);
+            place(resizing, resize_x, resize_y, resize_cw, resize_ch);
+        }
         shake_reset();
 
         dragging = 0;
@@ -4748,8 +4914,17 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         }
 
         int chip = taskbar_chip_at(mx, my);
+        int pin_x = mx - taskbar_chips_x();
+        if (pin_x >= 0 && pin_x < visible_pins()*PIN_STEP &&
+            my >= taskbar_y()+7 && my < taskbar_y()+TASKBAR_H-7) {
+            int index = pin_x / PIN_STEP;
+            if (right_now) { toggle_pin(pins[index]); return; }
+            chip = pin_window(index);
+            if (chip < 0) { launch(pins[index]->program); return; }
+        }
         if (chip >= 0) {
             window_t *c = stack[chip];
+            if (right_now) { toggle_pin(dock_app(c->app)); return; }
 
             /* Clicking the window already in front puts it away; clicking
                anything else brings it back and raises it. */
@@ -4774,15 +4949,23 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         int icon = desk_icon_at(mx, my);
         if (icon >= 0) {
             u64 now = timer_ticks();
-            bool again = (icon == desk_last_click)
+            bool again = pressed_now && (icon == desk_last_click)
                       && (now - desk_last_tick)
                          < timer_hz() * (u64)theme()->dblclick_ms / 1000;
             desk_sel = 1u << icon;
-            desk_last_click = icon;
+            desk_last_click = pressed_now ? icon : -1;
             desk_last_tick = now;
             if (again) {
                 launch_with(DESK[icon].program, DESK[icon].arg);
                 desk_last_click = -1;
+            }
+            if (pressed_now && !again) {
+                int width, height;
+                desk_icon_rect(icon, &desk_ox, &desk_oy, &width, &height);
+                desk_drag = icon;
+                desk_moving = false;
+                desk_ax = mx;
+                desk_ay = my;
             }
             /* The right button on an icon is the desktop's menu too, with
                the icon picked out behind it. */
@@ -4813,11 +4996,13 @@ static void handle_mouse(int mx, int my, u8 buttons) {
     if (button == BTN_MAX)   { toggle_maximize(w); return; }
     if (button == BTN_MIN)   { set_minimized(w, true); return; }
 
-    if (on_grip(w, mx, my)) {
+    if (grip_axes(w, mx, my, &resize_dx, &resize_dy)) {
         resizing = w;
         held_button = pressed_now ? 1 : 2;
-        resize_off_x = (w->x + wm_outer_w(w)) - mx;
-        resize_off_y = (w->y + wm_outer_h(w)) - my;
+        resize_off_x = mx;
+        resize_off_y = my;
+        resize_x = w->x;
+        resize_y = w->y;
         resize_cw = w->cw;
         resize_ch = w->ch;
         return;
@@ -5105,6 +5290,8 @@ void wm_test_pointer(int mx, int my, u8 buttons) {
 
 void wm_test_begin_resize(window_t *w) {
     resizing = w;
+    resize_x = w->x; resize_y = w->y;
+    resize_dx = resize_dy = 1;
     held_button = 1;
     resize_cw = w->cw;
     resize_ch = w->ch;
@@ -5251,13 +5438,13 @@ static bool pointer_is_quiet_at(int mx, int my) {
         return !on_title && btn == BTN_NONE &&
                mx >= cx && mx < cx + w->cw && my >= cy && my < cy + w->ch;
     }
-    if (mx < wm_icons_right() + 16) return false;          /* the icons */
+    if (desk_icon_at(mx, my) >= 0 || mx < wm_icons_right() + 16) return false;          /* the icons */
     if (my >= panel_rest_y() - SHADOW - 40) return false;   /* the dock, and where it rises from */
     return true;
 }
 
 static bool desktop_is_still(void) {
-    return under_kept && !needs_composite && !dragging && !resizing && !mouse_capture
+    return under_kept && desk_drag < 0 && !needs_composite && !dragging && !resizing && !mouse_capture
         && !band_on && !menu_open && !ctx_open && !volume_open && !net_open
         && !notices_open && !find_open && cyc_at < 0;
 }
@@ -5265,7 +5452,7 @@ static bool desktop_is_still(void) {
 /* The same, but with a menu allowed open: a move over one is drawn as that
    menu (hover_zone_at). The panels with a hover of their own still are not. */
 static bool desktop_is_steady(void) {
-    return under_kept && !needs_composite && !dragging && !resizing && !mouse_capture
+    return under_kept && desk_drag < 0 && !needs_composite && !dragging && !resizing && !mouse_capture
         && !band_on && !volume_open && !net_open && !notices_open && !find_open && cyc_at < 0;
 }
 
@@ -5306,6 +5493,12 @@ static bool hover_zone_at(int mx, int my, int z[4]) {
         if (on_title || btn != BTN_NONE) {
             z[0] = w->x; z[1] = w->y; z[2] = wm_outer_w(w); z[3] = WM_TOP;
         }
+        return true;
+    }
+    int icon = desk_icon_at(mx, my);
+    if (icon >= 0) {
+        desk_icon_rect(icon, z, z+1, z+2, z+3);
+        z[0] -= 16; z[1] -= 12; z[2] += 32; z[3] += 24;
         return true;
     }
     if (mx < wm_icons_right() + 16) {       /* the icons, from the top down */
@@ -5368,6 +5561,10 @@ void wm_run(void) {
     if (!fb_active()) { kprintf("the desktop needs a framebuffer\n"); return; }
 
     theme_init();
+    read_pins();
+    desk_drag = -1;
+    if (vfs_read("/cfg/desktop.pos", (char *)&desk_layout, sizeof(desk_layout)) != (int)sizeof(desk_layout))
+        desk_layout.moved = 0;
 
     /* Before anything is applied, so there is something to go back to. */
     sound_set_volume((u32)theme()->volume);
