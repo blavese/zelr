@@ -233,7 +233,9 @@ in the file that the window cannot set, and nothing the window sets that the
 file does not hold.
 
 **Personalize the desktop.** Drag shortcuts across the wallpaper. Right-click
-a launcher entry or a running app on the dock to toggle its pin. Settings >
+a launcher entry or a running app on the dock to toggle its pin. Drag a pin
+onto another to reorder the row. Ctrl+click an app to start another copy.
+Settings >
 Colours lets you switch from Glass to Modern or Built. Press Ctrl+G in
 Settings to search for a control. Sound lets you test each speaker separately.
 Network shows your adapter, IP address, router and DNS server. Select Wireless
@@ -1257,12 +1259,12 @@ A window covering the whole screen also means the wallpaper and everything
 under that window are being drawn and then painted over, twelve times a
 second if the wallpaper is one that moves. Neither is drawn at all now.
 
-It used to keep a row of pinned apps, and no longer does. Six coloured
-letters in circles said which six programs somebody had chosen and nothing
-else: to reach a seventh you opened the launcher anyway. What reaches all of
-them is the launcher's own field, the same size whatever is installed, and
-it takes text -- a substring rather than a prefix, so "ain" finds Paint and
-return runs it.
+The dock remembers up to ten pins. When the row fills up, longer titles
+shorten first, then narrow buttons switch to icons. On small screens use
+the three dots to advance a page, right-click them to go back, or scroll
+over the row. Scroll while dragging to move a pin between pages. Drop
+outside the row to cancel. When a window fills the screen, move the pointer
+to the bottom edge to bring the dock back and click its buttons.
 
 For a while a second field sat in the middle of the dock, and all it did was
 open that launcher. It was a start menu for a desktop that had one, in the

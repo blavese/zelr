@@ -75,7 +75,13 @@ static int dock_h_now(void) {
     return v >= 20 ? v : 44;
 }
 static int dock_gap_now(void)  { int v = theme()->dock_gap;  return v >= 0 ? v : 14; }
-static int dock_side_now(void) { int v = theme()->dock_side; return v >= 0 ? v : 16; }
+static int dock_side_now(void) {
+    /* Keep a page button and at least one app between the badge and tray
+       when a large inset follows the desktop onto a smaller display. */
+    int side = theme()->dock_side, limit = ((int)fb_width()-480)/2;
+    if (side < 0) side = 16;
+    return limit < 0 ? 0 : side > limit ? limit : side;
+}
 static int dock_r_now(void)    { int v = theme()->dock_radius; return v >= 0 ? v : 14; }
 
 #define TASKBAR_H   dock_h_now()
@@ -803,8 +809,6 @@ static void blit_surface(const u32 *px, int sw, int sh, int dx, int dy) {
 
 static bool panel_shown = true;
 static u64  panel_since;
-
-/* An icon being pressed, and dragged along the panel to reorder it. */
 
 /* Where the panel is drawn this frame. */
 static int taskbar_y(void) {
@@ -2578,7 +2582,9 @@ static void draw_resize_preview(void) {
 #define PIN_STEP 40
 #define PIN_COUNT 10
 static const mitem_t *pins[PIN_COUNT];
-static int npins;
+static int npins, dock_page, pin_held = -1;
+static int pin_press_x, pin_press_y;
+static bool pin_moved;
 
 static const mitem_t *dock_app(const char *app) {
     if (!app || !*app) return 0;
@@ -2597,13 +2603,23 @@ static int pin_index(const mitem_t *it) {
 
 static void read_pins(void) {
     char names[PIN_COUNT][32];
-    npins = 0;
+    npins = dock_page = 0;
+    pin_held = -1;
     int bytes = vfs_read("/cfg/dock.pins", (char *)names, sizeof(names));
     for (int i=0; i<bytes/32 && i<PIN_COUNT; i++) {
         names[i][31] = 0;
         const mitem_t *it = dock_app(names[i]);
         if (it && pin_index(it)<0) pins[npins++] = it;
     }
+}
+
+static void save_pins(void) {
+    char names[PIN_COUNT][32] = {{0}};
+    for (int i=0; i<npins; i++) strncpy(names[i],pins[i]->program,31);
+    vfs_mkdir("/cfg");
+    if (!vfs_write("/cfg/dock.pins", names, sizeof(names)))
+        wm_notice("Dock changes could not be saved");
+    need_frame();
 }
 
 static void toggle_pin(const mitem_t *it) {
@@ -2613,17 +2629,17 @@ static void toggle_pin(const mitem_t *it) {
         for (int i=slot; i+1<npins; i++) pins[i] = pins[i+1];
         npins--;
     } else if (npins < PIN_COUNT) pins[npins++] = it;
-    else return;
-    char names[PIN_COUNT][32] = {{0}};
-    for (int i=0; i<npins; i++) strncpy(names[i],pins[i]->program,31);
-    vfs_mkdir("/cfg");
-    vfs_write("/cfg/dock.pins", names, sizeof(names));
-    need_frame();
+    else { wm_notice("The dock holds up to ten pins"); return; }
+    save_pins();
 }
 
-static int visible_pins(void) {
-    int count = (taskbar_chips_end() - taskbar_chips_x() - 96) / PIN_STEP;
-    return count < 0 ? 0 : count > npins ? npins : count;
+static void move_pin(int from, int to) {
+    if (from == to || from < 0 || to < 0 || from >= npins || to >= npins) return;
+    const mitem_t *item = pins[from];
+    int step = from < to ? 1 : -1;
+    for (int i = from; i != to; i += step) pins[i] = pins[i+step];
+    pins[to] = item;
+    save_pins();
 }
 
 static int pin_window(int slot) {
@@ -2631,33 +2647,151 @@ static int pin_window(int slot) {
     return -1;
 }
 
-static bool pin_shows_window(int i) {
-    if (!npins) return false;
-    int slot = pin_index(dock_app(stack[i]->app));
-    return slot>=0 && slot<visible_pins() && pin_window(slot)==i;
+/* One set of rectangles for drawing, dragging and clicks. Share the space
+   left by short titles between longer ones. On a very narrow dock, reserve
+   a final button for cycling through pages of compact icons. */
+typedef struct { int pin, win, x, w; } dock_slot;
+#define DOCK_SLOTS (PIN_COUNT + WM_MAX_WINDOWS)
+typedef struct { dock_slot slots[DOCK_SLOTS]; int first, end, pages, more; } dock_row;
+
+static void dock_layout(dock_row *row, int x, int right, int page) {
+    int n = 0, room = right-x;
+    bool represented[WM_MAX_WINDOWS] = {0};
+    for (int i = 0; i < npins; i++) {
+        int win = pin_window(i);
+        row->slots[n++] = (dock_slot){i, win, 0, PIN_STEP-6};
+        if (win >= 0) represented[win] = true;
+    }
+    for (int i = 0; i < nwin; i++)
+        if (!represented[i]) row->slots[n++] = (dock_slot){-1, i, 0, chip_width(stack[i])};
+    row->first = row->end = 0;
+    row->pages = 1;
+    row->more = -1;
+    if (!n || room < 24 || (n > 1 && room < 56)) return;
+    int per = n;
+    if (room < n*32-6 && room >= 56) {
+        per = (room-26)/32;
+        if (per < 1) per = 1;
+        room -= 32;
+        row->more = x+room+6;
+        row->pages = (n+per-1)/per;
+    }
+    row->first = (page % row->pages)*per;
+    row->end = row->first+per;
+    if (row->end > n) row->end = n;
+    /* Find the largest common width limit that leaves room for every
+       remaining gap. Natural widths never exceed 160 pixels. */
+    int lo = 0, hi = 160;
+    while (lo < hi) {
+        int mid = (lo+hi+1)/2, used = -6;
+        for (int i = row->first; i < row->end; i++) {
+            int w = row->slots[i].w;
+            used += (w < mid ? w : mid)+6;
+        }
+        if (used <= room) lo = mid;
+        else hi = mid-1;
+    }
+    for (int i = row->first; i < row->end; i++) {
+        dock_slot *slot = &row->slots[i];
+        if (slot->w > lo) slot->w = lo;
+        slot->x = x;
+        x += slot->w+6;
+    }
 }
 
-static void draw_pins(int x, int by, int bh, int front) {
-    const theme_t *t = theme();
-    for (int i=0; i<visible_pins(); i++, x+=PIN_STEP) {
-        int which = pin_window(i);
-        bool over = last_mx>=x && last_mx<x+PIN_STEP && last_my>=by && last_my<by+bh;
-        int cx = x+17, cy = by+bh/2;
-        fb_round_rect_aa(x, by, 34, bh, 10, t->surface, over ? 245 : 165);
-        if (!strcmp(pins[i]->program, "/bin/browser")) {
-            fb_round_frame(cx-9, cy-9, 18, 18, 9, t->accent);
-            fb_round_frame(cx-4, cy-9, 8, 18, 4, t->accent);
-            fb_rect(cx-8, cy, 16, 1, t->accent);
-        } else if (!strcmp(pins[i]->program, "/bin/files")) {
-            fb_round_rect_aa(cx-10, cy-8, 10, 6, 2, 0xcd922d, 255);
-            fb_round_rect_aa(cx-10, cy-5, 20, 12, 3, 0xe6b445, 255);
-        } else {
-            char mark[3] = {pins[i]->label[0], pins[i]->label[1], 0};
-            face_text(cx-face_width(mark, FACE_BODY_BOLD)/2, cy-face_height(FACE_BODY_BOLD)/2,
-                      mark, t->text, FACE_BODY_BOLD);
+static void current_dock(dock_row *row) {
+    dock_layout(row, taskbar_chips_x(), taskbar_chips_end(), dock_page);
+    dock_page %= row->pages;
+}
+
+static void turn_dock(bool back) {
+    dock_row row;
+    current_dock(&row);
+    dock_page = (dock_page + (back ? row.pages-1 : 1)) % row.pages;
+    need_frame();
+}
+
+static void dock_symbol(const mitem_t *app, const char *title, int cx, int cy, u32 ink) {
+    const char *program = app ? app->program : "";
+    if (!strcmp(program, "/bin/browser")) {
+        fb_round_frame(cx-9, cy-9, 18, 18, 9, ink);
+        fb_round_frame(cx-4, cy-9, 8, 18, 4, ink);
+        fb_rect(cx-8, cy, 16, 1, ink);
+    } else if (!strcmp(program, "/bin/files")) {
+        fb_round_rect_aa(cx-10, cy-8, 10, 6, 2, 0xcd922d, 255);
+        fb_round_rect_aa(cx-10, cy-5, 20, 12, 3, 0xe6b445, 255);
+    } else if (!strcmp(program, "/bin/term")) {
+        fb_round_rect_aa(cx-10, cy-8, 20, 16, 4, 0x202b3a, 255);
+        for (int i=0; i<4; i++) {
+            fb_rect(cx-6+i, cy-4+i, 2, 1, 0x87efbb);
+            fb_rect(cx-6+i, cy+2-i, 2, 1, 0x87efbb);
         }
-        if (which>=0) fb_round_rect_aa(cx-6, by+bh-3, 12, 3, 1, which==front ? t->accent : t->text_dim, 255);
+        fb_rect(cx, cy+3, 6, 1, 0xffffff);
+    } else if (!strcmp(program, "/bin/settings")) {
+        for (int i=0; i<3; i++) {
+            int y = cy-6+i*6;
+            fb_rect(cx-9, y, 18, 2, ink);
+            fb_round_rect_aa(cx+(i==1 ? 2 : -6), y-2, 6, 6, 3, ink, 255);
+        }
+    } else if (!strcmp(program, "/bin/notes")) {
+        fb_round_rect_aa(cx-8, cy-9, 16, 18, 3, 0xf9d475, 255);
+        for (int i=0; i<3; i++) fb_rect(cx-5, cy-4+i*4, i==2 ? 6 : 10, 1, 0x885728);
+    } else if (!strcmp(program, "/bin/calc")) {
+        fb_round_rect_aa(cx-8, cy-10, 16, 20, 4, 0x37445e, 255);
+        fb_rect(cx-5, cy-7, 10, 4, 0xe2f0fa);
+        for (int i=0; i<6; i++)
+            fb_rect(cx-5+(i%3)*4, cy+(i/3)*4, 2, 2, i%3==2 ? 0xffb13c : 0xffffff);
+    } else if (!strcmp(program, "/bin/calendar")) {
+        fb_round_rect_aa(cx-9, cy-9, 18, 18, 4, 0xfff9f3, 255);
+        fb_round_rect_aa(cx-9, cy-9, 18, 6, 3, 0xed5154, 255);
+        for (int i=0; i<6; i++)
+            fb_rect(cx-6+(i%3)*5, cy+(i/3)*4, 3, 2, i==1 ? 0xed5154 : 0x586580);
+    } else if (!strcmp(program, "/bin/clock")) {
+        fb_round_frame(cx-9, cy-9, 18, 18, 9, ink);
+        fb_rect(cx-1, cy-6, 2, 7, ink);
+        fb_rect(cx, cy-1, 5, 2, ink);
+    } else if (!strcmp(program, "/bin/paint")) {
+        fb_round_rect_aa(cx-10, cy-9, 20, 17, 8, 0xf2d5a5, 255);
+        fb_round_rect_aa(cx-7, cy-4, 5, 5, 2, 0xe95457, 255);
+        fb_round_rect_aa(cx-1, cy-7, 5, 5, 2, 0xe49817, 255);
+        fb_round_rect_aa(cx+3, cy-1, 5, 5, 2, 0x357be2, 255);
+        fb_round_rect_aa(cx-3, cy+2, 4, 4, 2, 0x299d6e, 255);
+    } else if (!strcmp(program, "/bin/monitor")) {
+        fb_round_frame(cx-10, cy-8, 20, 16, 4, ink);
+        for (int i=0; i<4; i++) {
+            int h = i==1 ? 9 : i==2 ? 6 : 3;
+            fb_rect(cx-7+i*4, cy+4-h, 2, h, ink);
+        }
+    } else if (!strcmp(program, "/bin/music")) {
+        fb_rect(cx-3, cy-7, 11, 3, ink);
+        for (int i=0; i<2; i++) {
+            fb_rect(cx-3+i*9, cy-6, 2, 12, ink);
+            fb_round_rect_aa(cx-8+i*9, cy+3, 7, 5, 2, ink, 255);
+        }
+    } else {
+        const char *name = app ? app->label : title;
+        char mark[3] = {name[0] ? name[0] : '?', name[0] ? name[1] : 0, 0};
+        if (face_width(mark, FACE_BODY_BOLD) > 24) mark[1] = 0;
+        face_text(cx-face_width(mark, FACE_BODY_BOLD)/2, cy-face_height(FACE_BODY_BOLD)/2,
+                  mark, ink, FACE_BODY_BOLD);
     }
+}
+
+static void dock_title(const window_t *win, int x, int y, int width, int height, u32 ink) {
+    if (width < 58 && face_width(win->title, FACE_BODY) > width-20) {
+        dock_symbol(dock_app(win->app), win->title, x+width/2, y+height/2, ink);
+        return;
+    }
+    char text[sizeof(win->title)+4];
+    strncpy(text, win->title, sizeof(win->title));
+    text[sizeof(win->title)] = 0;
+    int n = strlen(text);
+    while (n && face_width(text, FACE_BODY) > width-20) {
+        do { n--; } while (n && ((u8)text[n] & 0xc0) == 0x80);
+        text[n] = text[n+1] = text[n+2] = '.';
+        text[n+3] = 0;
+    }
+    face_text(x+10, y+(height-face_height(FACE_BODY))/2, text, ink, FACE_BODY);
 }
 
 /* The hour and minute where the machine is (zone.h): the clock read
@@ -2960,6 +3094,7 @@ static u64 last_touch;
 static void lock_screen(void) {
     if (locked) return;
     locked = true;
+    pin_held = -1;
     lock_n = 0;
     lock_typed[0] = 0;
     lock_wrong = false;
@@ -3627,7 +3762,8 @@ static void draw_taskbar(void) {
        happens to look right: a badge drawn somewhere its own click handler
        does not expect is a button that works everywhere except where it
        is. */
-    int bx = dock_x() + 16, bh = TASKBAR_H - 14, by = y + 7;
+    int inset = TASKBAR_H >= 34 ? 7 : (TASKBAR_H-20)/2;
+    int bx = dock_x() + 16, bh = TASKBAR_H - 2*inset, by = y + inset;
     if (t->dock_brand) {
         bool badge_hot = menu_open || (last_my >= by && last_my < by + bh
                                        && last_mx >= bx
@@ -3648,27 +3784,28 @@ static void draw_taskbar(void) {
         }
     }
 
-    /* --- one button a window ----------------------------------------------
-     *
-     * Bevelled and pressed in for whichever is in front, because that is the
-     * same language the rest of the desktop is in: the window you are using
-     * is the button that is down. */
-    int x = taskbar_chips_x();
-    int room_end = taskbar_chips_end();
+    /* Pinned apps and one button for each remaining window. */
+    dock_row row;
+    current_dock(&row);
     int front = focus_index();
-    draw_pins(x, by, bh, front);
-    x += visible_pins() * PIN_STEP;
-    for (int i = 0; i < nwin; i++) {
-        if (pin_shows_window(i)) continue;
-        window_t *w = stack[i];
-        bool focused = i == front;
-
-        int tw = chip_width(w);
-        if (x + tw > room_end) break;
-
+    for (int i = row.first; i < row.end; i++) {
+        dock_slot slot = row.slots[i];
+        int x = slot.x, tw = slot.w;
+        bool focused = slot.win >= 0 && slot.win == front;
         bool over = last_mx >= x && last_mx < x + tw
                  && last_my >= by && last_my < by + bh;
 
+        if (slot.pin >= 0) {
+            int cx = x+tw/2;
+            fb_round_rect_aa(x, by, tw, bh, 10, t->surface, over ? 245 : 165);
+            if (pin_held >= 0 && (over || pin_held == slot.pin))
+                fb_round_frame(x, by, tw, bh, 9, t->accent);
+            dock_symbol(pins[slot.pin], "", cx, by+bh/2, t->accent);
+            if (slot.win >= 0) fb_round_rect_aa(cx-6, by+bh-3, 12, 3, 1,
+                                               focused ? t->accent : t->text_dim, 255);
+            continue;
+        }
+        window_t *w = stack[slot.win];
         if (t->look != LOOK_BUILT) {
             /* A pill, filled in the accent for whichever window is in
                front and in nothing at all for the rest until the pointer
@@ -3686,17 +3823,13 @@ static void draw_taskbar(void) {
             if (focused)
                 fb_round_rect_aa(x + tw / 2 - 7, by + bh - 3, 14, 3, 1,
                                  t->accent, 235);
-
-            face_text(x + 12, by + (bh - face_height(FACE_BODY)) / 2,
-                      w->title, w->minimized ? t->text_dim : t->text,
-                      FACE_BODY);
-        } else {
-            button_face(x, by, tw, bh, focused, over);
-            int off = focused ? 1 : 0;
-            face_text(x + 8 + off, by + (bh - face_height(FACE_BODY)) / 2 + off,
-                      w->title, w->minimized ? t->text_dim : t->text, FACE_BODY);
-        }
-        x += tw + 6;
+        } else button_face(x, by, tw, bh, focused, over);
+        dock_title(w, x, by, tw, bh, w->minimized ? t->text_dim : t->text);
+    }
+    if (row.more >= 0) {
+        fb_round_rect_aa(row.more, by, 26, bh, 9, t->surface, 192);
+        for (int k = 0; k < 3; k++)
+            fb_round_rect_aa(row.more+5+k*6, by+bh/2-2, 4, 4, 2, t->text, 255);
     }
 
     /* --- the tray ----------------------------------------------------------
@@ -4374,6 +4507,14 @@ static void apply_screen_size(void) {
 /* --- input -------------------------------------------------------------- */
 
 static window_t *window_at(int mx, int my, bool *on_title, button_t *button) {
+    /* A revealed dock is composited over maximised windows. Route the
+       press there too, instead of leaking clicks into the program below. */
+    if (mx >= dock_x() && mx < dock_x()+dock_w() &&
+        my >= taskbar_y() && my < taskbar_y()+TASKBAR_H) {
+        *on_title = false;
+        *button = BTN_NONE;
+        return 0;
+    }
     for (int i = nwin - 1; i >= 0; i--) {
         window_t *w = stack[i];
         if (w->minimized) continue;         /* not on screen, not clickable */
@@ -4390,21 +4531,26 @@ static window_t *window_at(int mx, int my, bool *on_title, button_t *button) {
     return 0;
 }
 
-/* Which taskbar chip is under the pointer, or -1. The widths have to be
-   worked out the same way the drawing does, so this walks the same list. */
-static int taskbar_chip_at(int mx, int my) {
-    int y = taskbar_y();
-    if (my < y + 7 || my >= y + TASKBAR_H - 7) return -1;
-
-    int x = taskbar_chips_x() + visible_pins() * PIN_STEP;
-    for (int i = 0; i < nwin; i++) {
-        if (pin_shows_window(i)) continue;
-        int tw = chip_width(stack[i]);
-        if (x + tw > taskbar_chips_end()) break;
-        if (mx >= x && mx < x + tw) return i;
-        x += tw + 6;
+static dock_slot dock_at(int mx, int my) {
+    int inset = TASKBAR_H >= 34 ? 7 : (TASKBAR_H-20)/2;
+    if (my >= taskbar_y()+inset && my < taskbar_y()+TASKBAR_H-inset) {
+        dock_row row;
+        current_dock(&row);
+        if (row.more >= 0 && mx >= row.more && mx < row.more+26)
+            return (dock_slot){-2, -1, row.more, 26};
+        for (int i = row.first; i < row.end; i++) {
+            dock_slot slot = row.slots[i];
+            if (mx >= slot.x && mx < slot.x+slot.w) return slot;
+        }
     }
-    return -1;
+    return (dock_slot){-1, -1, 0, 0};
+}
+
+static void dock_activate(int chip) {
+    window_t *w = stack[chip];
+    if (w->minimized) set_minimized(w, false);
+    else if (chip == focus_index()) set_minimized(w, true);
+    else wm_raise(w);
 }
 
 /* Where the badge is drawn, not near it. This measured from TASKBAR_GAP,
@@ -4668,6 +4814,24 @@ static void handle_mouse(int mx, int my, u8 buttons) {
        held, which is what a release meant before there was a choice. */
     u8 hold = held_button ? held_button : 1;
     bool released    = !(buttons & hold) && (last_buttons & hold);
+
+    /* A drag must not also activate a pin. Dropping off the row cancels. */
+    if (pin_held >= 0) {
+        int dx = mx-pin_press_x, dy = my-pin_press_y;
+        if (dx < -4 || dx > 4 || dy < -4 || dy > 4) pin_moved = true;
+        if (!(buttons & 1)) {
+            int from = pin_held;
+            pin_held = -1;
+            dock_slot to = dock_at(mx, my);
+            if (pin_moved) move_pin(from, to.pin);
+            else if (to.pin == from) {
+                if (to.win >= 0) dock_activate(to.win);
+                else launch(pins[from]->program);
+            }
+        }
+        need_frame();
+        return;
+    }
 
     if (menu_open) {
         int over = menu_item_at(mx, my);
@@ -4968,24 +5132,21 @@ static void handle_mouse(int mx, int my, u8 buttons) {
             return;
         }
 
-        int chip = taskbar_chip_at(mx, my);
-        int pin_x = mx - taskbar_chips_x();
-        if (pin_x >= 0 && pin_x < visible_pins()*PIN_STEP &&
-            my >= taskbar_y()+7 && my < taskbar_y()+TASKBAR_H-7) {
-            int index = pin_x / PIN_STEP;
-            if (right_now) { toggle_pin(pins[index]); return; }
-            chip = pin_window(index);
-            if (chip < 0) { launch(pins[index]->program); return; }
+        dock_slot slot = dock_at(mx, my);
+        if (slot.pin == -2) {
+            turn_dock(right_now);
+            return;
         }
-        if (chip >= 0) {
-            window_t *c = stack[chip];
-            if (right_now) { toggle_pin(dock_app(c->app)); return; }
-
-            /* Clicking the window already in front puts it away; clicking
-               anything else brings it back and raises it. */
-            if (c->minimized)                 set_minimized(c, false);
-            else if (chip == focus_index())   set_minimized(c, true);
-            else                              wm_raise(c);
+        if (slot.pin >= 0 || slot.win >= 0) {
+            const mitem_t *item = slot.pin >= 0 ? pins[slot.pin] : dock_app(stack[slot.win]->app);
+            if (right_now) toggle_pin(item);
+            else if (kbd_ctrl() && item) launch(item->program);
+            else if (slot.pin >= 0) {
+                pin_held = slot.pin;
+                pin_press_x = mx;
+                pin_press_y = my;
+                pin_moved = false;
+            } else dock_activate(slot.win);
             return;
         }
 
@@ -5450,7 +5611,25 @@ bool wm_test_damage(int x, int y, int w, int h, int out[4]) {
     return kept;
 }
 
-int wm_test_chip_at(int x) { return taskbar_chip_at(x, taskbar_y() + TASKBAR_H / 2); }
+int wm_test_chip_at(int x) { return dock_at(x, taskbar_y() + TASKBAR_H / 2).win; }
+/* Exercise compact pages without changing the user's resolution. */
+bool wm_test_dock_pages(int width) {
+    dock_row row;
+    int seen = 0;
+    for (int p = 0; p < DOCK_SLOTS; p++) {
+        dock_layout(&row, 0, width, p);
+        int right = 0;
+        for (int i = row.first; i < row.end; i++) {
+            dock_slot slot = row.slots[i];
+            if (slot.x < right || slot.w < 24 || slot.x+slot.w > width) return false;
+            right = slot.x+slot.w;
+            if (slot.win >= 0) seen |= 1 << slot.win;
+        }
+        if (row.more >= 0 && (right > row.more || row.more+26 > width)) return false;
+        if (p+1 == row.pages) break;
+    }
+    return seen == (1 << nwin)-1;
+}
 int wm_test_chips_x(void) { return taskbar_chips_x(); }
 bool wm_test_find_open(void) { return find_open; }
 window_t *wm_test_find_last(int *local) { if (local) *local = find_last_local; return find_last_win; }
@@ -5704,7 +5883,12 @@ void wm_run(void) {
            wrong about it. */
         i32 wheel = mouse_take_scroll();
         if (wheel) last_touch = timer_ticks();
-        if (wheel && on_volume_button(last_mx, last_my)) {
+        if (wheel && !locked && !menu_open && !ctx_open &&
+            last_my >= taskbar_y() && last_my < taskbar_y()+TASKBAR_H &&
+            last_mx >= taskbar_chips_x() && last_mx < taskbar_chips_end()) {
+            turn_dock(wheel < 0);
+            if (pin_held >= 0) pin_moved = true;
+        } else if (wheel && on_volume_button(last_mx, last_my)) {
             theme_set_volume(theme()->volume - wheel * 5);
             volume_blip();
             need_frame();

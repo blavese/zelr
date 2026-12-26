@@ -2436,6 +2436,29 @@ static void test_wm_keys(void) {
         wm_close(b);
     }
 
+    {
+        window_t *wins[WM_MAX_WINDOWS];
+        int count = 0;
+        for (; count < WM_MAX_WINDOWS; count++) {
+            wins[count] = wm_create("a long document title to shorten", 48, 64, 100, 80);
+            if (!wins[count]) break;
+        }
+        ok("the dock can represent every window", count == WM_MAX_WINDOWS);
+        ok("narrow docks page through every app without collisions",
+           wm_test_dock_pages(56) && wm_test_dock_pages(93) && wm_test_dock_pages(155));
+        ok("compact and wide buttons all fit before the tray",
+           wm_test_dock_pages(250) && wm_test_dock_pages(502) && wm_test_dock_pages(1460));
+        bool hit = true;
+        for (int i = 0; i < count; i++) {
+            bool found = false;
+            for (int x = wm_test_chips_x(); x < (int)fb_width(); x++)
+                if (wm_test_chip_at(x) == i) { found = true; break; }
+            if (!found) hit = false;
+        }
+        ok("every compact button answers the pointer", hit);
+        while (count) wm_close(wins[--count]);
+    }
+
     /* The chords act on the window being used. Putting the front window
        away leaves it on top of the stack, and alt+m went on minimising it
        rather than the window that was now in front. */

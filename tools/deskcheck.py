@@ -87,11 +87,10 @@ CTX_W, CTX_ITEM, CTX_PAD = 204, 30, 8
 CTX_N = 6
 CTX_H = CTX_N * CTX_ITEM + CTX_PAD * 2
 CTX_CLOSE_ALL = 4        # the row that closes every window
-# The surface a menu is drawn on. Nearly the window surface, lifted a
-# little, and laid down at an alpha of 250 out of 255 — so a trace of the
-# wallpaper comes through it and an exact count finds fewer pixels than are
-# there. Every count of it goes through count_near for that reason.
-MENU_PANEL = (0xF4, 0xF4, 0xF7)
+# Glass menus over the dark wallpaper selected for the launcher tests.
+# The Paint canvas is opaque and has its own colour.
+MENU_PANEL = (177, 183, 196)
+PAINT_SURFACE = (242, 245, 247)
 MENU_TOL = 6
 
 # The terminal as it opens, and the frame around it. Written out the way
@@ -150,22 +149,15 @@ LAUNCHER = (DOCK_SIDE + 16 + 38, SCREEN_H - TASKBAR_H - TASKBAR_GAP + 22)
 # two is happening without reading anything.
 PANEL_Y = SCREEN_H - TASKBAR_H - TASKBAR_GAP
 
-# The dock holds the brand, then a chip for each window. There are no
-# pinned apps on it any more: six letters in circles said which six programs
-# somebody had chosen and nothing else, and reaching a seventh meant opening
-# the launcher regardless.
+# This fresh volume has no pins. See dockcheck.py for saved pins.
 CHIPS_X = DOCK_SIDE + 16 + 76 + 18
 
 
 def chip_at(titles, i):
     """The middle of the ith chip, given the titles in stack order.
 
-    A chip is as wide as its own title, so where the second one starts
-    depends on what the first one is called. This used to be one fixed
-    point, which was right because it was not a chip at all: it was the
-    pinned terminal, in the same slot whatever else was running. With the
-    pins gone the terminal is wherever the stack puts it, and after an
-    alt-tab that is not the front."""
+    These two titles fit at natural width, so where the second chip
+    starts depends on the first title after alt-tab."""
     x = CHIPS_X
     for n, title in enumerate(titles):
         w = min(face_width(title, FACE_BODY) + 22, 160)
@@ -333,7 +325,7 @@ def still_desktop(mon, name, shots, tries=40):
 def main():
     keep = "--keep" in sys.argv
     build_once()
-    vm = Guest(DISK, memory=64)
+    vm = Guest(DISK, memory=64, extra=["-audio", "none", "-nic", "none"])
     c = Checks("desktop test")
     shots = []
 
@@ -723,7 +715,7 @@ def main():
         typed(mon, "\n")
         _, _, _, shot, ran = mon.wait_screen(
             "desk-found",
-            lambda w, h, px: count_near(px, w, PAINT_CANVAS, MENU_PANEL,
+            lambda w, h, px: count_near(px, w, PAINT_CANVAS, PAINT_SURFACE,
                                         8) > 90000,
             timeout=40)
         c.add("and what is typed into it finds a program and runs it",
@@ -742,7 +734,7 @@ def main():
     # ask for a screen four times the size and the back buffer for one is
     # eight megabytes of heap.
     auto = Guest(os.path.join(ROOT, "deskauto.%d.img" % os.getpid()), memory=512,
-                 args="")
+                 args="", extra=["-audio", "none", "-nic", "none"])
     try:
         mon = auto.monitor()
         _, _, _, shot, up = mon.wait_screen(

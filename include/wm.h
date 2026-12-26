@@ -212,6 +212,7 @@ void wm_test_poll(void);
 window_t *wm_test_nth(int n);
 int  wm_test_chip_at(int x);
 int  wm_test_chips_x(void);
+bool wm_test_dock_pages(int width);
 bool wm_test_find_open(void);
 /* Where the find bar last took a match: the window, and which of its
    matches (*local). */
