@@ -12,7 +12,15 @@
  */
 #include "zelr.h"
 #include "alloc.h"
+/* Simulate a failed heap expansion while the script is below its quota. */
+static int fail_next_chunk;
+static void *test_js_malloc(u64 size) {
+    if (fail_next_chunk) { fail_next_chunk = 0; return 0; }
+    return malloc(size);
+}
+#define malloc test_js_malloc
 #include "js.h"
+#undef malloc
 #include "jsparse.h"
 #include "jsrun.h"
 
@@ -225,6 +233,13 @@ static void collector_inside(void) {
     own = own && t && t->len == (u32)strlen(want);
     for (u32 i = 0; own && i < t->len; i++) if (t->s[i] != want[i]) own = 0;
     check("and a context whose own record is in memory from malloc", own);
+    J->gc_next = J->mem_cap;
+    u32 before = J->gc_runs;
+    fail_next_chunk = 1;
+    void *block = js_alloc(J, JS_CHUNK * 2);
+    check("a failed chunk allocation gets one collection and retry",
+          block && !fail_next_chunk && !J->ran_out && J->gc_runs == before + 1);
+    fail_next_chunk = 0;
     js_done(J);
     free(J);
 }

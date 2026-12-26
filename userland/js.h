@@ -765,6 +765,7 @@ static void *js_alloc(jctx *J, u32 n) {
 #endif
     n = (n + 15u) & ~15u;
     if (!n) n = 16;
+    u32 runs = J->gc_runs;
     if (J->gc_on && !J->gc_busy) {
         if (JS_GC_STRESS && ++J->gc_ticks >= JS_GC_STRESS) {
             J->gc_ticks = 0;
@@ -785,6 +786,13 @@ static void *js_alloc(jctx *J, u32 n) {
         if (J->allocated + n > J->mem_cap + JS_MEM_SPARE) return 0;
     }
     void *p = js_take(J, n);
+    /* The browser heap also holds media and layout. It can run out of
+       chunks before the next scheduled collection. Try reclaiming dead
+       objects once, without exceeding the page limit or recursing. */
+    if (!p && J->gc_on && !J->gc_busy && !J->ran_out && runs == J->gc_runs) {
+        js_gc(J);
+        p = js_take(J, n);
+    }
     if (!p) {
         js_out_of_memory(J);
         return 0;
