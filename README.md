@@ -344,6 +344,8 @@ otherwise. The right button opens a menu of what can be done with what is
 under it: a link opened, opened in a window of its own, its address copied
 or what it links to saved; a picture opened, its address copied or saved;
 and the page itself, back, forward, reloaded, saved or its address copied.
+Ctrl+L selects the address. Ctrl+C copies it and Ctrl+X cuts it.
+Ctrl++ and Ctrl+- change the text size. Ctrl+0 resets it.
 Ctrl+G starts a page search and repeats it. Ctrl+Shift+G goes back a match.
 Escape closes the search. F5 or Ctrl+R reloads the current page even if you
 have started typing a different address. Back and Forward restore your
@@ -1274,8 +1276,11 @@ memory and the actual mode the card accepted. A card that rejects an odd
 width gets a second try at the nearest lower multiple of eight. The BIOS
 fallback is 1024 x 768. On cards with live mode switching, choose **Auto fit**
 in Settings to return to the startup mode after a manual override.
-This selects a resolution at startup. It does not track monitor hotplug
-or changes to the size of a VM window.
+On VMware Workstation with SVGA II, leave **Auto fit** selected and enable
+**View > Autosize > Autofit Guest** in Workstation. Zelr listens for
+single-display resizing requests from the host. The guest checks each
+request against its memory budget and supported dimensions. Manual modes
+override host requests. Other adapters still use startup sizing.
 
 **The window server.** A program in ring 3 cannot touch the framebuffer and
 cannot be handed a kernel pointer, so a window's pixels are allocated on a page

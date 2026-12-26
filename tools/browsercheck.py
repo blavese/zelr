@@ -311,6 +311,14 @@ def main():
             mon.send("sendkey f5", settle=0.5)
             reloaded, _, _, shot = page_settled(mon, "br-reload")
             c.add("F5 reloads the committed page despite an unfinished address", reloaded == first, shot)
+            mon.send("sendkey ctrl-equal", settle=0.6)
+            _, _, _, shot, zoom = mon.wait_screen(
+                "br-zoom", lambda w, h, p: region(p, w, PAGE) != first, timeout=6)
+            c.add("Ctrl+= enlarges the page", zoom, shot)
+            mon.send("sendkey ctrl-0", settle=0.6)
+            _, _, _, shot, normal = mon.wait_screen(
+                "br-reset", lambda w, h, p: region(p, w, PAGE) == first, timeout=6)
+            c.add("Ctrl+0 restores the original layout", normal, shot)
             if "--find-only" in sys.argv:
                 return c.report(keep=keep)
 

@@ -16,6 +16,7 @@
  * changes the look of a desktop it cannot otherwise reach. */
 #include "wm.h"
 #include "fb.h"
+#include "svga.h"
 #include "gfx.h"
 #include "font.h"
 #include "theme.h"
@@ -1226,6 +1227,10 @@ static void draw_desk_icon(int i, int x, int y, bool selected) {
         if (selected) {
             fb_round_rect_aa(bx, by, bw, bh, r, t->accent, 110);
             fb_round_rect_aa(bx, by, bw, bh, r, RGB(0xFF, 0xFF, 0xFF), 60);
+        } else if (t->look == LOOK_GLASS) {
+            fb_round_rect_aa(bx, by, bw, bh, r, 0xffffff, hot ? 150 : 95);
+            fb_round_rect_aa(bx+1, by+1, bw-2, bh-2, r-1, 0x142443, hot ? 62 : 124);
+            fb_sheen(bx, by, bw, bh, r, hot ? 85 : 50);
         } else {
             fb_round_rect_aa(bx, by, bw, bh, r, RGB(0xFF, 0xFF, 0xFF),
                              hot ? 42 : 20);
@@ -2194,7 +2199,7 @@ static u32 item_light(int i) {
 static void draw_panel(int x, int y, int w, int h, int r, int alpha, bool inset) {
     const theme_t *t = theme();
     if (t->look == LOOK_GLASS) {
-        fb_glass(x, y, w, h, r, t->overlay, 194, 0);
+        fb_glass(x, y, w, h, r, t->overlay, 181, 0);
         return;
     }
     fb_round_rect_aa(x, y, w, h, r, t->overlay, alpha);
@@ -3410,7 +3415,7 @@ static void draw_taskbar(void) {
         if (t->shadows) fb_shadow(dx, y, dw, TASKBAR_H, DOCK_R, 10);
 
         if (t->look == LOOK_GLASS) {
-            fb_glass(dx, y, dw, TASKBAR_H, DOCK_R, t->glass, 126, 0);
+            fb_glass(dx, y, dw, TASKBAR_H, DOCK_R, t->glass, 145, 0);
         } else {
             fb_round_rect_aa(dx, y, dw, TASKBAR_H, DOCK_R, t->glass, 208);
             fb_round_rect_aa(dx, y, dw, TASKBAR_H, DOCK_R, t->stroke, 70);
@@ -3433,11 +3438,20 @@ static void draw_taskbar(void) {
         bool badge_hot = menu_open || (last_my >= by && last_my < by + bh
                                        && last_mx >= bx
                                        && last_mx < bx + TASKBAR_BADGE_W);
-        button_face(bx, by, TASKBAR_BADGE_W, bh, menu_open, badge_hot);
-        face_text(bx + 12 + (menu_open ? 1 : 0),
-                  by + (bh - face_height(FACE_HEAD_BOLD)) / 2
-                  + (menu_open ? 1 : 0),
-                  "zelr", t->accent, FACE_HEAD_BOLD);
+        if (t->look == LOOK_GLASS) {
+            fb_round_rect_aa(bx, by, TASKBAR_BADGE_W, bh, bh/2,
+                             badge_hot ? t->accent : t->surface, badge_hot ? 235 : 152);
+            u32 ink = badge_hot ? 0xffffff : t->text;
+            int gy = by + bh/2 - 6;
+            for (int i = 0; i < 4; i++)
+                fb_round_rect_aa(bx+11+(i%2)*7, gy+(i/2)*7, 5, 5, 2, ink, 230);
+            face_text(bx+30, by+(bh-face_height(FACE_BODY_BOLD))/2,
+                      "zelr", ink, FACE_BODY_BOLD);
+        } else {
+            button_face(bx, by, TASKBAR_BADGE_W, bh, menu_open, badge_hot);
+            face_text(bx+12+menu_open, by+(bh-face_height(FACE_HEAD_BOLD))/2+menu_open,
+                      "zelr", t->accent, FACE_HEAD_BOLD);
+        }
     }
 
     /* --- one button a window ----------------------------------------------
@@ -3464,7 +3478,9 @@ static void draw_taskbar(void) {
                arrives. The bar is quiet when nothing is happening on it,
                which is the whole difference between a dock and a toolbar. */
             if (focused)
-                fb_round_rect_aa(x, by, tw, bh, bh / 2, t->accent, 46);
+                fb_round_rect_aa(x, by, tw, bh, bh / 2,
+                                 t->look == LOOK_GLASS ? t->surface : t->accent,
+                                 t->look == LOOK_GLASS ? 168 : 46);
             else if (over)
                 fb_round_rect_aa(x, by, tw, bh, bh / 2, t->text, 22);
 
@@ -4105,6 +4121,22 @@ static void screen_changed(void) {
 /* What the machine started with. That is what no setting at all means,
    and what putting everything back goes to. */
 static u32 boot_w, boot_h;
+
+static bool fit_guest(u32 w, u32 h) {
+    if (theme()->want_w || theme()->want_h) {
+        /* Remember the latest host size for switching back to Auto fit. */
+        boot_w = w; boot_h = h;
+        return false;
+    }
+    if (w != fb_width() || h != fb_height()) {
+        if (!fb_set_mode(w, h)) return false;
+        fbcon_init();
+        screen_changed();
+        kprintf("vmfit: desktop %dx%d\n", w, h);
+    }
+    boot_w = w; boot_h = h;
+    return true;
+}
 
 static void apply_screen_size(void) {
     const theme_t *t = theme();
@@ -5440,6 +5472,7 @@ void wm_run(void) {
         if (timer_ticks() - last_theme_check > timer_hz() / 4) {
             last_theme_check = timer_ticks();
             if (theme_reload()) { apply_screen_size(); need_frame(); }
+            vmfit_poll(fit_guest);
             wall_pic_look();
         }
 
@@ -5528,6 +5561,7 @@ void wm_run(void) {
         }
     }
 
+    vmfit_close();
     while (nwin > 0) wm_close(stack[nwin - 1]);
     running = false;
     menu_open = false;

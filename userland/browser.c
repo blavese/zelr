@@ -4492,7 +4492,7 @@ static void show_start(int width) {
         "<form action=\"https://lite.duckduckgo.com/lite/\" method=\"get\">"
         "<input type=\"text\" name=\"q\" size=\"44\"> <input type=\"submit\" value=\"search\"></form>"
         "<p><small>or type an address, or words to look for, into the bar above; "
-        "<a href=\"about:history\">history</a>. Ctrl+G finds the next match. Ctrl+Shift+G finds the previous one. F5 or Ctrl+R reloads.</small></p>"
+        "<a href=\"about:history\">history</a>. Ctrl+G finds the next match. Ctrl+Shift+G finds the previous one. F5 or Ctrl+R reloads. Ctrl++ and Ctrl+- zoom. Ctrl+0 resets.</small></p>"
         "<!--bookmarks-->"
         "<h2>sites</h2><ul>"
         "<li><a href=\"https://www.youtube.com/\">YouTube</a> "
@@ -6286,7 +6286,14 @@ static int watch_hold_jump(double at) {
 static void player_command(int cmd) {
     if ((cmd == JM_BACK || cmd == JM_FORWARD) &&
         watch_hold_jump(jd_media_now(player) + (cmd == JM_BACK ? -10 : 10))) return;
+    /* A gain change must also replace samples queued with the old gain.
+       Keep keyboard and pointer controls on the same audio clock. */
+    jdmedia *d = &jd_media[player];
+    int refill = (cmd == JM_MUTE || cmd == JM_LESS || cmd == JM_MORE) &&
+                 d->m.long_audio && d->m.playing && !d->m.no_sound;
+    if (refill) media_pause(&d->m);
     jd_player_command(player, cmd);
+    if (refill) jd_media_clock(player);
 }
 
 static int player_key(u32 raw) {
@@ -6321,15 +6328,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             in->released = 0;
             if (i == 6 && mode) theater = !theater;
             else if (i == 6) player = next;
-            else {
-                /* Already committed samples have the old volume. Drop them
-                   on gain changes and refill from the actual playhead. */
-                int refill = i >= 1 && i <= 3 && d->m.long_audio &&
-                             d->m.playing && !d->m.no_sound;
-                if (refill) media_pause(&d->m);
-                player_command(i);
-                if (refill) jd_media_clock(player);
-            }
+            else player_command(i);
             changed = 1;
         }
         x += bw + 3;
@@ -6383,7 +6382,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             int fill = at >= duration ? span : at > 0 ? (int)(span * (at / duration)) : 0;
             int cy = y + UI_ROW / 2;
             rect(s, left, cy - 2, span, 4, t->stroke);
-            if (mode && watch_verify) {
+            if (d->ms) {
                 double ranges[64];
                 int n = jd_media_buffered(player, ranges, 32);
                 for (int i = 0; i < n; i++) {
@@ -6391,7 +6390,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
                     if (!(hi > lo && hi > 0 && lo < duration)) continue;
                     int a = lo <= 0 ? 0 : (int)(span * (lo / duration));
                     int b = hi >= duration ? span : (int)(span * (hi / duration));
-                    if (b > a) rect(s, left + a, cy - 2, b - a, 4, t->accent);
+                    if (b > a) rect(s, left + a, cy - 2, b - a, 4, t->soft);
                 }
             }
             rect(s, left, cy - 2, fill, 4, mode ? 0xe50025 : t->accent);
@@ -6570,6 +6569,15 @@ int main(int argc, char **argv) {
         for (int ki = 0; ki < in.nkeys; ki++) {
             u32 raw = in.keys[ki];
             u32 k = KEY_CODE(raw);
+            if (KEY_CTRL(raw) && (k == '+' || k == '=' || k == '-' || k == '0')) {
+                int size = k == '0' ? 16 : root_px + (k == '-' ? -2 : 2);
+                if (size >= 10 && size <= 28 && size != root_px) {
+                    root_px = size;
+                    laid_for = -1;
+                    want_width = dirty = 1;
+                }
+                continue;
+            }
             /* Ctrl+F is the desktop's search. Ctrl+G searches the entire
                page, including words beyond the desktop's 4 KiB sample. */
             if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'g') {
@@ -6664,7 +6672,23 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (bar.focused) {
-                if (k == '\n') {
+                if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'a') {
+                    bar_fresh = 1;
+                    bar.cursor = bar.len;
+                    dirty = 1;
+                } else if (KEY_CTRL(raw) && (key_ctrl_letter(raw) == 'c' || key_ctrl_letter(raw) == 'x')) {
+                    clip_set(address, bar.len);
+                    if (key_ctrl_letter(raw) == 'x') {
+                        set_address("");
+                        suggest_clear();
+                        dirty = 1;
+                    }
+                } else if (bar_fresh && (k == 8 || k == KEY_DELETE)) {
+                    set_address("");
+                    suggest_clear();
+                    bar_fresh = 0;
+                    dirty = 1;
+                } else if (k == '\n') {
                     bar.focused = 0;
                     bar_fresh = 0;
                     if (sg_at >= 0 && sg_at < sg_n) set_address(sg_addr[sg_at]);

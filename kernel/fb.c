@@ -274,6 +274,13 @@ bool fb_adopt(u64 base, u32 w, u32 h, u32 pitch_pixels, u32 format) {
     via_svga = false;
     adopted = true;
     if (!base || !w || !h) return false;
+    pci_dev_t svga;
+    if (pci_find(0x15ad, 0x0405, &svga) &&
+        (pci_read32(svga.bus, svga.slot, svga.func, 0x14) & 0xfffffff0u) == base &&
+        (init_svga(w, h) || init_svga(1024, 768))) {
+        adopted = false;
+        return true;
+    }
     /* A firmware GOP may omit EDID even when the adapter exposes it.
        Only take over the same standard VGA aperture, never another GPU. */
     pci_dev_t vga;
@@ -308,7 +315,7 @@ bool fb_adopt(u64 base, u32 w, u32 h, u32 pitch_pixels, u32 format) {
    that size: the mode was set before ExitBootServices and there is nothing
    left to ask afterwards. Saying so is better than offering a list of
    sizes that all silently do nothing. */
-bool fb_mode_settable(void) { return active && !adopted && !via_svga; }
+bool fb_mode_settable(void) { return active && !adopted; }
 
 bool fb_set_mode(u32 w, u32 h) {
     if (!fb_mode_settable()) return false;
@@ -319,6 +326,31 @@ bool fb_set_mode(u32 w, u32 h) {
     u32 ow = width, oh = height, opitch = pitch;
     u8 *oback = back, *olfb = lfb;
 
+    if (via_svga) {
+        svga_mode_t mode;
+        if (!display_score(w, h, 0, 0) || (u64)w*h*4 + 4194304 > heap_total()-heap_used())
+            return false;
+        if (svga_init(w, h, &mode)) {
+            u8 *fresh = kmalloc(mode.fb_bytes);
+            if (fresh) {
+                width = w; height = h; pitch = mode.pitch;
+                lfb = (u8 *)mode.fb_phys;
+                back = fresh;
+                kfree(oback);
+                take_sent(mode.fb_bytes);
+                fb_clear(0);
+                fb_flush();
+                return true;
+            }
+        }
+        /* A rejected size must not leave the SVGA FIFO disabled. */
+        if (svga_init(ow, oh, &mode)) {
+            lfb = (u8 *)mode.fb_phys;
+            sent_valid = false;
+            fb_flush();
+        }
+        return false;
+    }
     if (!bga_mode(w, h)) {
         width = ow; height = oh; pitch = opitch; lfb = olfb;
         bga_mode(ow, oh);                    /* back to one that worked */

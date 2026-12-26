@@ -59,6 +59,7 @@
 #include "font.h"
 #include "winsrv.h"
 #include "theme.h"
+#include "svga.h"
 #include "pins.h"
 #include "smp.h"
 #include "gdt.h"
@@ -3020,6 +3021,21 @@ static void test_pins(void) {
 
     vfs_delete(PIN_FILE);
     pins_init();
+}
+
+static void test_vmfit(void) {
+    u32 w = 0, h = 0;
+    ok("host resize accepts an odd-sized window",
+       vmfit_size("Resolution_Set 1379 811", &w, &h) && w == 1379 && h == 811);
+    ok("host resize accepts a rotated output",
+       vmfit_size("Resolution_Set  1080 1920 ", &w, &h) && w == 1080 && h == 1920);
+    ok("host resize rejects overflow and out-of-budget dimensions",
+       !vmfit_size("Resolution_Set 42949672960 800", &w, &h) &&
+       !vmfit_size("Resolution_Set 4096 4096", &w, &h));
+    ok("a malformed resize cannot replace the last valid dimensions",
+       !vmfit_size("Resolution_Set 800 600x", &w, &h) &&
+       !vmfit_size("Resolution_Set -1 600", &w, &h) &&
+       !vmfit_size("Resolution_Set 1 2", &w, &h) && w == 1080 && h == 1920);
 }
 
 static void test_theme(void) {
@@ -7547,7 +7563,7 @@ int selftest_run(void) {
     kprintf("[windows]\n");    test_wm(); test_wm_keys(); test_partial_frames(); test_lock_password();
     kprintf("[window server]\n"); test_winsrv(); test_window_lifetimes();
     kprintf("[built-in programs]\n"); test_builtin();
-    kprintf("[theme]\n");      test_theme();
+    kprintf("[theme]\n");      test_theme(); test_vmfit();
     kprintf("[taskbar]\n");    test_pins();
     kprintf("[live tree]\n"); test_live_tree();
     kprintf("[layout]\n");    test_layout();
