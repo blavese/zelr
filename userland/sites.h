@@ -701,6 +701,30 @@ static inline int site_google_search(const url_t *u, char *q, int cap) {
 
 /* --- YouTube ----------------------------------------------------------------- */
 
+/* A successful HTTP response can contain only YouTube player control
+   messages. Read the protection field for the UI, leaving the complete
+   body for the site's player. Unknown framing means no conclusion. */
+static inline int yt_stream_status(const u8 *p, int len) {
+    int status = 0;
+    if (!p || len <= 0 || len > 4096) return 0;
+    for (int i = 0; i < len; ) {
+        if (len - i < 2) return 0;
+        int tag = p[i++], n = p[i++];
+        if (tag >= 128 || n >= 192) return 0;
+        if (n >= 128) {
+            if (i >= len) return 0;
+            n = (n & 63) + 64 * p[i++];
+        }
+        if (n > len - i) return 0;
+        if (tag == 58) {
+            if (n < 2 || p[i] != 8 || p[i+1] > 3 || status) return 0;
+            status = p[i+1];
+        }
+        i += n;
+    }
+    return status;
+}
+
 static inline int site_is_youtube(const url_t *u) {
     static const char *const H[] = { "www.youtube.com", "youtube.com", "m.youtube.com", 0 };
     return site_host_is(u, H);

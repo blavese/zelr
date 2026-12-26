@@ -1765,9 +1765,17 @@ The browser now preserves paths and queries up to 4,095 bytes. The old
 on “Me at the zoo” in QEMU. There can still be pauses, delayed controls,
 layout problems and rejected requests. Direct YouTube embed links now
 open as watch pages to avoid the embedded player's error 152-4.
-Some longer videos stop around one minute even when the server continues
-replying. In a test of the 7:32 Feynman interview, the playable range ended
-at 60.52 seconds. Seeking beyond the available data can also stall.
+Some longer videos stop around one minute. In the 7:32 Feynman interview
+test, the playable range ended at 60.52 seconds. YouTube returned HTTP 200
+with a 170-byte control response requiring verification and no media.
+The browser checks the stream protection field in the reply, independent
+of its size. It still hands the full response to the site's own player.
+
+When verification is required, the timeline highlights the buffered ranges.
+For a recent refusal, the first jump outside those ranges keeps playback
+going if the current position is still available. Repeat the jump within
+three seconds to retry. Playback can stall if verification remains
+incomplete. The browser cannot yet reliably complete this check.
 To test the decoder independently, run `python tools/msecheck.py --long`.
 It uses the local colour and stereo tone fixtures and checks both audio
 channels, the number of frames and any playback waits.

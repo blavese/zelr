@@ -1185,6 +1185,16 @@ int main(int argc, char **argv) {
 
     puts("sites read another way\n");
     checks();
+    /* Synthetic control replies. The length of the final part uses two bytes. */
+    static const u8 required[170] = {47,12, [14]=58,4,8,3,16,1,35,147,2};
+    static const u8 pending[] = {47,0,58,2,8,2};
+    static const u8 inside[] = {35,4,58,2,8,3};
+    ok("a stream requiring verification is distinguished from a pending check",
+       yt_stream_status(required, sizeof(required)) == 3 &&
+       yt_stream_status(pending, sizeof(pending)) == 2);
+    ok("a truncated part or a match inside a payload proves nothing",
+       !yt_stream_status(required, sizeof(required)-1) && !yt_stream_status(required,22) &&
+       !yt_stream_status(inside,sizeof(inside)));
     if (failed) {
         puts("SITETEST_FAIL ");
         putn(failed);

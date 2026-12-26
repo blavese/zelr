@@ -2276,6 +2276,8 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
 }
 
 static int theater, shell_since, theater_started, watch_styles;
+static int watch_verify, watch_notice;
+static double watch_retry;
 
 /* The desktop shell is separate from the player scripts. Loading it can
    occupy a socket and then the interpreter for seconds. Keep it queued
@@ -2346,6 +2348,20 @@ static int ask_poll(int id, jd_reply *out) {
     ASK_SEEN(a->method, a->landed, r->status);
     w_copy(a->ctype, sizeof(a->ctype), r->ctype, sizeof(a->ctype));
     out->status = r->status;
+    /* HTTP success also covers control-only replies. Never alter the
+       response or the site's own verification and retry handling. */
+    if (yt_is_watch(&here) && a->job.u.secure && r->status == 200 && !r->cut && !r->truncated &&
+        w_same_fold(r->ctype, "application/vnd.yt-ump") && w_starts_fold(a->job.u.path, "/videoplayback")) {
+        const char *host = a->job.u.host;
+        int off = w_len(host) - w_len(".googlevideo.com");
+        if (off > 0 && w_same_fold(host + off, ".googlevideo.com")) {
+            int state = yt_stream_status((const u8 *)r->body, r->len);
+            if (state) {
+                watch_verify = state == 3 ? ticks() : 0;
+                if (!watch_verify) watch_notice = 0;
+            }
+        }
+    }
     out->url = a->landed;
     out->type = a->ctype;
     out->head = r->head;
@@ -3524,6 +3540,7 @@ static void build(const char *html, int len, int width, int want_sheets,
     /* The old page's pictures let go before its asks are, since each holds
        the number of a slot that is about to be another file's. */
     pics_drop();
+    watch_verify = watch_notice = 0;
     asks_made = 0;
     asks_drop_all();
     /* The player depends on the page scripts, but the window-sized
@@ -6196,6 +6213,37 @@ static int browser_player_next(int after) {
     }
     return jd_player_next(after);
 }
+/* If the site just refused more media, keep the current picture and
+   audio on the first jump into an empty range. A second jump to the
+   same point explicitly retries. Never intercept the page's own seeks. */
+static int watch_hold_jump(double at) {
+    if (!watch_verify || ticks() - watch_verify > 1500 || !watch_picture()) return 0;
+    jdmedia *d = &jd_media[player];
+    if (d->seeking || d->waiting || d->m.ended) return 0;
+    if (at < 0) at = 0;
+    double r[64];
+    int n = jd_media_buffered(player, r, 32);
+    int playing_here = 0;
+    for (int i = 0; i < n; i++) {
+        if (at >= r[i*2] - 0.001 && at < r[i*2+1]) { watch_notice = 0; return 0; }
+        if (d->m.position >= r[i*2] - 0.001 && d->m.position < r[i*2+1]) playing_here = 1;
+    }
+    if (!playing_here) return 0;
+    if (watch_notice && ticks() - watch_notice < 300 && at > watch_retry - 3 && at < watch_retry + 3) {
+        watch_notice = 0;
+        return 0;
+    }
+    watch_retry = at;
+    watch_notice = ticks();
+    return 1;
+}
+
+static void player_command(int cmd) {
+    if ((cmd == JM_BACK || cmd == JM_FORWARD) &&
+        watch_hold_jump(jd_media_now(player) + (cmd == JM_BACK ? -10 : 10))) return;
+    jd_player_command(player, cmd);
+}
+
 static int player_key(u32 raw) {
     if (player < 0 || !KEY_CTRL(raw)) return 0;
     int key = KEY_CODE(raw);
@@ -6203,7 +6251,7 @@ static int player_key(u32 raw) {
               key == KEY_LEFT ? JM_BACK : key == KEY_RIGHT ? JM_FORWARD :
               key == KEY_UP ? JM_MORE : key == KEY_DOWN ? JM_LESS : -1;
     if (cmd < 0) return 0;
-    jd_player_command(player, cmd);
+    player_command(cmd);
     return 1;
 }
 
@@ -6234,7 +6282,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
                 int refill = i >= 1 && i <= 3 && d->m.long_audio &&
                              d->m.playing && !d->m.no_sound;
                 if (refill) media_pause(&d->m);
-                jd_player_command(player, i);
+                player_command(i);
                 if (refill) jd_media_clock(player);
             }
             changed = 1;
@@ -6254,8 +6302,11 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             if (in->released) {
                 scrub = -1;
                 in->released = 0;
-                jval target = js_num(at);
-                nat_media_set_time(&jd_J, js_from_obj(d->el), &target, 1);
+                if (watch_hold_jump(at)) at = jd_media_now(player);
+                else {
+                    jval target = js_num(at);
+                    nat_media_set_time(&jd_J, js_from_obj(d->el), &target, 1);
+                }
                 changed = 1;
             }
         }
@@ -6280,11 +6331,24 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
         info[n] = 0;
         if (show_info) ui_label(s, t, x + 4, y + (UI_ROW - face_h(UI_FACE_BODY)) / 2,
                  d->error ? "Cannot play media" : !media_have_sound ? "No sound card" :
+                 watch_notice && mode && ticks() - watch_notice < 300 ? "Repeat to retry" :
+                 watch_verify && mode && (d->seeking || d->waiting) ? "Verification needed" :
                  d->seeking ? "Seeking..." : d->waiting ? "Buffering..." : info);
         if (seekable) {
             int fill = at >= duration ? span : at > 0 ? (int)(span * (at / duration)) : 0;
             int cy = y + UI_ROW / 2;
             rect(s, left, cy - 2, span, 4, t->stroke);
+            if (mode && watch_verify) {
+                double ranges[64];
+                int n = jd_media_buffered(player, ranges, 32);
+                for (int i = 0; i < n; i++) {
+                    double lo = ranges[2*i], hi = ranges[2*i+1];
+                    if (!(hi > lo && hi > 0 && lo < duration)) continue;
+                    int a = lo <= 0 ? 0 : (int)(span * (lo / duration));
+                    int b = hi >= duration ? span : (int)(span * (hi / duration));
+                    if (b > a) rect(s, left + a, cy - 2, b - a, 4, t->accent);
+                }
+            }
             rect(s, left, cy - 2, fill, 4, mode ? 0xe50025 : t->accent);
             /* Mark the part that can be replayed without a decoder restart. */
             media_replay *r = d->m.replay;
@@ -7246,7 +7310,8 @@ int main(int argc, char **argv) {
 
         /* --- and what it is doing ------------------------------------------ */
         {
-            const char *left = status;
+            const char *left = watch_verify && yt_is_watch(&here) ?
+                "YouTube requires verification for more video." : status;
             char hover[URL_TEXT];
             if (over_link >= 0) {
                 url_t u;
