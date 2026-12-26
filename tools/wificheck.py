@@ -35,7 +35,7 @@ IN_X, IN_Y = WIN_X + 1, WIN_Y + 33
 SIDEBAR_W, UI_PAD, UI_ROW = 160, 8, 26
 PAGES = ["Colours", "Dock", "Windows", "Desktop", "Behaviour",
          "Screen", "Time", "Wireless", "Everything", "The file", "System", "Storage",
-         "Lock", "About"]
+         "Lock", "Sound", "Network", "About"]
 X0 = IN_X + SIDEBAR_W + UI_PAD * 2
 LOOK = (X0 + 85, IN_Y + 66 + 15)
 ROW0 = (X0 + 100, IN_Y + 142 + 13)
@@ -198,6 +198,7 @@ def desktop(vm, c):
     c.add("and the password is never put on the console", "only the test" not in typed and "not the pass" not in typed)
 
     # Then the machine, from the shell: joined, and answering over the air.
+    mon.send("sendkey alt-q", settle=0.7)
     mon.send("sendkey esc", settle=1.0)
     time.sleep(2.0)
     vm.wait_prompt(timeout=30)

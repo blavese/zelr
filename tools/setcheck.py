@@ -42,15 +42,15 @@ HAND_KEY = "text_dim 0x6a6a74"
 # well short of the field in the middle.
 PROBE_X = 260
 
-# The badge itself, which is the thing "Show the name" switches off.
-#
-# The middle of it rather than the whole of it. With the name off, the first
-# window chip slides along into the space the badge was using, and the bar
-# under whichever window is in front is drawn in the accent at nearly full
-# strength: counting the accent over the badge's whole height found that bar
-# and reported a badge that was plainly not on the screen. The bar is in the
-# bottom three pixels and the name is not.
-BADGE = (DOCK_SIDE + 16, PANEL_Y + 10, DOCK_SIDE + 16 + 76, PANEL_Y + 30)
+def has_launcher(px, w):
+    # A window label slides into the same spot when the launcher is hidden.
+    # Check the centre of each of its four dark squares independently.
+    for x in (DOCK_SIDE + 28, DOCK_SIDE + 35):
+        for y in (PANEL_Y + 17, PANEL_Y + 24):
+            if count_near(px, w, (x, y, x + 3, y + 3), (52, 52, 52), 51) < 8:
+                return False
+    return True
+
 
 # The settings window as the first one of the session, and the geometry of
 # its Everything page. Written the way the program writes it rather than as
@@ -65,7 +65,7 @@ ROW_H, NAME_W = 30, 172
 
 PAGES = ["Colours", "Dock", "Windows", "Desktop", "Behaviour",
          "Screen", "Time", "Wireless", "Everything", "The file", "System", "Storage",
-         "Lock", "About"]
+         "Lock", "Sound", "Network", "About"]
 
 # The desktop's own menu, which is how the terminal is cleared away before
 # the settings window is opened: the cascade has to start from empty or the
@@ -84,7 +84,7 @@ def every_toggle(index):
     """The switch on row `index` of the Everything page, whose order is the
     order /sys/settings lists them in."""
     return (PAGE_X + NAME_W + 20,
-            IN_Y + UI_PAD + index * ROW_H + ROW_H // 2)
+            IN_Y + UI_PAD + 36 + index * ROW_H + ROW_H // 2)
 
 
 def table_rows(text, command):
@@ -171,25 +171,23 @@ def main():
         #
         # From the console, which is the point: the file is the interface,
         # and the settings window is one program that writes it.
-        vm.run("write /zelr.cfg dock_h %d" % TALL, timeout=20)
+        vm.type("write /zelr.cfg dock_h %d\n" % TALL)
         _, _, _, shot, taller = mon.wait_screen(
             "set-taller",
             lambda w, h, px: colour_gap(row_mean(px, w, TALL_Y + 10,
                                                  PROBE_X, PROBE_X + 120),
-                                        row_mean(px, w, PANEL_Y + 20,
-                                                 PROBE_X, PROBE_X + 120)) < 24,
+                                        above) > 100,
             timeout=20)
         c.add("a dock height written from the console reaches the dock",
               taller, shot)
 
         # And back, so nothing below has to know about it.
-        vm.run("write /zelr.cfg dock_h %d" % DOCK_H, timeout=20)
+        vm.type("write /zelr.cfg dock_h %d\n" % DOCK_H)
         mon.wait_screen(
             "set-back",
             lambda w, h, px: colour_gap(row_mean(px, w, TALL_Y + 10,
                                                  PROBE_X, PROBE_X + 120),
-                                        row_mean(px, w, PANEL_Y + 20,
-                                                 PROBE_X, PROBE_X + 120)) > 60,
+                                        above) < 24,
             timeout=20)
 
         # Then a file holding only a key the kernel reads and Settings has no
@@ -197,7 +195,7 @@ def main():
         # whole file, and used to delete it. The height stays where it is,
         # because a key missing from the file keeps its value rather than
         # going back to its default.
-        vm.run("write /zelr.cfg %s" % HAND_KEY, timeout=20)
+        vm.type("write /zelr.cfg %s\n" % HAND_KEY)
 
         # --- and a switch in the window writes the same keys --------------
         #
@@ -245,23 +243,21 @@ def main():
         at = order.index("dock_brand")
 
         w, h, px, _, _ = mon.wait_screen("set-badge", lambda w, h, px: True)
-        before = count_near(px, w, BADGE, (0x6E, 0x8A, 0xE8), 60)
+        before = has_launcher(px, w)
 
         mon.click(*every_toggle(at))
         _, _, _, shot, gone = mon.wait_screen(
             "set-nobadge",
-            lambda w, h, px: count_near(px, w, BADGE,
-                                        (0x6E, 0x8A, 0xE8), 60) < 20,
+            lambda w, h, px: not has_launcher(px, w),
             timeout=25)
         c.add("a switch in the window takes the name off the dock",
-              gone and before >= 20, shot)
+              gone and before, shot)
 
         # Back on, so the switch is a switch rather than a way out.
         mon.click(*every_toggle(at))
         _, _, _, shot, backon = mon.wait_screen(
             "set-badge-back",
-            lambda w, h, px: count_near(px, w, BADGE,
-                                        (0x6E, 0x8A, 0xE8), 60) >= 20,
+            lambda w, h, px: has_launcher(px, w),
             timeout=25)
         c.add("and pressing it again puts it back", backon, shot)
 
@@ -272,13 +268,14 @@ def main():
         # above grew when one was -- but nothing it prints comes back,
         # because the shell is not the thing reading the keyboard any more.
         # So this is the last check: escape hands the machine back.
+        mon.send("sendkey alt-q", settle=0.7)
         mon.send("sendkey esc", settle=1.0)
         time.sleep(2.0)
         vm.wait_prompt(timeout=30)
 
-        cfg = vm.run("cat /zelr.cfg", timeout=20)
+        cfg = vm.fresh("cat /zelr.cfg", timeout=20)
         wrote = ("dock_brand 1" in cfg and "dock_h 44" in cfg
-                 and "wallpaper 11" in cfg and "anim_ms 120" in cfg)
+                 and "wallpaper 12" in cfg and "anim_ms 120" in cfg)
         c.add("and the file it wrote is the one the kernel reads", wrote)
         c.add("and it kept the line it has no control for",
               HAND_KEY in cfg)

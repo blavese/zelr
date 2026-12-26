@@ -93,9 +93,9 @@ static const struct { int w, h; const char *name; } MODES[] = {
 static const char *const PAGES[] = {
     "Colours", "Dock", "Windows", "Desktop", "Behaviour",
     "Screen", "Time", "Wireless", "Everything", "The file", "System", "Storage",
-    "Lock", "About"
+    "Lock", "Sound", "Network", "About"
 };
-#define N_PAGES 14
+#define N_PAGES 16
 static int page = 0;
 static int scroll;              /* the Everything page, which is long */
 
@@ -934,10 +934,16 @@ static void wifi_say(const char *line) {
     puts("\n");
 }
 
+static void wifi_clear_password(void) {
+    memset(wifi_pass, 0, sizeof(wifi_pass));
+    wifi_field.len = wifi_field.cursor = wifi_field.focused = 0;
+}
+
 static void wifi_join_picked(void) {
     if (!wifi_pick[0]) return;
-    wifi_join(wifi_pick, wifi_pass);
-    wifi_field.focused = 0;
+    int rc = wifi_join(wifi_pick, wifi_pass);
+    wifi_clear_password();
+    if (rc < 0) wifi_pick[0] = 0;
 }
 
 static void password_field(surface *s, ui_input *in, ui_theme *t, int x, int y, int w,
@@ -967,8 +973,10 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
     net[n > 0 ? n : 0] = 0;
     sys_value(net, "address", addr, sizeof(addr));
     if (!strcmp(addr, "0.0.0.0")) addr[0] = 0;
-    wifi_net nets[WIFI_ROWS];
-    int nn = wifi_heard(buf, nets, WIFI_ROWS);
+    wifi_net nets[16]; /* WLAN_BSS_MAX */
+    int nn = wifi_heard(buf, nets, 16);
+    static int first;
+    if (first >= nn) first = 0;
 
     int is_joined = !strcmp(state, "joined"), looking = !strcmp(state, "looking");
     int joining = !strcmp(state, "joining"), failed = !strcmp(state, "failed");
@@ -982,7 +990,9 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
         copy_into(line, sizeof(line), card, sizeof(line));
         ui_label(s, t, x, y, line);
         ui_dim_label(s, t, x, y + 22, state);
-        return y + 50;
+        ui_dim_label(s, t, x, y + 62, "In a VM, connect the host to Wi-Fi and use NAT.");
+        ui_dim_label(s, t, x, y + 84, "See Network for the virtual adapter and IP address.");
+        return y + 120;
     }
     /* What the window shows in its first line, and the console too. */
     const char *head = is_joined ? "Joined " : looking ? "Looking for networks" : joining ? "Joining "
@@ -1003,23 +1013,30 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
     if (is_joined || joining) {
         if (ui_button(s, in, t, x, y, 120, "leave")) wifi_leave();
     } else if (ui_button(s, in, t, x, y, 170, looking ? "looking..." : "look for networks")) {
+        wifi_clear_password();
+        wifi_pick[0] = 0;
+        first = 0;
         wifi_scan();
     }
     y += UI_BTN_H + UI_GAP * 2;
 
-    y = ui_section(s, t, x, y, w, "Networks heard");
+    if (nn > WIFI_ROWS) {
+        int by = y - UI_BTN_H - UI_GAP * 2;
+        if (first && ui_button(s, in, t, x + 180, by, 94, "Previous")) first -= WIFI_ROWS;
+        if (first + WIFI_ROWS < nn && ui_button(s, in, t, x + 280, by, 70, "Next")) first += WIFI_ROWS;
+    }
+    y = ui_section(s, t, x, y, w, "Nearby networks");
     int top = y;
     char list[200];
     int ln = 0;
     list[0] = 0;
-    for (int i = 0; i < nn; i++) {
-        char right[32];
+    for (int i = first; i < nn && i < first + WIFI_ROWS; i++) {
+        char right[40];
         int r = 0;
         const char *pr = !strcmp(nets[i].prot, "wpa2") ? "wpa2" : !strcmp(nets[i].prot, "open") ? "open" : "not supported";
         for (const char *p = pr; *p; p++) right[r++] = *p;
         for (const char *p = ", channel "; *p; p++) right[r++] = *p;
-        if (nets[i].channel >= 10) right[r++] = (char)('0' + nets[i].channel / 10);
-        right[r++] = (char)('0' + nets[i].channel % 10);
+        r = put_num(right, r, nets[i].channel);
         right[r] = 0;
         const char *bits[5] = { ln ? "; " : "", nets[i].name, " (", right, ")" };
         for (int k = 0; k < 5; k++)
@@ -1028,8 +1045,7 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
         int picked = !strcmp(nets[i].name, wifi_pick);
         if (ui_row(s, in, t, x, y, w, nets[i].name, right, picked) == 1 && !picked) {
             copy_into(wifi_pick, WIFI_NAME_MAX, nets[i].name, WIFI_NAME_MAX);
-            memset(wifi_pass, 0, sizeof(wifi_pass));
-            wifi_field.len = wifi_field.cursor = 0;
+            wifi_clear_password();
             wifi_field.focused = !strcmp(nets[i].prot, "wpa2");
         }
         y += UI_ROW + 2;
@@ -1047,7 +1063,19 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
         return y + 30;
     }
     int open = 0;
-    for (int i = 0; i < nn; i++) if (!strcmp(nets[i].name, wifi_pick)) open = !strcmp(nets[i].prot, "open");
+    int found = 0, protected = 0;
+    for (int i = 0; i < nn; i++) if (!strcmp(nets[i].name, wifi_pick)) {
+        found++;
+        if (!strcmp(nets[i].prot, "open")) open++;
+        if (!strcmp(nets[i].prot, "wpa2")) protected++;
+    }
+    if (!found || (open != found && protected != found) || joining || is_joined) {
+        wifi_clear_password();
+        ui_dim_label(s, t, x, y, joining ? "Connecting..." : is_joined ? "Leave to switch networks."
+                     : !found ? "Scan again to find this network." : "Unsupported or mixed network security.");
+        return y + 30;
+    }
+    if (open) wifi_clear_password();
     char ask[80];
     at = 0;
     for (const char *p = open ? "No password: " : "Password for "; *p; p++) ask[at++] = *p;
@@ -1068,6 +1096,115 @@ static int page_wireless(surface *s, ui_input *in, ui_theme *t,
     }
     if (ui_button_primary(s, in, t, fx, y, 100, "join")) wifi_join_picked();
     return y + UI_BTN_H + UI_GAP;
+}
+
+/* Test one output at a time. Never stop another application's stream. */
+static const char *speaker_test(zelr_sound *dev, int channel) {
+    if (dev->queued) return "Pause playback before testing.";
+    if (dev->rate < 8000 || dev->rate > 192000 || dev->channels > 2 ||
+        (u32)channel >= dev->channels) return "Unsupported output format.";
+    short frames[512 * 2];
+    int count = dev->rate / 5, ramp = dev->rate / 100;
+    int phase = 0;
+    for (int i = 0; i < count; ) {
+        int n = count - i;
+        if (n > 512) n = 512;
+        memset(frames, 0, n * dev->channels * sizeof(short));
+        for (int j = 0; j < n; j++) {
+            int gain = i + j;
+            if (gain > count - 1 - i - j) gain = count - 1 - i - j;
+            if (gain > ramp) gain = ramp;
+            int sample = (phase < 32768 ? phase : 65535 - phase) - 16384;
+            frames[j * dev->channels + channel] = sample * gain / (ramp * 3);
+            phase = (phase + 65536 * 480 / dev->rate) & 65535;
+        }
+        if (sound_write(frames, n) != n) return "Audio output stopped responding.";
+        i += n;
+    }
+    return "Test sent to the output device.";
+}
+
+static int page_sound(surface *s, ui_input *in, ui_theme *t, int x, int y, int w) {
+    static int saved;
+    static const char *result;
+    knob *k = K("volume");
+    y = ui_section(s, t, x, y, w, "Output volume");
+    if (k) {
+        y = row(s, in, t, x, y, w, "volume");
+        int v = k->value;
+        if (ui_button(s, in, t, x, y, 110, v ? "Mute" : "Unmute")) {
+            if (v) { saved = v; v = 0; }
+            else v = saved ? saved : k->def;
+        }
+        if (ui_button(s, in, t, x + 120, y, 70, "-5")) v -= 5;
+        if (ui_button(s, in, t, x + 200, y, 70, "+5")) v += 5;
+        if (v < k->lo) v = k->lo;
+        if (v > k->hi) v = k->hi;
+        if (v != k->value) { k->value = v; touch(); result = 0; }
+        y += UI_BTN_H + 18;
+    }
+    y = ui_section(s, t, x, y, w, "Speakers");
+    zelr_sound dev = {0};
+    sound_info(&dev);
+    if (!dev.present) {
+        ui_label(s, t, x, y, "No supported audio output found.");
+        ui_dim_label(s, t, x, y + 26, "In a VM, enable the sound card before starting Zelr.");
+        return y + 60;
+    }
+    char buf[2048], name[96], format[60];
+    int n = slurp("/sys/devices", buf, sizeof(buf)-1);
+    buf[n > 0 ? n : 0] = 0;
+    sys_value(buf, "sound", name, sizeof(name));
+    for (int i = 0; name[i]; i++) if (name[i] == ',') name[i] = 0;
+    ui_label(s, t, x, y, name);
+    int at = put_num(format, 0, dev.rate);
+    strcpy(format + at, dev.channels == 2 ? " Hz, stereo" : " Hz, mono");
+    ui_dim_label(s, t, x, y + 24, format);
+    y += 60;
+    int ch = -1;
+    if (ui_button(s, in, t, x, y, 128, dev.channels == 2 ? "Test left" : "Test output")) ch = 0;
+    if (dev.channels == 2 && ui_button(s, in, t, x + 138, y, 128, "Test right")) ch = 1;
+    if (ch >= 0) result = k && !k->value ? "Unmute before testing." : speaker_test(&dev, ch);
+    ui_dim_label(s, t, x, y + 46, result ? result : "Each button plays a short tone.");
+    return y + 80;
+}
+
+static int page_network(surface *s, ui_input *in, ui_theme *t, int x, int y, int w) {
+    char buf[2048], adapter[96], addr[32], val[96];
+    static int copied;
+    int n = slurp("/sys/devices", buf, sizeof(buf)-1);
+    buf[n > 0 ? n : 0] = 0;
+    sys_value(buf, "network", adapter, sizeof(adapter));
+    n = slurp("/sys/net", buf, sizeof(buf)-1);
+    buf[n > 0 ? n : 0] = 0;
+    sys_value(buf, "address", addr, sizeof(addr));
+    int ready = addr[0] && strcmp(addr, "0.0.0.0");
+    y = ui_section(s, t, x, y, w, "Network");
+    ui_label(s, t, x, y, ready ? "Local address configured" :
+             addr[0] ? "Waiting for an address" : "No active network adapter");
+    ui_dim_label(s, t, x, y + 24, adapter);
+    y += 56;
+    if (ui_button_primary(s, in, t, x, y, 120, "Wireless")) page = 7;
+    if (ready && ui_button(s, in, t, x + 130, y, 156,
+                          ticks() < copied ? "Copied" : "Copy IP address"))
+        if (clip_set(addr, strlen(addr)) >= 0) copied = ticks() + 150;
+    y += UI_BTN_H + 16;
+    if (!addr[0]) {
+        ui_dim_label(s, t, x, y, "Connect a supported adapter or enable networking in your VM.");
+        return y + 36;
+    }
+    y = ui_section(s, t, x, y, w, "IPv4");
+    static const char *keys[] = {"address", "netmask", "gateway", "dns", "packets", "queue", "tcp"};
+    static const char *labels[] = {"IP address", "Subnet mask", "Router", "DNS server", "Packets", "Receive queue", "TCP"};
+    for (int i = 0; i < 7; i++) {
+        if (i == 4) y = ui_section(s, t, x, y + 10, w, "Traffic");
+        sys_value(buf, keys[i], val, sizeof(val));
+        ui_label(s, t, x, y, labels[i]);
+        ui_dim_label(s, t, x + 135, y, val);
+        y += UI_ROW;
+    }
+    ui_dim_label(s, t, x, y + 12, "Use the network icon on the dock to request an address.");
+    return y + 44;
 }
 
 /* --- time ------------------------------------------------------------------
@@ -1621,7 +1758,7 @@ int main(int argc, char **argv) {
         if (old_page != page) {
             offset = max_offset = 0;
             if (page != 8) search.focused = 0;
-            if (page != 7) wifi_field.focused = 0;
+            if (page != 7) wifi_clear_password();
             if (page != 12) lock_field.focused = 0;
             in.nkeys = 0;
         }
@@ -1644,6 +1781,11 @@ int main(int argc, char **argv) {
         case 10: y = page_system(&s, &in, &t, x, y, cw, h); break;
         case 11: y = page_storage(&s, &in, &t, x, y, cw); break;
         case 12: y = page_lock(&s, &in, &t, x, y, cw); break;
+        case 13: y = page_sound(&s, &in, &t, x, y, cw); break;
+        case 14:
+            y = page_network(&s, &in, &t, x, y, cw);
+            if (page == 7) { side = offset = 0; if (visible <= 7) side = 7; ui_due(ticks() + 1); }
+            break;
         default: y = page_about(&s, &in, &t, x, y, cw, h); break;
         }
 
