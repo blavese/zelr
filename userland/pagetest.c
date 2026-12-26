@@ -3344,6 +3344,38 @@ int main(void) {
         pump_until(1, 300);
         oks("once", page.title >= 0 ? page.arena + page.title : "", "a true 1 100 50, b true 1 100 50");
 
+        jsdom_view(800, 600, 121);
+        pump_until(1, 1000);
+        oks("scrolling past a target reports it outside the viewport",
+            page.title >= 0 ? page.arena + page.title : "",
+            "a true 1 100 50, b true 1 100 50, a false 0 -21 50, b false 0 -21 50");
+        jsdom_view(800, 600, 110);
+        load("<body><div id=a></div><script>var seen=[], a=document.getElementById('a');"
+             "var io=new IntersectionObserver(function(es){es.forEach(function(e){"
+             "seen.push(e.intersectionRect.height+':'+e.intersectionRatio);});"
+             "document.title=seen.join(' ');},{threshold:0.75});io.observe(a);io.observe(a);</script></body>");
+        run_scripts(&page, err, sizeof(err), 0);
+        pump_until(1, 1000);
+        oks("repeated observe reports one clipped rectangle", page.title >= 0 ? page.arena + page.title : "", "10:0.5");
+        jsdom_view(800, 600, 0);
+        pump_until(1, 1000);
+        oks("crossing a visibility threshold reports the new area",
+            page.title >= 0 ? page.arena + page.title : "", "10:0.5 20:1");
+        const char *stop = "io.unobserve(a)";
+        js_run(&jd_J, stop, (u32)strlen(stop));
+        ok("unobserve releases the last target", jd_iobservers && !js_is_obj(jd_iobservers->items[0]));
+
+        jsdom_view(800, 600, 125);
+        load("<body><div id=host></div><script>var h=document.getElementById('host');"
+             "var s=h.attachShadow({mode:'open'}), item=document.createElement('span');"
+             "s.appendChild(item);new IntersectionObserver(function(es){"
+             "document.title=String(es[0].intersectionRect.height);},{rootMargin:'10px'}).observe(item);</script></body>");
+        run_scripts(&page, err, sizeof(err), 0);
+        pump_until(1, 1000);
+        oks("a shadow child intersects the expanded viewport through its host",
+            page.title >= 0 ? page.arena + page.title : "", "5");
+        jsdom_view(800, 600, 0);
+
         /* Inside its padding and borders: 50 by 20 less 4 and 1 each side
            across, 2 each side down. */
         jsdom_styles_with(padded_style);
@@ -4116,15 +4148,27 @@ int main(void) {
         ok("and the collector ran, and gave the drops back", jd_J.gc_runs >= 3 && jd_J.allocated < 40u * 1024 * 1024);
     }
     {
-        /* Grow the list table beyond its first allocation before leaving
-           the page. Both live and static lists own arrays of node numbers. */
+        /* Drop snapshots on an open page while retaining one of each kind. */
         oks("a page builds live and static lists before closing",
             titled("<body><b>first</b><script>var live=document.getElementsByTagName('b');"
                    "var total=live.length; for(var i=0;i<70;i++) total+=document.querySelectorAll('b').length;"
                    "document.title=String(total);</script></body>"), "71");
+        const char *many = "var saved=document.querySelectorAll('b');"
+            "for(var j=0;j<12000;j++) document.querySelectorAll('b');"
+            "document.body.appendChild(document.createElement('b'));";
+        js_gc(&jd_J);
+        u32 before = jd_J.allocated;
+        int ran = js_run(&jd_J, many, (u32)strlen(many));
+        js_gc(&jd_J);
+        ok("discarded query results do not accumulate on an open page",
+           ran && jd_J.allocated < before + 512 * 1024);
+        const char *check = "saved.length===1 && live.length===2 && saved[0]===live[0]";
+        jval result = js_undef();
+        ok("collection preserves retained snapshots and live lists",
+           js_eval_text(&jd_J, check, (u32)strlen(check), &result) && js_to_bool(result));
         jsdom_close();
-        ok("closing releases the list table and the script region",
-           !jd_lists && !jd_nlists && !jd_caplists && !jd_J.chunks);
+        ok("closing releases the list cache and the script region",
+           !jd_recent_lists[0] && !jd_list_next && !jd_J.chunks);
         oks("the next page starts with its own lists",
             titled("<body><b>second</b><b>third</b><script>"
                    "document.title=document.getElementsByTagName('b').length+' '+document.querySelectorAll('b')[0].textContent;"

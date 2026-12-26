@@ -11,12 +11,8 @@
  * attributes, text, under the node or on it alone, with the old values when
  * it asked for them.
  *
- * IntersectionObserver: this browser lays the whole page out at once and
- * draws all of it, pictures included, so everything observed that the
- * layout drew is reported as intersecting, once, on the pass after it is
- * observed (when the page has been laid out), and anything it did not draw
- * as not. That is true here, and it is what makes a page's lazy pictures
- * and infinite lists go on to the next step.
+ * IntersectionObserver: clip each target to its root and report threshold
+ * changes after layout and scrolling, including the initial observation.
  *
  * ResizeObserver: an element's size where the layout drew it, reported on
  * the pass after it is observed and on the pass after any layout that
@@ -56,16 +52,16 @@ static int jd_mreg_covers(const jmreg *r, int node) {
 }
 
 /* The nodes a record names. Most records have none on one side or both,
-   and those share one empty list: each list is a slot in jd_lists, and a
-   page that builds itself under an observer makes thousands of records. */
+   and those share one empty list. A page that builds itself under an
+   observer makes thousands of records. */
 static jval jd_mo_none;
 
 static jval jd_node_list(jctx *J, int node) {
-    int at;
+    jlist *list;
     if (node < 0 && jd_mo_none.t == JS_OBJ) return jd_mo_none;
-    jval l = jd_static_list(J, &at);
+    jval l = jd_static_list(J, &list);
     if (node < 0) jd_mo_none = l;
-    if (l.t == JS_OBJ && node >= 0) jd_list_add(&jd_lists[at], node);
+    if (l.t == JS_OBJ && node >= 0) jd_list_add(list, node);
     return l;
 }
 
@@ -255,32 +251,79 @@ static jobj *jd_robservers;            /* every ResizeObserver with a target */
 /* A field asked of the prototype itself: an entry has its own. */
 static jval nat_io_field(jctx *J, jval t, jval *a, int n) { (void)J; (void)t; (void)a; (void)n; return js_undef(); }
 
-/* The entries for an IntersectionObserver's new targets: every one drawn
-   and intersecting, with where it is. */
-static void jd_io_due(jval arg) {
-    if (!js_is_obj(arg)) return;
+static jobj *jd_iobservers;
+static int jd_io_pending;
+
+/* Expand the root by one to four CSS pixel or percentage margins. */
+static void jd_io_margin(jval margin, double width, double *m) {
+    if (margin.t != JS_STR) return;
+    const char *p = margin.str->s;
+    int n = 0;
+    while (n < 4) {
+        while (css_space(*p)) p++;
+        if (!*p) break;
+        int sign = *p == '-' ? -1 : 1;
+        if (*p == '-' || *p == '+') p++;
+        double v = 0;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        if (*p == '.') {
+            p++;
+            double unit = 0.1;
+            while (*p >= '0' && *p <= '9') { v += unit * (*p++ - '0'); unit *= 0.1; }
+        }
+        if (*p == '%') { v *= width / 100; p++; }
+        else if (p[0] == 'p' && p[1] == 'x') p += 2;
+        else return;
+        m[n++] = sign * v;
+    }
+    if (n == 1) m[1] = m[0];
+    if (n < 3) m[2] = m[0];
+    if (n < 4) m[3] = m[1];
+}
+
+static void jd_io_check(jobj *obs) {
     jctx *J = &jd_J;
-    jobj *obs = arg.obj;
-    jval pend = jd_kept(obs, jd_k_targets);
-    if (pend.t != JS_OBJ || !pend.obj->len) return;
-    jd_keep(obs, jd_k_targets, js_undef());
-    jobj *entries = js_array(J);
-    for (u32 i = 0; entries && i < pend.obj->len; i++) {
+    jval pend = jd_kept(obs, jd_k_targets), last = jd_kept(obs, jd_k_sizes);
+    if (!js_is_obj(pend) || !js_is_obj(last) || !pend.obj->len) return;
+    jval th = jd_kept(obs, js_str(J, "thresholds"));
+    int root = jd_el_of(jd_kept(obs, js_str(J, "root")));
+    int rx = 0, ry = 0, rw = jd_view_w, rh = jd_view_h;
+    int visible = root < 0 || (jd_connected_deep(root) && jd_box(root, &rx, &ry, &rw, &rh));
+    double m[4] = {0};
+    jd_io_margin(jd_kept(obs, js_str(J, "rootMargin")), rw, m);
+    double left = rx - m[3], top = ry - m[0];
+    double right = (double)rx + rw + m[1], bottom = (double)ry + rh + m[2];
+    jobj *entries = 0;
+    for (u32 i = 0; i < pend.obj->len && i < last.obj->len; i++) {
         int el = jd_node_of(pend.obj->items[i]);
         if (el < 0) continue;
-        /* One the layout did not draw (display: none) is not in view. */
-        int x = 0, y = 0, w = 0, h = 0;
+        int x, y, w, h;
         int drawn = jd_box(el, &x, &y, &w, &h);
-        if (!drawn) x = y = w = h = 0;
+        double x0 = x > left ? x : left, y0 = y > top ? y : top;
+        double x1 = (double)x + w, y1 = (double)y + h;
+        if (x1 > right) x1 = right;
+        if (y1 > bottom) y1 = bottom;
+        int hit = visible && drawn && x1 >= x0 && y1 >= y0 &&
+                  (root < 0 ? jd_connected_deep(el) : el != root && jd_within_deep(el, root));
+        if (!hit) x0 = x1 = y0 = y1 = 0;
+        double ratio = !hit ? 0 : w && h ? (x1-x0)*(y1-y0)/((double)w*h) : 1;
+        int state = hit;
+        if (hit && js_is_obj(th) && th.obj->kind == JO_ARRAY)
+            for (u32 k = 0; k < th.obj->len; k++)
+                if (th.obj->items[k].t == JS_NUM && ratio >= th.obj->items[k].num) state++;
+        if (last.obj->items[i].num == state) continue;
+        last.obj->items[i] = js_num(state);
+        if (!entries) entries = js_array(J);
+        if (!entries) break;
         jobj *e = jd_p_ioentry ? js_object_with(J, JO_PLAIN, jd_p_ioentry) : js_object(J, JO_PLAIN);
         if (!e) break;
         js_set(J, e, "target", pend.obj->items[i]);
-        js_set(J, e, "isIntersecting", js_bool(drawn));
-        js_set(J, e, "intersectionRatio", js_num(drawn ? 1 : 0));
+        js_set(J, e, "isIntersecting", js_bool(hit));
+        js_set(J, e, "intersectionRatio", js_num(ratio));
         js_set(J, e, "time", js_num(jd_now_ms()));
         js_set(J, e, "boundingClientRect", jd_rect(J, x, y, w, h));
-        js_set(J, e, "intersectionRect", jd_rect(J, x, y, w, h));
-        js_set(J, e, "rootBounds", jd_rect(J, 0, 0, jd_view_w, jd_view_h));
+        js_set(J, e, "intersectionRect", jd_rect(J, x0, y0, x1-x0, y1-y0));
+        js_set(J, e, "rootBounds", jd_rect(J, left, top, right-left, bottom-top));
         js_arr_push(J, entries, js_from_obj(e));
     }
     jval cb = jd_kept(obs, jd_k_ocb);
@@ -313,8 +356,6 @@ static jval nat_io_ctor(jctx *J, jval t, jval *a, int n) {
     jval margin = js_is_obj(opt) ? js_get(J, opt, js_str(J, "rootMargin")) : js_undef();
     js_set(J, t.obj, "root", root.t == JS_UNDEF ? js_null() : root);
     js_set(J, t.obj, "rootMargin", margin.t == JS_UNDEF ? jd_str("0px 0px 0px 0px") : js_from_str(js_to_str(J, margin)));
-    /* The thresholds asked for, read back; everything drawn is wholly in
-       view here, which crosses every one of them at once. */
     jobj *th = js_array(J);
     jval want = js_is_obj(opt) ? js_get(J, opt, js_str(J, "threshold")) : js_undef();
     if (th && js_is_obj(want) && want.obj->kind == JO_ARRAY) {
@@ -326,41 +367,79 @@ static jval nat_io_ctor(jctx *J, jval t, jval *a, int n) {
     return js_undef();
 }
 
+static void jd_io_all(jval arg) {
+    (void)arg;
+    jd_io_pending = 0;
+    if (!jd_iobservers) return;
+    /* Callbacks may disconnect observers or register new ones. Leave
+       vacant slots in place until this delivery has finished. */
+    u32 n = jd_iobservers->len;
+    for (u32 i = 0; i < n && !jd_spent(); i++) {
+        jval o = jd_iobservers->items[i];
+        if (js_is_obj(o)) jd_io_check(o.obj);
+    }
+    u32 w = 0;
+    for (u32 i = 0; i < jd_iobservers->len; i++)
+        if (js_is_obj(jd_iobservers->items[i])) jd_iobservers->items[w++] = jd_iobservers->items[i];
+    for (u32 i = w; i < jd_iobservers->len; i++) jd_iobservers->items[i] = js_undef();
+    jd_iobservers->len = w;
+}
+
+static void jd_io_schedule(void) {
+    if (jd_iobservers && jd_iobservers->len && !jd_io_pending && !jd_spent())
+        jd_io_pending = jd_later_native(jd_io_all, js_undef(), 1) != 0;
+}
+
 static jval nat_io_observe(jctx *J, jval t, jval *a, int n) {
     if (!js_is_obj(t)) return jd_illegal(J);
     jval el = js_arg(a, n, 0);
     if (jd_el_of(el) < 0) return js_throw(J, JS_ERR_TYPE, "observe needs an element", J->error_line);
-    jval pend = jd_kept(t.obj, jd_k_targets);
-    if (pend.t != JS_OBJ) {
-        jobj *arr = js_array(J);
-        if (!arr) return js_undef();
-        pend = js_from_obj(arr);
-        jd_keep(t.obj, jd_k_targets, pend);
-        jd_later_native(jd_io_due, t, 1);
+    jval tg = jd_kept(t.obj, jd_k_targets), states = jd_kept(t.obj, jd_k_sizes);
+    if (!js_is_obj(tg)) {
+        if (!jd_iobservers) jd_iobservers = js_array(J);
+        jobj *targets = js_array(J), *last = js_array(J);
+        if (!jd_iobservers || !targets || !last) return js_undef();
+        tg = js_from_obj(targets);
+        states = js_from_obj(last);
+        jd_keep(t.obj, jd_k_targets, tg);
+        jd_keep(t.obj, jd_k_sizes, states);
+        js_arr_push(J, jd_iobservers, t);
     }
-    js_arr_push(J, pend.obj, el);
-    return js_undef();
-}
-
-static void jd_drop_target(jobj *o, jstr *key, jval el) {
-    jval pend = jd_kept(o, key);
-    if (pend.t != JS_OBJ) return;
-    u32 w = 0;
-    for (u32 i = 0; i < pend.obj->len; i++)
-        if (!(pend.obj->items[i].t == JS_OBJ && el.t == JS_OBJ && pend.obj->items[i].obj == el.obj))
-            pend.obj->items[w++] = pend.obj->items[i];
-    pend.obj->len = w;
-}
-
-static jval nat_io_unobserve(jctx *J, jval t, jval *a, int n) {
-    (void)J;
-    if (js_is_obj(t)) jd_drop_target(t.obj, jd_k_targets, js_arg(a, n, 0));
+    if (!js_is_obj(states)) return js_undef();
+    for (u32 i = 0; i < tg.obj->len; i++) if (tg.obj->items[i].obj == el.obj) return js_undef();
+    js_arr_push(J, tg.obj, el);
+    js_arr_push(J, states.obj, js_num(-1));
+    jd_io_schedule();
     return js_undef();
 }
 
 static jval nat_io_disconnect(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
-    if (js_is_obj(t)) jd_keep(t.obj, jd_k_targets, js_undef());
+    if (!js_is_obj(t) || !jd_iobservers) return js_undef();
+    for (u32 i = 0; i < jd_iobservers->len; i++)
+        if (js_is_obj(jd_iobservers->items[i]) && jd_iobservers->items[i].obj == t.obj)
+            jd_iobservers->items[i] = js_undef();
+    jd_keep(t.obj, jd_k_targets, js_undef());
+    jd_keep(t.obj, jd_k_sizes, js_undef());
+    return js_undef();
+}
+
+static jval nat_io_unobserve(jctx *J, jval t, jval *a, int n) {
+    if (!js_is_obj(t)) return js_undef();
+    jval tg = jd_kept(t.obj, jd_k_targets), states = jd_kept(t.obj, jd_k_sizes);
+    jval el = js_arg(a, n, 0);
+    if (!js_is_obj(tg) || !js_is_obj(states) || !js_is_obj(el)) return js_undef();
+    for (u32 i = 0; i < tg.obj->len && i < states.obj->len; i++) {
+        if (tg.obj->items[i].obj != el.obj) continue;
+        if (tg.obj->len == 1) return nat_io_disconnect(J, t, a, n);
+        for (u32 k = i+1; k < tg.obj->len && k < states.obj->len; k++) {
+            tg.obj->items[k-1] = tg.obj->items[k];
+            states.obj->items[k-1] = states.obj->items[k];
+        }
+        tg.obj->items[--tg.obj->len] = js_undef();
+        states.obj->items[--states.obj->len] = js_undef();
+        break;
+    }
     return js_undef();
 }
 
@@ -505,6 +584,7 @@ static void jd_ro_all(jval arg) {
    then run inside the layout, and one that changes a size would ask for
    another layout from inside this one. */
 __attribute__((unused)) static void jsdom_laid_out(void) {
+    if (jd_open) jd_io_schedule();
     if (!jd_open || !jd_robservers || jd_ro_pending || jd_spent()) return;
     if (jd_later_native(jd_ro_all, js_undef(), 1)) jd_ro_pending = 1;
 }
@@ -522,6 +602,8 @@ static void jd_setup_observers(jctx *J) {
     jd_capmregs = 0;
     jd_mo_queued = 0;
     jd_mo_none = js_undef();
+    jd_iobservers = 0;
+    jd_io_pending = 0;
     jd_robservers = 0;
     jd_ro_pending = 0;
     jd_mo_deliver_fn = js_native(J, "deliver", nat_mo_deliver);

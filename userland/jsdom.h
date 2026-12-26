@@ -64,7 +64,7 @@
 #define JD_STYLE     0x3000000               /* + node: its style */
 #define JD_DATASET   0x4000000               /* + node: its dataset */
 #define JD_ATTRS     0x5000000               /* + node: its attributes */
-#define JD_LIST      0x6000000               /* + index: a list of nodes */
+#define JD_LIST      0x6000000               /* a list of nodes */
 #define JD_STORAGE   0x7000000               /* localStorage; + 1 sessionStorage */
 #define JD_COMPUTED  (JD_STORAGE + 2)        /* a getComputedStyle answer */
 #define JD_RSTYLE    0x8000000               /* + n: a CSS rule's style (jscssom.h) */
@@ -250,9 +250,9 @@ static int jd_shadow_find(int n, int as_root) {
    isConnected, and custom elements' upgrades and callbacks. A component's
    own components are in its shadow root, and were never upgraded, so they
    drew nothing. The page's searches keep to the document (jd_connected). */
-static int jd_connected_deep(int n) {
+static int jd_within_deep(int n, int root) {
     for (int k = 0; n >= 0 && k < DOM_NODES; k++) {
-        if (n == jd_doc->root) return 1;
+        if (n == root) return 1;
         int p = jd_doc->nodes[n].parent;
         if (p < 0) {
             int s = jd_shadow_find(n, 1);
@@ -261,6 +261,10 @@ static int jd_connected_deep(int n) {
         n = p;
     }
     return 0;
+}
+
+static int jd_connected_deep(int n) {
+    return jd_doc && jd_within_deep(n, jd_doc->root);
 }
 
 /* The page's own <html> element, which is the document element to a
@@ -1096,8 +1100,9 @@ static int jd_sel_matches(int el, const jstr *sel) {
  * they were last (jd_version). querySelectorAll's is gathered once and kept,
  * as the standard has it.
  *
- * The records are the browser's memory, not the page's; the members are
- * numbers. A list's object carries its record's index in its host number. */
+ * Each object owns its record and member array in the script region.
+ * Only recent live collections need a cache. A static snapshot lives as
+ * long as the script or mutation record holding it. */
 enum { JL_STATIC = 0, JL_CHILDREN, JL_CHILDNODES, JL_TAG, JL_CLASS, JL_NAME, JL_FORMS,
        JL_IMAGES, JL_LINKS, JL_SCRIPTS, JL_OPTIONS, JL_ELEMENTS, JL_DOCKIDS, JL_ROWS, JL_CELLS,
        JL_SELECTED, JL_LABELS };
@@ -1113,16 +1118,17 @@ typedef struct {
     jobj *obj;
 } jlist;
 
-static jlist *jd_lists;
-static int    jd_nlists, jd_caplists;
+#define JD_LIST_CACHE 256
+static jlist *jd_recent_lists[JD_LIST_CACHE];
+static u32 jd_list_next;
 
 static void jd_list_add(jlist *L, int node) {
     if (L->n >= L->cap) {
         u32 cap = L->cap ? L->cap * 2 : 16;
-        int *more = (int *)malloc((u64)cap * sizeof(int));
+        int *more = (int *)js_alloc(&jd_J, cap * sizeof(int));
         if (!more) return;
         for (u32 i = 0; i < L->n; i++) more[i] = L->nodes[i];
-        if (L->nodes) free(L->nodes);
+        if (L->nodes) js_free(&jd_J, L->nodes, L->cap * sizeof(int));
         L->nodes = more;
         L->cap = cap;
     }
@@ -1203,75 +1209,43 @@ static void jd_list_gather(jlist *L) {
 }
 
 static jlist *jd_list_of(jval v) {
-    if (v.t != JS_OBJ || !v.obj) return 0;
-    int h = v.obj->host - JD_LIST;
-    if (v.obj->host < JD_LIST || v.obj->host >= JD_STORAGE || h >= jd_nlists) return 0;
-    return &jd_lists[h];
+    if (v.t != JS_OBJ || !v.obj || v.obj->host != JD_LIST) return 0;
+    return (jlist *)v.obj->internal;
 }
 
-static int jd_list_new(int kind, int html, int root, jstr *name) {
-    if (jd_nlists >= jd_caplists) {
-        int cap = jd_caplists ? jd_caplists * 2 : 64;
-        if (cap > (1 << 20)) return -1;
-        /* In the region: a list holds its name and object (jsgc.h). */
-        jlist *more = (jlist *)js_alloc(&jd_J, (u32)cap * (u32)sizeof(jlist));
-        if (!more) return -1;
-        volatile u8 *d = (volatile u8 *)more;
-        const u8 *s = (const u8 *)jd_lists;
-        for (u64 i = 0; i < (u64)jd_nlists * sizeof(jlist); i++) d[i] = s[i];
-        if (jd_lists) js_free(&jd_J, jd_lists, (u32)jd_caplists * (u32)sizeof(jlist));
-        jd_lists = more;
-        jd_caplists = cap;
-    }
-    jlist *L = &jd_lists[jd_nlists];
+static jlist *jd_list_new(jctx *J, int kind, int html, int root, jstr *name) {
+    jlist *L = (jlist *)js_alloc(J, sizeof(jlist));
+    if (!L) return 0;
     L->kind = (u8)kind;
     L->html = (u8)html;
     L->root = root;
     L->name = name;
-    L->nodes = 0;
-    L->n = L->cap = 0;
-    L->version = 0;
-    L->fresh = 0;
-    L->obj = 0;
-    return jd_nlists++;
+    jobj *o = js_object_with(J, JO_PLAIN, jd_p[html ? JI_HTMLCOLLECTION : JI_NODELIST]);
+    if (!o) return 0;
+    o->host = JD_LIST;
+    o->internal = L;
+    L->obj = o;
+    return L;
 }
 
-static void jd_lists_free(void) {
-    for (int i = 0; i < jd_nlists; i++) if (jd_lists[i].nodes) free(jd_lists[i].nodes);
-    jd_lists = 0;                        /* the region's, gone with it */
-    jd_nlists = jd_caplists = 0;
-}
-
-/* A live list, the same object for the same question, as browsers give
-   back: getElementsByTagName('div') twice is one list. */
 static jval jd_list_value(jctx *J, int kind, int html, int root, jstr *name) {
-    for (int i = jd_nlists - 1, seen = 0; i >= 0 && seen < 256; i--, seen++) {
-        jlist *L = &jd_lists[i];
-        if (L->kind != kind || L->root != root || L->html != html || !L->obj) continue;
+    for (u32 i = 0; i < JD_LIST_CACHE; i++) {
+        jlist *L = jd_recent_lists[(jd_list_next - 1 - i) % JD_LIST_CACHE];
+        if (!L) break;
+        if (L->kind != kind || L->root != root || L->html != html) continue;
         if ((L->name == 0) != (name == 0)) continue;
         if (name && !js_str_eq(L->name, name)) continue;
         return js_from_obj(L->obj);
     }
-    int at = jd_list_new(kind, html, root, name);
-    if (at < 0) return js_null();
-    jobj *o = js_object_with(J, JO_PLAIN, jd_p[html ? JI_HTMLCOLLECTION : JI_NODELIST]);
-    if (!o) return js_null();
-    o->host = JD_LIST + at;
-    jd_lists[at].obj = o;
-    return js_from_obj(o);
+    jlist *L = jd_list_new(J, kind, html, root, name);
+    if (!L) return js_null();
+    jd_recent_lists[jd_list_next++ % JD_LIST_CACHE] = L;
+    return js_from_obj(L->obj);
 }
 
-/* A list that does not follow the document, as querySelectorAll's. */
-static jval jd_static_list(jctx *J, int *index) {
-    int at = jd_list_new(JL_STATIC, 0, -1, 0);
-    if (at < 0) return js_null();
-    jobj *o = js_object_with(J, JO_PLAIN, jd_p[JI_NODELIST]);
-    if (!o) return js_null();
-    o->host = JD_LIST + at;
-    jd_lists[at].obj = o;
-    jd_lists[at].fresh = 1;
-    *index = at;
-    return js_from_obj(o);
+static jval jd_static_list(jctx *J, jlist **out) {
+    *out = jd_list_new(J, JL_STATIC, 0, -1, 0);
+    return *out ? js_from_obj((*out)->obj) : js_null();
 }
 
 /* The members now, as an array, for the methods that walk them. */
@@ -3206,13 +3180,13 @@ static jval nat_query_all(jctx *J, jval t, jval *a, int n) {
     int root = jd_query_root(t);
     if (root < 0 && !jd_is_doc(t)) return jd_illegal(J);
     jstr *sel = jd_arg_str(J, a, n, 0);
-    int at;
-    jval out = jd_static_list(J, &at);
+    jlist *list;
+    jval out = jd_static_list(J, &list);
     if (out.t != JS_OBJ) return out;
     jd_selq q;
     jd_sel_open(&q, sel);
     for (int i = jd_walk_first(root); i >= 0; i = jd_walk_next(i, root))
-        if (jd_sel_test(&q, i)) jd_list_add(&jd_lists[at], i);
+        if (jd_sel_test(&q, i)) jd_list_add(list, i);
     jd_sel_close(&q);
     return out;
 }
@@ -6620,8 +6594,11 @@ void jsdom_submit_with(void (*fn)(int)) { jd_submit = fn; }
    asks the page's media query lists again (jswin.h). */
 static void jd_mql_recheck(void);
 
+static void jd_io_schedule(void);
+
 __attribute__((unused)) static void jsdom_view(int w, int h, int scroll) {
     int wider = jd_view_w != w;
+    if (jd_open && (wider || h != jd_view_h || scroll != jd_scroll_y)) jd_io_schedule();
     jd_view_w = w;
     jd_view_h = h;
     jd_scroll_y = scroll;
@@ -7486,9 +7463,9 @@ static void jsdom_close(void) {
     jd_nreq = 0;
     jd_scripts_drop();
     if (!jd_open) return;
-    /* The list records live in the script region. Release the separate
-       member arrays while those records are still available. */
-    jd_lists_free();
+    jd_zero(jd_recent_lists, sizeof(jd_recent_lists));
+    jd_list_next = 0;
+    jd_mo_none = js_undef();
     js_done(&jd_J);
     jd_open = 0;
     jd_doc = 0;
