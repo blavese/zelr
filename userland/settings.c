@@ -677,6 +677,70 @@ static char mode_w[6], mode_h[6];
 static ui_field width_field = {mode_w, sizeof(mode_w), 0, 0, 0, 0};
 static ui_field height_field = {mode_h, sizeof(mode_h), 0, 0, 0, 0};
 
+static int settings_win, trial_width, trial_height, trial_failed;
+
+static void request_size(int width, int height, int current_w, int current_h) {
+    trial_failed = 0;
+    if (!width || (width == current_w && height == current_h)) {
+        K("width")->value = width;
+        K("height")->value = height;
+        save();
+    } else if (display_trial(settings_win, width, height) < 0) trial_failed = 1;
+    else { trial_width = width; trial_height = height; }
+}
+
+static void confirm_size(surface *s, ui_input *in, ui_theme *t) {
+    int seconds = display_trial(settings_win, -1, -1);
+    int keep = 0, cancel = seconds < 0;
+    int x = (s->w - 286)/2, y = (s->h - 126)/2;
+    if (x < 8) x = 8;
+    if (y < 4) y = 4;
+    fill(s, t->bg);
+    /* A visible frame makes cropping and scaling errors easier to spot. */
+    ui_round_outline(s, 8, 8, s->w-16, s->h-16, 12, t->bg, t->stroke);
+    ui_round_outline(s, x-6, y, 298, 126, 10, t->panel, t->stroke);
+    char label[64] = "Keep ";
+    int k = 5;
+    k += utoa(trial_width, label+k);
+    label[k++] = 'x';
+    k += utoa(trial_height, label+k);
+    label[k++] = '?'; label[k] = 0;
+    ui_label(s, t, x+8, y+12, label);
+    char count[48] = "Reverting in ";
+    k = 13 + utoa(seconds > 0 ? seconds : 0, count+13);
+    const char *suffix = seconds == 1 ? " second" : " seconds";
+    while (*suffix) count[k++] = *suffix++;
+    count[k] = 0;
+    ui_dim_label(s, t, x+8, y+40, seconds > 0 ? count : "Checking the display...");
+    if (seconds > 0) {
+        rect(s, x+8, y+65, 269, 3, t->stroke);
+        rect(s, x+8, y+65, 269*seconds/15, 3, t->accent);
+        keep = ui_button_primary(s, in, t, x+8, y+80, 126, "Keep (Enter)");
+    }
+    if (ui_button(s, in, t, x+144, y+80, 133, "Revert (Esc)")) cancel = 1;
+    for (int i = 0; i < in->nkeys; i++) {
+        if (in->keys[i] == 27) cancel = 1;
+        if (in->keys[i] == '\n' && seconds > 0) keep = 1;
+    }
+    if (keep || cancel) {
+        if (keep && !cancel && display_trial(settings_win, -1, -1) > 0) {
+            knobs_load();
+            zone_load();
+            colours_load();
+            knob *kw = K("width"), *kh = K("height");
+            if (kw && kh) {
+                kw->value = trial_width;
+                kh->value = trial_height;
+                save();
+            }
+        }
+        display_trial(settings_win, 0, 0);
+        trial_width = 0;
+        trial_failed = seconds < 0;
+    }
+    ui_due(ticks() + (trial_width ? 10 : 1));
+}
+
 static int mode_number(const char *s) {
     for (int i = 0; s[i]; i++) if (s[i] < '0' || s[i] > '9') return 0;
     return num(s);
@@ -722,9 +786,7 @@ static int page_screen(surface *s, ui_input *in, ui_theme *t,
                 if (ui_button(s, in, t, bx, by, 100, MODES[i].name)
                     && kw && kh) {
                     invalid = width_field.focused = height_field.focused = 0;
-                    kw->value = MODES[i].w;
-                    kh->value = MODES[i].h;
-                    save();
+                    request_size(MODES[i].w, MODES[i].h, now_w, now_h);
                 }
                 if (kw && kh && MODES[i].w == kw->value && MODES[i].h == kh->value)
                     rect(s, bx, by + UI_BTN_H - 2, 100, 2, t->accent);
@@ -756,15 +818,15 @@ static int page_screen(surface *s, ui_input *in, ui_theme *t,
                 int mw = mode_number(mode_w), mh = mode_number(mode_h);
                 invalid = mw < 640 || mh < 480 || mw > 4096 || mh > 4096 || mw*mh > 3840*2160;
                 if (!invalid) {
-                    kw->value = mw; kh->value = mh;
                     width_field.focused = height_field.focused = 0;
-                    save();
+                    request_size(mw, mh, now_w, now_h);
                 }
             }
             y += UI_BTN_H + UI_GAP;
             int mismatch = kw && kh && kw->value && kh->value &&
                 (kw->value != now_w || kh->value != now_h) && ticks() - last_write > 100;
             ui_dim_label(s, t, x, y + 4, invalid ? "Use 640 x 480 or larger, up to 8.29 million pixels." :
+                         trial_failed ? "Size reverted or unavailable. Try a smaller size." :
                          mismatch ? "Size unavailable. Choose Auto fit or a smaller size." :
                          "The adapter may limit available sizes.");
             y += 30;
@@ -1889,6 +1951,7 @@ int main(int argc, char **argv) {
     }
 
     int win = win_create("Settings", 700, 580);
+    settings_win = win;
     if (win < 0) exit(1);
     win_allow_resize(win);
     win_want_escape(win);
@@ -1919,6 +1982,12 @@ int main(int argc, char **argv) {
             ui_feed(&in, &ev);
         }
         if (closing) { flush(0); break; }
+        if (trial_width) {
+            confirm_size(&s, &in, &t);
+            win_commit(win);
+            ui_wait(win);
+            continue;
+        }
         int old_page = page;
         int visible = (h - UI_ROW - UI_PAD) / (UI_ROW + 2);
         if (visible < 1) visible = 1;
@@ -2030,6 +2099,7 @@ int main(int argc, char **argv) {
             ui_due(ticks() + 1);
         } else max_offset = page == 6 || page == 8 ? 0 : y + offset + UI_ROW + UI_PAD - h;
         if (offset && offset > max_offset) ui_due(ticks() + 1);
+        if (trial_width) ui_due(ticks()+1);
         flush(in.down);
 
         const char *msg = save_failed ? "Could not save /zelr.cfg" : "Changes apply immediately. Ctrl+G to find settings.";

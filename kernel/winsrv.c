@@ -432,6 +432,11 @@ bool winsrv_resize(u32 pid, int handle, int cw, int ch) {
     return s ? resize_slot(s, cw, ch) : false;   /* the owner is asking */
 }
 
+int winsrv_display_trial(u32 pid, int handle, int width, int height) {
+    slot_t *s = lookup(pid, handle);
+    return s && s->win ? wm_display_trial(s->win, width, height) : -1;
+}
+
 bool winsrv_allow_resize(u32 pid, int handle) {
     slot_t *s = lookup(pid, handle);
     if (!s || !s->win) return false;

@@ -229,6 +229,7 @@ typedef long long          zelr_word;
 /* Start one background address request. Returns 0 when accepted,
    -1 if already busy, disconnected or out of task slots. */
 #define SYS_DHCP_START    74
+#define SYS_DISPLAY_TRIAL 75
 
 typedef struct {
     u16 year, made_year;
@@ -1100,6 +1101,14 @@ static inline int win_commit_rect(int handle, int x, int y, int w, int h) {
 
 static inline int win_close(int handle) {
     return syscall(SYS_WIN_CLOSE, handle, 0, 0);
+}
+
+/* Ask the compositor to try a screen size for 15 seconds. Only the
+   foreground window can start a trial. Query with -1,-1 (seconds left,
+   zero while pending, negative if inactive). Cancel with 0,0. The trial
+   never writes settings, so a crashed client cannot persist a bad mode. */
+static inline int display_trial(int handle, int width, int height) {
+    return syscall(SYS_DISPLAY_TRIAL, handle, width, height);
 }
 
 /* Says this program can cope with its window changing size. Until it does,

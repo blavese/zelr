@@ -1345,6 +1345,8 @@ A firmware-only framebuffer stays at its boot size until restart.
 
 QEMU standard VGA can also supply EDID directly. Zelr reads preferred
 progressive timings from the base block or a DisplayID 1.x Type I extension.
+When those have no preferred timing, Zelr also checks CTA extensions for a
+native detailed timing or a common progressive HDMI television format.
 If the desktop exceeds available memory or the rendering limit, Zelr tries
 a smaller mode with the same aspect ratio. For example, a 4K monitor with
 8 MiB of video memory can run at 1920 x 1080. Zelr checks the actual mode
@@ -1352,7 +1354,11 @@ the card accepted. A card that rejects an odd
 width gets a second try at the nearest lower multiple of eight. The BIOS
 fallback is 1024 x 768. On cards with live mode switching, choose **Auto fit**
 in Settings > Screen to return to the detected size. Enter a custom width
-and height and press Apply for an unusual aspect ratio. Each side is limited
+and height and press Apply for an unusual aspect ratio. Settings previews a
+new manual size for 15 seconds. Press Enter to keep it or Escape to revert.
+If the picture disappears, wait for the desktop to restore the previous
+setting. Closing Settings, locking or switching away also cancels the trial.
+Only confirmation writes the manual size to disk. Each side is limited
 to 4096 pixels and the total to 3840 x 2160 pixels. Windows snapped to the
 sides or corners follow the new screen edges and dock height. A free
 window that shrinks to fit a smaller screen recovers its previous size

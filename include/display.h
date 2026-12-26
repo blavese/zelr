@@ -34,21 +34,60 @@ static inline int display_extended(const u8 *ext, u32 *w, u32 *h) {
     return 0;
 }
 
+static inline int display_detail(const u8 *d, u32 *w, u32 *h) {
+    if (!(d[0] | d[1]) || (d[17] & 128)) return 0;
+    u32 x = d[2] | ((d[4] & 240) << 4);
+    u32 y = d[5] | ((d[7] & 240) << 4);
+    if (x < 640 || y < 480) return 0;
+    *w = x; *h = y;
+    return 1;
+}
+
+/* HDMI televisions may advertise native formats only in a CTA extension.
+   Prefer a native detailed timing. In a video block the high bit denotes
+   native only for codes 1 through 64. Ignore interlaced and unknown codes. */
+static inline int display_cta(const u8 *ext, u32 *w, u32 *h) {
+    if (ext[0] != 2 || ext[1] < 3 || !display_checksum(ext, 128)) return 0;
+    u32 end = ext[2], native = ext[3] & 15;
+    if (end < 4 || end > 127 || end+18*native > 127) return 0;
+    u32 x = 0, y = 0;
+    for (u32 i = 4; i < end; ) {
+        u32 tag = ext[i] >> 5, len = ext[i] & 31;
+        i++;
+        if (len > end-i) return 0;
+        if (tag == 2) {
+            for (u32 j = 0; j < len && !x; j++) {
+                u32 code = ext[i+j];
+                if (code <= 128 || code > 192) continue;
+                switch (code-128) {
+                case 1: x = 640; y = 480; break;
+                case 2: case 3: x = 720; y = 480; break;
+                case 17: case 18: x = 720; y = 576; break;
+                case 4: case 19: case 41: case 47: case 60: case 61: case 62:
+                    x = 1280; y = 720; break;
+                case 16: case 31: case 32: case 33: case 34: case 63: case 64:
+                    x = 1920; y = 1080; break;
+                }
+            }
+        }
+        i += len;
+    }
+    for (u32 j = 0; j < native; j++)
+        if (display_detail(ext+end+18*j, w, h)) return 1;
+    if (!x) return 0;
+    *w = x; *h = y;
+    return 1;
+}
+
 static inline int display_preferred(const u8 *data, u32 size, u32 *w, u32 *h) {
     if (!data || size < 128 || data[0] || data[7] || data[18] != 1) return 0;
     for (int i = 1; i < 7; i++) if (data[i] != 255) return 0;
     if (!display_checksum(data, 128)) return 0;
-    const u8 *d = data + 54;
-    if ((data[19] >= 4 || (data[24] & 2)) && (d[0] | d[1]) && !(d[17] & 128)) {
-        u32 x = d[2] | ((d[4] & 240) << 4);
-        u32 y = d[5] | ((d[7] & 240) << 4);
-        if (x >= 640 && y >= 480) {
-            *w = x; *h = y;
-            return 1;
-        }
-    }
+    if ((data[19] >= 4 || (data[24] & 2)) && display_detail(data+54, w, h)) return 1;
     for (u32 i = 1; i <= data[126] && (i+1)*128 <= size; i++)
         if (display_extended(data+i*128, w, h)) return 1;
+    for (u32 i = 1; i <= data[126] && (i+1)*128 <= size; i++)
+        if (display_cta(data+i*128, w, h)) return 1;
     return 0;
 }
 

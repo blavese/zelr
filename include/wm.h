@@ -161,6 +161,7 @@ int  wm_find_query(char *out, int cap);
 
 window_t *wm_create(const char *title, int x, int y, int cw, int ch);
 void wm_close(window_t *w);
+int wm_display_trial(window_t *owner, int width, int height);
 void wm_invalidate(window_t *w);
 /* Part of a window's content changed: x, y, w, h in its surface. The
    desktop's next pass draws that much of the screen and nothing more. */

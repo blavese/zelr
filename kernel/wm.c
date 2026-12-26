@@ -200,6 +200,10 @@ static int taskbar_chips_end(void) {
 static window_t *stack[WM_MAX_WINDOWS];   /* index 0 is the bottom */
 static int  nwin;
 static bool running;
+static window_t *trial_owner;
+static u64 trial_until;
+static u32 trial_w, trial_h, prior_w, prior_h;
+static bool trial_restore;
 
 /* The window being used: the frontmost one on screen, or -1 when every one
    is put away. Putting a window away leaves it where it was in the stack,
@@ -659,6 +663,7 @@ window_t *wm_create(const char *title, int x, int y, int cw, int ch) {
 
 void wm_close(window_t *w) {
     if (!w) return;
+    if (trial_owner == w) { trial_owner = 0; trial_restore = true; }
     if (w->owned_by_user) {
         /* Tell the owner rather than pulling the surface out from under it. */
         wm_event_t ev = { WM_EV_CLOSE, 0, 0, 0, 0 };
@@ -4594,7 +4599,7 @@ static void screen_changed(void) {
 static u32 boot_w, boot_h;
 
 static bool fit_guest(u32 w, u32 h) {
-    if (theme()->want_w || theme()->want_h) {
+    if (trial_owner || trial_restore || theme()->want_w || theme()->want_h) {
         /* Remember the latest host size for switching back to Auto fit. */
         boot_w = w; boot_h = h;
         return false;
@@ -4609,18 +4614,70 @@ static bool fit_guest(u32 w, u32 h) {
     return true;
 }
 
-static void apply_screen_size(void) {
+static bool apply_screen_size(void) {
     const theme_t *t = theme();
     u32 w = t->want_w ? (u32)t->want_w : boot_w;
     u32 h = t->want_h ? (u32)t->want_h : boot_h;
 
-    if (!w || !h) return;
-    if (w == fb_width() && h == fb_height()) return;
-    if (!fb_mode_settable()) return;
-    if (!fb_set_mode(w, h)) return;
+    if (!w || !h) return false;
+    if (w == fb_width() && h == fb_height()) return true;
+    if (!fb_mode_settable()) return false;
+    if (!fb_set_mode(w, h)) return false;
 
     fbcon_init();          /* the console behind this is a different shape */
     screen_changed();
+    return true;
+}
+
+/* The syscall queues work. Only the compositor may replace the framebuffer,
+   and the rollback deadline must survive a hung or closed Settings window. */
+int wm_display_trial(window_t *owner, int width, int height) {
+    if (!owner || !running || !fb_mode_settable()) return -1;
+    if (width == -1 && height == -1) {
+        if (trial_owner != owner || locked || owner != focused_window()) return -1;
+        if (!trial_until) return 0;
+        u64 now = timer_ticks(), hz = timer_hz();
+        return now >= trial_until ? -1 : (int)((trial_until-now+hz-1)/hz);
+    }
+    if (!width && !height) {
+        if (trial_owner != owner) return -1;
+        trial_owner = 0;
+        trial_restore = true;
+        return 0;
+    }
+    if (locked || owner != focused_window() || trial_owner || trial_restore ||
+        width < 640 || height < 480 || width > 4096 || height > 4096 ||
+        width*height > 3840*2160) return -1;
+    trial_w = width;
+    trial_h = height;
+    trial_until = 0;
+    trial_owner = owner;
+    return 0;
+}
+
+static void trial_poll(bool changed) {
+    if (trial_owner && (changed || locked || focused_window() != trial_owner ||
+        (trial_until && timer_ticks() >= trial_until))) {
+        trial_owner = 0;
+        trial_restore = true;
+    }
+    if (trial_restore) {
+        /* Prefer the latest saved mode or host request. If that is no
+           longer possible, the last working mode is still a safe fallback. */
+        if (!apply_screen_size() && trial_until && fb_set_mode(prior_w, prior_h)) {
+            fbcon_init();
+            screen_changed();
+        }
+        trial_restore = false;
+        trial_until = 0;
+    } else if (trial_owner && !trial_until) {
+        prior_w = fb_width();
+        prior_h = fb_height();
+        if (!fb_set_mode(trial_w, trial_h)) { trial_owner = 0; return; }
+        fbcon_init();
+        screen_changed();
+        trial_until = timer_ticks()+15*timer_hz();
+    }
 }
 
 /* --- input -------------------------------------------------------------- */
@@ -6170,9 +6227,10 @@ void wm_run(void) {
                with the state this compositor has actually applied. */
             theme_reload();
             const theme_t *t = theme();
+            bool size_changed = applied.want_w != t->want_w || applied.want_h != t->want_h;
+            if (trial_owner || trial_restore) trial_poll(size_changed);
+            else if (size_changed) apply_screen_size();
             if (memcmp(&applied, t, sizeof(applied))) {
-                if (applied.want_w != t->want_w || applied.want_h != t->want_h)
-                    apply_screen_size();
                 if (applied.title_h != t->title_h || applied.border != t->border ||
                     applied.dock_h != t->dock_h || applied.dock_gap != t->dock_gap ||
                     applied.dock_hide != t->dock_hide) screen_changed();
@@ -6274,6 +6332,7 @@ void wm_run(void) {
 
     vmfit_close();
     while (nwin > 0) wm_close(stack[nwin - 1]);
+    if (trial_restore) trial_poll(false);
     running = false;
     menu_open = false;
     ctx_open = false;

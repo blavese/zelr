@@ -261,6 +261,7 @@
 /* Start one background address request. Returns 0 when accepted,
    -1 if already busy, disconnected or out of task slots. */
 #define SYS_DHCP_START    74
+#define SYS_DISPLAY_TRIAL 75
 
 typedef struct {
     u16 year, made_year;

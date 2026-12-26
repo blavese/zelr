@@ -446,6 +446,11 @@ static i64 sys_sigsend(registers_t *r) {
     return signal_send((u32)r->rbx, (int)r->rcx) ? 0 : -1;
 }
 
+static i64 sys_display_trial(registers_t *r) {
+    task_t *t = task_current();
+    return t ? winsrv_display_trial(t->pid, (int)r->rbx, (int)r->rcx, (int)r->rdx) : -1;
+}
+
 static i64 sys_win_resizable(registers_t *r) {
     task_t *t = task_current();
     return winsrv_allow_resize(t ? t->pid : 0, (int)r->rbx) ? 0 : -1;
@@ -1384,6 +1389,7 @@ static const syscall_fn TABLE[] = {
     [SYS_FILE_TIMES]  = sys_file_times,
     [SYS_NOTICE]      = sys_notice,
     [SYS_DHCP_START]  = sys_dhcp_start,
+    [SYS_DISPLAY_TRIAL] = sys_display_trial,
 };
 
 #define N_SYSCALLS (sizeof(TABLE) / sizeof(TABLE[0]))

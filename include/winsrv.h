@@ -37,6 +37,7 @@ int  winsrv_create(u32 pid, const char *title, int cw, int ch);
    last saw. */
 bool winsrv_resize(u32 pid, int handle, int cw, int ch);
 bool winsrv_allow_resize(u32 pid, int handle);
+int winsrv_display_trial(u32 pid, int handle, int width, int height);
 
 /* The window's program has a use for Escape (SYS_WIN_ESCAPE). */
 bool winsrv_want_escape(u32 pid, int handle);

@@ -3159,6 +3159,27 @@ static void test_vmfit(void) {
     ok("a corrupt inner checksum invalidates the timing", !display_extended(ext, &w, &h));
     ext[2] = 255;
     ok("an oversized DisplayID section stops at the outer block", !display_extended(ext, &w, &h));
+    u8 tv[256] = {0,255,255,255,255,255,255,0};
+    tv[18] = 1; tv[19] = 4; tv[126] = 1;
+    for (int j = 0; j < 127; j++) tv[127] -= tv[j];
+    u8 *cta = tv+128;
+    cta[0] = 2; cta[1] = 3; cta[2] = 9;
+    cta[4] = 0x44; cta[5] = 4; cta[6] = 0x85; cta[7] = 0xd0; cta[8] = 0x90;
+    for (int j = 0; j < 127; j++) cta[127] -= cta[j];
+    ok("a TV chooses native progressive 1080p over ordinary, interlaced and extended codes",
+       display_preferred(tv, 256, &w, &h) && w == 1920 && h == 1080);
+    ok("a truncated TV extension is ignored", !display_preferred(tv, 255, &w, &h));
+    cta[3] = 1;
+    cta[9] = 1; cta[11] = 0; cta[13] = 0x50; cta[14] = 0xd0; cta[16] = 0x20;
+    cta[127] = 0;
+    for (int j = 0; j < 127; j++) cta[127] -= cta[j];
+    ok("the native detailed TV timing comes first",
+       display_preferred(tv, 256, &w, &h) && w == 1280 && h == 720);
+    cta[4]++; cta[127]--;
+    ok("TV video blocks cannot cross into detailed timings",
+       !display_preferred(tv, 256, &w, &h) && w == 1280 && h == 720);
+    cta[4]--;
+    ok("a corrupt TV checksum invalidates the extension", !display_preferred(tv, 256, &w, &h));
 }
 
 static void test_theme(void) {
