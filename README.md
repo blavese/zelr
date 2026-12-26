@@ -1814,8 +1814,12 @@ Drag tabs to reorder them. Middle-click a tab or use its close button to
 close it, including a background tab. Ctrl+Tab and Ctrl+Page Down advance.
 Ctrl+Shift+Tab and Ctrl+Page Up go back. Ctrl+1 through Ctrl+8 select by
 position and Ctrl+9 selects the last tab. Ctrl+W closes the active tab.
-Ctrl+Shift+T reopens the last closed regular page with its scroll position
-while history is enabled. Only the active tab runs. Returning to a tab
+Right-click a tab or the + button for tab actions.
+Ctrl+Shift+K duplicates the current tab, including its Back and Forward
+lists, scroll positions, text zoom and private mode. Form data and session
+storage stay with the original tab. Ctrl+Shift+T restores up to eight
+recently closed regular tabs, newest first, with their navigation and zoom.
+Clearing or pausing history empties this recovery list. Only the active tab runs. Returning to a tab
 reloads it without adding a second visit to history. Save unfinished work
 before switching.
 

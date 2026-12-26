@@ -149,12 +149,12 @@ static ldoc   *page_mem;
 static cmatch match;
 static cinline inl[DOM_NODES];
 
-typedef struct { char text[URL_TEXT]; int scroll; } hist_t;
+typedef struct { char text[URL_TEXT]; int scroll, recoverable; } hist_t;
 #define TAB_MAX 8
 #define OPTIONS_ADDRESS "about:settings"
 typedef struct {
     hist_t *entries;
-    int count, at, priv, pending;
+    int count, at, priv, pending, zoom;
     char name[96];
     jstore session;
 } browser_tab;
@@ -162,11 +162,18 @@ static hist_t first_history[HIST_MAX];
 static hist_t *hist = first_history;
 static browser_tab tabs[TAB_MAX];
 static int tab_count = 1, tab_index, private_tab;
-enum { TAB_NEW = TAB_MAX, TAB_PRIVATE, TAB_CLOSE, TAB_REOPEN, TAB_BACKGROUND };
+enum { TAB_NEW = TAB_MAX, TAB_PRIVATE, TAB_CLOSE, TAB_REOPEN, TAB_BACKGROUND, TAB_DUPLICATE, TAB_DISMISS };
 static int tab_held = -1, tab_middle = -1, tab_close_hit, tab_resume, tab_focus;
 static int links_in_tabs = 1;
-/* Only the last public address and scroll position, never form data. */
-static hist_t closed_page;
+/* Compact regular navigation records only. No forms, POST bodies, cookies
+   or session storage in the undo list. */
+typedef struct {
+    int count, at, zoom, bytes;
+    int pos[HIST_MAX];
+    char urls[];
+} closed_tab;
+static closed_tab *recent[TAB_MAX];
+static int recent_count;
 static int tab_request = -1;
 static char tab_url[URL_TEXT], tab_label[96];
 static cookie_t spare_jar[CK_MAX];
@@ -4289,9 +4296,73 @@ static int hs_prev(int *e, hs_line *l) {
     return 0;
 }
 
+static void recent_drop(int i) {
+    closed_tab *entry = recent[i];
+    memset(entry, 0, entry->bytes);
+    free(entry);
+    recent_count--;
+    for (; i < recent_count; i++) recent[i] = recent[i+1];
+    recent[recent_count] = 0;
+}
+
+/* Forget also applies to tabs that happen to be open when the user
+   clears history. Preserve Back and Forward in those live tabs only. */
+static void recent_clear(void) {
+    while (recent_count) recent_drop(recent_count-1);
+    for (int i = 0; i < tab_count; i++) {
+        hist_t *list = i == tab_index ? hist : tabs[i].entries;
+        int n = i == tab_index ? hist_n : tabs[i].count;
+        for (int j = 0; j < n; j++) list[j].recoverable = 0;
+    }
+}
+
+static void recent_save(const browser_tab *tab) {
+    int at = tab->at;
+    const hist_t *list = tab->entries;
+    if (!remember_visits || tab->priv || at < 0 || at >= tab->count ||
+        !list[at].recoverable || w_starts_fold(list[at].text, "about:")) return;
+    /* Never jump across a gap in recorded visits. */
+    int first = at, end = at+1;
+    while (first && list[first-1].recoverable) first--;
+    while (end < tab->count && list[end].recoverable) end++;
+    int bytes = sizeof(closed_tab);
+    for (int i = first; i < end; i++) bytes += w_len(list[i].text)+1;
+    closed_tab *copy = malloc(bytes);
+    if (!copy) return;
+    copy->count = end-first;
+    copy->at = at-first;
+    copy->zoom = tab->zoom;
+    copy->bytes = bytes;
+    char *dst = copy->urls;
+    for (int i = first; i < end; i++) {
+        int size = w_len(list[i].text)+1;
+        memcpy(dst, list[i].text, size);
+        dst += size;
+        copy->pos[i-first] = list[i].scroll;
+    }
+    if (recent_count == TAB_MAX) recent_drop(0);
+    recent[recent_count++] = copy;
+}
+
+static void recent_restore(browser_tab *tab) {
+    closed_tab *copy = recent[recent_count-1];
+    tab->count = copy->count;
+    tab->at = copy->at;
+    tab->zoom = copy->zoom;
+    const char *src = copy->urls;
+    for (int i = 0; i < copy->count; i++) {
+        int size = w_len(src)+1;
+        memcpy(tab->entries[i].text, src, size);
+        tab->entries[i].scroll = copy->pos[i];
+        tab->entries[i].recoverable = 1;
+        src += size;
+    }
+    recent_drop(recent_count-1);
+}
+
 static void hs_forget(void) {
     if (private_tab) return;
-    memset(&closed_page, 0, sizeof(closed_page));
+    recent_clear();
     mkdir("/home");
     int fd = open(HISTORY, O_WRITE | O_CREATE | O_TRUNC);
     if (fd >= 0) close(fd);
@@ -4723,12 +4794,13 @@ static void browser_settings(int width) {
         links_in_tabs ? "<a style='color:#545ca4' href='about:settings?links'>background tabs</a>" :
                         "<a style='color:#147362' href='about:settings?links'>new windows</a>",
         ". Click to change. Shift+click opens a new window. A background tab "
-        "loads when you select it.</p><p>Drag tabs to reorder. Middle-click a tab to close it. "
+        "loads when you select it.</p><p>Drag tabs to reorder. Right-click a tab or + for actions. Middle-click a tab to close it. "
         "Ctrl+T opens a tab. Ctrl+W closes it. Ctrl+Tab, Ctrl+Page Up and Ctrl+Page Down switch tabs. "
         "Ctrl+1 through Ctrl+8 select a tab. Ctrl+9 selects the last tab. "
         "Inactive tabs reload when selected. Save your work first.</p>"
-        "<p>Right-click a link to open it in a tab. Ctrl+Shift+T reopens the last closed "
-        "regular page while history is enabled.</p>"
+        "<p>Right-click a link to open it in a tab. Ctrl+Shift+K duplicates a tab. "
+        "Ctrl+Shift+T restores up to eight recently closed regular tabs, newest first, while history is on. "
+        "Each tab keeps its own text zoom.</p>"
         "<a href='about:settings?private'>New private tab</a> (Ctrl+Shift+P)"
         "<p>Private tabs share temporary cookies until the last private tab closes. "
         "Bookmarks and saved files remain. Sites and your network can still see visits.</p></div>"
@@ -5159,6 +5231,7 @@ static void push_history(const char *address) {
             for (int k = 0; k < URL_TEXT; k++)
                 hist[i - 1].text[k] = hist[i].text[k];
             hist[i - 1].scroll = hist[i].scroll;
+            hist[i - 1].recoverable = hist[i].recoverable;
         }
         hist_n--;
         if (hist_at > 0) hist_at--;
@@ -5166,6 +5239,7 @@ static void push_history(const char *address) {
     hist_at++;
     w_copy(hist[hist_at].text, URL_TEXT, address, URL_TEXT);
     hist[hist_at].scroll = 0;
+    hist[hist_at].recoverable = remember_visits && !private_tab;
     hist_n = hist_at + 1;
 }
 
@@ -6071,7 +6145,7 @@ static int follow_link(const char *href, const char *joined) {
             if (w_same(href, OPTIONS_ADDRESS "?links")) { links_in_tabs = !links_in_tabs; return 1; }
             if (w_same(href, OPTIONS_ADDRESS "?cookies")) { ck_partitioned = !ck_partitioned; return 1; }
             if (w_same(href, OPTIONS_ADDRESS "?visits")) { remember_visits = !remember_visits;
-                memset(&closed_page, 0, sizeof(closed_page));
+                recent_clear();
                 return 1; }
             if (w_same(href, OPTIONS_ADDRESS "?private")) { tab_request = TAB_PRIVATE; return 0; }
         }
@@ -6105,13 +6179,16 @@ static int follow_link(const char *href, const char *joined) {
 enum { MA_LINK_OPEN, MA_LINK_WINDOW, MA_LINK_COPY, MA_LINK_SAVE, MA_LINK_TAB,
        MA_PIC_OPEN, MA_PIC_COPY, MA_PIC_SAVE,
        MA_BACK, MA_FORWARD, MA_RELOAD, MA_PAGE_SAVE, MA_PAGE_COPY,
-       MA_SEL_COPY, MA_SEL_LOOKUP, MA_COUNT };
+       MA_SEL_COPY, MA_SEL_LOOKUP, MA_NEW, MA_PRIVATE, MA_DUPLICATE,
+       MA_REOPEN, MA_SWITCH, MA_CLOSE, MA_COUNT };
 static const char *const MENU_LABEL[MA_COUNT] = {
     "open the link", "open it in a new window", "copy the link's address", "save what it links to", "open in a new tab",
     "open the picture", "copy the picture's address", "save the picture",
     "back", "forward", "reload", "save the page", "copy the page's address",
-    "copy", "look it up",
+    "copy", "look it up", "New regular tab", "New private tab", "Duplicate tab",
+    "Reopen closed tab", "Switch to tab", "Close tab",
 };
+static int menu_tab;
 static int  menu_open, menu_x, menu_y, menu_n, menu_w;
 static int  menu_swallow;              /* the release after a press that put it away */
 static int  menu_act[MA_COUNT];
@@ -6134,6 +6211,44 @@ static void menu_place(int w, int h, int *x, int *y) {
     *y = menu_y + mh > h ? h - mh : menu_y;
     if (*x < 0) *x = 0;
     if (*y < 0) *y = 0;
+}
+
+static void menu_show(int x, int y) {
+    /* As wide as its longest row in the toolkit's face, and a little. */
+    menu_w = 160;
+    for (int i = 0; i < menu_n; i++) {
+        int rw = face_w(menu_rows[i], UI_FACE_BODY) + UI_PAD * 3;
+        if (rw > menu_w) menu_w = rw;
+    }
+    menu_x = x;
+    menu_y = y;
+    menu_open = 1;
+    puts("browser menu: ");
+    for (int i = 0; i < menu_n; i++) {
+        if (i) puts("; ");
+        puts(menu_rows[i]);
+    }
+    putc('\n');
+}
+
+static void tab_menu(int target, int x, int y) {
+    menu_tab = target;
+    menu_n = 0;
+    suggest_clear();
+    if (target != tab_index) {
+        menu_add(MA_SWITCH);
+        menu_add(MA_CLOSE);
+    } else {
+        if (tab_count < TAB_MAX) {
+            menu_add(MA_NEW);
+            menu_add(MA_PRIVATE);
+            menu_add(MA_DUPLICATE);
+            if (!private_tab && recent_count) menu_add(MA_REOPEN);
+        }
+        menu_add(MA_RELOAD);
+        menu_add(MA_CLOSE);
+    }
+    menu_show(x, y);
 }
 
 static void menu_build(int li, int node, int x, int y) {
@@ -6178,21 +6293,7 @@ static void menu_build(int li, int node, int x, int y) {
         && !w_starts_fold(hist[hist_at].text, "file:"))
         menu_add(MA_PAGE_SAVE);
     if (hist_at >= 0) menu_add(MA_PAGE_COPY);
-    /* As wide as its longest row in the toolkit's face, and a little. */
-    menu_w = 160;
-    for (int i = 0; i < menu_n; i++) {
-        int rw = face_w(menu_rows[i], UI_FACE_BODY) + UI_PAD * 3;
-        if (rw > menu_w) menu_w = rw;
-    }
-    menu_x = x;
-    menu_y = y;
-    menu_open = 1;
-    puts("browser menu: ");
-    for (int i = 0; i < menu_n; i++) {
-        if (i) puts("; ");
-        puts(menu_rows[i]);
-    }
-    putc('\n');
+    menu_show(x, y);
 }
 
 static void menu_copy(const char *what, const char *addr) {
@@ -6258,6 +6359,12 @@ static void save_address(const char *addr) {
 /* A row chosen. Whether there is a page to load. */
 static int menu_do(int act) {
     switch (act) {
+    case MA_NEW:         tab_request = TAB_NEW; return 0;
+    case MA_PRIVATE:     tab_request = TAB_PRIVATE; return 0;
+    case MA_DUPLICATE:   tab_request = TAB_DUPLICATE; return 0;
+    case MA_REOPEN:      tab_request = TAB_REOPEN; return 0;
+    case MA_SWITCH:      tab_request = menu_tab; return 0;
+    case MA_CLOSE:       tab_request = menu_tab == tab_index ? TAB_CLOSE : TAB_DISMISS; return 0;
     case MA_LINK_OPEN:   return follow_link(menu_href, menu_link);
     case MA_LINK_WINDOW: open_window(menu_link); return 0;
     case MA_LINK_TAB:
@@ -6331,9 +6438,7 @@ static void tab_queue(int link, const char *address) {
 static void tab_remove(int index) {
     browser_tab *gone = &tabs[index];
     if (gone->priv) private_count--;
-    else if (remember_visits && gone->at >= 0 &&
-             !w_starts_fold(gone->entries[gone->at].text, "about:"))
-        memcpy(&closed_page, &gone->entries[gone->at], sizeof(closed_page));
+    else recent_save(gone);
     tab_dispose_store(&gone->session);
     if (gone->entries == first_history) memset(first_history, 0, sizeof(first_history));
     else free(gone->entries);
@@ -6365,12 +6470,19 @@ static void tab_move(int from, int to) {
 static int tab_activate(int request) {
     tab_held = tab_middle = -1;
     if (request < 0 || request == tab_index) return 0;
+    if (request == TAB_DISMISS) {
+        if (menu_tab < 0 || menu_tab >= tab_count || menu_tab == tab_index) return 0;
+        tab_remove(menu_tab);
+        return 2;
+    }
     int reopen = request == TAB_REOPEN;
-    if (reopen && (private_tab || !closed_page.text[0])) {
+    int duplicate = request == TAB_DUPLICATE;
+    if (duplicate && hist_at < 0) return 0;
+    if (reopen && (private_tab || !recent_count)) {
         say("No recently closed tab available", 0);
         return 0;
     }
-    int create = request == TAB_NEW || request == TAB_PRIVATE || request == TAB_BACKGROUND || reopen;
+    int create = request == TAB_NEW || request == TAB_PRIVATE || request == TAB_BACKGROUND || reopen || duplicate;
     if (create && tab_count >= TAB_MAX) { say("Close a tab before opening another", 0); return 0; }
     if (request == TAB_CLOSE && tab_count == 1) return -1;
     if (request < TAB_MAX && request >= tab_count) return 0;
@@ -6382,6 +6494,7 @@ static int tab_activate(int request) {
         browser_tab *next = &tabs[tab_count++];
         *next = (browser_tab){.entries = entries, .count = 1, .priv = private_tab, .pending = 1};
         entries[0].scroll = 0;
+        entries[0].recoverable = remember_visits && !private_tab;
         w_copy(entries[0].text, URL_TEXT, tab_url, URL_TEXT);
         url_t dest;
         const char *label = tab_label;
@@ -6405,6 +6518,7 @@ static int tab_activate(int request) {
     old->count = hist_n;
     old->at = hist_at;
     old->priv = private_tab;
+    old->zoom = root_px;
     w_copy(old->name, sizeof(old->name), title, sizeof(old->name));
     pic_wait_drop();
     jsdom_close();
@@ -6413,10 +6527,17 @@ static int tab_activate(int request) {
     old->session = jd_stores[1];
     jd_stores[1] = (jstore){0};
     if (create) {
-        int priv = request == TAB_PRIVATE;
+        int priv = request == TAB_PRIVATE || (duplicate && private_tab);
         if (priv) private_count++;
         request = tab_count++;
         tabs[request] = (browser_tab){ .entries = entries, .at = -1, .priv = priv };
+        if (reopen) recent_restore(&tabs[request]);
+        if (duplicate) {
+            memcpy(entries, hist, hist_n * sizeof(hist_t));
+            tabs[request].at = hist_at;
+            tabs[request].count = hist_n;
+            tabs[request].zoom = root_px;
+        }
     } else if (request == TAB_CLOSE) {
         tab_remove(tab_index);
         request = tab_index < tab_count ? tab_index : tab_count-1;
@@ -6441,7 +6562,7 @@ static int tab_activate(int request) {
     }
     private_tab = next->priv;
     tab_resume = !create && !next->pending;
-    tab_focus = create && !reopen && !tab_url[0];
+    tab_focus = create && !reopen && !duplicate && !tab_url[0];
     next->pending = 0;
     jd_stores[1] = next->session;
     next->session = (jstore){0};
@@ -6449,11 +6570,8 @@ static int tab_activate(int request) {
     hist_n = next->count;
     hist_at = next->at;
     scroll = 0;
-    if (reopen) {
-        push_history(closed_page.text);
-        hist[hist_at].scroll = closed_page.scroll;
-        memset(&closed_page, 0, sizeof(closed_page));
-    } else if (create) push_history(tab_url[0] ? tab_url : START_ADDRESS);
+    root_px = next->zoom ? next->zoom : 16;
+    if (create && !reopen && !duplicate) push_history(tab_url[0] ? tab_url : START_ADDRESS);
     set_address(hist[hist_at].text);
     nav_from[0] = page_referrer[0] = web_referrer_from[0] = 0;
     want_go = hist_go = go_is_post = load_post = go_replace = go_is_refresh = 0;
@@ -6481,6 +6599,12 @@ static int tab_pointer(ui_input *in, int w) {
         return 0;
     }
     int width = tab_width(w), over = tab_at(in, width);
+    if (in->right_pressed && over >= 0) {
+        tab_held = tab_middle = -1;
+        in->right_pressed = 0;
+        tab_menu(over, in->mx, in->my);
+        return 1;
+    }
     int close_hit = over >= 0 && width >= 72 && in->mx >= 5+(over+1)*width-28;
     int close = -1;
     if (in->middle_pressed) tab_middle = over;
@@ -7129,6 +7253,7 @@ int main(int argc, char **argv) {
                     break;
                 }
                 if (letter == 't' && in.key_shift[ki]) tab_request = TAB_REOPEN;
+                else if (letter == 'k' && in.key_shift[ki]) tab_request = TAB_DUPLICATE;
                 else if (k == KEY_PAGE_UP) tab_request = (tab_index+tab_count-1)%tab_count;
                 else if (k == KEY_PAGE_DOWN) tab_request = (tab_index+1)%tab_count;
                 else if (k == '9') tab_request = tab_count - 1;
@@ -7999,6 +8124,10 @@ int main(int argc, char **argv) {
             }
         }
         if (extra) {
+            if (in.right_pressed && ui_hit(&in, bx + field_w + UI_GAP, UI_PAD, 30, UI_BTN_H)) {
+                in.right_pressed = 0;
+                tab_menu(tab_index, in.mx, in.my);
+            }
             if (ui_button(&s, &in, &t, bx + field_w + UI_GAP, UI_PAD, 30, "+"))
                 tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
             bx += 30 + UI_GAP;
