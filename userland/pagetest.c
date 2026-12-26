@@ -621,7 +621,41 @@ static int padded_style(int node, cstyle *out) {
     return 1;
 }
 
+/* A gzip member for "hello " repeated 24 times, both kinds of HTTP
+   framing, and a response limit smaller than the decoded result. */
+static void compressed_reply(void) {
+    static const u8 member[] = {
+        31,139,8,0,0,0,0,0,2,10,203,72,205,201,201,87,200,24,52,36,0,35,93,92,225,144,0,0,0
+    };
+    for (int mode = 0; mode < 3; mode++) {
+        const char *header = mode == 1 ?
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n1d\r\n" :
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 29\r\n\r\n";
+        web_job j;
+        web_job_init(&j);
+        j.cap = 160;
+        j.max = mode == 2 ? j.cap : 16 * 1024 * 1024;
+        j.buf = (char *)malloc(j.cap);
+        if (!j.buf) { ok("room for a compressed response", 0); return; }
+        while (*header) j.buf[j.total++] = *header++;
+        for (u32 i = 0; i < sizeof(member); i++) j.buf[j.total++] = (char)member[i];
+        if (mode == 1) for (const char *p = "\r\n0\r\n\r\n"; *p; p++) j.buf[j.total++] = *p;
+        j.buf[j.total] = 0;
+        j.sh.hlen = j.sh.want = -1;
+        web_shape_of(j.buf, &j.total, 0, &j.sh);
+        web_job_gzip_room(&j, 1);
+        int status = web_read_answer(&j.u, j.buf, j.cap, j.total, &j.sh, &j.r);
+        int good = status == 200 && j.cap <= 320 && j.cap <= j.max;
+        for (int i = 0; good && i < j.r.len; i++) good = j.r.body[i] == "hello "[i % 6];
+        if (mode == 2) ok("gzip stays inside the response limit", good && j.r.truncated && j.r.len < 144);
+        else ok(mode ? "chunked gzip grows only as needed" : "gzip grows only as needed",
+                good && !j.r.truncated && j.r.len == 144);
+        web_job_free(&j);
+    }
+}
+
 int main(void) {
+    compressed_reply();
     puts("a document, and a script on it\n");
 
     /* --- the document itself ---------------------------------------------- */
@@ -2755,6 +2789,9 @@ int main(void) {
             content_of(dom_by_id(&page, "a")), "none");
         oks("an abort before it is made refuses it at once, as AbortError",
             content_of(dom_by_id(&page, "d")), "AbortError true");
+        /* An earlier task finished on its last step. The network reply
+           starts a new task, including the chain of promise reactions. */
+        jd_J.steps = JS_STEP_CAP - 1;
         for (int k = 0; k < 4; k++) jsdom_requests();
         oks("then the reply comes as a Response", content_of(dom_by_id(&page, "a")),
             "200 true application/json https://site.test/api/json?x=1");

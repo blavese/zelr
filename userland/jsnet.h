@@ -1239,6 +1239,13 @@ static void jd_xhr_done(jobj *o, const jd_reply *rp) {
 
 /* An answer handed to the request it is for. */
 static void jd_request_answered(jobj *o, int kind, const jd_reply *rp) {
+    /* Network completion is a new task. Unlike an event listener, a
+       fetch reaction can go straight through js_drain without jd_call.
+       Don't charge it for a previous task or time spent waiting for I/O. */
+    if (!jd_J.nest && !jd_J.draining && !jd_J.co_current && !jd_J.ran_out) {
+        jd_J.steps = 0;
+        jd_J.sig = JS_OK;
+    }
     if (kind == JQ_FETCH) jd_fetch_done(o, rp);
     else jd_xhr_done(o, rp);
     /* A promise settled from here, outside any call into the page, has its

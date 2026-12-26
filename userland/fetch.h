@@ -171,20 +171,24 @@ static inline int wh_gunzip(char *body, int len, int cap, int *cut) {
     if (flg & 2)  at += 2;                                     /* a head sum */
     if (at >= len) return -1;
 
-    u8 *out = (u8 *)malloc((u64)cap);
-    if (!out) return -1;
+    /* The response buffer already has room for the decoded body. Keep
+       only the compressed input aside while inflating into that buffer.
+       Even a tiny script can have a 16 MiB response limit. */
+    int bytes = len - at;
+    u8 *input = (u8 *)malloc((u64)bytes);
+    if (!input) return -1;
+    for (int i = 0; i < bytes; i++) input[i] = p[at + i];
 
     /* Running out of room is not the same as not decoding. What has come
        out by then is the front of the page, so it is kept and the caller is
        told it is short -- which is the difference between reading the top
        of an enormous page and being shown an error instead of it. */
     int got = 0;
-    int err = inf_run(p + at, len - at, out, cap, &got);
-    if (err && err != INF_FULL) { free(out); return -1; }
+    int err = inf_run(input, bytes, (u8 *)body, cap, &got);
+    free(input);
+    if (err && err != INF_FULL) return -1;
     if (err == INF_FULL && cut) *cut = 1;
 
-    for (int i = 0; i < got; i++) body[i] = (char)out[i];
-    free(out);
     return got;
 }
 
@@ -792,7 +796,7 @@ static inline int web_read_answer(const url_t *u, char *buf, int cap, int total,
     /* Undone after the chunks, because the chunking is how it travelled and
        the compression is what it is. */
     char enc[32];
-    if (wh_header(buf, hlen, "content-encoding", enc, sizeof(enc))
+    if (s->want != 0 && wh_header(buf, hlen, "content-encoding", enc, sizeof(enc))
         && w_starts_fold(enc, "gzip")) {
         int room = cap - (int)(r->body - buf) - 1;
         int cut = 0;
@@ -1419,6 +1423,34 @@ static inline int web_job_room(web_job *j, int want) {
     return 1;
 }
 
+static inline void web_job_gzip_room(web_job *j, int whole) {
+    /* Reserve only what a complete gzip member advertises. The trailer
+       is a sizing hint, never permission to grow past the job limit.
+       The inflater still checks every write and reports short output. */
+    char enc[32];
+    if (j->sh.hlen >= 0 && j->sh.want != 0 &&
+        wh_header(j->buf, j->sh.hlen, "content-encoding", enc, sizeof(enc))
+        && w_starts_fold(enc, "gzip")) {
+        int off = j->sh.hlen + j->sh.skip;
+        int n = j->total - off;
+        if (j->sh.chunked) {
+            int d = wh_dechunk(j->buf + off, n);
+            if (d >= 0) {
+                j->sh.chunked = 0;
+                j->total = off + d;
+                n = d;
+            }
+        } else if (j->sh.want >= 0 && j->sh.want < n) n = j->sh.want;
+        int need = j->max;
+        if (whole && n >= 18 && !j->sh.chunked) {
+            const u8 *p = (const u8 *)j->buf + off + n - 4;
+            u32 size = p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+            if (size < (u32)(j->max - off)) need = off + (int)size;
+        }
+        if (need > j->total) web_job_room(j, need - j->total);
+    }
+}
+
 /* What has arrived, taken without waiting: 0 while the answer is still
    coming, 1 once it is whole (in j->r, good until the job's next exchange),
    or a WEB_ERR_. */
@@ -1466,11 +1498,7 @@ static inline int web_job_step(web_job *j) {
     int whole = j->sh.hlen >= 0 && (j->sh.want >= 0 || j->sh.chunked ? web_shape_done(j->buf, j->total, &j->sh) : ended);
     if (!whole && !j->r.truncated) j->r.cut = 1;
     if (!web_keepable(j->buf, whole, &j->sh)) web_job_hangup(j);
-    /* Room to undo its compression in. */
-    char enc[32];
-    if (j->sh.hlen >= 0 && wh_header(j->buf, j->sh.hlen, "content-encoding", enc, sizeof(enc))
-        && w_starts_fold(enc, "gzip"))
-        web_job_room(j, j->max);
+    web_job_gzip_room(j, whole);
     j->r.secure = j->u.secure;
     int rc = web_read_answer(&j->u, j->buf, j->cap, j->total, &j->sh, &j->r);
     if (rc < 0) {
