@@ -494,6 +494,8 @@ static const mitem_t M_SYSTEM[] = {
 static const mitem_t M_GAMES[] = {
     { "Blackjack",    "/bin/blackjack" },
     { "Poker",        "/bin/poker" },
+    { "Roulette",     "/bin/roulette" },
+    { "Solitaire",    "/bin/solitaire" },
 };
 static const mitem_t M_SESSION[] = {
     { "Lock the screen", 0 },

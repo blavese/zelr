@@ -50,6 +50,8 @@ extern const u8 builtin_cputest_start[], builtin_cputest_end[];
 extern const u8 builtin_jsprobe_start[], builtin_jsprobe_end[];
 extern const u8 builtin_blackjack_start[], builtin_blackjack_end[];
 extern const u8 builtin_poker_start[], builtin_poker_end[];
+extern const u8 builtin_roulette_start[], builtin_roulette_end[];
+extern const u8 builtin_solitaire_start[], builtin_solitaire_end[];
 extern const u8 builtin_cardtest_start[], builtin_cardtest_end[];
 extern const u8 builtin_sleeptest_start[], builtin_sleeptest_end[];
 extern const u8 builtin_halfdrawn_start[], builtin_halfdrawn_end[];
@@ -121,6 +123,8 @@ static const program_t PROGRAMS[] = {
     { "jsprobe", builtin_jsprobe_start, builtin_jsprobe_end },
     { "blackjack", builtin_blackjack_start, builtin_blackjack_end },
     { "poker",   builtin_poker_start,   builtin_poker_end   },
+    { "roulette",   builtin_roulette_start,   builtin_roulette_end   },
+    { "solitaire",   builtin_solitaire_start,   builtin_solitaire_end   },
     { "cardtest", builtin_cardtest_start, builtin_cardtest_end },
     { "sleeptest", builtin_sleeptest_start, builtin_sleeptest_end },
     { "halfdrawn", builtin_halfdrawn_start, builtin_halfdrawn_end },

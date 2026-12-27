@@ -22,7 +22,7 @@
  */
 #include "zelr.h"
 #include "ui.h"
-#include "cards.h"
+#include "table.h"
 
 #define PACKS       6
 #define SHOE        (PACKS * 52)
@@ -181,6 +181,7 @@ static void settle(void) {
         else     { last_swing -= insurance; }
         insurance = 0;
     }
+    if (wager > bank) wager=bank;
     state = ST_OVER;
 }
 
@@ -355,11 +356,23 @@ static void deal_round(void) {
        ace is asked about first, because that is where insurance is offered
        and the offer has to come before the peek is acted on. */
     int up = RANK(dealer.card[0]);
-    if (up == R_ACE && bank >= wager / 2) { state = ST_INSURE; return; }
+    if (up == R_ACE && wager>=2 && bank >= wager / 2) { state = ST_INSURE; return; }
     if (up == R_ACE || up >= R_TEN) {
         if (is_blackjack(&dealer)) { hole_shown = 1; settle(); return; }
     }
     if (is_blackjack(&player[0])) { player[0].done = 1; finish_hand(); }
+}
+
+static void deal_or_refill(void) {
+    if (!settled_on_screen()) return;
+    if (!bank) {
+        bank=1000;
+        wager=25;
+        dealer.n=hands=0;
+        reshuffle();
+        state=ST_BET;
+    } else if (wager) deal_round();
+    else wager=bank<25 ? bank : 25;
 }
 
 static void answer_insurance(int take) {
@@ -412,8 +425,8 @@ static void publish(int win) {
 
 /* --- drawing -------------------------------------------------------------- */
 
-#define FELT_DARK  0x0B3A28
-#define FELT_LIT   0x14543A
+#define FELT_DARK  0x082B32
+#define FELT_LIT   0x136658
 
 static void baize(surface *s, int w, int h) {
     /* A cloth rather than a flat green: lighter in the middle, where a lamp
@@ -466,11 +479,11 @@ static void draw_hand(surface *s, const hand *h, int x, int y, int cw, int ch,
     }
 }
 
-static void count_label(surface *s, const hand *h, int x, int y, int upto,
+static int count_label(surface *s, const hand *h, int x, int y, int upto,
                         u32 fg, u32 panel) {
     int now = ticks(), shown = 0;
     for (int i = 0; i < h->n && i < upto; i++) if (h->shown[i] <= now) shown++;
-    if (!shown) return;
+    if (!shown) return 0;
 
     int t, soft;
     value_of(h->card, shown, &t, &soft);
@@ -486,6 +499,7 @@ static void count_label(surface *s, const hand *h, int x, int y, int upto,
     int w = face_w(b, UI_FACE_BOLD) + 14;
     round_rect(s, x, y, w, 22, 6, panel);
     face_centred(s, x, y, w, 22, b, t > 21 ? 0xFF6B6B : fg, UI_FACE_BOLD);
+    return w;
 }
 
 /* A chip, which is a disc with a ring of dashes round it. */
@@ -519,7 +533,7 @@ int main(void) {
     win_want_escape(win);                   /* it has a use for Escape */
 
     rng_start(&r);
-    reshuffle();
+    /* Shuffle on Deal, after mixing in the first input. */
 
     ui_input in;
     memset(&in, 0, sizeof(in));
@@ -547,7 +561,11 @@ int main(void) {
         }
         if (closing) break;
 
+        table_theme(&t);
         baize(&s, w, h);
+        rect(&s,0,h-65,w,65,INK);
+        rect(&s,0,h-65,w,1,0x977D55);
+        if (state==ST_DEALER && settled_on_screen()) settle();
 
         int cw = 62, ch = 88;
         if (w < 640) { cw = 48; ch = 68; }
@@ -571,18 +589,24 @@ int main(void) {
                   "shoe", 0x9FD8BE, UI_FACE_SMALL);
 
         /* --- the dealer ------------------------------------------------- */
+        if (w>=620)
+            face_centred(&s,0,0,w,34,"B L A C K J A C K",BRASS,UI_FACE_BOLD);
         int dy = 58;
         if (dealer.n) {
             int dx = (w - hand_width(&dealer, cw)) / 2;
             face_draw(&s, dx, dy - 22, "Dealer", 0xBFE6D2, UI_FACE_SMALL);
             draw_hand(&s, &dealer, dx, dy, cw, ch, hole_shown ? 99 : 1,
-                      t.accent, 0);
+                      0x285597, 0);
             count_label(&s, &dealer, dx, dy + ch + 6,
                         hole_shown ? dealer.n : 1, 0xFFFFFF,
                         mix(FELT_DARK, 0x000000, 50));
         } else {
-            face_centred(&s, 0, dy + ch / 2 - 10, w, 20,
-                         "Place a bet and deal", 0x6FA88C, UI_FACE_BODY);
+            int mid=(h-65)/2;
+            for(int i=0;i<4;i++)
+                pip(&s,w/2-69+i*46,mid-68,26,i,i==1 || i==2 ? BRASS : MINT);
+            face_centred(&s,0,mid-32,w,36,"Blackjack pays 3 to 2",IVORY,UI_FACE_HEAD);
+            face_centred(&s,0,mid+9,w,24,"Six decks   /   Dealer stands on soft 17",MINT,UI_FACE_BODY);
+            face_centred(&s,0,mid+54,w,26,"Choose chips below or press Enter to deal",BRASS,UI_FACE_BODY);
         }
 
         /* --- the player's hands ----------------------------------------- */
@@ -604,14 +628,14 @@ int main(void) {
             for (int j = 0; j < k; j++) hx += hand_width(&player[j], cw) + gap;
             draw_hand(&s, &player[k], hx, py, cw, ch, 99, t.accent,
                       state == ST_PLAY && k == active && hands > 1);
-            count_label(&s, &player[k], hx, py + ch + 6, player[k].n,
+            int label=count_label(&s, &player[k], hx, py + ch + 6, player[k].n,
                         0xFFFFFF, mix(FELT_DARK, 0x000000, 50));
 
             char bet[24];
             money(player[k].bet, bet, sizeof(bet));
-            face_draw(&s, hx + 54, py + ch + 8, bet, 0xBFE6D2, UI_FACE_SMALL);
+            if (label) face_draw(&s, hx + label + 6, py + ch + 8, bet, 0xBFE6D2, UI_FACE_SMALL);
 
-            if (player[k].verdict) {
+            if (player[k].verdict && settled_on_screen()) {
                 int vw = face_w(player[k].verdict, UI_FACE_BOLD) + 16;
                 u32 col = player[k].payout > player[k].bet ? 0x2E7D52
                         : player[k].payout ? 0x4A4A55 : 0x8C2B2B;
@@ -619,6 +643,13 @@ int main(void) {
                 face_centred(&s, hx, py - 30, vw, 24, player[k].verdict,
                              0xFFFFFF, UI_FACE_BOLD);
             }
+        }
+
+        if (state==ST_PLAY && settled_on_screen() && hands==1 && h>=500) {
+            const char *keys=can_split() ? "H   Hit     S   Stand     D   Double     P   Split     R   Surrender" :
+                can_double() ? "H   Hit     S   Stand     D   Double     R   Surrender" :
+                can_surrender() ? "H   Hit     S   Stand     R   Surrender" : "H   Hit     S   Stand";
+            face_centred(&s,0,py-76,w,30,keys,MINT,UI_FACE_SMALL);
         }
 
         /* --- the controls ------------------------------------------------ */
@@ -655,10 +686,9 @@ int main(void) {
             int rx = w - 16 - bwid * 2 - UI_GAP;
             if (ui_button(&s, &in, &t, rx, by, bwid, "Clear")) wager = 0;
             if (ui_button_primary(&s, &in, &t, rx + bwid + UI_GAP, by,
-                                  bwid, "Deal")
-                && wager > 0 && wager <= bank)
-                deal_round();
-        } else if (state == ST_INSURE) {
+                                  bwid, !bank ? "Refill" : wager ? "Deal" : "Bet 25"))
+                deal_or_refill();
+        } else if (state == ST_INSURE && settled_on_screen()) {
             face_draw(&s, bx, by + 8, "Dealer shows an ace. Insurance?",
                       0xFFFFFF, UI_FACE_BODY);
             int rx = w - 16 - bwid * 2 - UI_GAP;
@@ -681,7 +711,7 @@ int main(void) {
         }
 
         /* --- what just happened ------------------------------------------ */
-        if (state == ST_OVER) {
+        if (state == ST_OVER && settled_on_screen()) {
             const char *said = last_swing > 0 ? "You win"
                              : last_swing < 0 ? "You lose" : "Push";
             char line[48];
@@ -705,7 +735,7 @@ int main(void) {
 
         if (bank <= 0 && state == ST_OVER) {
             face_centred(&s, 0, py - 110, w, 24,
-                         "Out of chips. The house always was going to win.",
+                         "Refill for a fresh stack of play chips.",
                          0xFFD9A0, UI_FACE_BODY);
         }
 
@@ -716,12 +746,12 @@ int main(void) {
             u32 k = in.keys[ki];
             if (k >= 'A' && k <= 'Z') k += 32;
             if (state == ST_BET || state == ST_OVER) {
-                if (k == '\n' || k == ' ') { if (wager > 0 && wager <= bank) deal_round(); }
+                if (k == '\n' || k == ' ') { deal_or_refill(); }
                 else if (k >= '1' && k <= '4') {
                     int v = CHIPS[k - '1'].v;
                     if (wager + v <= bank) wager += v; else wager = bank;
                 } else if (k == 8 || k == 27) wager = 0;
-            } else if (state == ST_INSURE) {
+            } else if (state == ST_INSURE && settled_on_screen()) {
                 if (k == 'y') answer_insurance(1);
                 else if (k == 'n' || k == 27) answer_insurance(0);
             } else if (state == ST_PLAY && settled_on_screen()) {
@@ -733,9 +763,6 @@ int main(void) {
             }
         }
 
-        /* The dealer's draws land on a timer, so the state only moves on
-           once the last of them is on the felt. */
-        if (state == ST_DEALER && settled_on_screen()) settle();
 
         if (ticks() - last_published > 25) {
             last_published = ticks();

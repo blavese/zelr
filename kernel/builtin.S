@@ -283,6 +283,20 @@ builtin_poker_start:
 builtin_poker_end:
 
 .balign 4
+.global builtin_roulette_start
+.global builtin_roulette_end
+builtin_roulette_start:
+.incbin "build/user/roulette.elf.z"
+builtin_roulette_end:
+
+.balign 4
+.global builtin_solitaire_start
+.global builtin_solitaire_end
+builtin_solitaire_start:
+.incbin "build/user/solitaire.elf.z"
+builtin_solitaire_end:
+
+.balign 4
 .global builtin_cardtest_start
 .global builtin_cardtest_end
 builtin_cardtest_start:

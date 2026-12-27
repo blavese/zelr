@@ -20,6 +20,8 @@
 #include "zelr.h"
 #include "cards.h"
 #include "poker.h"
+#include "wheel.h"
+#include "klondike.h"
 
 static int failed, ran;
 
@@ -102,6 +104,12 @@ static void bj(const char *what, const char *hand, int want_total, int want_soft
     int t, s;
     bj_value(c, n, &t, &s);
     ok(what, t == want_total && s == want_soft);
+}
+
+static int different(const void *left,const void *right,unsigned n) {
+    const u8 *a=left,*b=right;
+    for(unsigned i=0;i<n;i++) if(a[i]!=b[i]) return 1;
+    return 0;
 }
 
 int main(void) {
@@ -258,6 +266,60 @@ int main(void) {
         money(-50, m, sizeof(m));     ok("a loss carries its sign",
                                          strcmp(m, "$-50") == 0);
     }
+
+    /* A one-chip wager on any square returns 36 chips in total
+       across the 37 possible spins, including the stake. */
+    int seen[37]={0}, wheel_ok=1, pay_ok=1;
+    for(int i=0;i<37;i++)
+        if(wheel[i]<0 || wheel[i]>36 || seen[wheel[i]]++) wheel_ok=0;
+    for(int b=0;b<BETS;b++) {
+        int sum=0;
+        for(int n=0;n<37;n++) sum+=payout(b,n);
+        if(sum!=36 || (b>0 && payout(b,0))) pay_ok=0;
+    }
+    ok("single-zero wheel covers every pocket once",wheel_ok);
+    ok("all 46 bets return the correct total and only zero wins on zero",pay_ok);
+    ok("roulette boundaries", payout(RED,32)==2 && payout(BLACK,15)==2 &&
+       payout(LOW,18)==2 && payout(HIGH,19)==2 && payout(DOZEN+2,25)==3);
+
+    rng_start(&randomizer);
+    int complete=1, recycled=1;
+    for(int d=0;d<100;d++) {
+        new_deal();
+        int cards[52]={0};
+        for(int p=0;p<=STOCK;p++) {
+            pile *a=&game.p[p];
+            for(int i=0;i<a->n;i++) if(a->card[i]>=52 || cards[a->card[i]]++) complete=0;
+        }
+        for(int i=0;i<52;i++) if(cards[i]!=1) complete=0;
+        for(int j=0;j<25;j++) draw_one();
+        if(game.p[STOCK].n!=24 || game.p[WASTE].n ||
+           different(initial.p[STOCK].card,game.p[STOCK].card,24)) recycled=0;
+        undo();
+        if(game.p[WASTE].n!=24 || game.p[STOCK].n) recycled=0;
+        restart();
+        if(different(&game,&initial,sizeof game)) recycled=0;
+    }
+    ok("100 Klondike deals contain all 52 cards",complete);
+    ok("recycling, undo and replay preserve stock order",recycled);
+    memset(&game,0,sizeof game);
+    game.p[0].n=3; game.p[0].hidden=1;
+    game.p[0].card[1]=MAKE_CARD(R_QUEEN,S_HEART);
+    game.p[0].card[2]=MAKE_CARD(R_JACK,S_SPADE);
+    game.p[1].n=1; game.p[1].card[0]=MAKE_CARD(R_KING,S_CLUB);
+    game.p[2].n=1; game.p[2].card[0]=MAKE_CARD(R_KING,S_DIAMOND);
+    ok("only exposed alternating runs, only kings on empty spaces",
+       !legal(0,0,1) && !legal(0,1,2) && !legal(0,1,3) && legal(1,0,3));
+    ok("move reveals a card and undo covers it again",
+       move_run(0,1,1) && !game.p[0].hidden && game.p[1].n==3);
+    undo();
+    ok("undo restores both piles",game.p[0].hidden==1 && game.p[1].n==1);
+    memset(&game,0,sizeof game);
+    for(int suit=0;suit<4;suit++) {
+        game.p[suit].n=13;
+        for(int j=0;j<13;j++) game.p[suit].card[j]=MAKE_CARD((24-j)%13,suit);
+    }
+    ok("auto-finish builds four complete foundations",finish_game() && score()==52);
 
     puts(failed ? "CARDTEST_FAIL\n" : "CARDTEST_PASS\n");
     return failed;

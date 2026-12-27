@@ -1623,6 +1623,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        b'<input type="radio" name="pick" value="new">New '
                        b'<input type="radio" name="keep" value="yes" checked>Keep '
                        b'<input type="checkbox" name="extra" value="yes">Extra'
+                       b'<button type="submit" name="choice" value="one">First</button>'
+                       b'<button type="submit" name="choice" value="two">Second</button>'
                        b'</form></body></html>')
         elif path == "/said":
             self._said("get", query)

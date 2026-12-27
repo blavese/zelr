@@ -1065,6 +1065,12 @@ static void field_set_value(int el, const char *v) {
    may name a form anywhere and nest one nowhere, and the enclosing element
    is what the markup actually says. */
 static int form_of(int el) {
+    if (el<0 || el>=doc.count) return -1;
+    const char *id=dom_attr(&doc,el,"form");
+    if (id) {
+        int owner=*id ? dom_by_id(&doc,id) : -1;
+        return owner>=0 && doc.nodes[owner].tag==T_FORM ? owner : -1;
+    }
     while (el >= 0) {
         if (doc.nodes[el].kind == DN_ELEMENT && doc.nodes[el].tag == T_FORM)
             return el;
@@ -1447,14 +1453,14 @@ static void form_pair(char *out, int cap, int *at, const char *name, const char 
     url_encode_into(out, cap, at, value);
 }
 
-static int form_query(int form, char *out, int cap) {
+static int form_query(int form, int sender, char *out, int cap) {
     int at = 0;
     out[0] = 0;
     for (int i = 0; i < doc.count; i++) {
         if (doc.nodes[i].kind != DN_ELEMENT) continue;
 
         int ck = lay_control_kind(&doc, i);
-        if (ck == CTL_NONE || ck == CTL_BUTTON) continue;
+        if (ck == CTL_NONE || (ck == CTL_BUTTON && i != sender)) continue;
         if (form_of(i) != form || dom_attr(&doc, i, "disabled")) continue;
 
         const char *name = dom_attr(&doc, i, "name");
@@ -1464,7 +1470,10 @@ static int form_query(int form, char *out, int cap) {
         /* Copied out before anything else is read: the value of a textarea
            comes back in a buffer that the next read of any label reuses. */
         char keep[1024];
-        if (ck == CTL_SELECT) {
+        if (ck == CTL_BUTTON) {
+            const char *value = dom_attr(&doc, i, "value");
+            w_copy(keep, sizeof(keep), value ? value : "", sizeof(keep));
+        } else if (ck == CTL_SELECT) {
             if (dom_attr(&doc, i, "multiple")) {
                 for (int j = i; (j = next_option(i, j)) >= 0;)
                     if (dom_attr(&doc, j, "selected") && !option_locked(i, j))
@@ -1487,14 +1496,20 @@ static int form_query(int form, char *out, int cap) {
     return at;
 }
 
-static void submit_form(int form) {
+static void submit_from(int form, int sender) {
     if (form < 0) return;
 
     char query[sizeof(post_body)];
-    form_query(form, query, (int)sizeof(query));
+    form_query(form, sender, query, (int)sizeof(query));
 
     const char *action = dom_attr(&doc, form, "action");
     const char *method = dom_attr(&doc, form, "method");
+    if (sender >= 0) {
+        const char *a = dom_attr(&doc, sender, "formaction");
+        const char *m = dom_attr(&doc, sender, "formmethod");
+        if (a) action = a;
+        if (m) method = m;
+    }
     int post = method && lay_same_fold(method, "post");
 
     /* A form with no action goes back to the page it is on, which is what
@@ -1529,6 +1544,22 @@ static void submit_form(int form) {
         }
     }
     want_go = 1;
+}
+
+static void submit_form(int form) { submit_from(form, -1); }
+
+static int submit_button(int node) {
+    if (lay_control_kind(&doc, node) != CTL_BUTTON) return 0;
+    const char *type = dom_attr(&doc, node, "type");
+    return !type || (!lay_same_fold(type, "reset") && !lay_same_fold(type, "button"));
+}
+
+/* Click handlers may remove a control, disable it or change its form. */
+static void button_default(int node) {
+    if (node < 0 || node >= doc.count || !submit_button(node) ||
+        dom_attr(&doc, node, "disabled")) return;
+    int f = form_of(node);
+    if (f >= 0 && !jsdom_submitting(f)) submit_from(f, node);
 }
 
 /* What the page's own scripts did, for the status line to mention. */
@@ -4703,6 +4734,8 @@ static int show_history(int width) {
  * in a list under the bar: up and down choose, return goes, a click goes.
  * Read from the disk once each time the bar is given the keyboard. */
 #define SUGGEST_MAX 6
+static const char *switch_address(int i);
+static int sg_tab[SUGGEST_MAX], sg_bookmark[SUGGEST_MAX];
 static char sg_addr[SUGGEST_MAX][URL_TEXT];
 static char sg_title[SUGGEST_MAX][100];
 static int  sg_n, sg_at = -1, sg_read;
@@ -4745,6 +4778,8 @@ static void sg_offer(const char *typed, const char *addr, int an, const char *tt
     int k = 0;
     for (; k < tn && k < (int)sizeof(sg_title[0]) - 1; k++) sg_title[sg_n][k] = ttl[k];
     sg_title[sg_n][k] = 0;
+    sg_tab[sg_n] = -1;
+    sg_bookmark[sg_n] = 0;
     sg_n++;
 }
 
@@ -4752,13 +4787,25 @@ static void suggest_find(const char *typed) {
     w_copy(sg_for, sizeof(sg_for), typed, sizeof(sg_for));
     sg_n = 0;
     sg_at = -1;
+    for (int i = 0; i < tab_count && sg_n < SUGGEST_MAX; i++) {
+        if (i == tab_index || tabs[i].priv != private_tab) continue;
+        const char *url = switch_address(i);
+        if (w_starts_fold(url, "about:")) continue;
+        int before = sg_n;
+        sg_offer(typed, url, w_len(url), tabs[i].name, w_len(tabs[i].name));
+        if (sg_n > before) sg_tab[before] = i;
+    }
+    /* Neither read regular history nor print private matches to serial. */
+    if (private_tab) return;
     if (!sg_read) { bm_read(); hs_read(); sg_read = 1; }
     for (int a = 0; a < bm_len && sg_n < SUGGEST_MAX; ) {
         int e = a;
         while (e < bm_len && bm_text[e] != '\n') e++;
         int t = a;
         while (t < e && bm_text[t] != '\t') t++;
+        int before = sg_n;
         sg_offer(typed, bm_text + a, t - a, bm_text + (t < e ? t + 1 : e), t < e ? e - t - 1 : 0);
+        if (sg_n > before) sg_bookmark[before] = 1;
         a = e + 1;
     }
     hs_line l;
@@ -4768,7 +4815,7 @@ static void suggest_find(const char *typed) {
        line (historycheck); not as "browser: ", which is a page that finished
        arriving to anything counting them (sitecheck took a suggestion for
        the next page). */
-    if (sg_n) {
+    if (sg_n && remember_visits && sg_tab[0]<0) {
         puts("browser bar: suggests ");
         putn(sg_n);
         for (int i = 0; i < sg_n; i++) { puts(i ? " | " : ": "); puts(sg_addr[i]); }
@@ -4783,14 +4830,23 @@ static void suggest_clear(void) {
     sg_read = 0;
 }
 
+static int suggest_switch(int row) {
+    int i = sg_tab[row];
+    if (i < 0 || i >= tab_count || tabs[i].priv != private_tab ||
+        !w_same(switch_address(i), sg_addr[row])) return 0;
+    tab_request = i;
+    suggest_clear();
+    return 1;
+}
+
 static int suggest_row_at(int mx, int my) {
-    int y0 = UI_PAD + UI_BTN_H + 2;
+    int y0 = TOOLBAR_H + 1;
     if (!sg_n || mx < sg_bar_x || mx >= sg_bar_x + sg_bar_w || my < y0 || my >= y0 + sg_n * SUGGEST_ROW) return -1;
     return (my - y0) / SUGGEST_ROW;
 }
 
 static void draw_suggestions(surface *s, const ui_theme *t) {
-    int x = sg_bar_x, y = UI_PAD + UI_BTN_H + 2, w = sg_bar_w, h = sg_n * SUGGEST_ROW + 2;
+    int x = sg_bar_x, y = TOOLBAR_H, w = sg_bar_w, h = sg_n * SUGGEST_ROW + 2;
     rect(s, x, y, w, h, t->stroke);
     rect(s, x + 1, y + 1, w - 2, h - 2, t->well);
     int fh = face_h(UI_FACE_BODY);
@@ -4803,7 +4859,12 @@ static void draw_suggestions(surface *s, const ui_theme *t) {
         }
         int tx = x + UI_PAD, ty = ry + (SUGGEST_ROW - fh) / 2;
         const char *name = sg_title[i][0] ? sg_title[i] : sg_addr[i];
-        int half = w / 2;
+        const char *kind = sg_tab[i] >= 0 ? "Switch tab" : sg_bookmark[i] ? "Bookmark" : "History";
+        int badge = w > 390 || sg_tab[i] >= 0 ? 86 : 0;
+        if (badge) face_draw_clip(s, tx, ty+1, tx, tx+badge-4, kind,
+                                  dim, UI_FACE_SMALL);
+        tx += badge;
+        int half = (w+badge) / 2;
         face_draw_clip(s, tx, ty, tx, x + half - 8, name, fg, UI_FACE_BODY);
         face_draw_clip(s, x + half, ty, x + half, x + w - UI_PAD, sg_addr[i], dim, UI_FACE_BODY);
     }
@@ -6042,12 +6103,12 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                 /* The edge is the shape in the line colour with the inside
                    drawn on top of it a pixel in, which is how everything
                    else here draws a hairline round a curve. */
-                u32 line = (it->bt || it->br || it->bb || it->bl) ? it->border
+                u32 line = !focused && (it->bt || it->br || it->bb || it->bl) ? it->border
                                                                   : edge;
                 ui_round(s, x, sy, w, h, rad, line, 255);
                 ui_round(s, x + 1, sy + 1, w - 2, h - 2, rad - 1, inside, 255);
             } else {
-                u32 line = (it->bt || it->br || it->bb || it->bl) ? it->border
+                u32 line = !focused && (it->bt || it->br || it->bb || it->bl) ? it->border
                                                                   : edge;
                 rect(s, x, sy, w, h, inside);
                 rect(s, x, sy, w, 1, line);
@@ -6358,8 +6419,7 @@ static void pick_draw(surface *s, const ui_theme *t, ui_input *in) {
 /* Tab: the keyboard to the next field drawn on the page after the one that
    has it -- something to type in or tick -- from the top when none has it
    or the last is passed. Where it is drawn, so the page can be scrolled to
-   it, or -1 when the page has none. Buttons are passed over:
-   nothing here presses one from the keyboard yet. */
+   it, or -1 when the page has none. Buttons share the pointer activation path. */
 static int tab_next(int backwards) {
     int i = focus_node >= 0 ? focus_node : page_active;
     if (i < 0 || i >= doc.count) i = backwards ? 0 : -1;
@@ -6368,12 +6428,13 @@ static int tab_next(int backwards) {
         if (i < 0) i = doc.count-1;
         if (i >= doc.count) i = 0;
         int ck = lay_control_kind(&doc, i);
-        if (ck != CTL_TEXT && ck != CTL_PASSWORD && ck != CTL_AREA && ck != CTL_CHECK && ck != CTL_RADIO && ck != CTL_SELECT)
+        if (ck != CTL_TEXT && ck != CTL_PASSWORD && ck != CTL_AREA && ck != CTL_CHECK && ck != CTL_RADIO && ck != CTL_SELECT && ck != CTL_BUTTON)
             continue;
         const char *tab = dom_attr(&doc, i, "tabindex");
         if (dom_attr(&doc, i, "disabled") || (tab && *tab == '-')) continue;
         for (int k = 0; k < page.nitems; k++)
-            if (page.items[k].kind == LK_FIELD && page.items[k].node == i) {
+            if (page.items[k].node == i && (page.items[k].kind == LK_FIELD ||
+                                            (ck == CTL_BUTTON && lay_button_box(&doc,i)))) {
                 give_focus(i);
                 return page.items[k].y;
             }
@@ -6391,7 +6452,8 @@ static int follow_page_focus(void) {
     int was = page_active;
     page_active = a;
     int ck = a >= 0 && a < doc.count ? lay_control_kind(&doc, a) : CTL_NONE;
-    if (ck == CTL_TEXT || ck == CTL_PASSWORD || ck == CTL_AREA || ck == CTL_SELECT) focus_control(a);
+    if (ck == CTL_TEXT || ck == CTL_PASSWORD || ck == CTL_AREA || ck == CTL_SELECT || ck == CTL_BUTTON ||
+        ck == CTL_CHECK || ck == CTL_RADIO) focus_control(a);
     else if (focus_node >= 0 && focus_node == was) focus_control(-1);
     return 1;
 }
@@ -6447,7 +6509,13 @@ static void set_search(const char *what) {
 /* What was typed: somewhere to go, or something to look for. A path, as
    Files hands one over or a person types it, is a file on this machine. */
 static void go_or_search(const char *typed) {
-    while (*typed == ' ') typed++;
+    char clean[URL_TEXT];
+    while (*typed && (unsigned char)*typed <= 32) typed++;
+    w_copy(clean, sizeof(clean), typed, sizeof(clean));
+    int n = w_len(clean);
+    while (n && (unsigned char)clean[n-1] <= 32) clean[--n] = 0;
+    typed = clean;
+    if (!n) { set_address(START_ADDRESS); return; }
     if (w_same_fold(typed, OPTIONS_ADDRESS) || w_same_fold(typed, START_ADDRESS) || w_starts_fold(typed, HISTORY_ADDRESS)) set_address(typed);
     else if (typed[0] == '/' && typed[1] != '/') {
         char full[URL_TEXT];
@@ -8263,7 +8331,17 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (bar.focused) {
-                if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'a') {
+                if (k=='\t') {
+                    if (sg_n) {
+                        sg_at=(sg_at+(in.key_shift[ki] ? (sg_at<0 ? 0 : -1) : 1)+sg_n)%sg_n;
+                    } else {
+                        bar.focused=bar_fresh=0;
+                        if (hist_at>=0) set_address(hist[hist_at].text);
+                        int y=tab_next(in.key_shift[ki]);
+                        if (y>=0 && (y<scroll || y>scroll+view_h-40)) scroll=y-view_h/3;
+                    }
+                    dirty=1;
+                } else if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'a') {
                     bar_fresh = 1;
                     bar.cursor = bar.len;
                     dirty = 1;
@@ -8282,7 +8360,10 @@ int main(int argc, char **argv) {
                 } else if (k == '\n') {
                     bar.focused = 0;
                     bar_fresh = 0;
-                    if (sg_at >= 0 && sg_at < sg_n) set_address(sg_addr[sg_at]);
+                    if (sg_at >= 0 && sg_at < sg_n) {
+                        if (suggest_switch(sg_at)) { dirty = 1; break; }
+                        set_address(sg_addr[sg_at]);
+                    }
                     suggest_clear();
                     /* A sentence rather than an address is something to
                        look for, which is what an address bar has meant for
@@ -8332,6 +8413,11 @@ int main(int argc, char **argv) {
                         if (!pick_layout(view_x, view_y, view_w, view_h)) picker = -1;
                         else if (k != ' ' && k != '\n') pick_key(k, view_w-2*UI_PAD);
                     }
+                } else if (ck == CTL_BUTTON) {
+                    int node = focus_node;
+                    if ((k == ' ' || k == '\n') && !KEY_CTRL(raw) &&
+                        !jsdom_click_with(node, 0, 0, 0, in.key_shift[ki]))
+                        button_default(node);
                 } else if (k == '\n' && ck != CTL_AREA) {
                     /* Return in a field sends the form it is in, which is
                        how a search box has always worked and the only way
@@ -8340,7 +8426,14 @@ int main(int argc, char **argv) {
                     focus_control(-1);
                     /* The page hears of it first, and may send it its own
                        way instead (jsdom.h, jsdom_submitting). */
-                    if (!jsdom_submitting(f)) submit_form(f);
+                    int sender = -1;
+                    for (int j = 0; f >= 0 && j < doc.count; j++)
+                        if (submit_button(j) && form_of(j) == f) { sender = j; break; }
+                    if (sender < 0) {
+                        if (f >= 0 && !jsdom_submitting(f)) submit_form(f);
+                    } else if (!dom_attr(&doc, sender, "disabled") &&
+                               !jsdom_click_with(sender, 0, 0, 0, 0))
+                        button_default(sender);
                 } else if (ck == CTL_CHECK || ck == CTL_RADIO) {
                     if (k == ' ' && activate_choice(focus_node, ck)) {
                         jsdom_toggled(focus_node);
@@ -8774,7 +8867,8 @@ int main(int argc, char **argv) {
            the third its paragraph, and the release after either keeps it. */
         static int clicks, click_tick, click_x, click_y;
         int dbl_node = -1;
-        if (in.pressed && !menu_on && in.my > view_y && in.my < view_y + view_h
+        if (in.pressed && !menu_on && !(bar.focused && suggest_row_at(in.mx,in.my)>=0)
+            && in.my > view_y && in.my < view_y + view_h
             && in.mx > view_x && in.mx < view_x + view_w) {
             int now = ticks();
             int near = (dx - click_x) * (dx - click_x) + (dy - click_y) * (dy - click_y) <= 25;
@@ -8865,12 +8959,14 @@ int main(int argc, char **argv) {
             int row = suggest_row_at(in.mx, in.my);
             if (row >= 0) {
                 in.released = 0;
-                set_address(sg_addr[row]);
-                suggest_clear();
+                if (!suggest_switch(row)) {
+                    set_address(sg_addr[row]);
+                    suggest_clear();
+                    push_history(address);
+                    want_load = 1;
+                }
                 bar.focused = 0;
                 bar_fresh = 0;
-                push_history(address);
-                want_load = 1;
                 dirty = 1;
             }
         }
@@ -8952,18 +9048,8 @@ int main(int argc, char **argv) {
                     give_focus(node_under);
                     pick_open(node_under);
                 } else if (ck == CTL_BUTTON) {
-                    const char *t = dom_attr(&doc, node_under, "type");
-                    /* The page's keyboard goes to the button; the browser
-                       has nothing to type into. */
-                    focus_control(-1);
-                    jsdom_focused(node_under);
-                    page_active = node_under;
-                    /* A plain button is the page's; only a submit button
-                       sends its form, once the page has heard of it. */
-                    int f = form_of(node_under);
-                    if (!(t && (lay_same_fold(t, "reset") || lay_same_fold(t, "button")))
-                        && !jsdom_submitting(f))
-                        submit_form(f);
+                    give_focus(node_under);
+                    button_default(node_under);
                 } else {
                     int same = focus_node == node_under && focus_field.focused;
                     if (!same) give_focus(node_under);

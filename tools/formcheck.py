@@ -413,7 +413,7 @@ def main():
             vm.type("http://%s/radios\n" % srv.host)
             c.add("the keyboard form loads", vm.wait_serial("/radios -- radio keys --", timeout=30))
             srv.forget()
-            for key in ("tab", "tab", "spc", "tab", "spc", "tab", "spc", "ret"):
+            for key in ("tab", "tab", "spc", "tab", "spc", "tab", "spc", "tab", "tab", "ret"):
                 mon.send("sendkey " + key, settle=0.4)
             for _ in range(60):
                 if srv.received():
@@ -425,6 +425,8 @@ def main():
             c.add("Space selects only the new radio in its group",
                   "pick=new" in pairs and "pick=old" not in pairs)
             c.add("Space keeps a selected radio checked", "keep=yes" in pairs)
+            c.add("Tab and Enter send only the selected submit button",
+                  "choice=two" in pairs and "choice=one" not in pairs)
             c.add("Space still toggles a checkbox", "extra=yes" in pairs)
         finally:
             vm.stop()

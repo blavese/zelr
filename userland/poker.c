@@ -31,6 +31,7 @@
 #include "ui.h"
 #include "cards.h"
 #include "poker.h"
+#include "table.h"
 
 #define SEATS       4
 #define START_STACK 1000
@@ -210,7 +211,7 @@ static void finish(void) {
     int standing = 0, who = -1;
     for (int i = 0; i < SEATS; i++) if (!tbl[i].out) { standing++; who = i; }
 
-    state = (standing <= 1) ? PS_GAMEOVER : PS_OVER;
+    state = (standing <= 1 || tbl[0].out) ? PS_GAMEOVER : PS_OVER;
     if (state == PS_GAMEOVER)
         note_headline(who == 0 ? "You have all the chips."
                                : "You are out of chips.");
@@ -389,10 +390,13 @@ static void act_call(int i) {
    and it does not reopen the betting for anyone who already called -- which
    is why `acted` is only cleared when the raise was a full one. */
 static void act_raise(int i, int to) {
+    if (tbl[i].acted) { act_call(i); return; }
     int most = tbl[i].street_bet + tbl[i].stack;
     if (to > most) to = most;
     if (to <= level) { act_call(i); return; }
 
+    if (to < level+min_raise && to<most)
+        to = most<level+min_raise ? most : level+min_raise;
     int full = (to - level) >= min_raise;
     int had = tbl[i].stack;
     commit(i, to);
@@ -568,8 +572,8 @@ static void new_game(void) {
 
 /* --- drawing ---------------------------------------------------------------- */
 
-#define FELT_DARK 0x0A3326
-#define FELT_LIT  0x145B40
+#define FELT_DARK 0x0A303C
+#define FELT_LIT  0x13695E
 #define RAIL      0x3A2418
 
 static int cards_landed(void) {
@@ -600,7 +604,7 @@ static int cards_landed(void) {
  * was a speed one. Mixing two colours once and storing the answer is the
  * same picture for a fraction of the work. */
 static void table_felt(surface *s, int w, int h) {
-    rect(s, 0, 0, w, h, 0x14100C);
+    rect(s, 0, 0, w, h, INK);
 
     int m = 22;
     int bot = h - 150;
@@ -673,7 +677,22 @@ int main(void) {
         }
         if (closing) break;
 
+        table_theme(&t);
         table_felt(&s, w, h);
+        face_draw(&s,62,43,"Texas Hold'em",BRASS,UI_FACE_HEAD);
+        face_draw(&s,62,73,board_n==0 ? "Pre-flop" : board_n==3 ? "Flop" :
+                  board_n==4 ? "Turn" : "River",MINT,UI_FACE_BODY);
+        if (cards_landed() && !tbl[0].folded && !tbl[0].out && tbl[0].hole[0]>=0) {
+            int c[7]={tbl[0].hole[0],tbl[0].hole[1]};
+            for(int j=0;j<board_n;j++) c[j+2]=board[j];
+            const char *rank=board_n>=3 ? HAND_SHORT[HAND_CAT(eval_best(c,board_n+2))] :
+                RANK(c[0])==RANK(c[1]) ? "Pocket pair" :
+                SUIT(c[0])==SUIT(c[1]) ? "Suited" : "Offsuit";
+            face_draw(&s,26,h-125,"Your hand",MINT,UI_FACE_SMALL);
+            face_draw(&s,26,h-104,rank,IVORY,UI_FACE_BOLD);
+        }
+        face_draw(&s,w-195,48,"Hand",MINT,UI_FACE_SMALL);
+        table_num(&s,w-142,43,60,24,hand_no,IVORY,UI_FACE_BOLD);
 
         int cw = 54, ch = 76;
         int now = ticks();
@@ -733,7 +752,7 @@ int main(void) {
                     } else if (reveal) {
                         card_face(&s, cx, y, cw, ch, p->hole[k]);
                     } else {
-                        card_back(&s, cx, y, cw, ch, t.accent);
+                        card_back(&s, cx, y, cw, ch, 0x325A94);
                     }
                 }
             }
@@ -742,7 +761,7 @@ int main(void) {
             int pw = cw * 2 + 6;
             int py = y + ch + 6;
             u32 plate = (turn == i && state == PS_ACT)
-                      ? mix(t.accent, 0x000000, 35)
+                      ? 0x69502C
                       : mix(FELT_DARK, 0x000000, 55);
             round_rect(&s, x, py, pw, 38, 8, plate);
             if (turn == i && state == PS_ACT)
@@ -767,13 +786,13 @@ int main(void) {
                seat now has a side -- the label out from the table, the
                chips in towards the middle, which is where chips go. */
             int label_y, chip_x, chip_y;
-            if (i == 2)      { label_y = py + 44;  chip_x = x + pw / 2;
-                               chip_y = py + 82; }
-            else if (i == 0) { label_y = y - 62;   chip_x = x + pw / 2;
-                               chip_y = y - 30; }
+            if (i == 2)      { label_y = y + 20;  chip_x = x - 70;
+                               chip_y = y + 58; }
+            else if (i == 0) { label_y = y + 20;   chip_x = x - 70;
+                               chip_y = y + 58; }
             else if (i == 1) { label_y = y - 26;   chip_x = x + pw + 26;
                                chip_y = y + ch / 2; }
-            else             { label_y = y - 26;   chip_x = x - 30;
+            else             { label_y = y - 26;   chip_x = x - 84;
                                chip_y = y + ch / 2; }
 
             const char *tag = 0;
@@ -786,7 +805,7 @@ int main(void) {
             }
             if (tag) {
                 int sw = face_w(tag, UI_FACE_SMALL) + 14;
-                int lx = x + pw / 2 - sw / 2;
+                int lx = (i==0 || i==2) ? x+pw+14 : x + pw / 2 - sw / 2;
                 if (lx < 4) lx = 4;
                 if (lx + sw > w - 4) lx = w - 4 - sw;
                 round_rect(&s, lx, label_y, sw, 20, 6, tag_bg);
@@ -801,6 +820,10 @@ int main(void) {
         int owed = level - tbl[0].street_bet;
         int my_turn = (state == PS_ACT && turn == 0 && cards_landed());
 
+        if (my_turn && w>=800) {
+            face_draw(&s,w-215,h-119,"Your turn",BRASS,UI_FACE_BOLD);
+            face_draw(&s,w-215,h-94,owed>0 ? "F   Fold     C   Call" : "F   Fold     C   Check",MINT,UI_FACE_SMALL);
+        }
         if (my_turn) {
             int most = tbl[0].street_bet + tbl[0].stack;
             int least = level + min_raise;
@@ -824,7 +847,7 @@ int main(void) {
             }
             if (ui_button(&s, &in, &t, 112, by2, 132, cl)) act_call(0);
 
-            if (most > level) {
+            if (most > level && !tbl[0].acted) {
                 int slx = 260, slw = w - 260 - 190;
                 if (slw < 80) slw = 80;
                 raise_to = ui_slider(&s, &in, &t, slx, by2 + 6, slw,
@@ -832,7 +855,7 @@ int main(void) {
 
                 /* The three bets anybody actually makes, so the slider is
                    for the fourth. */
-                int qy = by2 - 30;
+                int qy = by2 - 34;
                 if (ui_button(&s, &in, &t, slx, qy, 58, "Min")) raise_to = least;
                 if (ui_button(&s, &in, &t, slx + 64, qy, 58, "Half"))
                     raise_to = level + pot / 2;

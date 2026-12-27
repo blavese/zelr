@@ -45,7 +45,6 @@ MENU_LEFT = DOCK_SIDE
 # Games did not exist until there was a game to put in it. Where it and
 # Blackjack are is read out of wm.c, as the launcher's height is.
 GAMES_ROW, BLACKJACK_AT = launcher_where("Blackjack")
-MENU_PANEL = (0xF4, 0xF4, 0xF7)
 
 
 def menu_rows():
@@ -102,7 +101,7 @@ def main():
     build_once()
     c = Checks("the card games")
 
-    vm = Guest(DISK, memory=256)
+    vm = Guest(DISK, memory=256, extra=["-audio", "none"])
     try:
         vm.wait_boot()
         vm.type("desktop\n")
@@ -120,12 +119,14 @@ def main():
         mon.click(*rail_row(GAMES_ROW))
         time.sleep(1.2)
         w, h, px, shot = mon.screen("gm-menu")
-        pane = (MENU_LEFT + MENU_PAD + MENU_RAIL, menu_top() + MENU_PAD,
-                MENU_LEFT + MENU_W - MENU_PAD,
-                menu_top() + MENU_PAD + 2 * MENU_ITEM)
+        # Glass varies with the wallpaper. Check the ink of each game
+        # label in its own row, away from the divider and wallpaper.
         from harness import count_near
-        c.add("the launcher has a Games row with something under it",
-              count_near(px, w, pane, MENU_PANEL, 6) > 3000, shot)
+        for label in ("Blackjack", "Poker", "Roulette", "Solitaire"):
+            category, row = launcher_where(label)
+            x, y = pane_row(row)
+            ink = count_near(px, w, (x-36, y-10, x+65, y+10), (32,32,40), 28)
+            c.add("Games lists " + label, category == GAMES_ROW and ink > 28, shot)
 
         # --- blackjack ---------------------------------------------------
         #

@@ -191,21 +191,17 @@ static inline void pip(surface *s, int cx, int cy, int size, int suit, u32 c) {
         break;
 
     case S_SPADE:
-        tri(s, cx, cy - h, cx - h, cy + q, cx + h, cy + q, c);
-        disc(s, cx - q, cy + q - 1, q + 1, c);
-        disc(s, cx + q, cy + q - 1, q + 1, c);
-        /* The stem, which is what tells a spade from a heart upside down at
-           a glance: it flares at the bottom. */
-        rect(s, cx - 1, cy + q, 3, h - q, c);
-        tri(s, cx, cy + q + 1, cx - q - 1, cy + h, cx + q + 1, cy + h, c);
+        tri(s, cx, cy-h, cx-h+1, cy+1, cx+h-1, cy+1, c);
+        disc(s, cx-q, cy+1, q, c);
+        disc(s, cx+q, cy+1, q, c);
+        tri(s, cx, cy, cx-q+1, cy+h, cx+q-1, cy+h, c);
         break;
 
     default: /* clubs */
-        disc(s, cx, cy - q - 1, q + 1, c);
-        disc(s, cx - q - 1, cy + q - 1, q + 1, c);
-        disc(s, cx + q + 1, cy + q - 1, q + 1, c);
-        rect(s, cx - 1, cy, 3, h, c);
-        tri(s, cx, cy + q, cx - q - 1, cy + h, cx + q + 1, cy + h, c);
+        disc(s, cx, cy-q, q, c);
+        disc(s, cx-q, cy+1, q, c);
+        disc(s, cx+q, cy+1, q, c);
+        tri(s, cx, cy, cx-q+1, cy+h, cx+q-1, cy+h, c);
         break;
     }
 }
@@ -236,10 +232,10 @@ static inline void card_face(surface *s, int x, int y, int w, int h, int card) {
     int rw = face_w(r, face);
 
     face_draw(s, x + 5, y + 4, r, ink, face);
-    pip(s, x + 5 + rw / 2, y + 4 + face_h(face) + w / 11, w / 5, SUIT(card), ink);
+    pip(s, x + 5 + rw / 2, y + 4 + face_h(face) + w / 12, w / 6, SUIT(card), ink);
 
     /* The middle, at whatever is left after the corners. */
-    pip(s, x + w / 2, y + h / 2, w * 2 / 5, SUIT(card), ink);
+    pip(s, x + w / 2, y + h / 2, w * 3 / 8, SUIT(card), ink);
 
     /* And the corner again, the other way up. Drawn as the same two calls
        mirrored through the centre rather than as a rotated glyph, because
@@ -258,20 +254,14 @@ static inline void card_back(surface *s, int x, int y, int w, int h,
        two sets of diagonals across the inner panel and clipped to it by
        being drawn only where the panel is. */
     u32 ink = mix(accent, 0x000000, 60);
-    for (int i = -h; i < w; i += 7) {
-        for (int k = 0; k < 2; k++) {
-            int step = 0;
-            int px = x + 4 + i, py = y + 4;
-            while (px >= x + 4 && px < x + w - 4 && py < y + h - 4) {
-                if (px >= x + 5 && py >= y + 5)
-                    rect(s, px, py, 1, 1, ink);
-                px += k ? -1 : 1;
-                py++;
-                step++;
-                if (step > h) break;
-            }
-        }
+    for (int j=6; j<h-6; j++) {
+        for (int i=6+j%8; i<w-6; i+=8) rect(s,x+i,y+j,1,1,ink);
+        for (int i=6+(8-j%8)%8; i<w-6; i+=8) rect(s,x+i,y+j,1,1,ink);
     }
+    int r=w/5;
+    disc(s,x+w/2,y+h/2,r+1,0xEACB8A);
+    disc(s,x+w/2,y+h/2,r,ink);
+    pip(s,x+w/2,y+h/2,r,S_DIAMOND,0xEACB8A);
 }
 
 /* A ring around something, and nothing inside it.

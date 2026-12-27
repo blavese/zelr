@@ -412,7 +412,13 @@ otherwise. The right button opens a menu of what can be done with what is
 under it: a link opened, opened in a window of its own, its address copied
 or what it links to saved; a picture opened, its address copied or saved;
 and the page itself, back, forward, reloaded, saved or its address copied.
-Ctrl+L selects the address. Ctrl+C copies it and Ctrl+X cuts it.
+Ctrl+L selects the address. Type part of a page title or URL. Tab and
+Shift+Tab cycle through matches. Enter on a Switch tab result activates
+the existing tab. Private suggestions are limited to other private tabs.
+On a page, Tab moves between form controls and Enter or Space activates a
+focused button. Forms send the selected button's name and value.
+
+In the address bar, Ctrl+C copies the address and Ctrl+X cuts it.
 Ctrl++ and Ctrl+- change the text size. Ctrl+0 resets it.
 Ctrl+G starts a page search and repeats it. Ctrl+Shift+G goes back a match.
 Escape closes the search. F5 or Ctrl+R reloads the current page even if you
@@ -1799,7 +1805,27 @@ before or after. A song played from the list is followed by the next; R
 makes the list go round, and S plays it in a shuffled order, each song once
 before any twice.
 
-**Two card games**, which are one program each and a pile of shared rules.
+**Games** offers four offline games. Chips are for play only and reset
+when the game closes.
+
+In Solitaire, draw one card with Space or click the stock. Click an exposed
+card, then a highlighted destination, or drag the card between piles.
+Build down in alternating colours and start empty columns with kings.
+Click a top card twice to send it to its suit, starting with aces. U undoes
+a move. H hints at a legal move. Replay repeats the deal and N shuffles
+a new one. Finish completes a cleared tableau with an empty stock and at
+most one waste card.
+
+Roulette uses a single-zero wheel. Choose a chip, click one or more bets
+and press Space to spin. Right-click a bet to remove it, or use Clear to
+remove all bets. Rebet restores the previous stake if you can cover it.
+A number pays 35 to 1, a dozen pays 2 to 1 and the other bets pay 1 to 1.
+Only the straight bet on zero wins when the ball lands on zero.
+
+In Blackjack, Enter deals, H hits, S stands, D doubles, P splits and R
+surrenders when available. Refill restores 1,000 chips after a loss leaves
+you with none. In Poker, C checks or calls, F folds and R raises to the
+displayed amount. The hand label uses only your visible cards and the board.
 
 Blackjack is a six deck shoe reshuffled at three quarters, a dealer that
 stands on every seventeen including a soft one, blackjack at three to two,
@@ -2970,6 +2996,9 @@ orders of magnitude away from Linux, which is roughly 30 million lines.
     userland/poker.h   what five cards out of seven are worth
     userland/blackjack.c  six decks, a dealer that stands on seventeen
     userland/poker.c   no limit hold'em, side pots and all
+    userland/roulette.c    single-zero roulette and play chips
+    userland/solitaire.c   draw-one Klondike
+    tools/tablecheck.py    game rules and desktop interactions
     tools/smpcheck.py  programs on more than one processor
     tools/tearcheck.py that what is composited is a frame that was finished
     tools/progcheck.py a program on the disk, run by typing its name
