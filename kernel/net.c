@@ -1,3 +1,4 @@
+#include "rtl8168.h"
 /* A small IPv4 stack: ethernet, ARP, IP, ICMP, UDP, DHCP and DNS.
  *
  * There are no sockets. Frames arrive from the card into a queue, and a task
@@ -613,10 +614,12 @@ void net_poll(void) {
  * (the shell's dhcp typed a moment early) was asking a network that was not
  * there yet, and taking it for this one's left the machine joined with no
  * address. */
-static void net_follow_wireless(void) {
+/* A USB or virtual adapter may come up immediately, while the Realtek
+   PHY may finish negotiating seconds after the network service starts. */
+static void net_follow_carrier(void) {
     static bool joined, wanted;
-    if (!wlan_is_network()) return;
-    bool now = wlan_state() == WLAN_CONNECTED;
+    if (!gbe_up() && !wlan_is_network()) return;
+    bool now = gbe_up() ? gbe_link() : wlan_state() == WLAN_CONNECTED;
     if (now && !joined) wanted = true;
     if (wanted && now && !net_dhcp_busy()) {
         wanted = false;
@@ -636,7 +639,7 @@ static void net_follow_wireless(void) {
 
 static void net_task(void) {
     for (;;) {
-        net_follow_wireless();
+        net_follow_carrier();
         net_poll();
         wait_on(&net_arrived, netdev_interrupts() ? 1000 : 10);
     }
@@ -718,7 +721,7 @@ static void dhcp_build(dhcp_t *d, u8 type, ipv4_t req_ip, ipv4_t server) {
 static u32 dhcp_generation;
 
 static bool dhcp_connected(void) {
-    return netdev_up() && (!wlan_is_network() || wlan_state() == WLAN_CONNECTED);
+    return netdev_up() && (!gbe_up() || gbe_link()) && (!wlan_is_network() || wlan_state() == WLAN_CONNECTED);
 }
 
 static bool dhcp_begin(void) {

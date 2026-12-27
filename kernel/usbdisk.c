@@ -360,6 +360,7 @@ bool usbdisk_attach(u8 slot, u8 in_dci, u8 out_dci) {
     /* Offered to the rest of the kernel as a disk, which is what makes it
        mountable rather than merely readable. */
     blk_id = blk_register(&USB_DEV);
+    if (blk_id == BLK_NONE) { usbdisk_detach(slot); return false; }
 
     bb_log("usb disk %s, %d sectors of 512 bytes in blocks of %d, disk %d",
            usbdisk_model(), nsectors, sector_bytes, blk_id);

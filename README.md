@@ -515,6 +515,33 @@ by asking the chipset for sleep state five, and what has to be written to ask
 is two numbers the firmware chose and left in its own bytecode. The kernel
 finds them by reading it. `shutdown` in the shell.
 
+**Testing hardware without mounting disks.** A Multiboot loader can pass
+`live` as a separate kernel argument. Zelr skips internal block controllers
+and USB storage in this mode. Settings and files live in RAM until shutdown.
+Check `cat /sys/hardware` for “Live mode, storage disabled”. The standard
+BIOS and UEFI ISO starts normally with storage enabled. Use disposable media
+when testing it. Run `python tools/storageisolation.py` to check both virtual
+disks remain byte-for-byte unchanged in live mode.
+
+**Bluetooth Classic (experimental).** With a standard USB HCI radio, use
+the kernel console (Escape from the desktop). Put the other device into
+discoverable mode, type `bt scan`, wait about eight seconds, then `bt list`.
+Check the hardware address before choosing `bt pair 1` or another result.
+Run `bt list` again. Compare all six digits on both displays and enter
+`bt confirm NNNNNN` only if they agree. Otherwise enter `bt cancel`.
+Check `bt list` for the encrypted link and use `bt disconnect` to end it.
+The link is session-only. Controller events are tested synthetically.
+Physical pairing remains unverified. The driver does not load vendor patches,
+save bonds, support LE, or provide headset, file transfer or keyboard profiles.
+
+**RTL8852BE (experimental probe).** The driver checks PCI power, BAR2 and
+the silicon version when memory decoding is already enabled. It can inspect
+the directory of an existing `/firmware/rtw8852b_fw-1.bin` or
+`/firmware/rtw8852b_fw.bin` for image bounds and cut matches. This check
+does not authenticate or execute the file. The ISO contains no vendor
+firmware. Radio startup, calibration and frame transport are still needed
+before this adapter can join an access point.
+
 **Device Manager.** Open Settings > System or run `settings devices` to
 see hardware, driver status, and unsupported formats. Performance and
 Details show kernel counters and hardware information. In the shell,
@@ -905,7 +932,8 @@ address port and two data ports, and a block of memory in a fixed layout that
 the card is told to go and read. A Realtek RTL8139 driver covers QEMU's older
 default with a circular receive buffer and four transmit descriptors.
 An experimental polling driver for RTL8168/8111 (PCI 10ec:8168) uses
-descriptor rings and relies on firmware for PHY setup. Ring logic has
+descriptor rings and relies on firmware for PHY setup. DHCP follows cable
+changes. Device Manager reports negotiated speed. Ring logic has
 synthetic tests. Physical link and traffic still need hardware validation.
 If none
 of them matches, the machine says which controller it found and that there is

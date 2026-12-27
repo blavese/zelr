@@ -1,3 +1,5 @@
+#include "blockdev.h"
+#include "bt.h"
 /* See include/usb.h.
  *
  * What a device is asked, in order, and why:
@@ -306,6 +308,7 @@ bool usb_pcm_available(void) { return pcm.slot != 0; }
 u32 usb_pcm_position(void) { return pcm.cursor; }
 
 static void on_report(u8 slot, u8 dci, u32 residual) {
+    if (bt_report(slot,dci,residual)) return;
     if (pcm.active && slot == pcm.slot && dci == pcm.dci) {
         pcm_complete();
         return;
@@ -654,7 +657,7 @@ static bool claim_interface(u8 slot, u32 root_port,
         return true;
     }
 
-    if (bulk_in && bulk_out && bulk_mps) {
+    if (bulk_in && bulk_out && bulk_mps && !blk_storage_disabled()) {
         u8 lo = bulk_in < bulk_out ? bulk_in : bulk_out;
         u8 hi = bulk_in < bulk_out ? bulk_out : bulk_in;
         u8 lo_kind = (lo == bulk_in) ? XHCI_EP_BULK_IN : XHCI_EP_BULK_OUT;
@@ -767,6 +770,8 @@ static void enumerate(const xhci_where_t *where, u8 tier) {
             walk_hub(slot, where, tier, where->speed);
         } else {
             inspect_functions(slot, cfg, total);
+            if (attached[slot].radio)
+                bt_attach(slot,cfg,total,where->speed==XHCI_SPEED_FULL);
             if (!pcm.slot && attached[slot].audio && where->speed == XHCI_SPEED_FULL)
                 pcm_probe(slot,cfg,total);
             claim_interface(slot, where->root_port, cfg, total);
@@ -825,6 +830,7 @@ static void forget_root(u32 port) {
             if (nnets) nnets--;
         }
         if (a->hub && nhubs) nhubs--;
+        bt_detach(slot);
         xhci_detach(slot);
         *a = (attachment){0};
         bb_log("usb device on port %d unplugged", port);
@@ -851,6 +857,7 @@ static void service(void) {
     for (;;) {
         task_sleep(300);
         if (xhci_took_port_change()) rescan();
+        bt_service();
     }
 }
 

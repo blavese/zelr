@@ -285,9 +285,13 @@ static int console_write(const void *src, u32 len) {
 /* --- files --------------------------------------------------------------- */
 
 static bool grow_to(ofile_t *f, u32 need) {
+    if (need > 0x7fffffffu) return false;
     if (need <= f->cap) return true;
     u32 cap = f->cap ? f->cap : 256;
-    while (cap < need) cap *= 2;
+    while (cap < need) {
+        if (cap > 0x3fffffffu) { cap=need; break; }
+        cap *= 2;
+    }
     u8 *bigger = (u8 *)kmalloc(cap);
     if (!bigger) return false;
     if (f->size) memcpy(bigger, f->data, f->size);
@@ -310,7 +314,7 @@ int fd_open(const char *path, u32 flags) {
     bool exists = vfs_stat(abs, &size, &is_dir);
     if (is_dir) return -1;
     if (!exists && !(flags & O_CREATE)) return -1;
-    if ((flags & O_WRITE) && vfs_generated(abs)) return -1;
+    if ((flags & (O_WRITE|O_CREATE|O_TRUNC|O_APPEND)) && vfs_generated(abs)) return -1;
 
     /* The number first, because running out of numbers is the cheap failure
        and there is no point reading a file in to then find there is nowhere
@@ -328,7 +332,7 @@ int fd_open(const char *path, u32 flags) {
     if (exists && !(flags & O_TRUNC)) {
         if (!grow_to(f, size ? size : 1)) { of_unref(oi); return -1; }
         int got = vfs_read(abs, f->data, size);
-        if (got < 0) { of_unref(oi); return -1; }
+        if (got < 0 || (!vfs_generated(abs) && (u32)got!=size)) { of_unref(oi); return -1; }
         f->size = (u32)got;
     } else {
         f->dirty = true;              /* an empty file that must be created */
@@ -374,6 +378,8 @@ int fd_write(int fd, const void *buf, u32 len) {
         return pipe_write(f->pipe, buf, len);
     case OF_FILE:
         if (!f->writable) return -1;
+        if (f->pos > 0x7fffffffu || len > 0x7fffffffu-f->pos) return -1;
+        if (!len) return 0;
         if (!grow_to(f, f->pos + len)) return -1;
         memcpy(f->data + f->pos, buf, len);
         f->pos += len;

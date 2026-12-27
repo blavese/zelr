@@ -1,3 +1,4 @@
+#include "bt.h"
 /* The live tree.
  *
  * Every file here is a function. Reading /sys/memory runs the code that asks
@@ -259,7 +260,9 @@ static u32 render_hardware(char *b, u32 cap) {
     out_t o = { b, cap, 0 };
     u16 vendor, device;
     if (gbe_up()) {
-        put(&o, "Network  RTL8168/8111  %s\n", gbe_link() ? "link up" : "check cable");
+        u32 mbps = gbe_speed();
+        if (mbps) put(&o, "Network  RTL8168/8111  %d Mbps\n", mbps);
+        else put(&o, "Network  RTL8168/8111  check cable\n");
         put(&o, "Traffic  %d received, %d queued, %d dropped\n",
             gbe_rx_count(), gbe_tx_count(), gbe_drops());
     } else if (netdev_up()) put(&o, "Network  %s driver active\n", netdev_name());
@@ -270,20 +273,21 @@ static u32 render_hardware(char *b, u32 cap) {
     } else put(&o, "Network  No adapter detected\n");
     if (wlan_is_network()) put(&o, "Wireless  %s\n", wlan_radio_of()->name);
     else if (wifi_vendor() == 0x10ec && wifi_device() == 0xb852)
-        put(&o, "Wireless  RTL8852BE needs firmware and driver\n");
+        put(&o, "Wireless  %s\n", wifi_describe());
     else if (wifi_vendor()) put(&o, "Wireless  %04x:%04x needs a driver\n",
                                wifi_vendor(), wifi_device());
     else put(&o, "Wireless  No PCI radio detected\n");
     put(&o, "Sound  %s\n", sound_present() ? sound_describe() : "No supported output");
     put(&o, "USB audio  %s\n", usb_pcm_available() ? "48 kHz stereo endpoint" : usb_audio_devices() ? "Unsupported stream format" : "Not detected");
-    put(&o, "Bluetooth  %s\n", usb_bluetooth_devices() ? "USB radio detected, no pairing driver" : "No USB radio detected");
+    put(&o, "Bluetooth  %s\n", usb_bluetooth_devices() ? bt_status() : "No USB radio detected");
     put(&o, "USB input  %d keyboards, %d mice, %d disks, %d hubs\n",
         usb_keyboards(), usb_mice(), usb_disks(), usb_hubs());
     put(&o, "Touchpad  %s\n", syn_present() ? "Synaptics PS/2 active" : "No Synaptics PS/2 pad detected");
     put(&o, "Display  %dx%d  %s\n", fb_width(), fb_height(),
         svga_present() ? "VMware SVGA" : fb_mode_settable() ? "VGA" : "Firmware mode");
     put(&o, "Graphics  CPU rendering, one display\n");
-    if (blk_present()) put(&o, "Disk  %s  %d MiB\n", blk_driver(), blk_sectors()/2048);
+    if (blk_storage_disabled()) put(&o, "Disk  Live mode, storage disabled\n");
+    else if (blk_present()) put(&o, "Disk  %s  %d MiB\n", blk_driver(), blk_sectors()/2048);
     put(&o, "Files  %s\n", vfs_disk_backed() ? "Persistent volume mounted" : "Memory only, lost at shutdown");
     return o.len;
 }

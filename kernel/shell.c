@@ -1,3 +1,4 @@
+#include "bt.h"
 /* Interactive shell. Reads from the PS/2 keyboard or the serial line,
    whichever produces a character first, so it can be driven by a person at
    the console or by a script piping into QEMU. */
@@ -101,6 +102,7 @@ static void cmd_help(void) {
             "  format          erase the disk and start clean\n"
             "  net             network status\n"
             "  dhcp            ask the network for an address\n"
+            "  bt scan | list | pair N | confirm CODE | cancel | disconnect\n"
             "  wifi [scan | join NETWORK [PASSWORD] | leave]   wireless networks\n"
             "  ping ADDRESS    ping a host by ip or name\n"
             "  resolve HOST    look up a hostname\n"
@@ -525,6 +527,8 @@ static void execute(char *buf) {
             kprintf("address  none, run: dhcp\n");
         }
         kprintf("packets  %d in, %d out\n", net_rx_packets(), net_tx_packets());
+    } else if (!strcmp(c, "bt")) {
+        bt_command(argc, argv);
     } else if (!strcmp(c, "wifi")) {
         cmd_wifi(argc, argv);
     } else if (!strcmp(c, "dhcp")) {

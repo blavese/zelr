@@ -722,8 +722,10 @@ void fb_flush_rect(u32 x, u32 y, u32 w, u32 h) {
     if (!active) return;
     rect_flushes++;
     if (x >= width || y >= height) return;
-    if (x + w > width)  w = width - x;
-    if (y + h > height) h = height - y;
+    if (!w || !h) return;
+    if (w > width-x) w = width-x;
+    if (h > height-y) h = height-y;
+    u32 left=w, right=0, first=h, last=0;
     if (back != lfb) {
         for (u32 j = 0; j < h; j++) {
             u32 off = (y + j) * pitch + x * 4;
@@ -732,18 +734,26 @@ void fb_flush_rect(u32 x, u32 y, u32 w, u32 h) {
                its rows are what they were: a blinking cursor is a few of
                them. Reading the mirror is far cheaper than writing the
                card, which is uncached. */
-            if (sent && sent_valid && memcmp(sent + off, back + off, w * 4) == 0)
-                continue;
-            to_card(lfb + off, back + off, w * 4);
-            /* The mirror has to learn about this too, or the next whole
-               frame will decide these rows are already on the screen and
-               they will be, and the two will agree about the wrong thing
-               the moment anything under them changes. */
-            if (sent) memcpy(sent + off, back + off, w * 4);
+            u32 lo=0, hi=w;
+            if (sent && sent_valid) {
+                const u32 *old=(const u32 *)(sent+off);
+                const u32 *next=(const u32 *)(back+off);
+                while (lo<hi && old[lo]==next[lo]) lo++;
+                if (lo==hi) continue;
+                while (hi>lo && old[hi-1]==next[hi-1]) hi--;
+            }
+            if (lo<left) left=lo;
+            if (hi>right) right=hi;
+            if (j<first) first=j;
+            last=j;
+            off+=lo*4;
+            to_card(lfb+off, back+off, (hi-lo)*4);
+            if (sent) memcpy(sent+off, back+off, (hi-lo)*4);
         }
+        if (!right) return;
         __asm__ volatile ("sfence" ::: "memory");
-    }
-    if (via_svga) svga_update(x, y, w, h);
+        if (via_svga) svga_update(x+left,y+first,right-left,last-first+1);
+    } else if (via_svga) svga_update(x,y,w,h);
 }
 
 u64 fb_flush_cycles(void) { return flush_cycles; }

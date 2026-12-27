@@ -65,7 +65,7 @@ static u16 length(u32 status) {
 }
 
 bool gbe_send(const void *data, u16 n) {
-    if (!queues || !enqueue(queues,data,n)) return false;
+    if (!gbe_link() || !enqueue(queues,data,n)) return false;
     barrier();
     bar[0x38] = 0x40;
     return true;
@@ -166,7 +166,12 @@ fail:
 }
 
 bool gbe_up(void) { return queues != 0; }
-bool gbe_link(void) { return queues && (bar[0x6c]&2); }
+static unsigned speed(u8 status) {
+    if (status==255 || !(status&2)) return 0;
+    return status&16 ? 1000 : status&8 ? 100 : status&4 ? 10 : 0;
+}
+unsigned gbe_speed(void) { return queues ? speed(bar[0x6c]) : 0; }
+bool gbe_link(void) { return gbe_speed()!=0; }
 const char *gbe_status(void) { return state; }
 const u8 *gbe_mac(void) { return mac; }
 u32 gbe_rx_count(void) { return queues ? queues->received : 0; }
@@ -180,7 +185,8 @@ bool gbe_ring_test(void) {
     prepare(r);
     u8 pkt[64];
     memset(pkt,0x33,sizeof pkt);
-    bool ok = !enqueue(r,pkt,13) && !enqueue(r,pkt,MAX_FRAME+1);
+    bool ok = speed(0x13)==1000 && speed(0x0a)==100 && speed(6)==10 &&
+              !speed(0xff) && !speed(0x10) && !enqueue(r,pkt,13) && !enqueue(r,pkt,MAX_FRAME+1);
     memset(r->out[0],0xaa,60);
     for (unsigned i=0; i<N; i++)
         ok = ok && enqueue(r,pkt,42) && r->out[i][41]==0x33 && !r->out[i][59] &&

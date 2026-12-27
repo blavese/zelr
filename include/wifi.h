@@ -28,6 +28,7 @@ typedef enum {
 } wifi_state_t;
 
 void wifi_init(void);
+bool wifi_directory_test(void);
 
 wifi_state_t wifi_state(void);
 

@@ -1,6 +1,9 @@
 /* See include/wifi.h. Finding the card, and being straight about it. */
 #include "wifi.h"
 #include "pci.h"
+#include "paging.h"
+#include "vfs.h"
+#include "printf.h"
 
 #define VENDOR_ATHEROS 0x168C
 
@@ -20,7 +23,80 @@ static const char *maker_of(u16 v) {
     }
 }
 
+/* RTL8852BE read-only preflight. Never enable DMA, run a blob from
+   writable media or claim the station until the radio can send frames. */
+static char report[128];
+static u32 le32(const u8 *p) {
+    return p[0] | (u32)p[1]<<8 | (u32)p[2]<<16 | (u32)p[3]<<24;
+}
+
+/* Multi-image directory only. This is a bounds and cut check, not a
+   signature check or permission to execute the image. */
+static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
+    if (n<16 || p[0]!=255 || !p[1]) return -1;
+    u32 end=16u+16u*p[1];
+    if (end>n || n>bytes) return -1;
+    int match=0;
+    for (u32 i=16;i<end;i+=16) {
+        u32 at=le32(p+i+4), size=le32(p+i+8);
+        if (at<end || at>bytes || !size || size>bytes-at) return -1;
+        if (p[i]==cut && !p[i+2]) match++;
+    }
+    return match;
+}
+
+bool wifi_directory_test(void) {
+    u8 dir[32]={255,1,[16]=2,[20]=32,[24]=64};
+    if (directory(dir,32,96,2)!=1 || directory(dir,32,96,1)!=0 ||
+        directory(dir,31,96,2)>=0 || directory(dir,32,95,2)>=0) return false;
+    dir[23]=255;
+    return directory(dir,32,96,2)<0;
+}
+
+static const char *local_image(unsigned cut) {
+    static const char *paths[]={"/firmware/rtw8852b_fw-1.bin","/firmware/rtw8852b_fw.bin"};
+    static u8 data[4096];
+    for (int i=0;i<2;i++) {
+        u32 bytes;
+        bool dir;
+        if (!vfs_stat(paths[i],&bytes,&dir)) continue;
+        if (dir || bytes>16u*1024*1024) return "bad image size";
+        int n=vfs_read(paths[i],data,sizeof data);
+        if (n<0) return "image read failed";
+        int hits=directory(data,n,bytes,cut);
+        if (hits<0) return "bad firmware table";
+        return hits ? "image found, driver incomplete" : "no matching image";
+    }
+    return "firmware missing";
+}
+
+static void probe_8852(const pci_dev_t *d) {
+    u8 b=d->bus,s=d->slot,f=d->func;
+    u16 pm=pci_find_cap(d,1);
+    const char *why="memory decoding disabled";
+    if (pm && (pci_read16(b,s,f,pm+4)&3)) why="PCI low power";
+    else if (pci_read16(b,s,f,4)&2) {
+        u32 lo=pci_read32(b,s,f,0x18);
+        u64 base=lo&~15u;
+        if ((lo&7)==4) base|=(u64)pci_read32(b,s,f,0x1c)<<32;
+        why="BAR2 unavailable";
+        if (((lo&7)==0 || (lo&7)==4) && base>=0x100000 && !(base&4095) &&
+            base<USER_SPACE_BASE) {
+            const volatile u32 *mmio=paging_map_device(base,256);
+            u32 id=mmio ? mmio[0xf0/4] : 0xffffffffu;
+            why="no register response";
+            if (id!=0xffffffffu && id) {
+                unsigned cut=(id>>12)&15;
+                kformat(report,sizeof report,"RTL8852BE cut %d, %s",cut,local_image(cut));
+                return;
+            }
+        }
+    }
+    kformat(report,sizeof report,"RTL8852BE, %s",why);
+}
+
 void wifi_init(void) {
+    report[0]=0;
     state = WIFI_NONE;
     vendor = device = 0;
 
@@ -39,6 +115,7 @@ void wifi_init(void) {
 
     vendor = found[pick].vendor;
     device = found[pick].device;
+    if (vendor==0x10ec && device==0xb852) probe_8852(&found[pick]);
     state = (vendor == VENDOR_ATHEROS) ? WIFI_DRIVABLE : WIFI_NEEDS_BLOB;
 }
 
@@ -51,6 +128,7 @@ const char *wifi_maker(void) {
 }
 
 const char *wifi_describe(void) {
+    if (report[0]) return report;
     switch (state) {
         case WIFI_NONE:
             return "no wireless card";

@@ -1,3 +1,5 @@
+#include "wifi.h"
+#include "bt.h"
 #include "rtl8168.h"
 /* Boot-time self test. `run.sh -T` boots with this enabled, so the whole
    kernel can be checked from a script without a human watching a screen. */
@@ -476,6 +478,7 @@ static void test_fs(void) {
     ok("write file", vfs_write("/t.txt", "hello", 5));
     ok("read it back", vfs_read("/t.txt", buf, sizeof(buf)) == 5 && memcmp(buf, "hello", 5) == 0);
     ok("stat reports the size", vfs_stat("/t.txt", &size, 0) && size == 5);
+    ok("oversized append refused before allocation", !vfs_append("/t.txt", "!", 0xffffffffu));
     ok("append", vfs_append("/t.txt", "!!", 2));
     ok("append grew the file",
        vfs_read("/t.txt", buf, sizeof(buf)) == 7 && memcmp(buf, "hello!!", 7) == 0);
@@ -749,6 +752,8 @@ static void test_disk(void) {
 }
 
 static void test_net(void) {
+    ok("RTL8852BE firmware directory bounds and cut matching",wifi_directory_test());
+    ok("Bluetooth Classic inquiry, comparison, rejection and encrypted link events",bt_test());
     ok("RTL8168 ring wrap, ownership, padding and receive bounds", gbe_ring_test());
     /* Before the skip, because the interesting case for this one is the
        machine that has no driven card: a network controller sitting on the
@@ -3050,6 +3055,8 @@ static void test_open_files(void) {
     ok("and it is descriptor three, whatever else is open", fd == 3);
 
     ok("writing reports what it took", fd_write(fd, "abcdefgh", 8) == 8);
+    ok("oversized descriptor write leaves position intact",
+       fd_write(fd,"!",0xffffffffu)<0 && fd_size(fd)==8);
     ok("seeking back works", fd_seek(fd, 0, 0) == 0);
     ok("overwriting in place works", fd_write(fd, "ABC", 3) == 3);
     ok("the size is what was written", fd_size(fd) == 8);
@@ -6512,6 +6519,9 @@ static void test_live_tree(void) {
     ok("a generated file cannot be written", !vfs_write("/sys/memory", "x", 1));
     ok("nor deleted", !vfs_delete("/sys/memory"));
     ok("nor opened for writing", fd_open("/sys/memory", O_WRITE) < 0);
+    ok("generated files reject implicit write access",
+       fd_open("/sys/memory",O_TRUNC)<0 && fd_open("/sys/memory",O_APPEND)<0 &&
+       fd_open("/sys/memory",O_CREATE)<0);
     ok("a directory cannot be made inside it", !vfs_mkdir("/sys/mine"));
     ok("and /bin is the same", !vfs_write("/bin/paint", "x", 1));
     int sysfd = fd_open("/sys/memory", O_READ);

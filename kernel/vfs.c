@@ -351,12 +351,13 @@ bool vfs_append(const char *path, const void *buf, u32 len) {
     u32 size = 0;
     bool is_dir = false;
     if (!vfs_stat(path, &size, &is_dir)) return vfs_write(path, buf, len);
-    if (is_dir) return false;
+    if (is_dir || size>0x7fffffffu || len>0x7fffffffu-size) return false;
+    if (!len) return true;
 
     u8 *joined = (u8 *)kmalloc(size + len);
     if (!joined) return false;
     bool ok = false;
-    if (vfs_read(path, joined, size) >= 0) {
+    if (vfs_read(path, joined, size) == (int)size) {
         memcpy(joined + size, buf, len);
         ok = vfs_write(path, joined, size + len);
     }
@@ -462,12 +463,12 @@ bool vfs_chdir(const char *path) {
 u8 *vfs_slurp(const char *path, u32 *size_out) {
     u32 size = 0;
     bool is_dir = false;
-    if (!vfs_stat(path, &size, &is_dir) || is_dir) return 0;
+    if (!vfs_stat(path, &size, &is_dir) || is_dir || size>0x7fffffffu) return 0;
 
     u8 *buf = (u8 *)kmalloc(size ? size : 1);
     if (!buf) return 0;
     int got = vfs_read(path, buf, size);
-    if (got < 0) { kfree(buf); return 0; }
+    if (got != (int)size) { kfree(buf); return 0; }
     if (size_out) *size_out = (u32)got;
     return buf;
 }

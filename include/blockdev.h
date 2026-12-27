@@ -72,3 +72,7 @@ const char *blk_driver(void);
 bool blk_read(u32 lba, u32 count, void *buf);
 bool blk_write(u32 lba, u32 count, const void *buf);
 bool blk_flush(void);
+
+/* One-way boot policy for memory-only sessions. */
+void blk_disable_storage(void);
+bool blk_storage_disabled(void);

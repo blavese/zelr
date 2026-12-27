@@ -18,13 +18,16 @@
 static const blkdev_t *devices[BLK_MAX];
 
 static blk_io_t io;
+static bool live;
+void blk_disable_storage(void) { live=true; }
+bool blk_storage_disabled(void) { return live; }
 
 void blk_io(blk_io_t *out) { *out = io; }
 u32  blk_writes(void)      { return io.writes; }
 
 u32 blk_register(const blkdev_t *dev) {
-    if (!dev) return BLK_NONE;
-    for (u32 i = 0; i < BLK_MAX; i++) {
+    if (live || !dev) return BLK_NONE;
+    for (u32 i = dev->removable ? 1 : 0; i < BLK_MAX; i++) {
         if (!devices[i]) {
             devices[i] = dev;
             return i;
@@ -108,7 +111,7 @@ bool blk_read_on(u32 id, u32 lba, u32 count, void *buf) {
 
 bool blk_write_on(u32 id, u32 lba, u32 count, const void *buf) {
     const blkdev_t *d = dev_at(id);
-    if (!d || !d->write || !buf || !fits(d, lba, count)) return false;
+    if (live || !d || !d->write || !buf || !fits(d, lba, count)) return false;
 
     u32 run = d->max_run ? d->max_run() : count;
     if (!run) return false;
@@ -151,6 +154,7 @@ static const blkdev_t ATA_DEV = {
 };
 
 bool blk_init(void) {
+    if (live) return false;
     /* Tried in the order that changes least, so every machine that worked
        before this picks the same controller it always did. */
     const blkdev_t *found = 0;

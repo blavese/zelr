@@ -4,6 +4,7 @@
 bool gbe_init(void);
 bool gbe_up(void);
 bool gbe_link(void);
+unsigned gbe_speed(void);
 bool gbe_send(const void *data, u16 len);
 void gbe_poll(void);
 const u8 *gbe_mac(void);

@@ -334,11 +334,20 @@ void kmain(handoff_t *h) {
     if (!h || h->magic != HANDOFF_MAGIC)
         panic("started without a handoff structure");
 
-    for (const char *p = h->cmdline; *p; p++) {
-        if (!strncmp(p, "selftest", 8)) want_selftest = true;
-        if (!strncmp(p, "console", 7))  shell_console_only();
-        if (!strncmp(p, "wlansim", 7))  want_wlansim = true;
+    /* Only complete options may select destructive self-tests. */
+    const char *last = h->cmdline + sizeof(h->cmdline);
+    for (const char *p = h->cmdline; p<last && *p;) {
+        if (*p==' ' || *p=='\t') { p++; continue; }
+        const char *start=p;
+        while (p<last && *p && *p!=' ' && *p!='\t') p++;
+        if (p==last) break;
+        u32 n=p-start;
+        if (n==8 && !strncmp(start,"selftest",8)) want_selftest=true;
+        if (n==7 && !strncmp(start,"console",7)) shell_console_only();
+        if (n==7 && !strncmp(start,"wlansim",7)) want_wlansim=true;
+        if (n==4 && !strncmp(start,"live",4)) blk_disable_storage();
     }
+    if (blk_storage_disabled()) want_selftest=false;
 
     banner();
 
