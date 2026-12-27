@@ -63,6 +63,7 @@ enum { LK_BOX = 1, LK_TEXT, LK_BULLET, LK_IMAGE, LK_FIELD, LK_EDGE };
  * means what it says, and a page that works is not improved by having its
  * closed menus drawn over it. */
 static int lay_show_hidden;
+static int lay_static_intro;
 /* One plus the start node during a reading pass only. The live DOM, inline
    rules and author sheets stay untouched for scripts and the normal view. */
 static int lay_reading;
@@ -84,7 +85,7 @@ typedef struct {
     unsigned short zc;            /* its stacking context, in zctx (lay_z_enter) */
     unsigned char zl;             /* and its layer there: ZL_BG, ZL_FLOW or ZL_POS */
     signed char ls;               /* LK_TEXT: letter-spacing, pixels after each letter */
-    union { unsigned char bgt, italic; }; /* LK_BOX background transparency or LK_TEXT slant */
+    union { unsigned char bgt, italic, image_blur; }; /* LK_BOX background transparency or LK_TEXT slant */
 } litem;
 
 /* A stacking context: a positioned box with a z-index (or an item of a row
@@ -370,7 +371,7 @@ typedef struct {
     int list_depth;
     int list_count[LAY_DEPTH];
     int cq_depth;
-    struct { const char *names; int width; } cq[LAY_DEPTH];
+    struct { const char *names; int width; unsigned id; } cq[LAY_DEPTH];
 
     /* What an absolutely positioned box is measured from.
      *
@@ -542,7 +543,7 @@ static int lay_z_enter(lctx *L, int node, const cstyle *st) {
     z->z = st->z_set ? st->zidx : 0;
     z->first = L->out->nitems;
     z->node = node;
-    z->pseudo = !st->z_set && st->position != POS_STICKY;
+    z->pseudo = !st->z_set && !st->isolate && st->position != POS_STICKY && st->position != POS_FIXED;
     L->z_ctx = c;
     if (!z->pseudo) L->z_real = c;
     L->z_layer = ZL_FLOW;
@@ -1164,7 +1165,30 @@ static unsigned lay_var_gen[DOM_NODES];
 static char *lay_arena;               /* mapped on first use (map, sdk/zelr.h) */
 static int lay_arena_used;
 
+/* Trial layouts revisit the same CSS declarations through different
+   elements and container widths. Declared text and the parent chain are
+   immutable within this pass. Share identical chain links and expanded
+   text without caching any pixel sizes or container query decisions. */
+#define LAY_VAR_SLOTS 8192
+typedef struct { unsigned gen; int index; } lay_link_cache;
+typedef struct { const char *value; unsigned gen; int head, at; } lay_text_cache;
+static lay_link_cache lay_link_slots[LAY_VAR_SLOTS];
+static lay_text_cache lay_text_slots[LAY_VAR_SLOTS];
+
+static inline unsigned lay_var_slot(int head, const char *text) {
+    u64 key = ((u64)text ^ (unsigned)head * 2654435761u) * 11400714819323198485ull;
+    return (unsigned)(key >> 32) % LAY_VAR_SLOTS;
+}
+
 static inline int lay_var_push(int head, const char *txt) {
+    unsigned slot = lay_var_slot(head, txt);
+    lay_link_cache *save = &lay_link_slots[slot];
+    for (unsigned i = 0; i < 4; i++) {
+        lay_link_cache *c = &lay_link_slots[(slot+i) % LAY_VAR_SLOTS];
+        if (c->gen != lay_gen) { save = c; break; }
+        int k = c->index;
+        if (k < lay_var_used && lay_var_next[k] == head && lay_var_text[k] == txt) return k;
+    }
     if (lay_var_used >= LAY_VARS) return head;
     int n = 0;
     while (txt[n] && txt[n] != ':') n++;
@@ -1172,6 +1196,8 @@ static inline int lay_var_push(int head, const char *txt) {
     lay_var_text[k] = txt;
     lay_var_nlen[k] = n;
     lay_var_next[k] = head;
+    save->gen = lay_gen;
+    save->index = k;
     return k;
 }
 
@@ -1299,6 +1325,14 @@ static inline const char *lay_var_keep(int head, const char *v) {
             }
         }
     }
+    unsigned slot = lay_var_slot(head, v);
+    lay_text_cache *save = &lay_text_slots[slot];
+    for (unsigned i = 0; i < 4; i++) {
+        lay_text_cache *c = &lay_text_slots[(slot+i) % LAY_VAR_SLOTS];
+        if (c->gen != lay_gen) { save = c; break; }
+        if (c->head == head && c->value == v && c->at < lay_arena_used)
+            return lay_arena + c->at;
+    }
     if (!lay_arena) lay_arena = (char *)map(LAY_ARENA, PROT_READ | PROT_WRITE);
     int cap = LAY_ARENA - lay_arena_used;
     if (!lay_arena || cap < 2) return "";
@@ -1306,6 +1340,10 @@ static inline const char *lay_var_keep(int head, const char *v) {
     char *dst = lay_arena + lay_arena_used;
     int n = lay_var_subst(head, v, w_len(v), dst, cap, 0);
     if (n == cap-1) return "";  /* Never use a clipped address. */
+    save->value = v;
+    save->gen = lay_gen;
+    save->head = head;
+    save->at = lay_arena_used;
     lay_arena_used += n + 1;
     return dst;
 }
@@ -1417,6 +1455,53 @@ static inline void lay_apply_decl(lctx *L, const cdecl *dc, cstyle *out, int pct
     if (dc->prop & CSS_HAS_VAR) v = lay_var_keep(out->vars, v);
     if (prop == P_DEFER) { lay_apply_short(L, out, v, pct_of); return; }
     css_apply_v(prop, v, out, L->root_px, pct_of);
+}
+
+/* Some pages pause their entire introduction until a script runs.
+   For the static preview, or if a script stopped, allow a reveal on
+   an in-flow main heading and its short group of introductory blocks.
+   Never change the DOM or play state observed by scripts. */
+static int lay_intro(const ddoc *d, int el, const cstyle *st) {
+    if (!lay_static_intro || !st->op_hidden || !st->visible || st->display == D_NONE ||
+        (st->position != POS_STATIC && st->position != POS_RELATIVE)) return 0;
+    int par = d->nodes[el].parent, tag = d->nodes[el].tag;
+    if (par < 0 || (tag != T_H1 && tag != T_DIV && tag != T_P)) return 0;
+    int up = el;
+    for (int i=0; up>=0 && i<LAY_DEPTH; i++, up=d->nodes[up].parent) {
+        const char *hidden = dom_attr(d, up, "aria-hidden");
+        if ((hidden && w_same_fold(hidden, "true")) || dom_attr(d, up, "hidden") ||
+            dom_attr(d, up, "inert") || d->nodes[up].tag == T_NAV) return 0;
+    }
+    if (tag == T_H1) return 1;
+    if (d->nodes[par].tag == T_BODY) return 0;
+    int has_heading = 0, count = 0;
+    for (int c=d->nodes[par].first; c>=0; c=d->nodes[c].next) {
+        if (d->nodes[c].kind != DN_ELEMENT) continue;
+        if (++count > 6) return 0;
+        if (d->nodes[c].tag == T_H1) has_heading = 1;
+    }
+    return has_heading;
+}
+
+/* Settle opacity and translation once for a forward-filled effect.
+   The important pass still overrides animated properties. */
+static void lay_animation_end(lctx *L, int el, cstyle *st, int pct_of) {
+    if (!st->anim_len || !st->anim_fill || !st->anim_once || st->anim_reverse) return;
+    if (st->anim_paused && !lay_intro(L->d, el, st)) return;
+    for (int i = L->s->nanimations-1; i >= 0; i--) {
+        const css_animation *a = &L->s->animations[i];
+        const char *name = L->s->text+a->name;
+        int k = 0;
+        while (k < st->anim_len && name[k] && name[k] == st->anim_name[k]) k++;
+        if (k != st->anim_len || name[k]) continue;
+        for (int j = 0; j < a->count; j++) {
+            const cdecl *dc = &L->s->decls[a->at+j];
+            int prop = CSS_PROP(dc->prop);
+            if (!(dc->prop & CSS_IMPORTANT) && (prop == P_OPACITY || prop == P_TRANSFORM))
+                lay_apply_decl(L, dc, st, pct_of);
+        }
+        return;
+    }
 }
 
 static inline void lay_apply_rule(lctx *L, int rule, cstyle *out, int pct_of) {
@@ -1659,8 +1744,28 @@ static int lay_placeholder(const ddoc *d, int node) {
 
 static inline void lay_container_push(lctx *L, const cstyle *s, int width) {
     if (!s->container_width || L->cq_depth >= LAY_DEPTH) return;
-    L->cq[L->cq_depth].names = s->container_names;
-    L->cq[L->cq_depth++].width = width > 0 ? width : 0;
+    /* Give an exact chain of query containers a stable measurement
+       key. A collision only costs a fresh id, never an incorrect width.
+       Without this, nested grids remeasure their entire contents at
+       every level, even when each trial gives the same query results. */
+    typedef struct { const char *names; int width; unsigned gen, parent, id; } query_key;
+    static query_key keys[1024];
+    static unsigned serial;
+    int i = L->cq_depth++;
+    unsigned parent = i ? L->cq[i-1].id : 0;
+    if (width < 0) width = 0;
+    query_key *key = &keys[(parent * 16777619u ^ (unsigned)width) % 1024];
+    if (key->gen != lay_gen || key->parent != parent || key->width != width ||
+        key->names != s->container_names || !key->id) {
+        key->gen = lay_gen;
+        key->names = s->container_names;
+        key->parent = parent;
+        key->width = width;
+        key->id = ++serial;
+    }
+    L->cq[i].names = s->container_names;
+    L->cq[i].width = width;
+    L->cq[i].id = key->id;
 }
 
 static inline int lay_container_named(const char *list, const char *name) {
@@ -1822,6 +1927,7 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
         if (L->inl && L->inl[el].n > 0)
             for (int k = 0; k < L->inl[el].n; k++)
                 lay_apply_decl(L, &L->s->decls[L->inl[el].at + k], out, pct_of);
+        if (pass == 2 && !imp && out->anim_len) lay_animation_end(L, el, out, pct_of);
     }
     L->font_pass = 0;
     L->imp_pass = 0;
@@ -2818,7 +2924,7 @@ static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
             L->out->links[L->out->nlinks].href = lay_put(L, src, w_len(src));
             it->link = L->out->nlinks++;
         }
-        it->ofit = st->obj_fit; it->obj_pos = st->obj_pos;
+        it->image_blur = st->image_blur; it->ofit = st->obj_fit; it->obj_pos = st->obj_pos;
         it->radius = (unsigned char)(st->radius > 255 ? 255 : st->radius < 0 ? 0 : st->radius);
         it->color = css_ink(st);
         it->bg = st->background;
@@ -3085,7 +3191,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                         it->link = L->cur_link;
                         /* How it fills a box of another shape, and its
                            corners: the browser draws both. */
-                        it->ofit = st.obj_fit; it->obj_pos = st.obj_pos;
+                        it->image_blur = st.image_blur; it->ofit = st.obj_fit; it->obj_pos = st.obj_pos;
                         it->radius = (unsigned char)(st.radius > 255 ? 255 : st.radius < 0 ? 0 : st.radius);
                         L->pen += iw;
                         /* A hundred per cent of its own height. The second
@@ -3477,15 +3583,16 @@ static const cstyle *lay_item_parent(lctx *L, const cstyle *st, int par, int cw,
    a table inside a table inside a table measured each cell again at every
    level -- three times over per level -- where once is enough. */
 #define LAY_MCACHE 8192
-typedef struct { int node, avail, right, h; unsigned gen; unsigned char sized; } lmcache;
+typedef struct { int node, avail, right, h; unsigned gen, query; unsigned char sized; } lmcache;
 static lmcache lay_mcache[LAY_MCACHE];
 
 static int lay_measure(lctx *L, int node, const cstyle *parent, int avail,
                        int *height) {
     unsigned char sized = (unsigned char)(L->flex_sized == node);
-    unsigned slot = ((unsigned)node * 2654435761u ^ (unsigned)avail * 40503u ^ sized) % LAY_MCACHE;
+    unsigned query = L->cq_depth ? L->cq[L->cq_depth-1].id : 0;
+    unsigned slot = ((unsigned)node * 2654435761u ^ (unsigned)avail * 40503u ^ query * 977u ^ sized) % LAY_MCACHE;
     lmcache *mc = &lay_mcache[slot];
-    if (!L->cq_depth && mc->gen == lay_gen && mc->node == node && mc->avail == avail && mc->sized == sized) {
+    if (mc->query == query && mc->gen == lay_gen && mc->node == node && mc->avail == avail && mc->sized == sized) {
         if (sized) L->flex_sized = -1;
         *height = mc->h;
         return mc->right;
@@ -3558,7 +3665,7 @@ static int lay_measure(lctx *L, int node, const cstyle *parent, int avail,
     L->fl_seq = s_floats;
     L->fl_floor = s_floor;
 
-    mc->gen = L->cq_depth ? 0 : lay_gen; mc->node = node; mc->avail = avail; mc->sized = sized;
+    mc->gen = lay_gen; mc->query = query; mc->node = node; mc->avail = avail; mc->sized = sized;
     mc->right = right; mc->h = *height;
     return right;
 }
@@ -5932,7 +6039,7 @@ static void lay_block(lctx *L, int node, const cstyle *parent, int x,
 
     /* z-index counts on an item of a row or a grid, positioned or not. */
     int zc = -1;
-    if (probe.z_set && (parent->display == D_FLEX || parent->display == D_INLINE_FLEX || parent->display == D_GRID))
+    if (probe.isolate || (probe.z_set && (parent->display == D_FLEX || parent->display == D_INLINE_FLEX || parent->display == D_GRID)))
         zc = lay_z_enter(L, node, &probe);
     lay_block_placed(L, node, parent, x, avail, y);
     if (!L->measuring) lay_translate(L, node, &probe, moved_from);
@@ -6431,13 +6538,6 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
         if (box_h > fixed_h) {
             *y -= box_h - fixed_h;
             box_h = fixed_h;
-            int foot = box_top + box_h;
-            for (int i = inside_at; i < L->out->nitems; i++) {
-                litem *it = &L->out->items[i];
-                if (it->kind == 0) continue;
-                if (it->y >= foot) { it->kind = 0; continue; }
-                if (it->kind == LK_BOX && it->y + it->h > foot) it->h = foot - it->y;
-            }
         }
     }
 
@@ -6562,6 +6662,23 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
                 if (L->out->items[i].y >= cut) L->out->items[i].kind = 0;
             *y -= box_h - hh;
             box_h = hh;
+        }
+    }
+    /* Positioned children can extend above or below an overflow window
+       without contributing anything to its measured height. Clip after
+       transforms and the bottom/percentage positioning pass, even when
+       the parent never had to shrink. Discard offscreen hit targets too. */
+    if (st.clip == 1 && !L->measuring && (want_h >= 0 || cap_h >= 0)) {
+        int top = box_top + st.bt, foot = box_top + box_h - st.bb;
+        for (int i = inside_at; i < L->out->nitems; i++) {
+            litem *it = &L->out->items[i];
+            if (!it->kind || it->h <= 0) continue;
+            int bottom = it->y + it->h;
+            if (bottom <= top || it->y >= foot || top >= foot) { it->kind = 0; continue; }
+            if (it->kind == LK_BOX && (it->y < top || bottom > foot)) {
+                if (it->y < top) it->y = top;
+                it->h = (bottom < foot ? bottom : foot) - it->y;
+            }
         }
     }
     /* And at its sides: what lies wholly to the left or the right of a box

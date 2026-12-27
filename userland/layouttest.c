@@ -151,6 +151,67 @@ static const litem *word(const char *w) {
 int main(void) {
     puts("where things end up\n");
     {
+        lay("<style>@keyframes appear{0%{opacity:0}100%{opacity:var(--last,1);transform:translateY(0)}}"
+            ".start{opacity:0;animation:appear 0.6s ease-out forwards;transform:translateY(-50px)}"
+            ".play{animation:.8s cubic-bezier(.075,.82,.165,1) both paused appear}"
+            ".active{animation-play-state:running}.stay{opacity:0!important}"
+            ".loop{animation-iteration-count:infinite}.temp{animation-fill-mode:none}"
+            ".back{animation-direction:reverse}</style>"
+            "<div class=start>visible</div><div class='start play'>wait</div>"
+            "<div class='start play active'>running</div><div class='start stay'>secret</div>"
+            "<div class='start loop'>loop</div><div class='start temp'>temp</div>"
+            "<div class='start back'>reverse</div><div class=start style='--last:0'>local</div>",600);
+        ok("a forward-filled entrance ends at its visible position", word("visible") && word("visible")->y >= 0);
+        ok("paused opacity waits for a running state", !word("wait") && word("running"));
+        ok("important and local values survive the animation cascade", !word("secret") && !word("local"));
+        ok("no last frame forced on loops, reverse or transient effects",
+           !word("loop") && !word("reverse") && !word("temp"));
+        lay("<style>.intro{opacity:0;animation-name:Reveal;animation-fill-mode:both}"
+            "@keyframes Reveal{to{opacity:0}}@keyframes Reveal{from{opacity:0}75%,to{opacity:1}}"
+            "@keyframes reveal{to{opacity:0}}</style><div class=intro>settled</div>",400);
+        ok("named end frames are case sensitive and use the last definition", word("settled") != 0);
+
+        const char *intro = "<style>@keyframes load{to{opacity:1;transform:translateY(0)}}"
+            "section>*{opacity:0;animation:.8s ease-out forwards paused load}</style>"
+            "<section><h1>Intro</h1><div>Summary</div><div aria-hidden=true>Decor</div>"
+            "<button>Action</button></section><section><div>Other</div></section>";
+        lay_static_intro = 1;
+        lay(intro, 600);
+        lay_static_intro = 0;
+        ok("the static preview can show a paused headline and summary without revealing hidden or unrelated blocks",
+           word("Intro") && word("Summary") && !word("Decor") && !word("Action") && !word("Other"));
+        lay(intro, 600);
+        ok("a static preview never resumes the live animation", !word("Intro") && !word("Summary"));
+
+        lay("<style>.frame{position:relative;height:40px;overflow:hidden;margin-top:60px}"
+            ".tape{position:absolute;top:0;transform:translateY(-40px);background:red}"
+            ".tape div{height:40px}</style><div class=frame><div id=tape class=tape>"
+            "<div><a href='/before'>above</a></div><div>inside</div><div>below</div></div></div>",400);
+        const litem *tape = box_of(by_id("tape"));
+        ok("a translated list clips on both sides of its fixed height viewport",
+           word("inside") && !word("above") && !word("below"));
+        ok("the translated background ends at the viewport edges",tape && tape->h==40 && tape->y==60);
+        lay("<style>.frame{position:relative;height:40px;overflow:visible}"
+            ".tape{position:absolute;top:0;transform:translateY(-40px)}"
+            ".tape div{height:40px}</style><div class=frame><div class=tape>"
+            "<div>above</div><div>inside</div><div>below</div></div></div>",400);
+        ok("visible overflow keeps the complete translated list",word("inside") && word("above") && word("below"));
+
+        static const char value[] = "calc(var(--unit)*6)";
+        int left = lay_var_push(-1,"--unit:4px"), right = lay_var_push(-1,"--unit:8px");
+        int before = lay_arena_used, links = lay_var_used;
+        for (int i=0; i<80000; i++) {
+            (void)lay_var_push(left,"--next:1rem");
+            (void)lay_var_keep(left,value);
+        }
+        ok("repeated grid measurements share identical variable chains and expansions",
+           lay_arena_used-before < 64 && lay_var_used-links == 1);
+        ok("distinct inherited variables resolve the same declaration independently",
+           w_same(lay_var_keep(left,value),"calc(4px*6)") &&
+           w_same(lay_var_keep(right,value),"calc(8px*6)"));
+    }
+
+    {
         lay("<html class=dark><style>.dark{background:#101530;color:rgb(242 246 250/var(--alpha,1))}"
             "main{width:160px;text-wrap:balance;text-align:center;font-size:16px;font-family:monospace}"
             "aside{color:#bb3366;text-wrap:nowrap;width:80px}</style>"
@@ -907,6 +968,14 @@ int main(void) {
             if (wk_index(cp)==-2) kana++;
         }
         okn("all 176 kana and additional Japanese glyphs have ink and consistent widths",kana==176 && !blank,blank);
+        int sorted = 1;
+        for (unsigned j=0; j<sizeof(wk_more)/sizeof(*wk_more); j++) {
+            if (j && wk_more[j-1].cp>=wk_more[j].cp) sorted=0;
+            if (wk_index(wk_more[j].cp)!=(int)(j+sizeof(wk_extra)/sizeof(*wk_extra))) sorted=0;
+        }
+        ok("Japanese source, reading, discussion and reference labels resolve without duplicate entries",
+           sorted && wk_index(0x5178)>=0 && wk_index(0x95b2)>=0 && wk_index(0x89a7)>=0 &&
+           wk_index(0x8b70)>=0 && wk_index(0x8ad6)>=0 && wk_index(0x53c2)>=0 && wk_index(0x6ce8)>=0);
         int syllables=0, groups=0, bad=0;
         for (unsigned cp=0xac00;cp<=0xd7a3;cp++) {
             if (wt_advance(font,cp)!=font->size) bad++;
@@ -3498,6 +3567,19 @@ int main(void) {
            dp && c1 && c2 && ng && co && drawn_at(dp) < drawn_at(c2) && drawn_at(c1) < drawn_at(ng)
            && drawn_at(ng) < drawn_at(co));
         ok("and an item of a row takes its z-index unpositioned", it && sb && drawn_at(sb) < drawn_at(it));
+        lay("<div style='filter:blur(4px)'><canvas id=unfiltered width=20 height=20></canvas>"
+            "<canvas id=blurred style='filter:blur(8px)' width=20 height=20></canvas></div>", 800);
+        const litem *raw = image_of(by_id("unfiltered")), *soft = image_of(by_id("blurred"));
+        ok("an image blur applies only to the requested canvas without changing its size",
+           raw && soft && !raw->image_blur && soft->image_blur == 8 && raw->w == soft->w && raw->h == soft->h);
+        lay("<style>.hero{background:#444;isolation:isolate;position:relative}"
+            ".bg{position:absolute;inset:0;z-index:calc(10*-1)}"
+            ".other{position:absolute;z-index:-2}</style>"
+            "<div class=hero id=hero><div class=other>dusk</div>headline<div class=bg>dawn</div></div>", 800);
+        const litem *hero = box_of(by_id("hero")), *dusk = word("dusk"), *dawn = word("dawn"), *title = word("headline");
+        ok("isolated layers keep computed negative indices above the backdrop and below the heading",
+           hero && dusk && dawn && title && drawn_at(hero) < drawn_at(dawn) && drawn_at(dawn) < drawn_at(dusk)
+           && drawn_at(dusk) < drawn_at(title));
     }
     {
         /* A rule's selectors past the 32nd: wikiHow hides its header's menus

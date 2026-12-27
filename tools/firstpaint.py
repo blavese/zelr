@@ -12,8 +12,17 @@ from browsercheck import PAGE
 def main():
     build_once()
     waiting, release = Event(), Event()
-    html = (b"<title>First paint</title><body style='background:#6f91ce'>"
-            b"<h1>Testing a delayed script</h1>" + b"<p>Readable before scripts finish.</p>"*65
+    # A paused entrance should leave a readable headline in the preview.
+    # Give it a different colour once the script takes over. The sibling
+    # below tests that an unrelated hidden element stays hidden.
+    html = (b"<title>First paint</title><style>"
+            b"@keyframes appear{to{opacity:1;transform:translateY(0)}}"
+            b"section>*{opacity:0;animation:.8s ease-out forwards paused appear}"
+            b"h1{background:#eed059}body.ready h1{animation-play-state:running;background:#73dbfb}"
+            b"</style><body style='background:#6f91ce'><section>"
+            b"<h1>Testing a delayed script</h1>"
+            b"<div aria-hidden=true style='background:#dd1255'>Hidden</div></section>"
+            + b"<p>Readable before scripts finish.</p>"*65
             + b"<script></script>"*3 + b"<script src='/late.js'></script>")
 
     class Handler(BaseHTTPRequestHandler):
@@ -27,7 +36,8 @@ def main():
             if self.path == "/late.js":
                 waiting.set()
                 release.wait(18)
-                data = b"document.body.style.backgroundColor='#58cca4';"
+                data = (b"document.body.className='ready';"
+                        b"document.body.style.backgroundColor='#58cca4';")
                 mime = "application/javascript"
             elif self.path == "/article":
                 data, mime = html, "text/html"
@@ -58,8 +68,11 @@ def main():
             if not waiting.wait(20):
                 raise SystemExit("FAIL external script was never requested")
             for name, color in [("styled", (111, 145, 206)), ("interactive", (88, 204, 164))]:
+                heading = (238, 208, 89) if name == "styled" else (115, 219, 251)
                 _, _, _, shot, ok = mon.wait_screen("firstpaint-" + name,
-                    lambda w, h, px: count_in(px, w, PAGE, color) > 60000, timeout=12)
+                    lambda w, h, px: count_in(px, w, PAGE, color) > 60000
+                    and count_in(px, w, PAGE, heading) > 8000
+                    and count_in(px, w, PAGE, (221, 18, 85)) == 0, timeout=12)
                 if not ok:
                     raise SystemExit("FAIL " + name + " " + shot)
                 print("PASS", name, shot, flush=True)

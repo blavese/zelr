@@ -11,6 +11,7 @@ typedef union {
     u64 q, longs[2];
     i64 l;
     u32 i, words[4];
+    u16 halves[8];
     int s;
     u8 bytes[16];
     float f, floats[4];
@@ -175,13 +176,37 @@ static const u8 wc_in[]={126,125,125,124,124,127,127,125,125,124,124,127,127,
 static const u8 wc_lane_type[]={127,127,127,126,125,124};
 static const u8 wc_lane_width[]={1,2,4,8,4,8};
 
+/* SIMD uses the same stack discipline for all integer lane widths.
+   Keep the operand count in the decoded instruction. Reserved opcodes
+   must fail validation rather than falling through to a nearby operation. */
+enum { WV_BAD, WV_UNARY, WV_BINARY, WV_SHIFT, WV_REDUCE };
+static int wc_lane_op(u32 op) {
+    if (op==14 || (op>=35 && op<=64)) return WV_BINARY;
+    if (op<94 || op>223) return WV_BAD;
+    if (op<=95 || (op>=103 && op<=106) || op==116 || op==117 || op==122 || op==148 ||
+        (op>=124 && op<=127)) return WV_UNARY;
+    if (op==130 || op==186 || (op>=214 && op<=219)) return WV_BINARY;
+    switch (op&31) {
+    case 0: case 1: return WV_UNARY;
+    case 2: return op==98?WV_UNARY:WV_BAD;
+    case 3: case 4: return WV_REDUCE;
+    case 5: case 6: case 15: case 16: case 18: case 19: case 27:
+        return op<160?WV_BINARY:WV_BAD;
+    case 7: case 8: case 9: case 10: return WV_UNARY;
+    case 11: case 12: case 13: return WV_SHIFT;
+    case 14: case 17: case 21: case 22: case 23: case 24: case 25:
+    case 28: case 29: case 30: case 31: return WV_BINARY;
+    default: return WV_BAD;
+    }
+}
+
 static int wc_simd(wc_decoder *r, wc_ins *i) {
     u32 op=wc_u(r);
     wc_mod *m=r->m;
     if (op>255) return 0;
     i->op=256+op;
-    if (!op || (op>=7 && op<=11) || (op>=84 && op<=93)) {
-        u32 align=op==0||op==11?4:op<11?op-7:op<92?(op-84)%4:op-90;
+    if (op<=11 || (op>=84 && op<=93)) {
+        u32 align=op==0||op==11?4:op<=6?3:op<11?op-7:op<92?(op-84)%4:op-90;
         if (!r->memory || wc_u(r)>align) return 0;
         i->x=wc_u(r);
         if (op>=84 && op<=91) {
@@ -211,19 +236,24 @@ static int wc_simd(wc_decoder *r, wc_ins *i) {
         if (set) wc_pop(r,wc_lane_type[lane]);
         wc_pop(r,WC_V);
         wc_push(r,set?WC_V:wc_lane_type[lane]);
+    } else if (op==14 || (op>=35 && op<=64) || (op>=94 && op<=223)) {
+        int kind=wc_lane_op(op);
+        if (kind==WV_BAD) return 0;
+        i->base=kind;
+        if (kind==WV_SHIFT) wc_pop(r,WC_I);
+        if (kind==WV_BINARY) wc_pop(r,WC_V);
+        wc_pop(r,WC_V);
+        wc_push(r,kind==WV_REDUCE?WC_I:WC_V);
     } else if (op==83) {
         wc_pop(r,WC_V); wc_push(r,WC_I);
-    } else if ((op>=203 && op<=205) || (op>=171 && op<=173)) {
-        wc_pop(r,WC_I); wc_pop(r,WC_V); wc_push(r,WC_V);
-    } else if (op==77 || (op>=103 && op<=106) || (op>=199 && op<=202) ||
-               op==224 || op==225 || op==227 || op==236 || op==237 || op==239 ||
-               (op>=248 && op<=251)) {
+    } else if (op==77 || op==224 || op==225 || op==227 || op==236 || op==237 ||
+               op==239 || op>=248) {
         wc_pop(r,WC_V); wc_push(r,WC_V);
     } else if ((op>=65 && op<=76) || (op>=78 && op<=82) ||
-               (op>=228 && op<=235) || (op>=240 && op<=247) ||
-               op==174 || op==177 || op==181 || op==206 || op==209 || op==213) {
+               (op>=228 && op<=235) || (op>=240 && op<=247)) {
         if (op==82) wc_pop(r,WC_V);
-        wc_pop(r,WC_V); wc_pop(r,WC_V); wc_push(r,WC_V);
+        wc_pop(r,WC_V); wc_pop(r,WC_V);
+        wc_push(r,WC_V);
     } else return 0;
     return !r->bad;
 }
@@ -551,6 +581,112 @@ static const char *wc_numeric(int op, wc_value *v, u32 *sp) {
 static void wc_splat(wc_value *p, int width) {
     for (int j=width;j<16;j++) p->bytes[j]=p->bytes[j%width];
 }
+static inline u64 wc_lane(const wc_value *v, int w, int j) {
+    return w==1?v->bytes[j]:w==2?v->halves[j]:w==4?v->words[j]:v->longs[j];
+}
+static inline void wc_put_lane(wc_value *v, int w, int j, u64 x) {
+    if (w==1) v->bytes[j]=(u8)x;
+    else if (w==2) v->halves[j]=(u16)x;
+    else if (w==4) v->words[j]=(u32)x;
+    else v->longs[j]=x;
+}
+static inline i64 wc_signed(u64 value, int w) {
+    return w==1?(signed char)value:w==2?(short)value:w==4?(int)value:(i64)value;
+}
+static inline i64 wc_sat(i64 x, int w, int uns) {
+    i64 lo=uns?0:-(1ll<<(8*w-1)), hi=(1ll<<(8*w-!uns))-1;
+    return x<lo?lo:x>hi?hi:x;
+}
+static inline i64 wc_extend(const wc_value *v, int w, int i, int uns) {
+    u64 x=wc_lane(v,w,i);
+    return uns?(i64)x:wc_signed(x,w);
+}
+
+/* Inputs have been copied off the stack, so a widening operation can
+   overwrite the result slot without consuming its own output. */
+static void wc_lanes(int op, wc_value *p, const wc_value *a, const wc_value *b) {
+    if (op==14) {
+        for (int j=0;j<16;j++) p->bytes[j]=b->bytes[j]<16?a->bytes[b->bytes[j]]:0;
+        return;
+    }
+    if (op<65 || (op>=214 && op<=219)) {
+        int wide=op>=214, w=wide?8:1<<((op-35)/10), k=wide?op-214:(op-35)%10;
+        if (wide && k>=2) k=k*2-2;
+        for (int j=0;j<16/w;j++) {
+            u64 x=wc_lane(a,w,j), y=wc_lane(b,w,j);
+            i64 sx=wc_signed(x,w), sy=wc_signed(y,w);
+            int yes=k==0?x==y:k==1?x!=y:k==2?sx<sy:k==3?x<y:k==4?sx>sy:
+                    k==5?x>y:k==6?sx<=sy:k==7?x<=y:k==8?sx>=sy:x>=y;
+            wc_put_lane(p,w,j,0ull-yes);
+        }
+        return;
+    }
+    if (op==94 || op==95) {
+        if (op==94) { p->longs[1]=0; for(int j=0;j<2;j++) p->floats[j]=(float)a->doubles[j]; }
+        else for (int j=0;j<2;j++) p->doubles[j]=a->floats[j];
+        return;
+    }
+    if ((op>=103 && op<=106) || op==116 || op==117 || op==122 || op==148) {
+        if (op<=106) for (int j=0;j<4;j++) p->floats[j]=(float)wc_float(op-101,a->floats[j],0);
+        else for (int j=0;j<2;j++) p->doubles[j]=wc_float(op==116?2:op==117?3:op==122?4:5,a->doubles[j],0);
+        return;
+    }
+    if (op>=124 && op<=127) {
+        int half=op<126?1:2;
+        for (int j=0;j<8/half;j++) wc_put_lane(p,2*half,j,
+            wc_extend(a,half,2*j,op&1)+wc_extend(a,half,2*j+1,op&1));
+        return;
+    }
+    if (op==186) {
+        for (int j=0;j<4;j++) {
+            int i=j*2;
+            p->words[j]=(u32)((i64)(short)a->halves[i]*(short)b->halves[i] +
+                              (i64)(short)a->halves[i+1]*(short)b->halves[i+1]);
+        }
+        return;
+    }
+    int k=op&31, w=1<<((op-96)/32), n=16/w;
+    int shift=b->i&(8*w-1);
+    u32 mask=0;
+    for (int j=0;j<n;j++) {
+        u64 x=wc_lane(a,w,j), y=wc_lane(b,w,j), result;
+        i64 sx=wc_signed(x,w), sy=wc_signed(y,w);
+        switch (k) {
+        case 0: result=sx<0?0-x:x; break;
+        case 1: result=0-x; break;
+        case 2: result=w==1?__builtin_popcount((u32)x):wc_sat((sx*sy+16384)>>15,w,0); break;
+        case 3: case 4: mask|=(u32)(k==3?x!=0:sx<0)<<j; continue;
+        case 5: case 6:
+            result=wc_sat(wc_signed(wc_lane(j<n/2?a:b,w*2,j%(n/2)),w*2),w,k==6);
+            break;
+        case 7: case 8: case 9: case 10:
+            result=wc_extend(a,w/2,j+((k-7)&1)*n,k>=9); break;
+        case 11: result=x<<shift; break;
+        case 12: result=(u64)(sx>>shift); break;
+        case 13: result=x>>shift; break;
+        case 14: result=x+y; break;
+        case 15: result=wc_sat(sx+sy,w,0); break;
+        case 16: result=wc_sat((i64)x+(i64)y,w,1); break;
+        case 17: result=x-y; break;
+        case 18: result=wc_sat(sx-sy,w,0); break;
+        case 19: result=wc_sat((i64)x-(i64)y,w,1); break;
+        case 21: result=x*y; break;
+        case 22: result=sx<sy?x:y; break;
+        case 23: result=x<y?x:y; break;
+        case 24: result=sx>sy?x:y; break;
+        case 25: result=x>y?x:y; break;
+        case 27: result=(x+y+1)>>1; break;
+        default: {
+            int index=j+(k&1)*n;
+            result=(u64)wc_extend(a,w/2,index,k>=30)*(u64)wc_extend(b,w/2,index,k>=30);
+            break;
+        }
+        }
+        wc_put_lane(p,w,j,result);
+    }
+    if (k==3 || k==4) p->i=k==3?mask==(1u<<n)-1:mask;
+}
+
 static void wc_vector(wc_ins *ins, wc_value *v, u32 *sp, wc_ins **pc) {
     int op=ins->op-256;
     if (op==12) {
@@ -559,10 +695,15 @@ static void wc_vector(wc_ins *ins, wc_value *v, u32 *sp, wc_ins **pc) {
         return;
     }
     wc_value b=v[*sp-1], c={0};
+    if (op==14 || (op>=35 && op<=64) || (op>=94 && op<=223)) {
+        if (ins->base==WV_BINARY || ins->base==WV_SHIFT) --*sp;
+        wc_value *out=v+*sp-1, lhs=*out;
+        wc_lanes(op,out,&lhs,&b);
+        return;
+    }
     if (op==82) { c=b; b=v[--*sp-1]; }
     int set=op==23 || op==26 || (op>=28 && op<=34 && !(op&1));
     if (op==13 || set || (op>=65 && op<=82 && op!=77) ||
-        (op>=171 && op<=181) || (op>=203 && op<=213) ||
         (op>=228 && op<=235) || (op>=240 && op<=247)) --*sp;
     wc_value *p=v+*sp-1, a=*p;
     if (op==13) {
@@ -591,20 +732,12 @@ static void wc_vector(wc_ins *ins, wc_value *v, u32 *sp, wc_ins **pc) {
             p->longs[j]=op==77?~x:op==78?x&y:op==79?x&~y:op==80?x|y:op==81?x^y:(x&z)|(y&~z);
         }
     } else if (op==83) p->i=!!(a.q|a.longs[1]);
-    else if (op>=199 && op<=202) {
+    else if (op>=252) {
+        p->longs[1]=0;
         for (int j=0;j<2;j++) {
-            u32 x=a.words[j+2*((op-199)&1)];
-            p->longs[j]=op<201?(u64)(i64)(int)x:x;
-        }
-    } else if (op>=171 && op<=213) {
-        int wide=op>=203, k=op-(wide?203:171), shift=b.i&(wide?63:31);
-        for (int j=0;j<(wide?2:4);j++) {
-            u64 x=wide?a.longs[j]:a.words[j],y=wide?b.longs[j]:b.words[j];
-            i64 sx=wide?(i64)x:(int)x;
-            u64 result=k==0?x<<shift:k==1?(u64)(sx>>shift):k==2?x>>shift:
-                       k==3?x+y:k==6?x-y:x*y;
-            if (wide) p->longs[j]=result;
-            else p->words[j]=(u32)result;
+            wc_value t={.d=a.doubles[j]};
+            if (op<=253) { wc_convert(&t,2+(op&1),1); p->words[j]=t.i; }
+            else p->doubles[j]=op==254?(double)(int)a.words[j]:(double)a.words[j];
         }
     } else if (op>=248) {
         for (int j=0;j<4;j++) {
@@ -613,8 +746,8 @@ static void wc_vector(wc_ins *ins, wc_value *v, u32 *sp, wc_ins **pc) {
             else p->floats[j]=op==250?(float)t.s:(float)t.i;
         }
     } else {
-        int wide=op>=236, k=op<224?op-103+2:op-(wide?236:224);
-        if (op>=224) k=k==3?6:k>=4?k+3:k;
+        int wide=op>=236, k=op-(wide?236:224);
+        k=k==3?6:k>=4?k+3:k;
         for (int j=0;j<(wide?2:4);j++) {
             double x=wide?a.doubles[j]:a.floats[j], y=wide?b.doubles[j]:b.floats[j];
             double z=k==13?(y<x?y:x):k==14?(x<y?y:x):wc_float(k,x,y);
@@ -859,18 +992,21 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
         }
         if (op>=256) {
             u32 sub=op-256;
-            if (!sub || (sub>=7 && sub<=11) || (sub>=84 && sub<=93)) {
+            if (sub<=11 || (sub>=84 && sub<=93)) {
                 int lane=sub>=84 && sub<=91;
-                u32 n=sub==0||sub==11?16:1u<<(sub<11?sub-7:lane?(sub-84)%4:sub-90);
+                u32 n=sub==0||sub==11?16:sub<=6?8:1u<<(sub<11?sub-7:lane?(sub-84)%4:sub-90);
                 wc_value t={0};
                 if (lane || sub==11) t=v[--sp];
                 u64 at=(u64)v[--sp].i+x;
                 if (at+n>bytes) return bounds;
-                u8 *to=t.bytes+n*i->base;
+                u8 *to=t.bytes+(lane?n*i->base:0);
                 if (sub==11 || (sub>=88 && sub<=91)) memcpy(mem+at,to,n);
                 else {
                     memcpy(to,mem+at,n);
-                    if (sub>=7 && sub<=10) wc_splat(&t,n);
+                    if (sub>=1 && sub<=6) {
+                        int w=1<<((sub-1)/2);
+                        for (int j=8/w-1;j>=0;j--) wc_put_lane(&t,2*w,j,wc_extend(&t,w,j,!(sub&1)));
+                    } else if (sub>=7 && sub<=10) wc_splat(&t,n);
                     v[sp++]=t;
                 }
             } else wc_vector(i,v,&sp,&pc);

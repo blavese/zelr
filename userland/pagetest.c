@@ -744,6 +744,16 @@ int main(void) {
                "109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,11,1,9,0,65,42,253,17,253,27,4,"
                "11]))].join();</script>"),
         "42,5,42,false");
+    oks("WebAssembly widening loads read exactly eight bytes and require a legal alignment",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,"
+               "5,3,1,0,1,7,5,1,1,102,0,0,10,13,1,11,0,32,0,253,1,3,0,253,27,0,11]);"
+               "var f=new W.Instance(new W.Module(b)).exports.f,r=[f(65528)];"
+               "try{f(65529)}catch(e){r.push(e.name)}b[b.length-6]=4;r.push(W.validate(b));"
+               "document.title=r.join();</script>"), "0,RuntimeError,false");
+    oks("WebAssembly rejects reserved SIMD instructions even in unreachable code",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,"
+               "10,9,1,7,0,0,253,154,1,26,11]);var r=[W.validate(b)];b[b.length-4]=155;"
+               "document.title=[r,W.validate(b)].join();</script>"), "false,true");
     oks("WebAssembly unaligned vectors trap at the end of memory",
         titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
                "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,10,23,1,21,0,32,0,65,42,253,17,"

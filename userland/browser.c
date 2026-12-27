@@ -2061,7 +2061,7 @@ static int gather_linked_sheets(int *fetched, int *skipped) {
  * and one linked for another medium, and the page is told whether each
  * arrived (jsdom_link_loaded): webpack waits for that before it runs the
  * code the sheet came with. */
-typedef struct { int nrules, nsels, ndecls, nnegs, ncontainers, used, nlayers, overflowed; } sheet_mark_t;
+typedef struct { int nrules, nsels, ndecls, nnegs, ncontainers, nanimations, used, nlayers, overflowed; } sheet_mark_t;
 static sheet_mark_t base_mark;
 static int base_decl_n[CSS_RULES];
 #define SOURCES_MAX 512
@@ -2328,6 +2328,7 @@ static void styles_base(void) {
     base_mark.ndecls = sheet.ndecls;
     base_mark.nnegs = sheet.nnegs;
     base_mark.ncontainers = sheet.ncontainers;
+    base_mark.nanimations = sheet.nanimations;
     base_mark.used = sheet.used;
     base_mark.nlayers = sheet.nlayers;
     base_mark.overflowed = sheet.overflowed;
@@ -2369,6 +2370,7 @@ static void sheets_remake(void) {
     sheet.ndecls = base_mark.ndecls;
     sheet.nnegs = base_mark.nnegs;
     sheet.ncontainers = base_mark.ncontainers;
+    sheet.nanimations = base_mark.nanimations;
     sheet.used = base_mark.used;
     sheet.nlayers = base_mark.nlayers;
     sheet.overflowed = base_mark.overflowed;
@@ -3388,7 +3390,7 @@ static int reading_start(void) {
     return (doc.body >= 0 ? doc.body : doc.root) + 1;
 }
 
-static int find_reflow;
+static int find_reflow, painting_preview;
 static void relayout(int width) {
     find_reflow = 1;
     sheets_follow();
@@ -3415,6 +3417,7 @@ static void relayout(int width) {
     lay_hits_keep = hp == hit_print;
     hit_print = hp;
     if (reading && (reading > doc.count || reading > d->count || !pic_in_page(reading - 1))) reading = 0;
+    lay_static_intro = painting_preview || script_err[0];
     lay_reading = reading;
     lay_run(&page, d, &sheet, &index_, &match, inl, lay_sizes, nsizes,
             width, root_px + (reading ? 2 : 0));
@@ -3438,6 +3441,7 @@ static void relayout(int width) {
         lay_show_hidden = 0;
         page_unhidden = lay_words(&page) > 0;
     }
+    lay_static_intro = 0;
     /* Sizes may have changed, which a page's ResizeObserver hears of on the
        next pass (jsdom.h). */
     jsdom_laid_out();
@@ -6400,7 +6404,61 @@ static void web_border(surface *s, int x, int y, int w, int h, int r, int t, u32
     }
 }
 
+/* A blur belongs to the painted image. Never change the page's canvas,
+   decoded pixels or hit area. Average premultiplied colours in a small
+   grid, smooth both axes and interpolate back at paint time. Work and
+   scratch space are bounded even for a very large CSS box. */
+typedef struct { u8 r, g, b, a; } web_sample;
+enum { WEB_GRID_W = 384, WEB_GRID_H = 256 };
+static web_sample web_grid[WEB_GRID_W*WEB_GRID_H], web_line[WEB_GRID_W];
+
+static void web_smooth(web_sample *v, int n, int stride) {
+    web_sample prev = *v;
+    for (int i = 0; i < n; i++) {
+        web_sample cur = *v, next = i+1 < n ? v[stride] : cur;
+        v->r = (prev.r+2*cur.r+next.r+2)/4;
+        v->g = (prev.g+2*cur.g+next.g+2)/4;
+        v->b = (prev.b+2*cur.b+next.b+2)/4;
+        v->a = (prev.a+2*cur.a+next.a+2)/4;
+        prev = cur;
+        if (i+1 < n) v += stride;
+    }
+}
+
+static void web_blur_grid(const picture *p, const u8 *alpha, int w, int h) {
+    for (int j = 0; j < h; j++) {
+        int y0 = j*p->h/h, y1 = (j+1)*p->h/h;
+        for (int i = 0; i < w; i++) {
+            int x0 = i*p->w/w, x1 = (i+1)*p->w/w;
+            unsigned r=0, g=0, b=0, a=0, n=(y1-y0)*(x1-x0);
+            for (int y = y0; y < y1; y++) {
+                int k = y*p->w+x0;
+                for (int x = x0; x < x1; x++, k++) {
+                    r += p->rgb[k*3]; g += p->rgb[k*3+1]; b += p->rgb[k*3+2];
+                    a += alpha ? alpha[k] : 255;
+                }
+            }
+            web_grid[j*w+i] = (web_sample){ (r+n/2)/n, (g+n/2)/n, (b+n/2)/n, (a+n/2)/n };
+        }
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int j = 0; j < h; j++) web_smooth(web_grid+j*w, w, 1);
+        for (int i = 0; i < w; i++) web_smooth(web_grid+i, h, w);
+    }
+}
+
+static inline web_sample web_lerp(web_sample a, web_sample b, int f) {
+    return (web_sample){ (a.r*(256-f)+b.r*f+128)>>8, (a.g*(256-f)+b.g*f+128)>>8,
+                         (a.b*(256-f)+b.b*f+128)>>8, (a.a*(256-f)+b.a*f+128)>>8 };
+}
+
+static inline int web_grid_pos(int n, int size, int cells) {
+    int pos = (int)(((long long)n*256+128)*cells/size)-128;
+    return pos < 0 ? 0 : pos > (cells-1)*256 ? (cells-1)*256 : pos;
+}
+
 static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
+    int blur_budget = 4 * 1024 * 1024;
     /* In the order the layout worked out from z-indexes (lay_z_order). */
     for (int k = 0; k < page.nitems; k++) {
         int i = page.zsorted ? page.zorder[k] : k;
@@ -6479,6 +6537,17 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                     if (tw < 1) tw = 1;
                     if (th < 1) th = 1;
                 }
+                int bw = 0, bh = 0;
+                if (it->image_blur && p->w > 0 && p->h > 0 && (long long)p->w*p->h <= blur_budget) {
+                    blur_budget -= p->w*p->h;
+                    bw = 1 + (tw-1)/it->image_blur;
+                    bh = 1 + (th-1)/it->image_blur;
+                    if (bw > WEB_GRID_W) bw = WEB_GRID_W;
+                    if (bh > WEB_GRID_H) bh = WEB_GRID_H;
+                    if (bw > p->w) bw = p->w;
+                    if (bh > p->h) bh = p->h;
+                    web_blur_grid(p, alpha, bw, bh);
+                }
                 cposition pos = it->obj_pos;
                 int x0 = pos.xp ? (int)((long long)(it->w-tw)*pos.x/100) : pos.x;
                 int y0 = pos.yp ? (int)((long long)(it->h-th)*pos.y/100) : pos.y;
@@ -6491,6 +6560,11 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                     int ty = row - y0;
                     if (ty < 0 || ty >= th) continue;
                     int src_y = (int)((long long)ty * p->h / th);
+                    if (bw) {
+                        int fy = web_grid_pos(ty, th, bh), iy = fy >> 8;
+                        const web_sample *a = web_grid + iy*bw, *b = iy+1 < bh ? a+bw : a;
+                        for (int j = 0; j < bw; j++) web_line[j] = web_lerp(a[j], b[j], fy&255);
+                    }
                     for (int col = 0; col < it->w; col++) {
                         int dx = x + col;
                         if (dx < ox || dx >= ox + vw) continue;
@@ -6507,6 +6581,13 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                         const u8 *q = p->rgb + at * 3;
                         u32 *d = &s->px[(u32)dy * s->w + dx];
                         int al = alpha ? alpha[at] : 255;
+                        web_sample sample;
+                        if (bw) {
+                            int fx = web_grid_pos(tx, tw, bw), ix = fx >> 8;
+                            sample = web_lerp(web_line[ix], web_line[ix+1 < bw ? ix+1 : ix], fx&255);
+                            q = (const u8 *)&sample;
+                            al = sample.a;
+                        }
                         if (al == 255) {
                             *d = ((u32)q[0] << 16) | ((u32)q[1] << 8) | q[2];
                         } else if (al) {
@@ -6736,7 +6817,9 @@ static void first_paint(int width) {
     if (win<0 || here.secure==URL_FILE) return;
     hover_node=-1; hover_n=0;
     find_item=-1;
+    painting_preview = 1;
     relayout(width);
+    painting_preview = 0;
     if (page_unhidden || !lay_words(&page)) return;
     int ww=win_width(win), wh=win_height(win);
     int vw=ww-6-UI_SCROLL_W, y=TOOLBAR_H+5, vh=wh-y-UI_ROW-5;

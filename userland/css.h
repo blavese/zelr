@@ -63,6 +63,7 @@ enum {
     P_BORDER_T, P_BORDER_R, P_BORDER_B, P_BORDER_L, P_BORDER_COLOR,
     P_WIDTH, P_MAX_WIDTH, P_HEIGHT, P_LINE_HEIGHT, P_WHITE_SPACE, P_TEXT_WRAP, P_WRAP_STYLE, P_WRAP_MODE,
     P_LIST_STYLE, P_RADIUS, P_TEXT_INDENT, P_VISIBILITY, P_OPACITY,
+    P_ANIMATION, P_ANIM_NAME, P_ANIM_FILL, P_ANIM_COUNT, P_ANIM_STATE, P_ANIM_DIRECTION,
     P_FLEX_DIR, P_JUSTIFY, P_ALIGN_ITEMS, P_FLEX_WRAP, P_GAP, P_FLEX_GROW,
     P_MIN_WIDTH, P_MIN_HEIGHT, P_MAX_HEIGHT, P_BOX_SIZING,
     P_POSITION, P_TOP, P_RIGHT, P_BOTTOM, P_LEFT,
@@ -71,7 +72,7 @@ enum {
     P_GRID_COL_START, P_GRID_COL_END, P_GRID_ROW, P_GRID_ROW_START, P_GRID_ROW_END, P_GRID_ROWS, P_GRID_AUTO_ROWS,
     P_TEXT_TRANSFORM, P_ORDER, P_ALIGN_SELF, P_FLEX, P_FLEX_BASIS, P_FLEX_SHRINK, P_ASPECT,
     P_MASK,
-    P_BG_IMAGE, P_BG_LAYER, P_BG_SIZE, P_BG_POS, P_BG_REPEAT, P_MASK_LAYER, P_OBJECT_FIT,
+    P_BG_IMAGE, P_BG_LAYER, P_BG_SIZE, P_BG_POS, P_BG_REPEAT, P_MASK_LAYER, P_FILTER, P_OBJECT_FIT,
     P_CONTENT,       /* what a ::before or ::after says, read by the layout (lay_generated) */
     P_CUSTOM,        /* --name: value, kept as the text "--name:value" */
     P_DEFER,         /* a shorthand whose value has var() in it: "name:value" */
@@ -79,7 +80,7 @@ enum {
     P_ROW_GAP, P_COL_GAP,
     P_JUSTIFY_ITEMS, P_JUSTIFY_SELF, P_PLACE_ITEMS, P_PLACE_SELF,
     P_FILL, P_STROKE,
-    P_Z_INDEX,
+    P_Z_INDEX, P_ISOLATION,
     P_LINE_CLAMP,
     P_TEXT_OVERFLOW,
     P_OVERFLOW_WRAP, P_WORD_BREAK,
@@ -183,6 +184,9 @@ typedef struct {
     short font_px;
     short font_up;                       /* the parent's, which an em of a font size is of */
     unsigned char display_up;            /* the parent's display, for display: inherit */
+    const char *anim_name;
+    unsigned short anim_len;
+    unsigned char anim_fill, anim_once, anim_paused, anim_reverse;
     unsigned char op_hidden;             /* an opacity near nothing (lay_style makes it hidden) */
     unsigned char bold, italic, mono, icon_font;
     unsigned char underline, strike;
@@ -261,7 +265,7 @@ typedef struct {
        the drawing is the browser's (browser.c, draw_background). */
     /* How a picture fills its box when their shapes differ (object-fit): 0
        stretched to it, 1 contain, 2 cover, 3 its own size, 4 scale-down. */
-    unsigned char obj_fit;
+    unsigned char obj_fit, image_blur;
 
     const char *bg_img;
     /* And a linear or radial gradient among the layers: its text, or null, and
@@ -326,7 +330,7 @@ typedef struct {
     unsigned char fill_said, stroke_said;
     /* z-index: z_set is 0 for auto, which makes no stacking context
        (layout.h, lay_z_enter). Not inherited. */
-    unsigned char z_set;
+    unsigned char z_set, isolate;
     int zidx;
     /* -webkit-line-clamp: how many lines are shown, 0 for all; and
        text-overflow: ellipsis. Neither inherited. */
@@ -412,12 +416,16 @@ typedef struct {
 
 /* Width queries are evaluated at layout time, after a grid or flex
    container has assigned the ancestor its actual content width. */
+#define CSS_ANIMATIONS 256
+typedef struct { int name, at, count; } css_animation;
 #define CSS_CONTAINERS 1024
 typedef struct { int name; short lo, hi, parent; } css_container;
 
 typedef struct {
     css_container containers[CSS_CONTAINERS];
     int ncontainers;
+    css_animation animations[CSS_ANIMATIONS];
+    int nanimations;
     crule rules[CSS_RULES];
     int   nrules;
     int   ua_rules;           /* how many of them are the browser's own */
@@ -1053,7 +1061,7 @@ static const cprop CSS_PROPS[] = {
     { "place-self", P_PLACE_SELF },
     { "fill", P_FILL },
     { "stroke", P_STROKE },
-    { "z-index", P_Z_INDEX },
+    { "z-index", P_Z_INDEX }, { "isolation", P_ISOLATION },
     { "-webkit-line-clamp", P_LINE_CLAMP },  { "line-clamp", P_LINE_CLAMP },
     { "overflow-wrap", P_OVERFLOW_WRAP },    { "word-wrap", P_OVERFLOW_WRAP },
     { "word-break", P_WORD_BREAK },          { "letter-spacing", P_LETTER_SPACING },
@@ -1117,6 +1125,7 @@ static const cprop CSS_PROPS[] = {
     { "-webkit-mask-image", P_MASK },
     { "background-image", P_BG_IMAGE },
     { "background-clip", P_BG_CLIP }, { "-webkit-background-clip", P_BG_CLIP },
+    { "filter", P_FILTER },
     { "object-fit", P_OBJECT_FIT }, { "object-position", P_OBJECT_POS },
     { "text-shadow", P_TEXT_SHADOW },
     { "box-shadow", P_BOX_SHADOW }, { "-webkit-box-shadow", P_BOX_SHADOW },
@@ -1158,6 +1167,10 @@ static const cprop CSS_PROPS[] = {
     { "visibility", P_VISIBILITY },
     { "content-visibility", P_CONTENT_VIS },
     { "opacity", P_OPACITY },
+    { "animation", P_ANIMATION }, { "-webkit-animation", P_ANIMATION },
+    { "animation-name", P_ANIM_NAME }, { "animation-fill-mode", P_ANIM_FILL },
+    { "animation-iteration-count", P_ANIM_COUNT }, { "animation-play-state", P_ANIM_STATE },
+    { "animation-direction", P_ANIM_DIRECTION },
     { "vertical-align", P_VALIGN },
     { "border-spacing", P_SPACING },
     { "border-collapse", P_COLLAPSE }, { "table-layout", P_TABLE_LAYOUT },
@@ -1188,7 +1201,7 @@ static inline int css_ident(char c) {
 static inline void css_init(csheet *s) {
     s->nrules = s->nsels = s->ndecls = s->used = 0;
     s->nnegs = 0;
-    s->ncontainers = 0;
+    s->ncontainers = s->nanimations = 0;
     s->ua_rules = 0;
     s->plain_at = s->plain_end = 0;
     s->overflowed = 0;
@@ -2606,6 +2619,44 @@ static inline int css_container_query(csheet *s, const char *p, int n, css_view_
 /* Skips an at-rule. Media queries are opened rather than skipped when they
    can apply to this screen, and the widths they are for are handed back
    (css_mq); @supports is opened when it would say yes (css_supports). */
+static inline int cf_close(const char *p, int len, int i);
+
+/* The static renderer can present the settled state of a finite
+   animation. Save only the last frame, using the sheet's normal value
+   storage so units and variables resolve in the target element. */
+static inline void css_keyframes(csheet *s, const char *p, int len, int start, int open) {
+    if (open >= len || s->nanimations >= CSS_ANIMATIONS) return;
+    int name = css_skip(p, open, start), end = name;
+    while (end < open && css_ident(p[end])) end++;
+    if (name == end || css_skip(p, open, end) != open) return;
+    int stop = cf_close(p, len, open);
+    if (stop >= len) return;
+    css_animation *a = &s->animations[s->nanimations];
+    a->name = css_put(s, p+name, end-name);
+    if (a->name < 0) return;
+    a->at = s->ndecls;
+    for (int i = open+1; i < stop; ) {
+        i = css_skip(p, stop, i);
+        int brace = css_list_end(p, stop, i, '{');
+        if (brace >= stop || p[brace] != '{') break;
+        int close = cf_close(p, stop, brace);
+        if (close >= stop) break;
+        while (i < brace) {
+            int comma = css_list_end(p, brace, i, ','), b = comma;
+            while (b > i && css_space(p[b-1])) b--;
+            if (css_named(p+i, b-i, "to") || css_named(p+i, b-i, "100%")) {
+                int at = brace+1, first, count;
+                css_parse_declarations(s, p, close, &at, &first, &count);
+                break;
+            }
+            i = css_skip(p, brace, comma+1);
+        }
+        i = close+1;
+    }
+    a->count = s->ndecls - a->at;
+    s->nanimations++;
+}
+
 static inline int css_at_rule(csheet *s, const char *p, int len, int i, int *open_body,
                               int *lo, int *hi,css_view_filter *view) {
     int start = i;
@@ -2639,8 +2690,9 @@ static inline int css_at_rule(csheet *s, const char *p, int len, int i, int *ope
         }
     }
 
-    /* Everything else with a body is skipped whole: keyframes, font faces,
-       and the rest, none of which this draws. */
+    if (css_named(p+nstart,nlen,"keyframes") || css_named(p+nstart,nlen,"-webkit-keyframes"))
+        css_keyframes(s, p, len, qstart, i);
+    /* Skip the block without treating keyframe selectors as page rules. */
     int depth = 0;
     i = start;
     while (i < len) {
@@ -3604,6 +3656,9 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->bold = st->italic = st->mono = st->icon_font = 0;
     st->underline = st->strike = 0;
     st->display = st->display_up = D_INLINE;
+    st->anim_name = 0;
+    st->anim_len = st->anim_fill = st->anim_paused = st->anim_reverse = 0;
+    st->anim_once = 1;
     st->op_hidden = 0;
     st->wbreak = 0;
     st->lspace = 0;
@@ -3641,7 +3696,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->clip = st->gone = 0;
     st->floated = st->clear = st->flow_root = st->cv_hidden = 0;
     st->masked = 0;
-    st->obj_fit = 0;
+    st->obj_fit = st->image_blur = 0;
     st->obj_pos = (cposition){50, 50, 1, 1};
     st->shadow = (cshadow){0};
     st->bg_img = 0;
@@ -3669,7 +3724,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->justify_self = -1;
     st->fill = st->stroke = 0;
     st->fill_said = st->stroke_said = 0;
-    st->z_set = 0;
+    st->z_set = st->isolate = 0;
     st->zidx = 0;
     st->line_clamp = 0;
     st->ellipsis = 0;
@@ -4137,6 +4192,39 @@ static inline clen css_len_at(const char *v, int font_px, int root_px, int pct_o
     return css_len(v);
 }
 
+/* One animation, with its name before or after its timing function.
+   Skip lists and repeating or reversing effects rather than guessing
+   which iteration or animation controls a property. */
+static inline void css_animation_value(cstyle *st, const char *v) {
+    st->anim_fill = st->anim_paused = st->anim_reverse = st->anim_len = 0;
+    st->anim_once = 1;
+    int pos[16], size[16], len = w_len(v);
+    if (css_list_end(v,len,0,',') != len) return;
+    int n = css_parts(v,len,pos,size,16);
+    if (n >= 16) return;
+    for (int i = 0; i < n; i++) {
+        const char *p = v+pos[i];
+        int k = size[i];
+        if (css_named(p,k,"forwards") || css_named(p,k,"both")) st->anim_fill = 1;
+        else if (css_named(p,k,"paused")) st->anim_paused = 1;
+        else if (css_named(p,k,"infinite")) st->anim_once = 0;
+        else if (css_named(p,k,"reverse") || css_named(p,k,"alternate") ||
+                 css_named(p,k,"alternate-reverse")) st->anim_reverse = 1;
+        else if (css_named(p,k,"none") || css_named(p,k,"normal") || css_named(p,k,"backwards") ||
+                 css_named(p,k,"running") || css_named(p,k,"linear") || css_named(p,k,"ease") ||
+                 css_named(p,k,"ease-in") || css_named(p,k,"ease-out") || css_named(p,k,"ease-in-out") ||
+                 css_named(p,k,"step-start") || css_named(p,k,"step-end")) continue;
+        else if ((*p >= '0' && *p <= '9') || *p == '.' || *p == '+' ||
+                 (*p == '-' && k > 1 && (p[1] == '.' || (p[1] >= '0' && p[1] <= '9')))) {
+            if (p[k-1] != 's' && !css_named(p,k,"1")) st->anim_once = 0;
+        } else {
+            int j = 0;
+            while (j < k && css_ident(p[j])) j++;
+            if (j == k && k <= 255) { st->anim_name = p; st->anim_len = (unsigned short)k; }
+        }
+    }
+}
+
 static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px, int pct_of);
 
 static inline void css_apply(const csheet *s, const cdecl *dcl, cstyle *st,
@@ -4482,9 +4570,22 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             break;
         }
 
+        case P_ISOLATION: st->isolate = w_same_fold(v, "isolate"); break;
         case P_Z_INDEX: {
             const char *q = v;
             while (*q == ' ') q++;
+            if (w_starts_fold(q, "calc(") || w_starts_fold(q, "min(") ||
+                w_starts_fold(q, "max(") || w_starts_fold(q, "clamp(")) {
+                ccalc c = { q, st->font_px, root_px, 0, 0, 0 };
+                int number, z = css_calc_atom(&c, &number);
+                css_calc_space(&c);
+                if (!c.bad && !*c.p && number) {
+                    /* Integer math functions round ties toward positive infinity. */
+                    st->zidx = (int)(((long long)z + (z < 0 ? -49 : 50)) / 100);
+                    st->z_set = 1;
+                }
+                break;
+            }
             int neg = *q == '-';
             if (*q == '-' || *q == '+') q++;
             if (*q < '0' || *q > '9') { st->z_set = 0; st->zidx = 0; break; }   /* auto, or anything else */
@@ -4734,6 +4835,14 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             } else st->shadow = parsed[0];
             break;
         }
+        case P_FILTER:
+            if (w_same_fold(v, "none")) st->image_blur = 0;
+            else if (w_starts_fold(v, "blur(")) {
+                int px, pct;
+                const char *end = css_tlen(v+5, st->font_px, root_px, &px, &pct);
+                if (!pct && *end == ')' && !end[1] && px >= 0) st->image_blur = px > 64 ? 64 : px;
+            }
+            break;
         case P_OBJECT_FIT:
             st->obj_fit = w_starts_fold(v, "contain") ? 1 : w_starts_fold(v, "cover") ? 2
                         : w_starts_fold(v, "none") ? 3 : w_starts_fold(v, "scale-down") ? 4 : 0;
@@ -4882,6 +4991,15 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             }
             break;
         }
+        case P_ANIMATION: css_animation_value(st,v); break;
+        case P_ANIM_NAME:
+            st->anim_name = v;
+            st->anim_len = w_len(v) <= 255 ? (unsigned short)w_len(v) : 0;
+            break;
+        case P_ANIM_FILL: st->anim_fill = w_same_fold(v,"both") || w_same_fold(v,"forwards"); break;
+        case P_ANIM_COUNT: st->anim_once = w_same(v,"1"); break;
+        case P_ANIM_STATE: st->anim_paused = w_same_fold(v,"paused"); break;
+        case P_ANIM_DIRECTION: st->anim_reverse = !w_same_fold(v,"normal"); break;
         case P_OPACITY:
             /* Nothing composites, so anything close to invisible is treated
                as hidden and everything else as drawn. Noted apart from
