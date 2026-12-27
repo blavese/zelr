@@ -261,7 +261,7 @@ int main(void) {
         ok("a script's curly apostrophe is drawn as one the face has", word("you\xe2\x80\x99ll") != 0);
         ok("and its quotes, accents and ellipsis", word("\xe2\x80\x9cquote\xe2\x80\x9d") &&
            word("caf\xc3\xa9") && word("dash\xe2\x80\xa6"));
-        ok("and an emoji is left out, keeping the word after it", word("smile") != 0);
+        ok("and a script's emoji stays with the word after it", word("\xf0\x9f\x98\x80smile") != 0);
         ok("and the same in preformatted text", word("a\xe2\x80\x94" "b") != 0);
     }
 
@@ -818,9 +818,8 @@ int main(void) {
 
     /* --- pictures in the text -------------------------------------------------
      *
-     * An emoji, a symbol with the mark that asks for it in colour, and a
-     * joiner: none has an ASCII spelling, and each used to be a question
-     * mark. They are left out; a letter the font lacks is still one. */
+     * Keep emoji in the display copy. Invisible modifiers stay in the
+     * source and should not introduce extra boxes or advances. */
     {
         lay("<p id=t>a\xF0\x9F\x98\x80" "b\xE2\x98\x95\xEF\xB8\x8F" "c\xE2\x80\x8D" "d"
             "&#x1F600;e\xE4\xB8\x80</p>", 600);
@@ -829,12 +828,45 @@ int main(void) {
         const char *s = c >= 0 && doc.nodes[c].text >= 0 ? doc.arena + doc.nodes[c].text : "";
         ok("symbols stay in the DOM even when the face lacks the glyph",
            w_same(s,"a\xf0\x9f\x98\x80" "b\xe2\x98\x95\xef\xb8\x8f" "c\xe2\x80\x8d" "d\xf0\x9f\x98\x80" "e\xe4\xb8\x80")
-           && word("abcde?"));
+           && word("a\xf0\x9f\x98\x80" "b\xe2\x98\x95" "cd\xf0\x9f\x98\x80" "e?"));
         lay("<body><em>caf&eacute;</em> <b>&#x1d589;&#x1d586;&#x1d591;</b> <span>cost&nbsp;&euro;</span></body>",500);
         const litem *coffee = word("caf\xc3\xa9");
         ok("italic accents use one advance and decorative letters have readable alternatives",
            coffee && coffee->italic && coffee->w == tface_w("cafe",coffee->face) &&
            word("dal") && word("cost\xc2\xa0\xe2\x82\xac"));
+        int found[WE_COUNT];
+        memset(found,0,sizeof(found));
+        int painted_emoji = 0, types=0;
+        const face_t *font = tface_of(face_pick(16,0,0));
+        for (unsigned cp=0x2300;cp<=0x1faff;cp++) {
+            int kind=we_kind(cp);
+            if (!kind || found[kind]) continue;
+            found[kind]=1;
+            types++;
+            const u32 *rgb;
+            const u8 *mask;
+            const face_glyph *g=wt_glyph_colour(font,cp,&mask,&rgb);
+            int ink=0, clear=0;
+            for (int j=0;j<g->w*g->h;j++) {
+                if (mask[j] && rgb && rgb[j]) ink++;
+                if (!mask[j]) clear++;
+            }
+            if (ink && clear && g->advance==font->size && wt_advance(font,cp)==g->advance) painted_emoji++;
+        }
+        okn("colour emoji have ink, clear pixels and matching advances",
+            painted_emoji==WE_COUNT-1 && types==painted_emoji,painted_emoji);
+        ok("emoji modifiers and variation selectors do not add a box",
+            !wt_advance(font,0xfe0f) && !wt_advance(font,0x1f3fe) && !wt_advance(font,0x200d));
+        lay("<body>Ti&#x1ebf;ng Vi&#x1ec7;t &#x110;&#x1b0;&#x1edd;ng "
+            "e&#x302;&#x301; e&#x323;&#x302; <span style='text-transform:uppercase'>&#x1ebf;</span></body>",600);
+        ok("Vietnamese vowel shapes and tones combine in either order and keep their case",
+           word("Ti\xe1\xba\xbfng") && word("Vi\xe1\xbb\x87t") &&
+           word("\xc4\x90\xc6\xb0\xe1\xbb\x9dng") && word("\xe1\xba\xbf") &&
+           word("\xe1\xbb\x87") && word("\xe1\xba\xbe"));
+        lay("<body>&#x2630; &#x25be; &#x25b6; &#x2611; &#x2197; &#x221e; &#x2248; &#x221a;</body>",600);
+        ok("menu, disclosure, checkbox and mathematical symbols survive folding",
+           word("\xe2\x98\xb0") && word("\xe2\x96\xbe") && word("\xe2\x96\xb6") && word("\xe2\x98\x91") &&
+           word("\xe2\x86\x97") && word("\xe2\x88\x9e") && word("\xe2\x89\x88") && word("\xe2\x88\x9a"));
         int greek = 0, empty = 0;
         for (unsigned cp = 0x386; cp <= 0x3ce; cp++) {
             if (!wt_greek_width(cp)) continue;
@@ -2026,6 +2058,39 @@ int main(void) {
         lay("<style>@layer{.e{display:none}}@media (min-width:1px){@layer m{.f{display:none}}}</style>"
             "<p class=e>anon</p><p class=f>inner</p><p>after</p>", 600);
         ok("layers with no name and inside a query apply too", !word("anon") && !word("inner") && word("after"));
+    }
+
+    {
+        lay("<style>body{margin:0}table{width:260px;table-layout:fixed;border-spacing:0}"
+            "td{padding:0;vertical-align:top}a{white-space:nowrap}</style>"
+            "<table><tr><td>preceding <a href='/go'>XHTML <b>Mobile</b></a></td><td>adjacent</td></tr>"
+            "<tr><td><a href='/far'>longwordwithoutspacesinthecell</a></td><td>second</td></tr></table>",600);
+        const litem *prev=word("preceding"), *x=word("XHTML"), *m=word("Mobile"), *next=word("adjacent");
+        ok("a nowrap link moves as a unit before the neighbouring cell",
+           prev && x && m && next && prev->y < x->y && x->y == m->y && x->link >= 0 &&
+           m->link == x->link && m->x+m->w <= next->x);
+        int pieces=0, outside=0;
+        for (int i=0;i<page.nitems;i++) {
+            const litem *it=page.items+i;
+            if (it->kind!=LK_TEXT || it->link<0) continue;
+            pieces++;
+            if (!next || it->x+it->w>next->x) outside++;
+        }
+        ok("an oversized link in a fixed column wraps at character boundaries", pieces>=4 && !outside);
+        lay("<style>body{margin:0}p{width:130px}span{white-space:nowrap}</style>"
+            "<p>leading <span>joined words</span></p>",600);
+        const litem *a=word("leading"), *b=word("joined"), *c=word("words");
+        ok("inline nowrap can break before its start outside a table",a && b && c && b->y>a->y && b->y==c->y);
+        lay("<style>body{margin:0}div{float:right;width:210px;height:180px}</style>"
+            "<div></div><a href='/'>longwordbesideafloatingpanel</a>",320);
+        pieces=outside=0;
+        for (int i=0;i<page.nitems;i++) {
+            const litem *it=page.items+i;
+            if (it->kind!=LK_TEXT || it->link<0) continue;
+            pieces++;
+            if (it->y<180 && it->x+it->w>110) outside++;
+        }
+        ok("long text beside a float stays clear of its edge", pieces>1 && !outside);
     }
 
     /* --- a table narrower than its cells' lines ---------------------------------- */

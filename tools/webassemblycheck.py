@@ -1,0 +1,73 @@
+"""Run a binary module and check the rendered result and colour glyphs in Zelr."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+from harness import Guest, ROOT, build_once, count_in
+from browsercheck import PAGE
+
+
+HTML = """<!doctype html><meta charset="utf-8"><title>Browser checks</title>
+<style>
+body{background:#f6f8fc;color:#182846;margin:28px}
+h1{font-size:30px;margin:0 0 14px}
+p{font-size:23px;margin:10px 0}
+#result{padding:15px;background:#efcdce;border-radius:12px;width:330px}
+.icons{font-size:34px;line-height:48px}
+</style>
+<body><h1>WebAssembly</h1>
+<p id="result">Waiting for the module</p>
+<p class="icons">&#x1f600; &#x1f602; &#x1f609; &#x1f60d; &#x1f60e; &#x2764;&#xfe0f; &#x1f499; &#x2705;</p>
+<p class="icons">&#x1f680; &#x1f30d; &#x1f525; &#x2728; &#x2615; &#x1f44d; &#x1f389; &#x1f4bb;</p>
+<p>Ti&#x1ebf;ng Vi&#x1ec7;t &middot; &#x110;&#x1b0;&#x1edd;ng ph&#x1ed1; H&#xe0; N&#x1ed9;i</p>
+<script>
+// (func (export "f") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+var code=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,
+    3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,106,11]);
+WebAssembly.instantiate(code).then(function(pair){
+  var result=pair.instance.exports.f(19,23);
+  var label=document.getElementById("result");
+  label.textContent="19 + 23 = "+result;
+  if(result===42) label.style.backgroundColor="#a3edd8";
+});
+</script>"""
+SUCCESS = (163, 237, 216)
+
+
+def main():
+    build_once()
+    with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, "build")) as folder:
+        disk = os.path.join(folder, "module.img")
+        path = Path(folder, "module.htm")
+        path.write_text(HTML, encoding="ascii")
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools", "mkfat.py"),
+                        disk, "32768", str(path)+":home/module.htm"], check=True,
+                       stdout=subprocess.DEVNULL)
+        vm = Guest(disk, memory=512, reuse=True, keep=True, extra=["-nic", "none", "-audio", "none"])
+        try:
+            vm.wait_boot()
+            vm.type("desktop\n")
+            mon = vm.monitor()
+            time.sleep(5)
+
+            vm.type("browser /home/module.htm\n")
+            w, _, px, shot, ok = mon.wait_screen("webassembly",
+                lambda w, h, px: count_in(px, w, PAGE, SUCCESS) > 8000, timeout=20)
+            if not ok:
+                raise SystemExit("FAIL missing module result " + shot)
+            print("PASS WebAssembly promise, addition and DOM update")
+            for name, colour in [("smile", (255, 223, 73)), ("heart", (250, 48, 74)),
+                                 ("blue heart", (39, 135, 255)), ("check", (25, 180, 92))]:
+                pixels = count_in(px, w, PAGE, colour)
+                if pixels < 25:
+                    raise SystemExit(f"FAIL {name} {pixels} pixels in {shot}")
+                print("PASS", name, pixels)
+        finally:
+            vm.stop()
+
+
+if __name__ == "__main__":
+    main()

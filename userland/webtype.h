@@ -3,6 +3,7 @@
    packed face. Accents use its original letters at the requested weight
    and size, with a small overlay drawn on demand, never a page-sized atlas. */
 #include "html.h"
+#include "webemoji.h"
 
 static inline int wt_next(const char *s, int n, unsigned *cp) {
     unsigned c = (u8)s[0];
@@ -28,7 +29,7 @@ static inline int wt_prev(const char *s, int n) {
 }
 
 typedef struct { unsigned short cp; char base, mark; } wt_letter;
-/* mark is the low byte of U+0300..U+0328, with '/' for a stroke. */
+/* mark is the low byte of U+0300..U+0328, with '/' and 53 for strokes. */
 static const wt_letter wt_letters[] = {
     {0xc0,'A',0}, {0xc1,'A',1}, {0xc2,'A',2}, {0xc3,'A',3}, {0xc4,'A',8},
     {0xc5,'A',10}, {0xc7,'C',39}, {0xc8,'E',0}, {0xc9,'E',1}, {0xca,'E',2},
@@ -44,7 +45,7 @@ static const wt_letter wt_letters[] = {
     {0x100,'A',4}, {0x101,'a',4}, {0x102,'A',6}, {0x103,'a',6}, {0x104,'A',40},
     {0x105,'a',40}, {0x106,'C',1}, {0x107,'c',1}, {0x108,'C',2}, {0x109,'c',2},
     {0x10a,'C',7}, {0x10b,'c',7}, {0x10c,'C',12}, {0x10d,'c',12}, {0x10e,'D',12},
-    {0x10f,'d',12}, {0x112,'E',4}, {0x113,'e',4}, {0x114,'E',6}, {0x115,'e',6},
+    {0x10f,'d',12}, {0x110,'D',53}, {0x111,'d',53}, {0x112,'E',4}, {0x113,'e',4}, {0x114,'E',6}, {0x115,'e',6},
     {0x116,'E',7}, {0x117,'e',7}, {0x118,'E',40}, {0x119,'e',40}, {0x11a,'E',12},
     {0x11b,'e',12}, {0x11c,'G',2}, {0x11d,'g',2}, {0x11e,'G',6}, {0x11f,'g',6},
     {0x120,'G',7}, {0x121,'g',7}, {0x122,'G',39}, {0x123,'g',39}, {0x124,'H',2},
@@ -63,6 +64,49 @@ static const wt_letter wt_letters[] = {
     {0x170,'U',11}, {0x171,'u',11}, {0x172,'U',40}, {0x173,'u',40}, {0x174,'W',2},
     {0x175,'w',2}, {0x176,'Y',2}, {0x177,'y',2}, {0x178,'Y',8}, {0x179,'Z',1},
     {0x17a,'z',1}, {0x17b,'Z',7}, {0x17c,'z',7}, {0x17d,'Z',12}, {0x17e,'z',12},
+    {0x1a0,'O',27}, {0x1a1,'o',27}, {0x1af,'U',27}, {0x1b0,'u',27},
+    {0x1e02,'B',7}, {0x1e03,'b',7}, {0x1e04,'B',35}, {0x1e05,'b',35},
+    {0x1e0a,'D',7}, {0x1e0b,'d',7}, {0x1e0c,'D',35}, {0x1e0d,'d',35},
+    {0x1e10,'D',39}, {0x1e11,'d',39}, {0x1e1e,'F',7}, {0x1e1f,'f',7},
+    {0x1e20,'G',4}, {0x1e21,'g',4}, {0x1e22,'H',7}, {0x1e23,'h',7},
+    {0x1e24,'H',35}, {0x1e25,'h',35}, {0x1e26,'H',8}, {0x1e27,'h',8},
+    {0x1e28,'H',39}, {0x1e29,'h',39}, {0x1e30,'K',1}, {0x1e31,'k',1},
+    {0x1e32,'K',35}, {0x1e33,'k',35}, {0x1e36,'L',35}, {0x1e37,'l',35},
+    {0x1e3e,'M',1}, {0x1e3f,'m',1}, {0x1e40,'M',7}, {0x1e41,'m',7},
+    {0x1e42,'M',35}, {0x1e43,'m',35}, {0x1e44,'N',7}, {0x1e45,'n',7},
+    {0x1e46,'N',35}, {0x1e47,'n',35}, {0x1e54,'P',1}, {0x1e55,'p',1},
+    {0x1e56,'P',7}, {0x1e57,'p',7}, {0x1e58,'R',7}, {0x1e59,'r',7},
+    {0x1e5a,'R',35}, {0x1e5b,'r',35}, {0x1e60,'S',7}, {0x1e61,'s',7},
+    {0x1e62,'S',35}, {0x1e63,'s',35}, {0x1e6a,'T',7}, {0x1e6b,'t',7},
+    {0x1e6c,'T',35}, {0x1e6d,'t',35}, {0x1e7c,'V',3}, {0x1e7d,'v',3},
+    {0x1e7e,'V',35}, {0x1e7f,'v',35}, {0x1e80,'W',0}, {0x1e81,'w',0},
+    {0x1e82,'W',1}, {0x1e83,'w',1}, {0x1e84,'W',8}, {0x1e85,'w',8},
+    {0x1e86,'W',7}, {0x1e87,'w',7}, {0x1e88,'W',35}, {0x1e89,'w',35},
+    {0x1e8a,'X',7}, {0x1e8b,'x',7}, {0x1e8c,'X',8}, {0x1e8d,'x',8},
+    {0x1e8e,'Y',7}, {0x1e8f,'y',7}, {0x1e90,'Z',2}, {0x1e91,'z',2},
+    {0x1e92,'Z',35}, {0x1e93,'z',35}, {0x1ea0,'A',35}, {0x1ea1,'a',35},
+    {0x1ea2,'A',9}, {0x1ea3,'a',9}, {0x1ea4,'A',1}, {0x1ea5,'a',1},
+    {0x1ea6,'A',0}, {0x1ea7,'a',0}, {0x1ea8,'A',9}, {0x1ea9,'a',9},
+    {0x1eaa,'A',3}, {0x1eab,'a',3}, {0x1eac,'A',35}, {0x1ead,'a',35},
+    {0x1eae,'A',1}, {0x1eaf,'a',1}, {0x1eb0,'A',0}, {0x1eb1,'a',0},
+    {0x1eb2,'A',9}, {0x1eb3,'a',9}, {0x1eb4,'A',3}, {0x1eb5,'a',3},
+    {0x1eb6,'A',35}, {0x1eb7,'a',35}, {0x1eb8,'E',35}, {0x1eb9,'e',35},
+    {0x1eba,'E',9}, {0x1ebb,'e',9}, {0x1ebc,'E',3}, {0x1ebd,'e',3},
+    {0x1ebe,'E',1}, {0x1ebf,'e',1}, {0x1ec0,'E',0}, {0x1ec1,'e',0},
+    {0x1ec2,'E',9}, {0x1ec3,'e',9}, {0x1ec4,'E',3}, {0x1ec5,'e',3},
+    {0x1ec6,'E',35}, {0x1ec7,'e',35}, {0x1ec8,'I',9}, {0x1ec9,'i',9},
+    {0x1eca,'I',35}, {0x1ecb,'i',35}, {0x1ecc,'O',35}, {0x1ecd,'o',35},
+    {0x1ece,'O',9}, {0x1ecf,'o',9}, {0x1ed0,'O',1}, {0x1ed1,'o',1},
+    {0x1ed2,'O',0}, {0x1ed3,'o',0}, {0x1ed4,'O',9}, {0x1ed5,'o',9},
+    {0x1ed6,'O',3}, {0x1ed7,'o',3}, {0x1ed8,'O',35}, {0x1ed9,'o',35},
+    {0x1eda,'O',1}, {0x1edb,'o',1}, {0x1edc,'O',0}, {0x1edd,'o',0},
+    {0x1ede,'O',9}, {0x1edf,'o',9}, {0x1ee0,'O',3}, {0x1ee1,'o',3},
+    {0x1ee2,'O',35}, {0x1ee3,'o',35}, {0x1ee4,'U',35}, {0x1ee5,'u',35},
+    {0x1ee6,'U',9}, {0x1ee7,'u',9}, {0x1ee8,'U',1}, {0x1ee9,'u',1},
+    {0x1eea,'U',0}, {0x1eeb,'u',0}, {0x1eec,'U',9}, {0x1eed,'u',9},
+    {0x1eee,'U',3}, {0x1eef,'u',3}, {0x1ef0,'U',35}, {0x1ef1,'u',35},
+    {0x1ef2,'Y',0}, {0x1ef3,'y',0}, {0x1ef4,'Y',35}, {0x1ef5,'y',35},
+    {0x1ef6,'Y',9}, {0x1ef7,'y',9}, {0x1ef8,'Y',3}, {0x1ef9,'y',3},
 };
 #define WT_LETTERS ((int)(sizeof(wt_letters)/sizeof(*wt_letters)))
 
@@ -210,6 +254,7 @@ static inline int wt_cyr_width(unsigned cp) {
 
 /* Advance in hundredths of an em. */
 static inline int wt_units(unsigned cp) {
+    if (we_kind(cp)) return 100;
     if (cp >= 0x386 && cp <= 0x3ce) return wt_greek_width(cp);
     if (wt_cyrillic(cp)) return wt_cyr_width(cp);
     switch (cp) {
@@ -219,7 +264,12 @@ static inline int wt_units(unsigned cp) {
         case 0x2014: return 100;
         case 0x2026: return 84;
         case 0x2190: case 0x2192: case 0x2605: case 0x2606:
-        case 0x2661: case 0x2665: case 0x2764: return 82;
+        case 0x2661: case 0x2665: case 0x221e: case 0x2630:
+        case 0x2194: case 0x21d2: case 0x2197: return 82;
+        case 0x221a: case 0x2248: case 0x2714: case 0x2715: case 0x2716:
+        case 0x25b2: case 0x25bc: case 0x25b6: case 0x25c0:
+        case 0x25be: case 0x25b4: case 0x25b8: case 0x25c2:
+        case 0x25a0: case 0x25a1: case 0x2610: case 0x2611:
         case 0x2191: case 0x2193: case 0x2212: case 0x2713:
         case 0xd7: case 0xf7: case 0xb1: case 0x20ac: case 0xa3:
         case 0x2264: case 0x2265: case 0x2260: return 64;
@@ -243,6 +293,9 @@ static inline unsigned wt_case(unsigned cp, int upper) {
         return (cp & ~1u) + !upper;
     if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17e))
         return ((cp-1) & ~1u) + 1 + !upper;
+    if ((cp>=0x1e00 && cp<=0x1e95) || (cp>=0x1ea0 && cp<=0x1ef9) ||
+        cp==0x1a0 || cp==0x1a1) return (cp & ~1u) + !upper;
+    if (cp==0x1af || cp==0x1b0) return upper ? 0x1af : 0x1b0;
     if (cp == 0xff || cp == 0x178) return upper ? 0x178 : 0xff;
     if (cp >= 0x386 && cp <= 0x3ce) {
         static const unsigned short pairs[][2] = {
@@ -254,31 +307,51 @@ static inline unsigned wt_case(unsigned cp, int upper) {
     return cp;
 }
 
+/* The shape of a Vietnamese vowel is independent of its tone. Keep
+   the tone in the ordinary accent table so either mark can come first. */
+static inline int wt_vowel_shape(unsigned cp) {
+    if ((cp>=0x1ea4 && cp<=0x1ead) || (cp>=0x1ebe && cp<=0x1ec7) ||
+        (cp>=0x1ed0 && cp<=0x1ed9)) return 2;
+    if (cp>=0x1eae && cp<=0x1eb7) return 6;
+    if ((cp>=0x1eda && cp<=0x1ee3) || (cp>=0x1ee8 && cp<=0x1ef1)) return 27;
+    return -1;
+}
+
+static inline unsigned wt_compose(unsigned cp, unsigned mark) {
+    if (wt_cyrillic(cp)) {
+        if (mark==8 && (cp==0x415 || cp==0x435)) return cp==0x415 ? 0x401 : 0x451;
+        if (mark==8 && (cp==0x406 || cp==0x456)) return cp+1;
+        if (mark==6 && (cp==0x418 || cp==0x438)) return cp+1;
+        if (mark==6 && (cp==0x423 || cp==0x443)) return cp==0x423 ? 0x40e : 0x45e;
+        return 0;
+    }
+    const wt_letter *prev=cp<128 ? 0 : wt_accent(cp);
+    if (cp>=128 && (!prev || wt_vowel_shape(cp)>=0)) return 0;
+    for (int j=0;j<WT_LETTERS;j++) {
+        const wt_letter *v=wt_letters+j;
+        if ((unsigned)v->base != (prev ? (unsigned)prev->base : cp)) continue;
+        int shape=wt_vowel_shape(v->cp);
+        if (!prev && shape<0 && v->mark==(int)mark) return v->cp;
+        if (prev && ((shape==prev->mark && v->mark==(int)mark) ||
+                     (shape==(int)mark && v->mark==prev->mark))) return v->cp;
+    }
+    return 0;
+}
+
 static inline int wt_prepare(const char *s, int n, char *out, int cap) {
     int w = 0;
     for (int i = 0; i < n && w <= cap-8;) {
         unsigned cp;
         i += wt_next(s+i, n-i, &cp);
         cp = wt_plain(cp);
-        /* Compose one ordinary base and mark without treating a following
-           sequence of decorative combining marks as extra columns. */
-        if ((cp < 128 || wt_cyrillic(cp)) && i < n && ((u8)s[i] == 0xcc || (u8)s[i] == 0xcd)) {
+        for (int accents=0;accents<2 && i<n && (u8)s[i]==0xcc;accents++) {
             unsigned mark;
-            int k = wt_next(s+i,n-i,&mark);
-            if (cp >= 0x400) {
-                unsigned next = 0;
-                if (mark == 0x308 && (cp == 0x415 || cp == 0x435)) next = cp == 0x415 ? 0x401 : 0x451;
-                if (mark == 0x308 && (cp == 0x406 || cp == 0x456)) next = cp+1;
-                if (mark == 0x306 && (cp == 0x418 || cp == 0x438)) next = cp+1;
-                if (mark == 0x306 && (cp == 0x423 || cp == 0x443)) next = cp == 0x423 ? 0x40e : 0x45e;
-                if (next) { cp = next; i += k; }
-            } else if (mark >= 0x300 && mark <= 0x328)
-                for (int j = 0; j < WT_LETTERS; j++)
-                    if ((unsigned)wt_letters[j].base == cp && (unsigned)wt_letters[j].mark == mark-0x300) {
-                        cp = wt_letters[j].cp;
-                        i += k;
-                        break;
-                    }
+            int k=wt_next(s+i,n-i,&mark);
+            if (mark<0x300 || mark>0x328) break;
+            unsigned next=wt_compose(cp,mark-0x300);
+            if (!next) break;
+            cp=next;
+            i+=k;
         }
         if (cp < 128) out[w++] = (char)cp;
         else if (cp == 0xa0 || wt_units(cp) || wt_accent(cp)) w += html_utf8(cp, out+w);
@@ -293,7 +366,16 @@ static inline int wt_prepare(const char *s, int n, char *out, int cap) {
     return w;
 }
 
+static inline int wt_invisible(unsigned cp) {
+    return (cp>=0xfe00 && cp<=0xfe0f) || (cp>=0x1f3fb && cp<=0x1f3ff) ||
+           (cp>=0x200b && cp<=0x200f) || cp==0x20e3 || cp==0x2060 || cp==0xfeff;
+}
+
 static inline int wt_advance(const face_t *f, unsigned cp) {
+    if (cp>=0x200b) {
+        if (wt_invisible(cp)) return 0;
+        if (we_kind(cp)) return f->size;
+    }
     if (cp == 0xa0) cp = ' ';
     if (cp >= 0x386 && cp <= 0x3ce) {
         int mark, latin = wt_greek_latin(wt_greek_base(cp,&mark));
@@ -371,6 +453,17 @@ static void wt_mark(wt_tile *t, int x, int y, int mark, int p) {
             wt_stroke(t,x-9,y+4,x-9,y+4,p+3);
             wt_stroke(t,x+9,y+4,x+9,y+4,p+3);
             break;
+        case 9: /* hook above */
+            wt_stroke(t,x-5,y+10,x+4,y+11,p-1);
+            wt_stroke(t,x+4,y+11,x+6,y+6,p-1);
+            wt_stroke(t,x+6,y+6,x,y,p-1);
+            break;
+        case 27: /* horn */
+            wt_stroke(t,x+x*2/3,y-9,x+x-1,y-3,p);
+            wt_stroke(t,x+x-1,y-3,x+x-1,y+5,p);
+            break;
+        case 35: wt_stroke(t,x,-12,x,-12,p+4); break;
+        case 53: wt_stroke(t,1,y/2,x+8,y/2,p); break;
         case 10:
             wt_stroke(t,x-6,y+4,x,y+11,5);
             wt_stroke(t,x,y+11,x+6,y+4,5);
@@ -569,6 +662,68 @@ static void wt_symbol(wt_tile *t, unsigned cp, int p) {
                 wt_stroke(t,x,37,64-x,56,p); wt_stroke(t,x,37,64-x,18,p);
             }
             break;
+        case 0x2194: case 0x21d2:
+            if (cp==0x2194) {
+                wt_stroke(t,8,31,74,31,p);
+                wt_stroke(t,8,31,27,50,p); wt_stroke(t,8,31,27,12,p);
+            } else {
+                wt_stroke(t,7,23,64,23,p-1); wt_stroke(t,7,39,64,39,p-1);
+            }
+            wt_stroke(t,74,31,54,51,p); wt_stroke(t,74,31,54,11,p);
+            break;
+        case 0x2197:
+            wt_stroke(t,13,6,67,60,p);
+            wt_stroke(t,67,60,67,28,p); wt_stroke(t,67,60,35,60,p);
+            break;
+        case 0x221e:
+            for (int sign=-1; sign<=1; sign+=2) {
+                wt_stroke(t,41,30,41+sign*15,46,p);
+                wt_stroke(t,41+sign*15,46,41+sign*27,46,p);
+                wt_stroke(t,41+sign*27,46,41+sign*34,36,p);
+                wt_stroke(t,41+sign*34,36,41+sign*34,24,p);
+                wt_stroke(t,41+sign*34,24,41+sign*27,14,p);
+                wt_stroke(t,41+sign*27,14,41+sign*15,14,p);
+                wt_stroke(t,41+sign*15,14,41,30,p);
+            }
+            break;
+        case 0x221a:
+            wt_stroke(t,5,25,13,29,p); wt_stroke(t,13,29,23,1,p);
+            wt_stroke(t,23,1,43,69,p); wt_stroke(t,43,69,60,69,p);
+            break;
+        case 0x2248:
+            for (int y=18;y<=38;y+=20) {
+                wt_stroke(t,7,y-1,19,y+5,p); wt_stroke(t,19,y+5,45,y-5,p);
+                wt_stroke(t,45,y-5,57,y+1,p);
+            }
+            break;
+        case 0x2630:
+            for (int y=8;y<=56;y+=24) wt_stroke(t,9,y,73,y,p);
+            break;
+        case 0x25a0: case 0x25a1: case 0x2610: case 0x2611:
+            wt_stroke(t,6,4,58,4,p-2); wt_stroke(t,6,56,58,56,p-2);
+            wt_stroke(t,6,4,6,56,p-2); wt_stroke(t,58,4,58,56,p-2);
+            if (cp==0x25a0) for (int j=11;j<=51;j+=5) wt_stroke(t,11,j,53,j,10);
+            if (cp==0x2611) {
+                wt_stroke(t,16,30,28,17,p); wt_stroke(t,28,17,49,44,p);
+            }
+            break;
+        case 0x25b2: case 0x25bc: case 0x25b6: case 0x25c0:
+        case 0x25be: case 0x25b4: case 0x25b8: case 0x25c2: {
+            int horiz=cp==0x25b6 || cp==0x25b8 || cp==0x25c0 || cp==0x25c2;
+            int sign=cp>=0x25bc ? -1 : 1;
+            int r=(cp==0x25b4 || cp==0x25b8 || cp==0x25be || cp==0x25c2) ? 15 : 24;
+            for (int j=0;j<=2*r;j+=4) {
+                int pos=sign*(r-j), half=j*3/5;
+                if (horiz) wt_stroke(t,32+pos,30-half,32+pos,30+half,5);
+                else wt_stroke(t,32-half,30+pos,32+half,30+pos,5);
+            }
+            break;
+        }
+        case 0x2715: case 0x2716:
+            if (cp==0x2716) p+=5;
+            wt_stroke(t,11,10,53,52,p); wt_stroke(t,11,52,53,10,p);
+            break;
+        case 0x2714: p+=5; /* fall through */
         case 0x2713: wt_stroke(t,6,27,25,6,p); wt_stroke(t,25,6,57,57,p); break;
         case 0x2605: case 0x2606: {
             const int x[] = {41,51,77,56,63,41,19,26,5,31,41};
@@ -579,7 +734,7 @@ static void wt_symbol(wt_tile *t, unsigned cp, int p) {
             }
             break;
         }
-        case 0x2661: case 0x2665: case 0x2764:
+        case 0x2661: case 0x2665:
             for (int d = -1; d <= 1; d += 2) {
                 wt_stroke(t,41,4,41+d*30,36,p);
                 wt_stroke(t,41+d*30,36,41+d*31,51,p);
@@ -609,7 +764,17 @@ static void wt_symbol(wt_tile *t, unsigned cp, int p) {
 }
 
 /* Only drawing consults this cache. Measuring a line never rasterises it. */
-static const face_glyph *wt_glyph(const face_t *f, unsigned cp, const u8 **pixels) {
+static const face_glyph *wt_glyph_colour(const face_t *f, unsigned cp, const u8 **pixels, const u32 **colours) {
+    if (colours) *colours=0;
+    if (cp>=0x200b) {
+        if (wt_invisible(cp)) {
+            static const face_glyph empty={0};
+            *pixels=f->pixels;
+            return &empty;
+        }
+        int kind=we_kind(cp);
+        if (kind) return we_glyph(kind,f->size,pixels,colours);
+    }
     if (cp == 0xa0) cp = ' ';
     const wt_letter *letter = cp > FACE_LAST ? wt_accent(cp) : 0;
     if (!letter && (cp <= FACE_LAST || !wt_units(cp))) {
@@ -650,7 +815,7 @@ static const face_glyph *wt_glyph(const face_t *f, unsigned cp, const u8 **pixel
         for (int j = 0; j < base->h; j++) {
             int y = top+j;
             if (y < 0 || y >= height) continue;
-            if ((letter || mark >= 0) && (latin == 'i' || latin == 'j') && t->base-y > (f->size*55+99)/100) continue;
+            if (((letter && letter->mark!=35 && letter->mark!=40) || mark >= 0) && (latin == 'i' || latin == 'j') && t->base-y > (f->size*55+99)/100) continue;
             for (int i = 0; i < base->w; i++) {
                 int u = x+base->left+i;
                 if (u >= 0 && u < width) t->mask[y*width+u] = f->pixels[base->at+j*base->w+i];
@@ -662,7 +827,20 @@ static const face_glyph *wt_glyph(const face_t *f, unsigned cp, const u8 **pixel
     if (letter || mark >= 0) {
         int high = (latin >= 'A' && latin <= 'Z') || latin == 'l' || latin == 'h' ||
                    latin == 'd' || latin == 't' || greek == 0x3a9 || (cyr && !low);
-        wt_mark(t,advance*50/f->size,high ? 78 : 58,letter ? letter->mark : mark,f->bold ? 9 : 7);
+        int cx=advance*50/f->size, my=high ? 78 : 58, pen=f->bold ? 9 : 7;
+        int shape=wt_vowel_shape(cp);
+        if (shape>=0) {
+            wt_mark(t,cx,my,shape,pen);
+            if (shape!=27 && letter && letter->mark!=35) {
+                cx+=high ? 16 : 9;
+                my+=high ? 3 : 13;
+            }
+        }
+        wt_mark(t,cx,my,letter ? letter->mark : mark,pen);
     }
     return &t->g;
+}
+
+static inline const face_glyph *wt_glyph(const face_t *f, unsigned cp, const u8 **pixels) {
+    return wt_glyph_colour(f,cp,pixels,0);
 }

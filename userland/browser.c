@@ -5971,7 +5971,7 @@ static void glyph_blur(u8 *mask, int w, int h, int r) {
 }
 
 static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int which, int spacing,
-                      int blur, const litem *gradient_text, int italic) {
+                      int blur, const litem *gradient_text, int italic, int shadow) {
     const lbg *gradient = gradient_text ? &page.bgs[gradient_text->bgi] : 0;
     gradient_box box;
     int left = x;
@@ -5987,7 +5987,8 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
         unsigned cp;
         at += wt_next(str+at,length-at,&cp);
         const u8 *px;
-        const face_glyph *g = wt_glyph(f,cp,&px);
+        const u32 *colours=0;
+        const face_glyph *g = wt_glyph_colour(f,cp,&px,shadow ? 0 : &colours);
         int gx = x+g->left, gy = baseline-g->top;
         int gw = g->w, gh = g->h;
         x += g->advance+spacing;
@@ -6006,13 +6007,14 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
         for (int j = 0; j < gh; j++) {
             int sy = gy+j;
             if (sy < 0 || sy >= s->h) continue;
-            int shift = italic ? (baseline-sy+2)/5 : 0;
+            int shift = italic && !colours ? (baseline-sy+2)/5 : 0;
             for (int i = 0; i < gw; i++) {
                 int a = px[j*gw+i], sx = gx+i+shift;
                 if (!a || sx < 0 || sx >= s->w) continue;
                 if (alpha != 255) a = (a*alpha+127)/255;
                 u32 *slot = &s->px[(u32)sy*s->w+sx];
-                u32 ink = gradient ? gradient_pixel(&box, gradient, sx-left, sy-y, *slot) : fg;
+                u32 ink = colours ? colours[j*gw+i] :
+                          gradient ? gradient_pixel(&box, gradient, sx-left, sy-y, *slot) : fg;
                 *slot = a == 255 ? ink : mix(*slot, ink, a);
             }
         }
@@ -6020,7 +6022,7 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
 }
 
 static void tface_draw_sp(surface *s, int x, int y, const char *str, u32 fg, int which, int spacing) {
-    glyph_run(s, x, y, str, fg | 0xff000000u, which, spacing, 0, 0, 0);
+    glyph_run(s, x, y, str, fg | 0xff000000u, which, spacing, 0, 0, 0, 0);
 }
 
 /* Fit by whole glyphs. The desktop status bar and its metrics are
@@ -6612,12 +6614,12 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         if (it->link >= 0 && it->link == over_link) col = 0x0842A0;
 
         cshadow back = it->second_shadow, front = it->shadow;
-        if (back.rgba >> 24) glyph_run(s, x+back.x, sy+back.y, str, back.rgba, it->face, it->ls, back.blur, 0, it->italic);
-        if (front.rgba >> 24) glyph_run(s, x+front.x, sy+front.y, str, front.rgba, it->face, it->ls, front.blur, 0, it->italic);
+        if (back.rgba >> 24) glyph_run(s, x+back.x, sy+back.y, str, back.rgba, it->face, it->ls, back.blur, 0, it->italic, 1);
+        if (front.rgba >> 24) glyph_run(s, x+front.x, sy+front.y, str, front.rgba, it->face, it->ls, front.blur, 0, it->italic, 1);
         if (!(it->text_rgba >> 24)) continue;
         const litem *gradient = it->kind == LK_TEXT && it->bgi >= 0 && col == it->color ? it : 0;
         u32 rgba = col == it->color ? it->text_rgba : col | 0xff000000u;
-        glyph_run(s, x, sy, str, rgba, it->face, it->ls, 0, gradient, it->italic);
+        glyph_run(s, x, sy, str, rgba, it->face, it->ls, 0, gradient, it->italic, 0);
 
         if (it->under || (it->link >= 0 && it->link == over_link)) {
             /* Carried across the space to the next word when that word is

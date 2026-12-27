@@ -48,6 +48,7 @@
  * 'ontouchstart' in window as a touch screen. */
 
 static const char JD_PRELUDE[] =
+#include "jswasm.h"
     "(function (g) {\n"
     "if (g.ReadableStream) return;\n"
     "var hide = function (o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true }); };\n"

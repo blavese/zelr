@@ -353,6 +353,7 @@ typedef struct {
     int line_left, line_width;
     int align;
     int pending_space;
+    int cell_depth;               /* constrained by neighbouring columns */
     int line_started;
 
     int cur_link;                 /* into links, or -1 */
@@ -787,12 +788,12 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
        word-break) or when it would run past the side of the page: nothing
        here scrolls sideways, and a long address in a narrow column ran off
        the side, out of reach, where a browser lets it be scrolled to. A
-       word that only overflows its own box stays whole, as it does in a
-       browser; a line that may not break keeps it whole, and a measurement
-       sees it whole. */
+       word that only overflows its own box stays whole, except where
+       it would cover a float or the next table cell. Measurements see whole words. */
     if (!L->measuring && L->pen == L->line_left && w > L->line_width && L->line_width > 0 && n > 1
         && st->white != WS_NOWRAP && st->white != WS_PRE
-        && (st->wbreak || (css_view_w > 0 && L->pen + w > css_view_w))) {
+        && (st->wbreak || L->cell_depth || L->line_width < L->cont_width
+            || (css_view_w > 0 && L->pen + w > css_view_w))) {
         /* Consume complete characters in one pass. Recursing on the rest
            of a long URL used to remeasure each suffix and exhaust the stack. */
         int start = 0, used = 0;
@@ -3173,6 +3174,24 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                 at = lay_past(d, at, node);
                 continue;
             } else if (sp + 1 < LAY_DEPTH) {
+                /* nowrap binds the words inside the element, not the
+                   previous siblings. Decide before opening the link so
+                   its box and hit area follow it to the new line. */
+                if (!L->measuring && st.display == D_INLINE && st.white == WS_NOWRAP &&
+                    stack[sp].white != WS_NOWRAP && stack[sp].white != WS_PRE &&
+                    (L->pen > L->line_left || L->cell_depth || L->line_width < L->cont_width) && n->first >= 0) {
+                    int h, saved_node = L->word_node;
+                    int need = lay_measure(L, at, &stack[sp], L->line_width, &h);
+                    L->word_node = saved_node;
+                    int gap = L->pending_space ? tface_wn(" ",1,face_pick(st.font_px,st.bold,st.mono)) : 0;
+                    if (L->pen > L->line_left && L->pen + gap + need > L->line_left + L->line_width) {
+                        int left = L->cont_left, width = L->cont_width, al = L->align;
+                        lay_line_end(L,y);
+                        lay_line_start(L,*y,left,width,al);
+                    }
+                    if ((L->cell_depth || L->line_width < L->cont_width) && need > L->line_width)
+                        st.white = WS_NORMAL;
+                }
                 sp++;
                 lay_cs(&stack[sp], &st);
                 stack_node[sp] = at;
@@ -4465,7 +4484,9 @@ static void lay_table_rows(lctx *L, int table, const cstyle *tst, int cx, const 
             int first = L->out->nitems;
             int cy = top;
             L->flex_sized = cell;
+            L->cell_depth++;
             lay_block(L, cell, &rst, x, w, &cy);
+            L->cell_depth--;
             L->flex_sized = -1;
             int h = cy - top;
             if (T->collapse && kind != TR_BLOCK) {
@@ -6763,7 +6784,7 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
     L.d = d; L.s = s; L.x = x; L.m = m; L.inl = inl;
     L.imgs = imgs; L.nimgs = nimgs;
     L.out = out; L.root_px = root_px;
-    L.line_started = 0; L.pending_space = 0; L.cur_link = -1;
+    L.line_started = 0; L.pending_space = 0; L.cur_link = -1; L.cell_depth = 0;
     L.word_node = -1;
     L.line_at = 0; L.line_n = 0; L.pen = 0;
     L.line_top = 0; L.line_h = 0; L.line_base = 0;

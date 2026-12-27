@@ -700,6 +700,97 @@ int main(void) {
     listener_lifetime(0);
     puts("a document, and a script on it\n");
 
+    /* Small hand-encoded binaries exercise the page API without a toolchain. */
+    oks("WebAssembly branch tables select labels and fall back to the default",
+        titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,21,1,19,0,2,64,2,64,32,0,14,1,0,1,11,65,7,"
+               "15,11,65,9,11]))).exports.f;document.title=[f(0),f(1),f(-1)].join();</script>"),
+        "7,9,9");
+    oks("WebAssembly indirect calls use the table and trap on missing entries",
+        titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,3,2,0,0,4,4,1,112,0,2,7,5,1,1,102,0,1,9,7,1,0,65,0,11,1,0,10,19,2,"
+               "7,0,32,0,65,1,106,11,9,0,65,41,32,0,17,0,0,11]))).exports.f,a=[f(0)];"
+               "try{f(1)}catch(e){a.push(e.name)}try{f(2)}catch(e){a.push(e.name)}document.title=a.join();"
+               "</script>"),
+        "42,RuntimeError,RuntimeError");
+    oks("WebAssembly fill and copy honour bounds and overlapping regions",
+        titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,10,28,1,26,0,65,0,65,21,65,2,252,"
+               "11,0,32,0,65,0,65,2,252,10,0,0,32,0,47,1,0,11]))).exports.f,a=[f(1),f(65534)];"
+               "try{f(65535)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
+        "5397,5397,RuntimeError");
+    oks("WebAssembly validates the selected bytes and snapshots a module",
+        titled("<script>var W=WebAssembly;var a=new Uint8Array([19,0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,"
+               "127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,106,11,8]).subarray(1,40),v=W.validate(a),"
+               "m=new W.Module(a);a[0]=1;document.title=[v,W.validate(a),W.Module.exports(m)[0].name,"
+               "new W.Instance(m).exports.f(17,25)].join();</script>"),
+        "true,false,f,42");
+    oks("WebAssembly branches and loops obey the operand stack",
+        titled("<script>var W=WebAssembly;var countdown=new W.Instance(new W.Module(new Uint8Array([0,97,115,"
+               "109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,26,1,24,0,2,64,3,64,32,0,69,13,1,"
+               "32,0,65,1,107,33,0,12,0,11,11,32,0,11]))).exports.f,"
+               "choose=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,"
+               "3,2,1,0,7,5,1,1,102,0,0,10,14,1,12,0,32,0,4,127,65,3,5,65,4,11,11]))).exports.f;"
+               "document.title=[countdown(9),choose(0),choose(1)].join();</script>"),
+        "0,4,3");
+    oks("WebAssembly links imports and rejects missing functions",
+        titled("<script>var W=WebAssembly;var m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,"
+               "127,1,127,2,13,1,3,101,110,118,5,116,119,105,99,101,0,0,3,2,1,0,7,5,1,1,102,0,1,10,11,1,9,0,"
+               "32,0,16,0,65,1,106,11])),s='';try{new W.Instance(m,"
+               "{env:{}})}catch(e){s=e.name}document.title=[s,W.Module.imports(m)[0].name,new W.Instance(m,"
+               "{env:{twice:function(x){return x*2}}}).exports.f(20)].join();</script>"),
+        "LinkError,twice,41");
+    oks("WebAssembly globals are isolated and floating point calls work",
+        titled("<script>var W=WebAssembly;var m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,"
+               "1,127,3,2,1,0,6,6,1,127,1,65,0,11,7,5,1,1,102,0,0,10,13,1,11,0,35,0,65,1,106,36,0,35,0,11])),"
+               "a=new W.Instance(m),c=new W.Instance(m),mul=new W.Instance(new W.Module(new Uint8Array([0,97,"
+               "115,109,1,0,0,0,1,7,1,96,2,124,124,1,124,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,162,"
+               "11]))).exports.f;document.title=[a.exports.f(),a.exports.f(),c.exports.f(),mul(1.5,3)].join();"
+               "</script>"),
+        "1,2,1,4.5");
+    oks("WebAssembly memory, data, growth, stores and bounds",
+        titled("<script>var W=WebAssembly;var m=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,11,2,1,102,0,0,3,109,101,109,2,0,10,9,1,7,0,32,"
+               "0,40,2,0,11,11,10,1,0,65,0,11,4,42,0,0,0]))).exports,a=[m.f(0),m.mem.grow(1),"
+               "m.mem.buffer.byteLength,m.f(0)];"
+               "try{m.f(131070)}catch(e){a.push(e.name)}try{m.mem.grow(1)}catch(e){a.push(e.name)}var store=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,10,16,1,14,0,65,0,32,0,54,2,0,65,0,40,2,0,11]))).exports.f;a.push(store(-123));document.title=a.join();</script>"),
+        "42,1,131072,42,RuntimeError,RangeError,-123");
+    oks("WebAssembly checks invalid lengths, sections, local indices and stack types",
+        titled("<script>var W=WebAssembly;var a=[new Uint8Array([0,97,115,109,1,0,0,0]),new Uint8Array([0,97,"
+               "115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,5,1,3,0,106,11]),"
+               "new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,"
+               "7,0,32,0,32,1,106]),new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,1,5,1,96,0,1,127]),"
+               "new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,32,1,"
+               "11]),new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,124,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,"
+               "65,0,11]),new Uint8Array([0,97,115,109,1,0,0,0,1,128,128,128,128,128,0]),new Uint8Array([0,97,"
+               "115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,12,1,"
+               "11])].map(function(x){return +W.validate(x)});try{new W.Module(new Uint8Array([0,97,115,109,1,"
+               "0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,5,1,3,0,106,"
+               "11]))}catch(e){a.push(e instanceof W.CompileError)}document.title=a.join();</script>"),
+        "1,0,0,0,0,0,0,0,true");
+    oks("WebAssembly execution traps leave the page callable",
+        titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,109,"
+               "11]))).exports.f,a=[];try{f(1,0)}catch(e){a.push(e.name)}try{f(-2147483648,"
+               "-1)}catch(e){a.push(e.name)}a.push(f(9,3));document.title=a.join();</script>"),
+        "RuntimeError,RuntimeError,3");
+    oks("WebAssembly custom sections expose copies",
+        titled("<script>var W=WebAssembly;var m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,0,7,4,116,"
+               "101,115,116,77,88])),x=W.Module.customSections(m,'test')[0];"
+               "document.title=new Uint8Array(x)[1];</script>"),
+        "88");
+    oks("WebAssembly promises return the proper module and instance shapes",
+        titled("<script>var W=WebAssembly;W.instantiate(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,"
+               "127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,106,"
+               "11])).then(function(p){return W.instantiate(p.module)}).then(function(i){document.title=i.exports.f(10,14)}).catch(function(e){document.title=String(e)});</script>"),
+        "24");
+    oks("WebAssembly accepts a wasm Response",
+        titled("<script>var W=WebAssembly;"
+               "W.instantiateStreaming(Promise.resolve(new Response(new Uint8Array([0,97,115,109,1,0,0,0,1,7,"
+               "1,96,2,127,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,106,11]),"
+               "{headers:{'Content-Type':'application/wasm'}}))).then(function(p){document.title=p.instance.exports.f(11,2)}).catch(function(e){document.title=String(e)});</script>"),
+        "13");
+
     /* --- the document itself ---------------------------------------------- */
     load("<html><head><title>a title</title></head><body>"
          "<h1 id=head>heading</h1><p id=body class=note>words</p>"
