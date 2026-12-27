@@ -268,7 +268,7 @@ static int    pics_skipped;
 
 /* Drawings written into the page, <svg> in the markup: made from the page's
  * own tree the first time each is shown, at the size the layout gave it and
- * on the backdrop behind it, in its colour (layout.h, lay_drawing; svg.h,
+ * with transparent edges and its own colour (layout.h, lay_drawing; svg.h,
  * svg_render_tree). Kept until the page is laid out again. One that draws
  * nothing is kept as nothing, so it is not tried again every frame. */
 #define DRAWINGS_MAX 256
@@ -276,7 +276,8 @@ static int    pics_skipped;
 
 typedef struct {
     int node, w, h;
-    u32 bg, ink;
+    u32 ink;
+    u8 *alpha;
     picture pic;
 } drawn;
 
@@ -284,7 +285,10 @@ static drawn drawings[DRAWINGS_MAX];
 static int   ndrawings, drawings_bytes;
 
 static void drawings_drop(void) {
-    for (int i = 0; i < ndrawings; i++) picture_free(&drawings[i].pic);
+    for (int i = 0; i < ndrawings; i++) {
+        picture_free(&drawings[i].pic);
+        free(drawings[i].alpha);
+    }
     ndrawings = 0;
     drawings_bytes = 0;
 }
@@ -303,20 +307,24 @@ static void paint_said(int said, u32 c, char *out) {
     out[7] = 0;
 }
 
-static const picture *drawing_of(const litem *it) {
+static const picture *drawing_of(const litem *it, const u8 **alpha) {
     for (int i = 0; i < ndrawings; i++) {
         const drawn *dr = &drawings[i];
         if (dr->node == it->node && dr->w == it->w && dr->h == it->h
-            && dr->bg == it->bg && dr->ink == it->color)
+            && dr->ink == it->color) {
+            *alpha = dr->alpha;
             return dr->pic.rgb ? &dr->pic : 0;
+        }
     }
-    int bytes = it->w * it->h * 3;
-    if (ndrawings >= DRAWINGS_MAX || drawings_bytes + bytes > DRAWINGS_BYTES) return 0;
+    if (it->w <= 0 || it->h <= 0 || ndrawings >= DRAWINGS_MAX) return 0;
+    int w = it->w < SVG_MAX_SIDE ? it->w : SVG_MAX_SIDE;
+    int h = it->h < SVG_MAX_SIDE ? it->h : SVG_MAX_SIDE;
+    int bytes = w*h*4;
+    if (drawings_bytes + bytes > DRAWINGS_BYTES) return 0;
     drawn *dr = &drawings[ndrawings++];
     dr->node = it->node;
     dr->w = it->w;
     dr->h = it->h;
-    dr->bg = it->bg;
     dr->ink = it->color;
     /* From what was laid out, where an icon sprite from another file has
        been put in (sprites_into) and a shadow tree is in its place. */
@@ -332,7 +340,8 @@ static const picture *drawing_of(const litem *it) {
     }
     if (st) free(st);
     svg_root_paint(fill, stroke);
-    svg_render_tree(src, it->node, it->w, it->h, &dr->pic, it->bg, it->color);
+    svg_render_tree_alpha(src, it->node, w, h, &dr->pic, 0, it->color, &dr->alpha);
+    *alpha = dr->alpha;
     svg_root_paint(0, 0);
     if (dr->pic.rgb) drawings_bytes += bytes;
     return dr->pic.rgb ? &dr->pic : 0;
@@ -546,17 +555,13 @@ static int bg_svg_at(bgpic *b, int w, int h) {
     bg_pixels_free(b);
     bgpics_bytes -= had;
     if (bgpics_bytes + w * h * 4 > BGPICS_BYTES) return 0;
-    picture k, wh;
-    int ww = b->w, hh = b->h;
-    b->ok = 0;                                  /* until it is made */
-    if (svg_render(b->svg, b->svglen, w, h, &k, 0x000000) != SVG_OK) return 0;
-    if (svg_render(b->svg, b->svglen, w, h, &wh, 0xFFFFFF) != SVG_OK) { picture_free(&k); return 0; }
-    if (!bg_merge(&k, &wh, b)) return 0;
+    picture k;
+    b->ok = 0;
+    if (svg_render_alpha(b->svg, b->svglen, w, h, &k, 0, &b->a) != SVG_OK) return 0;
+    b->rgb = k.rgb;
+    b->dw = k.w;
+    b->dh = k.h;
     b->ok = 1;
-    b->dw = b->w;
-    b->dh = b->h;
-    b->w = ww;
-    b->h = hh;
     bgpics_bytes += b->dw * b->dh * 4;
     return 1;
 }
@@ -838,9 +843,15 @@ static void draw_picture_layer(surface *s, const litem *it, int x, int sy, int o
 
 static void draw_background(surface *s, const litem *it, int x, int sy, int ox, int oy, int vw, int vh) {
     const lbg *g = &page.bgs[it->bgi];
-    if (g->nstops && g->under) draw_gradient(s, it, g, x, sy, ox, oy, vw, vh);
+    /* CSS lists the top layer first. Draw from the back and insert
+       the bitmap once, between the gradients below and above it. */
+    int i = g->nstops ? g->extra : -1;
+    while (i >= 0 && g[i].under) {
+        draw_gradient(s, it, g+i, x, sy, ox, oy, vw, vh);
+        i--;
+    }
     if (g->url >= 0) draw_picture_layer(s, it, x, sy, ox, oy, vw, vh);
-    if (g->nstops && !g->under) draw_gradient(s, it, g, x, sy, ox, oy, vw, vh);
+    for (; i >= 0; i--) draw_gradient(s, it, g+i, x, sy, ox, oy, vw, vh);
 }
 
 static void draw_picture_layer(surface *s, const litem *it, int x, int sy, int ox, int oy, int vw, int vh) {
@@ -3636,11 +3647,9 @@ static int pic_take(int i, const u8 *body, int len) {
             const char *ah = dom_attr(&doc, i, "height");
             int want_w = aw ? lay_number(aw) : 0;
             int want_h = ah ? lay_number(ah) : 0;
-            ok = svg_render((const char *)body, len, want_w, want_h,
-                            &s->pic, 0x000000) == SVG_OK
-              && svg_render((const char *)body, len, want_w, want_h,
-                            &white, 0xFFFFFF) == SVG_OK;
-            clear = 1;
+            ok = svg_render_alpha((const char *)body, len, want_w, want_h,
+                                  &s->pic, 0, &s->alpha) == SVG_OK;
+            clear = 0;  /* Coverage came directly from the scan converter. */
         }
     }
 
@@ -6357,7 +6366,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             const picture *p = pic_of(it->node);
             const u8 *alpha = p ? pic_alpha_of(it->node) : 0;
             if (!p && it->node >= 0 && it->node < doc.count && doc.nodes[it->node].tag == T_SVG)
-                p = drawing_of(it);
+                p = drawing_of(it, &alpha);
             if (!p && it->node >= 0 && it->node < doc.count && doc.nodes[it->node].tag == T_VIDEO)
                 p = video_of(it->node);
             if (!p && it->node >= 0 && it->node < doc.count && doc.nodes[it->node].tag == T_CANVAS)

@@ -17,9 +17,11 @@ header{width:300px;height:10px;background:#1abf7c}
 #a{background:radial-gradient(circle 50px at 25% 50%,red 0% 40%,blue 40% 100%)}
 #b{background:radial-gradient(ellipse closest-side,white,black)}
 #c{background:radial-gradient(circle at left top,white,transparent)}
-#d{background:linear-gradient(1.571rad,red,blue)}
+#d{--end:blue;background:radial-gradient(circle 12px at 32% 50%,yellow 0% 80%,transparent 90%),
+  linear-gradient(1.571rad,red,var(--end))}
 strong{font-size:36px;background:linear-gradient(90deg,red 0% 50%,blue 50% 100%);background-clip:text;color:transparent}
-</style><body><header></header><div id=a></div><div id=b></div><div id=c></div><div id=d></div>\n<strong>MMMMMM</strong>"""
+</style><body><header></header><div id=a></div><div id=b></div><div id=c></div><div id=d><svg width="300" height="90" viewBox="0 0 300 90">
+<rect x="130" y="10" width="40" height="70" fill="#00ff00"/></svg></div>\n<strong>MMMMMM</strong>"""
 MARKER = (26, 191, 124)
 BASE = (33, 27, 48)
 
@@ -63,6 +65,8 @@ def main():
             check("alpha over body", 150, 275, (144, 141, 151))
             check("linear rounded corner", 2, 332, BASE)
             check("radians left", 30, 385, (229, 0, 26))
+            check("radial highlight on linear gradient", 96, 385, (255, 255, 0))
+            check("inline SVG over gradient", 150, 385, (0, 255, 0))
             check("radians right", 270, 385, (25, 0, 230))
             # Both stops must reach the glyphs while the gaps between
             # strokes keep the body colour. A filled rectangle fails.

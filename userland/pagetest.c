@@ -1163,6 +1163,29 @@ int main(void) {
             page.title >= 0 ? page.arena + page.title : "",
             "two three|true|false");
     }
+    oks("link feature checks let module preload fallbacks run",
+        titled("<script>var l=document.createElement('link'),r=l.relList;"
+               "document.title=[r instanceof DOMTokenList,r===l.relList,r.supports('StyleSheet'),"
+               "r.supports('modulepreload'),r.supports('unknown')].join(' ');</script>"),
+        "true true true false false");
+    oks("token lists validate atomically, skip duplicates and keep replacement order",
+        titled("<b id=el class='one two one three'></b><script>"
+               "var cl=document.getElementById('el').classList,checks=[cl.length,cl.item(2),cl[3]===undefined];"
+               "try{cl.add('partial','bad name')}catch(e){checks.push(e.name)}"
+               "try{cl.remove('two','')}catch(e){checks.push(e.name)}"
+               "cl.replace('one','new');checks.push(cl.value);cl.replace('new','three');"
+               "checks.push(cl.value,[...cl.keys()].join(','),[...cl.entries()][1].join(':'));"
+               "document.title=checks.join('|');</script>"),
+        "3|three|true|InvalidCharacterError|SyntaxError|new two three|three two|0,1|1:two");
+    oks("relation tokens track rel independently of CSS classes",
+        titled("<a id=L class=card rel='prev next'></a><script>"
+               "var link=document.getElementById('L'),r=link.relList,seen=[];"
+               "r.remove('prev');r.add('help');r.forEach(x=>seen.push(x));"
+               "var first=[r.length,r.item(0),r[1],link.rel,r.supports('NOOPENER')];"
+               "link.relList='external';r.toggle('external');r.value='tag';"
+               "document.title=first.concat(seen,[link.classList.value,r===link.relList,"
+               "r.contains('tag'),link.getAttribute('rel')]).join('|');</script>"),
+        "2|next|help|next help|true|next|help|card|true|true|tag");
 
     {
         load("<body><div id=d></div><script>"

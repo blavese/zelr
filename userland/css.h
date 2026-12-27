@@ -268,7 +268,6 @@ typedef struct {
        whether it is under the picture (written after it) or over it. */
     const char *bg_grad, *text_gradient;
     unsigned char bg_clip_text;
-    unsigned char bg_grad_under;
     unsigned char bg_mask, bg_fit, bg_rep, bg_swp, bg_shp, bg_ppx, bg_ppy;
     short bg_sw, bg_sh, bg_px, bg_py;
 
@@ -1768,10 +1767,17 @@ static inline void css_parse_block(csheet *s, const char *p, int len, int *at,
 #define CSS_PROP(p) ((p) & ~(CSS_HAS_VAR | CSS_IMPORTANT))
 static int css_important;               /* the declaration being added said !important */
 
-static inline void css_add(csheet *s, int prop, const char *v, int vlen) {
+/* Write named declarations straight into the sheet. A fixed scratch
+   buffer silently clipped embedded images in custom properties. */
+static inline void css_add_named(csheet *s, int prop, const char *name, int nlen,
+                                 const char *v, int vlen) {
     if (s->ndecls >= CSS_DECLS) { s->overflowed = 1; return; }
-    int t = css_put(s, v, vlen);
-    if (t < 0) return;
+    int t = s->used;
+    if (name) {
+        if (css_put(s, name, nlen) < 0) return;
+        s->text[s->used-1] = ':';
+    }
+    if (css_put(s, v, vlen) < 0) { s->used = t; return; }
     for (int i = 0; i + 3 < vlen; i++)
         if (v[i] == 'v' && v[i + 1] == 'a' && v[i + 2] == 'r' && v[i + 3] == '(') { prop |= CSS_HAS_VAR; break; }
     if (css_important) prop |= CSS_IMPORTANT;
@@ -1780,6 +1786,9 @@ static inline void css_add(csheet *s, int prop, const char *v, int vlen) {
     s->ndecls++;
 }
 
+static inline void css_add(csheet *s, int prop, const char *v, int vlen) {
+    css_add_named(s, prop, 0, 0, v, vlen);
+}
 
 /* Splits a value into up to four space separated pieces. */
 /* The pixels a font-size keyword stands for (medium is the 16 a page starts
@@ -2065,12 +2074,7 @@ static inline void css_declare_body(csheet *s, const char *name, int nlen,
     /* A custom property, kept whole as "--name:value" for the layout to
        gather (custom properties are case-sensitive, so the name as written). */
     if (nlen > 2 && name[0] == '-' && name[1] == '-') {
-        char both[2048];
-        int k = 0;
-        for (int i = 0; i < nlen && k < 200; i++) both[k++] = name[i];
-        both[k++] = ':';
-        for (int i = 0; i < vlen && k < (int)sizeof(both) - 1; i++) both[k++] = v[i];
-        css_add(s, P_CUSTOM, both, k);
+        css_add_named(s, P_CUSTOM, name, nlen, v, vlen);
         return;
     }
     /* A shorthand whose parts are in a variable cannot be split until the
@@ -2085,12 +2089,7 @@ static inline void css_declare_body(csheet *s, const char *name, int nlen,
                     || w_same(lower, "font") || w_same(lower, "inset") || w_same(lower, "flex")
                     || w_same(lower, "flex-flow") || css_two_sided(lower)
                     || w_same(lower, "border-radius") || w_same(lower, "list-style"))) {
-        char both[2048];
-        int k = 0;
-        for (int i = 0; lower[i] && k < 40; i++) both[k++] = lower[i];
-        both[k++] = ':';
-        for (int i = 0; i < vlen && k < (int)sizeof(both) - 1; i++) both[k++] = v[i];
-        css_add(s, P_DEFER, both, k);
+        css_add_named(s, P_DEFER, lower, n, v, vlen);
         return;
     }
 
@@ -3648,7 +3647,6 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->bg_img = 0;
     st->bg_grad = st->text_gradient = 0;
     st->bg_clip_text = 0;
-    st->bg_grad_under = 0;
     st->bg_mask = st->bg_fit = st->bg_rep = st->bg_swp = st->bg_shp = 0;
     st->bg_sw = st->bg_sh = -1;
     st->bg_px = st->bg_py = 0;
@@ -3761,9 +3759,8 @@ static inline const char *css_tlen(const char *v, int font_px, int root_px, int 
 
 /* --- background pictures ------------------------------------------------------
  *
- * One layer of a background (or a mask): its url, its position and size, and
- * whether it repeats. Only the first layer of several is read; the last would
- * be the one drawn underneath, and the first is the one on top. */
+ * One URL and its position, size and repeat. The layout also reads a
+ * stack of gradients from the same value. */
 
 static inline clen css_len_at(const char *v, int font_px, int root_px, int pct_of);
 
@@ -3939,7 +3936,6 @@ static inline void css_bg_layer(const char *v, cstyle *st, int mask, int root_px
     } else {
         if (!st->bg_mask) st->bg_img = u;
         st->bg_grad = css_grad_in(v);
-        st->bg_grad_under = (unsigned char)(st->bg_grad && u && st->bg_grad > u);
     }
     st->bg_rep = (unsigned char)rep;
     css_bg_pos(pos, np, st, root_px);
@@ -4623,7 +4619,6 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             const char *u = css_url_in(v);
             if (!st->bg_mask) st->bg_img = u;
             st->bg_grad = css_grad_in(v);
-            st->bg_grad_under = (unsigned char)(st->bg_grad && u && st->bg_grad > u);
             break;
         }
         case P_BG_SIZE: {

@@ -80,8 +80,9 @@
 #define WEBP_TOO_BIG     -4
 #define WEBP_BAD         -5
 
-/* As for PNG: nothing bigger is a page element. */
-#define WEBP_MAX_SIDE 4096
+/* A long logo strip may be wider than a desktop but use less than a
+   megapixel. Keep the independent area limit for every frame and canvas. */
+#define WEBP_MAX_SIDE 8192
 #define WEBP_MAX_PIXELS (16 * 1024 * 1024)
 
 /* What the prefix codes of one lossless image may take. A hostile stream

@@ -387,7 +387,7 @@ static inline void sv_path_data(svpath *path, svmat m, const char *d) {
  * is half the colour, rather than in or out.
  */
 typedef struct {
-    u8 *rgb;
+    u8 *rgb, *coverage;
     int w, h;
 } svcanvas;
 
@@ -520,7 +520,12 @@ static inline void sv_flat_row(void *ctx, int y, const float *cov, int x0, int x
         if (a <= 0.002f) continue;
         if (a > 1) a = 1;
 
-        u8 *px = f->cv->rgb + (y * f->cv->w + x) * 3;
+        int at = y * f->cv->w + x;
+        if (f->cv->coverage) {
+            u8 *opacity = f->cv->coverage + at;
+            *opacity = (u8)(*opacity + (255 - *opacity) * a);
+        }
+        u8 *px = f->cv->rgb + at * 3;
         px[0] = (u8)(px[0] + (f->r - px[0]) * a);
         px[1] = (u8)(px[1] + (f->g - px[1]) * a);
         px[2] = (u8)(px[2] + (f->b - px[2]) * a);
@@ -1035,8 +1040,11 @@ static inline int sv_use(const ddoc *doc, int use, int root, svmat m, svpath *pa
 /* The drawing whose <svg> element is `root` in `doc`, which may be a page's
  * own tree: an SVG written into the page is drawn from the elements already
  * read, with nothing parsed twice. `ink` is what currentColor means. */
-static inline int svg_render_tree(const ddoc *doc, int root, int want_w, int want_h,
-                                  picture *out, u32 bg, u32 ink) {
+/* With alpha, paint premultiplied colour over zero and accumulate
+   coverage in the very same scan. The caller owns both planes. */
+static inline int svg_render_tree_alpha(const ddoc *doc, int root, int want_w, int want_h,
+                                        picture *out, u32 bg, u32 ink, u8 **alpha) {
+    if (alpha) { *alpha = 0; bg = 0; }
     out->w = out->h = 0;
     out->rgb = 0;
     sv_ink = ink;
@@ -1071,6 +1079,8 @@ static inline int svg_render_tree(const ddoc *doc, int root, int want_w, int wan
 
     svcanvas cv;
     cv.rgb = rgb; cv.w = w; cv.h = h;
+    cv.coverage = alpha ? (u8 *)calloc((u32)(w*h)) : 0;
+    if (alpha && !cv.coverage) { free(rgb); return SVG_TOO_BIG; }
 
     /* The one transform every shape starts from: the viewBox, scaled to
        what was asked for, keeping the drawing's proportions and centring
@@ -1084,15 +1094,12 @@ static inline int svg_render_tree(const ddoc *doc, int root, int want_w, int wan
     base.f = -vy * sc + ((float)h - vh * sc) / 2;
 
     svpath *path = (svpath *)malloc((u32)sizeof(svpath));
-    if (!path) { free(rgb); return SVG_TOO_BIG; }
+    if (!path) { free(cv.coverage); free(rgb); return SVG_TOO_BIG; }
 
     /* Depth first, in document order, which is also paint order: what comes
        later in the file is drawn on top, and that is the whole of what an
        SVG says about stacking. */
     int drawn = 0;
-    svmat stack[32];
-    int depth = 0;
-    stack[0] = base;
 
     for (int el = root; el >= 0; el = dom_next(doc, el, root)) {
         if (doc->nodes[el].kind != DN_ELEMENT) continue;
@@ -1118,12 +1125,11 @@ static inline int svg_render_tree(const ddoc *doc, int root, int want_w, int wan
         if (!sv_shape(doc, el, m, path)) continue;
         drawn += sv_paint(doc, el, root, path, &cv, m);
     }
-    (void)depth;
-    (void)stack;
 
     free(path);
 
-    if (!drawn) { free(rgb); return SVG_NOTHING_IN_IT; }
+    if (!drawn) { free(cv.coverage); free(rgb); return SVG_NOTHING_IN_IT; }
+    if (alpha) *alpha = cv.coverage;
 
     out->w = w;
     out->h = h;
@@ -1132,9 +1138,15 @@ static inline int svg_render_tree(const ddoc *doc, int root, int want_w, int wan
 }
 
 
+static inline int svg_render_tree(const ddoc *doc, int root, int want_w, int want_h,
+                                  picture *out, u32 bg, u32 ink) {
+    return svg_render_tree_alpha(doc,root,want_w,want_h,out,bg,ink,0);
+}
+
 /* A drawing that arrived as a file of its own: its markup read, then drawn. */
-static inline int svg_render(const char *xml, int len, int want_w, int want_h,
-                             picture *out, u32 bg) {
+static inline int svg_render_alpha(const char *xml, int len, int want_w, int want_h,
+                                   picture *out, u32 bg, u8 **alpha) {
+    if (alpha) *alpha = 0;
     out->w = out->h = 0;
     out->rgb = 0;
 
@@ -1153,10 +1165,15 @@ static inline int svg_render(const char *xml, int len, int want_w, int want_h,
     for (int i = 0; i < doc->count; i++)
         if (doc->nodes[i].kind == DN_ELEMENT
             && w_same_fold(dom_tag_name(doc, i), "svg")) { root = i; break; }
-    int rc = root < 0 ? SVG_NOT_SVG : svg_render_tree(doc, root, want_w, want_h, out, bg, 0x000000);
+    int rc = root < 0 ? SVG_NOT_SVG : svg_render_tree_alpha(doc, root, want_w, want_h, out, bg, 0, alpha);
     if (mapped) unmap(doc, sizeof(ddoc));
     else free(doc);
     return rc;
+}
+
+static inline int svg_render(const char *xml, int len, int want_w, int want_h,
+                             picture *out, u32 bg) {
+    return svg_render_alpha(xml,len,want_w,want_h,out,bg,0);
 }
 
 static inline const char *svg_why(int rc) {

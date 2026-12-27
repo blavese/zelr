@@ -64,6 +64,22 @@ int main(void) {
             rc == SVG_OK && after - before < 1024 * 1024, (int)((after - before) / 1024));
     }
 
+    {
+        const char *xml = "<svg width='40' height='20'>"
+            "<rect width='20' height='20' fill='red' fill-opacity='0.5'/>"
+            "<rect x='10' width='20' height='20' fill='blue' fill-opacity='0.5'/></svg>";
+        u8 *alpha = 0;
+        int rc = svg_render_alpha(xml,w_len(xml),0,0,&p,0xffffff,&alpha);
+        ok("inline coverage leaves clear space and keeps half-painted edges",
+           rc == SVG_OK && alpha && !alpha[35] && alpha[5] == 127 && p.rgb[15] == 127 && !p.rgb[16]);
+        ok("overlapping fills compose their coverage and premultiplied colour",
+           rc == SVG_OK && alpha && alpha[15] == 191 && p.rgb[45] == 63 && p.rgb[47] == 127);
+        free(alpha);
+        picture_free(&p);
+        rc = svg_render_alpha("<svg/>",6,10,10,&p,0,&alpha);
+        ok("an empty drawing gives back neither plane",rc == SVG_NOTHING_IN_IT && !p.rgb && !alpha);
+    }
+
     /* --- a rectangle, where it was put ------------------------------------- */
     {
         int rc = draw("<svg width='40' height='40'>"

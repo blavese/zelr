@@ -169,6 +169,21 @@ int main(void) {
         const litem *tile = box_of(by_id("t"));
         ok("inline tiles keep their CSS background image", tile && tile->bgi >= 0 &&
             page.bgs[tile->bgi].url >= 0 && w_same(page.text + page.bgs[tile->bgi].url, "/photo.webp"));
+        static char logos[6400];
+        const char *head = "<style>#a{mask-image:var(--logo)}#b{background:var(--logo) center/cover}"
+                           "div{height:30px}</style><section style=\"--logo:url('data:image/webp;base64,";
+        const char *tail = "Z')\"><div id=a></div><div id=b></div></section>";
+        int pos = w_len(head);
+        memcpy(logos,head,pos);
+        for (int i=0;i<5503;i++) logos[pos++] = 'A';
+        memcpy(logos+pos,tail,w_len(tail)+1);
+        lay(logos,600);
+        const litem *ma = box_of(by_id("a")), *bg = box_of(by_id("b"));
+        int au = ma && ma->bgi >= 0 ? page.bgs[ma->bgi].url : -1;
+        int bu = bg && bg->bgi >= 0 ? page.bgs[bg->bgi].url : -1;
+        ok("long data URLs survive both a mask variable and a deferred background",
+            au >= 0 && bu >= 0 && page.bgs[ma->bgi].mask && w_len(page.text+au) == 5527 &&
+            page.text[au+5526] == 'Z' && w_same(page.text+au,page.text+bu));
         const char *html = "<style>.wrap{position:relative;width:300px}img{width:100%}"
             "#a{position:absolute;top:0;left:0}</style><div class=wrap>"
             "<img id=a src=/grey-placeholder.png><img id=b src=/photo.jpg></div>";
@@ -831,6 +846,25 @@ int main(void) {
             greek++;
         }
         okn("modern Greek letters and accents all have ink",greek == 69 && empty == 0,greek);
+        int cyr = 0;
+        for (unsigned cp = 0x400; cp <= 0x491; cp++) {
+            if (cp > 0x45f && cp < 0x490) continue;
+            for (int bold=0;bold<=1;bold++) {
+                const face_t *f = tface_of(face_pick(16,bold,0));
+                const u8 *pixels;
+                const face_glyph *g = wt_glyph(f,cp,&pixels);
+                int ink = 0;
+                for (int i=0;i<g->w*g->h;i++) if (pixels[i]) ink++;
+                if (ink && wt_units(cp) && g->advance == wt_advance(f,cp) && g->advance > 0) cyr++;
+            }
+        }
+        okn("Cyrillic including extended pairs has ink and matching advances at both weights",cyr == 196,cyr);
+        lay("<body><b style='text-transform:uppercase'>&#x491;&#x456;&#x308;&#x454;&#x438;&#x306;</b> "
+            "<span style='text-transform:lowercase'>&#x401;&#x404;&#x40e;&#x3ac;&#x38f;</span> "
+            "<i style='text-transform:capitalize'>&#x456;&#x437;</i></body>",600);
+        ok("Ukrainian marks compose and CSS case respects multibyte letters",
+            word("\xd2\x90\xd0\x87\xd0\x84\xd0\x99") && word("\xd1\x91\xd1\x94\xd1\x9e\xce\xac\xcf\x8e")
+            && word("\xd0\x86\xd0\xb7"));
         int painted = 1;
         for (int face = 0; face < TFACE_SIZES; face++) {
             const face_t *f = tface_of(face);
@@ -2508,6 +2542,15 @@ int main(void) {
            g2 && g2->nstops == 2 && g2->angle == 180 && !g2->under && g2->url >= 0
            && w_same(page.text + g2->url, "h.jpg") && g2->fit == 1);
         ok("and the prefixed form names where it starts", g3 && g3->nstops == 2 && g3->angle == 90);
+        lay("<style>#stack{--blue:#0265b2;height:160px;background:"
+            "radial-gradient(48rem 30rem at 85% 0%,color-mix(in srgb,#fff 14%,transparent),transparent 70%),"
+            "url(stars.svg),linear-gradient(160deg,var(--blue),#0a4593 45%,#001122)}</style>"
+            "<div id=stack></div>",700);
+        const litem *stack = box_of(by_id("stack"));
+        const lbg *layers = stack && stack->bgi >= 0 ? &page.bgs[stack->bgi] : 0;
+        ok("radial light above an image and a variable gradient underneath survive together",
+           layers && layers->extra == 1 && layers->url >= 0 && layers->radial && !layers->under &&
+           layers[1].under && layers[1].nstops == 3 && layers[1].stop_c[0] == 0x0265b2);
         lay("<style>div{height:120px;color:#123456}"
             "#r1{background:radial-gradient(circle closest-side at top right,currentColor 0% 40%,transparent)}"
             "#r2{background-image:radial-gradient(ellipse 25% 32px at 10% 20px,red,blue)}"

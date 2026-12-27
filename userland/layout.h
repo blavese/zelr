@@ -113,7 +113,7 @@ typedef struct {
 #define LAY_STOPS 6
 typedef struct {
     int url;                      /* -1 for a gradient alone */
-    unsigned char mask, fit, rep, swp, shp, ppx, ppy;
+    unsigned char mask, fit, rep, swp, shp, ppx, ppy, extra;
     short sw, sh, px, py;
     /* A gradient: how many stops (0 for none), whether it goes under
        the picture, its angle in degrees (0 up, 90 to the right, as CSS
@@ -756,21 +756,18 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
     int nf = n < (int)sizeof(folded) - 8 ? lay_fold(s, n, folded, (int)sizeof(folded)) : 0;
     if (nf) { s = folded; n = nf; }
     if (n <= 0) return;
-    /* text-transform: the word measured and kept as it is shown. ASCII and
-       the accented letters of Latin-1, which is where the pairs are. */
+    /* These case pairs retain their UTF-8 length. Leave invalid or split
+       input untouched rather than expanding a clipped run. */
     char tt[256];
     if (st->ttrans && n < (int)sizeof(tt)) {
-        for (int i = 0; i < n; i++) {
-            unsigned char c = (unsigned char)s[i];
-            int first = i == 0 || (i == 1 && (unsigned char)s[0] == 0xC3);
-            int up = st->ttrans == 1 || (st->ttrans == 3 && first);
-            int down = st->ttrans == 2;
-            if (i > 0 && (unsigned char)s[i - 1] == 0xC3) {
-                if (up && c >= 0xA0 && c <= 0xBE && c != 0xB7) c = (unsigned char)(c - 0x20);
-                else if (down && c >= 0x80 && c <= 0x9E && c != 0x97) c = (unsigned char)(c + 0x20);
-            } else if (up && c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
-            else if (down && c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
-            tt[i] = (char)c;
+        for (int i = 0; i < n;) {
+            unsigned cp;
+            int k = wt_next(s+i,n-i,&cp);
+            if (st->ttrans != 3 || !i) cp = wt_case(cp,st->ttrans != 2);
+            char buf[4];
+            int count = html_utf8(cp,buf);
+            memcpy(tt+i, count == k ? buf : s+i, k);
+            i += k;
         }
         s = tt;
     }
@@ -1228,11 +1225,32 @@ static int lay_var_subst(int head, const char *v, int vlen, char *out, int cap, 
 
 /* Resolved text that lasts the whole layout. */
 static inline const char *lay_var_keep(int head, const char *v) {
-    static char spill[4096];
+    /* Do not copy a whole embedded resource for each var(--logo).
+       Like plain declarations, the sheet owns this text for the layout. */
+    if (w_starts_fold(v,"var(")) {
+        int i = 4;
+        while (css_space(v[i])) i++;
+        int start = i;
+        while (css_ident(v[i])) i++;
+        int len = i-start;
+        while (css_space(v[i])) i++;
+        if (len && v[i] == ')' && !v[i+1]) {
+            const char *raw = lay_var_find(head,v+start,len);
+            if (raw) {
+                const char *q = raw;
+                while (*q && !(*q == 'v' && q[1]=='a' && q[2]=='r' && q[3]=='(')) q++;
+                if (!*q) return raw;
+            }
+        }
+    }
     if (!lay_arena) lay_arena = (char *)map(LAY_ARENA, PROT_READ | PROT_WRITE);
-    char *dst = lay_arena && LAY_ARENA - lay_arena_used > 4096 ? lay_arena + lay_arena_used : spill;
-    int n = lay_var_subst(head, v, w_len(v), dst, 4096, 0);
-    if (dst != spill) lay_arena_used += n + 1;
+    int cap = LAY_ARENA - lay_arena_used;
+    if (!lay_arena || cap < 2) return "";
+    if (cap > 65536) cap = 65536;
+    char *dst = lay_arena + lay_arena_used;
+    int n = lay_var_subst(head, v, w_len(v), dst, cap, 0);
+    if (n == cap-1) return "";  /* Never use a clipped address. */
+    lay_arena_used += n + 1;
     return dst;
 }
 
@@ -1288,6 +1306,9 @@ static void lay_apply_short(lctx *L, cstyle *st, const char *nv, int pct_of) {
         return;
     }
     if (lay_same_fold(name, "background")) {
+        /* Resolve the full layer just like background without variables.
+           v is stable sheet or layout storage, unlike the tokens above. */
+        css_apply_v(P_BG_LAYER, v, st, L->root_px, pct_of);
         /* Its colour may be any of a dozen parts. None named is transparent,
            as when the sheet split it (css.h). */
         int bs[12], bl[12], bn = css_parts(v, w_len(v), bs, bl, 12);
@@ -2444,10 +2465,24 @@ static inline int lay_bg(lctx *L, const cstyle *st) {
         if (n > 0) at = lay_put(L, u, n);
     }
     lbg *b = &L->out->bgs[L->out->nbgs];
+    /* Keep adjacent layers in CSS order, front first. Each one uses
+       the ordinary page budget. Skip an unrecognised gradient without
+       discarding the picture or the colour underneath. */
+    int layers = 0;
     b->nstops = 0;
-    b->under = st->bg_grad_under;
-    if (st->bg_grad && !st->bg_mask) lay_gradient(b, st->bg_grad, st, L->root_px);
-    if (at < 0 && !b->nstops) return -1;
+    b->under = 0;
+    const char *g = st->bg_mask ? 0 : st->bg_grad;
+    for (int i=0; g && i<4 && L->out->nbgs+layers<LAY_BGS; i++, g=css_grad_in(g+1)) {
+        lbg *layer = b+layers;
+        lay_gradient(layer,g,st,L->root_px);
+        if (!layer->nstops) continue;
+        layer->under = st->bg_img && g > st->bg_img;
+        layer->url = -1;
+        layer->extra = 0;
+        layers++;
+    }
+    if (at < 0 && !layers) return -1;
+    b->extra = layers ? layers-1 : 0;
     b->url = at;
     b->mask = st->bg_mask;
     b->fit = st->bg_fit;
@@ -2456,7 +2491,9 @@ static inline int lay_bg(lctx *L, const cstyle *st) {
     b->sh = st->bg_sh; b->shp = st->bg_shp;
     b->px = st->bg_px; b->ppx = st->bg_ppx;
     b->py = st->bg_py; b->ppy = st->bg_ppy;
-    return L->out->nbgs++;
+    int first = L->out->nbgs;
+    L->out->nbgs += 1+b->extra;
+    return first;
 }
 
 /* A link: its address kept, and everything laid out inside it until it is

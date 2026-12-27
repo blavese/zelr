@@ -61,6 +61,7 @@
 #define JD_DOCUMENT  0x1000000
 #define JD_WINDOW    (JD_DOCUMENT + 1)       /* a listener's key, never a host */
 #define JD_CLASSLIST 0x2000000               /* + node: its classList */
+#define JD_RELLIST   0x2800000               /* + node: its relList */
 #define JD_STYLE     0x3000000               /* + node: its style */
 #define JD_DATASET   0x4000000               /* + node: its dataset */
 #define JD_ATTRS     0x5000000               /* + node: its attributes */
@@ -495,7 +496,7 @@ static jval jd_node_or_doc(jctx *J, int node) {
    classList, style and dataset, made once so that `el.style === el.style`,
    and a template's contents. Keyed by symbols made for this world. */
 static jstr *jd_k_svgclass, *jd_k_svghref;
-static jstr *jd_k_classlist, *jd_k_style, *jd_k_dataset, *jd_k_attrs, *jd_k_children,
+static jstr *jd_k_classlist, *jd_k_rellist, *jd_k_style, *jd_k_dataset, *jd_k_attrs, *jd_k_children,
             *jd_k_childnodes, *jd_k_content, *jd_k_evflags, *jd_k_evpath, *jd_k_signal,
             *jd_k_shadow, *jd_k_host, *jd_k_mode;
 static jobj *jd_p_shadowroot;
@@ -1391,105 +1392,139 @@ static int jd_list_get(jctx *J, jobj *o, const char *name, jval *out) {
 
 /* --- a class at a time ------------------------------------------------------------------
  *
- * classList is a list in name and a string underneath, and every page that
- * turns something on and off uses it. Its object remembers which element it
+ * classList and relList are ordered sets over live attributes. Each
+ * object remembers which element it
  * belongs to by the same number an element carries, moved out of the way of
  * one; the methods are on DOMTokenList.prototype. */
 static int jd_token_node(jval t) {
     if (t.t != JS_OBJ || !t.obj) return -1;
     if (t.obj->host < JD_CLASSLIST || t.obj->host >= JD_STYLE) return -1;
-    int h = t.obj->host - JD_CLASSLIST;
+    int h = t.obj->host - (t.obj->host >= JD_RELLIST ? JD_RELLIST : JD_CLASSLIST);
     return (!jd_doc || h >= jd_doc->count) ? -1 : h;
 }
 
-/* The nth word of a space separated attribute, or -1 past the end. */
-static int jd_token_at(const char *v, int nth, int *len) {
-    int k = 0;
-    for (int i = 0; v && v[i]; ) {
-        while (v[i] && css_space(v[i])) i++;
-        int s = i;
-        while (v[i] && !css_space(v[i])) i++;
-        if (i == s) break;
-        if (k++ == nth) { *len = i - s; return s; }
+static const char *jd_token_attr(jval t) {
+    return t.obj->host >= JD_RELLIST ? "rel" : "class";
+}
+
+/* A cursor over the words of an attribute. The bit set avoids rescanning
+   the prefix for most words. Always compare the text on a hash hit. */
+typedef struct { const char *s; int pos; u32 seen[8]; } jd_words;
+
+static int jd_word_has(const char *s, int end, const char *word, int len) {
+    for (int i = 0; s && i < end && s[i]; ) {
+        while (i < end && s[i] && css_space(s[i])) i++;
+        int start = i;
+        while (i < end && s[i] && !css_space(s[i])) i++;
+        if (i-start == len && len && jd_same_n(s+start,word,len)) return 1;
     }
+    return 0;
+}
+
+static const char *jd_word_next(jd_words *it, int *len) {
+    const char *s = it->s;
+    while (s && s[it->pos]) {
+        while (s[it->pos] && css_space(s[it->pos])) it->pos++;
+        int start = it->pos;
+        if (!s[start]) break;
+        unsigned hash = 0;
+        while (s[it->pos] && !css_space(s[it->pos])) hash = hash*33 + (u8)s[it->pos++];
+        *len = it->pos-start;
+        u32 *bucket = it->seen + ((hash>>5)&7), mask = 1u<<(hash&31);
+        if ((*bucket & mask) && jd_word_has(s,start,s+start,*len)) continue;
+        *bucket |= mask;
+        return s+start;
+    }
+    return 0;
+}
+
+static int jd_token_at(const char *v, int nth, int *len) {
+    jd_words it = { .s=v };
+    const char *word;
+    while ((word = jd_word_next(&it,len))) if (!nth--) return (int)(word-v);
     return -1;
 }
 
 static int jd_token_count(const char *v) {
+    jd_words it = { .s=v };
     int n = 0, len;
-    while (jd_token_at(v, n, &len) >= 0) n++;
+    while (jd_word_next(&it,&len)) n++;
     return n;
 }
 
-/* The class attribute with one name added or taken out, written whole: the
-   attribute is one string and a class is a word inside it. A repeated word
-   is written once, as the standard's writing of the set does. */
-static void jd_token_write(int el, const jstr *want, int on) {
-    const char *cur = jd_attr(el, "class");
-    jtext t = { 0, 0, 0, 0 };
-    int present = 0, len, at;
-    for (int k = 0; (at = jd_token_at(cur, k, &len)) >= 0; k++) {
-        int same = (u32)len == want->len && jd_same_n(cur + at, want->s, len);
-        if (same) { present = 1; if (!on) continue; }
-        int dup = 0, l2, j;
-        for (int q = 0; !dup && q < k && (j = jd_token_at(cur, q, &l2)) >= 0; q++)
-            if (l2 == len && jd_same_n(cur + j, cur + at, len)) dup = 1;
-        if (dup) continue;
-        if (t.n) jd_putc(&t, ' ');
-        jt_put(&jd_J, &t, cur + at, (u32)len);
-    }
-    if (on && !present) {
-        if (t.n) jd_putc(&t, ' ');
-        jt_put(&jd_J, &t, want->s, want->len);
-    }
-    jd_putc(&t, 0);
-    jd_attr_set(el, "class", t.b ? t.b : "");
-    free(t.b);
+static void jd_word_append(jtext *out, const char *s, int len) {
+    if (out->n) jd_putc(out,' ');
+    jt_put(&jd_J,out,s,(u32)len);
 }
 
-static int jd_token_has(int el, const jstr *want) {
-    return dom_has_class(jd_doc, el, want->s, (int)want->len);
+/* Publish a single attribute mutation. Replacing preserves the position
+   of the earlier word even when the new token is already present. */
+static void jd_token_write(jval list, int el, const char *tokens, int add, const jstr *replace) {
+    const char *attr = jd_token_attr(list), *cur = jd_attr(el,attr);
+    if (!cur && !add) return;
+    jd_words before = { .s=cur }, changes = { .s=tokens };
+    const char *word;
+    jtext out = {0};
+    int len, replaced = 0, n = w_len(tokens), old = cur ? w_len(cur) : 0;
+    while ((word = jd_word_next(&before,&len))) {
+        int match = !add && jd_word_has(tokens,n,word,len);
+        if (replace && (match || ((u32)len == replace->len && jd_same_n(word,replace->s,len)))) {
+            if (!replaced) jd_word_append(&out,replace->s,(int)replace->len);
+            replaced = 1;
+        } else if (!match || add) jd_word_append(&out,word,len);
+    }
+    if (add) while ((word = jd_word_next(&changes,&len)))
+        if (!jd_word_has(cur,old,word,len)) jd_word_append(&out,word,len);
+    jd_putc(&out,0);
+    if (!out.full && jd_J.sig == JS_OK) jd_attr_set(el,attr,out.b);
+    free(out.b);
+}
+
+static int jd_token_has(jval t, int el, const jstr *want) {
+    const char *v = jd_attr(el,jd_token_attr(t));
+    return v && jd_word_has(v,w_len(v),want->s,(int)want->len);
 }
 
 /* A token with a space in it, or none, is refused as the standard refuses
    it, rather than written into the attribute as two classes. */
 static int jd_token_ok(jctx *J, const jstr *s) {
-    if (!s->len) { js_throw_dom(J, "SyntaxError", "a class cannot be empty"); return 0; }
+    if (!s->len) { js_throw_dom(J, "SyntaxError", "a token cannot be empty"); return 0; }
     for (u32 i = 0; i < s->len; i++)
         if (css_space(s->s[i])) {
-            js_throw_dom(J, "InvalidCharacterError", "a class cannot have a space in it");
+            js_throw_dom(J, "InvalidCharacterError", "a token cannot have a space in it");
             return 0;
         }
     return 1;
 }
 
-static jval nat_cls_add(jctx *J, jval t, jval *a, int n) {
+static jval jd_token_change(jctx *J, jval t, jval *a, int n, int add) {
     int el = jd_token_node(t);
     if (el < 0) return jd_illegal(J);
+    jtext tokens = {0};
     for (int i = 0; i < n; i++) {
-        jstr *s = js_to_str(J, a[i]);
-        if (!s || !jd_token_ok(J, s)) return js_undef();
-        if (!jd_token_has(el, s)) jd_token_write(el, s, 1);
+        jstr *s = js_to_str(J,a[i]);
+        if (!s || J->sig != JS_OK || !jd_token_ok(J,s)) { free(tokens.b); return js_undef(); }
+        jd_word_append(&tokens,s->s,(int)s->len);
     }
+    jd_putc(&tokens,0);
+    if (!tokens.full && n) jd_token_write(t,el,tokens.b,add,0);
+    free(tokens.b);
     return js_undef();
 }
 
+static jval nat_cls_add(jctx *J, jval t, jval *a, int n) {
+    return jd_token_change(J,t,a,n,1);
+}
+
 static jval nat_cls_remove(jctx *J, jval t, jval *a, int n) {
-    int el = jd_token_node(t);
-    if (el < 0) return jd_illegal(J);
-    for (int i = 0; i < n; i++) {
-        jstr *s = js_to_str(J, a[i]);
-        if (!s || !jd_token_ok(J, s)) return js_undef();
-        if (jd_token_has(el, s)) jd_token_write(el, s, 0);
-    }
-    return js_undef();
+    return jd_token_change(J,t,a,n,0);
 }
 
 static jval nat_cls_contains(jctx *J, jval t, jval *a, int n) {
     int el = jd_token_node(t);
     if (el < 0) return jd_illegal(J);
     jstr *s = jd_arg_str(J, a, n, 0);
-    return js_bool(s->len && jd_token_has(el, s));
+    return js_bool(s->len && jd_token_has(t, el, s));
 }
 
 static jval nat_cls_toggle(jctx *J, jval t, jval *a, int n) {
@@ -1497,9 +1532,9 @@ static jval nat_cls_toggle(jctx *J, jval t, jval *a, int n) {
     if (el < 0) return jd_illegal(J);
     jstr *s = jd_arg_str(J, a, n, 0);
     if (!jd_token_ok(J, s)) return js_undef();
-    int has = jd_token_has(el, s);
+    int has = jd_token_has(t, el, s);
     int on = n > 1 && a[1].t != JS_UNDEF ? js_to_bool(a[1]) : !has;
-    if (on != has) jd_token_write(el, s, on);
+    if (on != has) jd_token_write(t, el, s->s, on, 0);
     return js_bool(on);
 }
 
@@ -1508,9 +1543,8 @@ static jval nat_cls_replace(jctx *J, jval t, jval *a, int n) {
     if (el < 0) return jd_illegal(J);
     jstr *old = jd_arg_str(J, a, n, 0), *nw = jd_arg_str(J, a, n, 1);
     if (!jd_token_ok(J, old) || !jd_token_ok(J, nw)) return js_undef();
-    if (!jd_token_has(el, old)) return js_bool(0);
-    jd_token_write(el, old, 0);
-    jd_token_write(el, nw, 1);
+    if (!jd_token_has(t, el, old)) return js_bool(0);
+    jd_token_write(t, el, old->s, 0, nw);
     return js_bool(1);
 }
 
@@ -1518,7 +1552,7 @@ static jval nat_cls_item(jctx *J, jval t, jval *a, int n) {
     int el = jd_token_node(t);
     if (el < 0) return jd_illegal(J);
     double d = n > 0 ? js_to_num(J, a[0]) : 0;
-    const char *v = jd_attr(el, "class");
+    const char *v = jd_attr(el, jd_token_attr(t));
     int len;
     int at = d >= 0 && d < 100000 ? jd_token_at(v, (int)d, &len) : -1;
     return at < 0 ? js_null() : jd_str_n(v + at, len);
@@ -1528,42 +1562,65 @@ static jval nat_cls_value(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n; (void)J;
     int el = jd_token_node(t);
     if (el < 0) return js_undef();
-    const char *v = jd_attr(el, "class");
+    const char *v = jd_attr(el, jd_token_attr(t));
     return jd_str(v ? v : "");
 }
 
 static jval nat_cls_set_value(jctx *J, jval t, jval *a, int n) {
     int el = jd_token_node(t);
     if (el < 0) return js_undef();
-    jd_attr_set(el, "class", jd_arg_str(J, a, n, 0)->s);
+    jd_attr_set(el, jd_token_attr(t), jd_arg_str(J, a, n, 0)->s);
     return js_undef();
 }
 
 static jval nat_cls_length(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n; (void)J;
     int el = jd_token_node(t);
-    return el < 0 ? js_undef() : js_num(jd_token_count(jd_attr(el, "class")));
+    return el < 0 ? js_undef() : js_num(jd_token_count(jd_attr(el, jd_token_attr(t))));
 }
 
 static jval nat_cls_supports(jctx *J, jval t, jval *a, int n) {
-    (void)t; (void)a; (void)n;
-    return js_throw(J, JS_ERR_TYPE, "classList has no list of supported tokens", J->error_line);
+    int el = jd_token_node(t);
+    if (el < 0) return jd_illegal(J);
+    if (t.obj->host < JD_RELLIST)
+        return js_throw(J, JS_ERR_TYPE, "classList has no list of supported tokens", J->error_line);
+    if (!n) return js_throw(J, JS_ERR_TYPE, "supports needs a token", J->error_line);
+    jstr *s = js_to_str(J, a[0]);
+    if (!s || w_len(s->s) != (int)s->len) return js_bool(0);
+    /* No speculative fetcher. A false modulepreload result lets the
+       page install its own fallback. */
+    if (jd_doc->nodes[el].tag == T_LINK)
+        return js_bool(w_same_fold(s->s,"stylesheet") || w_same_fold(s->s,"alternate"));
+    return js_bool(w_same_fold(s->s,"noopener"));
 }
 
 /* The words as an array, for forEach and iteration. */
-static jobj *jd_token_array(jctx *J, int el) {
+static jobj *jd_token_array(jctx *J, jval t, int el) {
     jobj *arr = js_array(J);
-    const char *v = jd_attr(el, "class");
-    int len, at;
-    for (int k = 0; arr && (at = jd_token_at(v, k, &len)) >= 0; k++)
-        js_arr_push(J, arr, js_from_str(js_str_n(J, v + at, (u32)len)));
+    jd_words it = { .s=jd_attr(el,jd_token_attr(t)) };
+    const char *word;
+    int len;
+    while (arr && (word = jd_word_next(&it,&len)))
+        js_arr_push(J,arr,js_from_str(js_str_n(J,word,(u32)len)));
     return arr;
 }
 
 static jval nat_cls_values(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int el = jd_token_node(t);
-    return el < 0 ? jd_illegal(J) : jd_array_iter(J, jd_token_array(J, el), "values");
+    return el < 0 ? jd_illegal(J) : jd_array_iter(J, jd_token_array(J, t, el), "values");
+}
+
+static jval nat_cls_keys(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    int el = jd_token_node(t);
+    return el < 0 ? jd_illegal(J) : jd_array_iter(J, jd_token_array(J, t, el), "keys");
+}
+
+static jval nat_cls_entries(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    int el = jd_token_node(t);
+    return el < 0 ? jd_illegal(J) : jd_array_iter(J, jd_token_array(J, t, el), "entries");
 }
 
 static jval nat_cls_foreach(jctx *J, jval t, jval *a, int n) {
@@ -1571,7 +1628,7 @@ static jval nat_cls_foreach(jctx *J, jval t, jval *a, int n) {
     if (el < 0) return jd_illegal(J);
     jval fn = js_arg(a, n, 0);
     if (!js_callable(fn)) return js_throw(J, JS_ERR_TYPE, "forEach needs a function", J->error_line);
-    jobj *arr = jd_token_array(J, el);
+    jobj *arr = jd_token_array(J, t, el);
     for (u32 i = 0; arr && i < arr->len && J->sig == JS_OK; i++) {
         jval args[3] = { js_item(arr, i), js_num(i), t };
         js_call(J, fn, js_arg(a, n, 1), args, 3);
@@ -1580,27 +1637,29 @@ static jval nat_cls_foreach(jctx *J, jval t, jval *a, int n) {
 }
 
 static int jd_token_get(jctx *J, jobj *o, const char *name, jval *out) {
-    int el = jd_token_node(js_from_obj(o));
+    jval t = js_from_obj(o);
+    int el = jd_token_node(t);
     if (el < 0 || name[0] < '0' || name[0] > '9') return 0;
     int i = 0;
     for (const char *p = name; *p; p++) {
         if (*p < '0' || *p > '9' || i > 100000) return 0;
         i = i * 10 + (*p - '0');
     }
-    const char *v = jd_attr(el, "class");
+    const char *v = jd_attr(el, jd_token_attr(t));
     int len, at = jd_token_at(v, i, &len);
     *out = at < 0 ? js_undef() : js_from_str(js_str_n(J, v + at, (u32)len));
     return 1;
 }
 
-static jobj *jd_classlist(jctx *J, int el) {
+static jobj *jd_token_list(jctx *J, int el, int rel) {
+    jstr *key = rel ? jd_k_rellist : jd_k_classlist;
     jobj *w = jd_element(J, el);
-    jval kept = jd_kept(w, jd_k_classlist);
+    jval kept = jd_kept(w, key);
     if (kept.t == JS_OBJ) return kept.obj;
     jobj *o = js_object_with(J, JO_PLAIN, jd_p[JI_TOKENLIST]);
     if (!o) return 0;
-    o->host = JD_CLASSLIST + el;
-    jd_keep(w, jd_k_classlist, js_from_obj(o));
+    o->host = (rel ? JD_RELLIST : JD_CLASSLIST) + el;
+    jd_keep(w, key, js_from_obj(o));
     return o;
 }
 
@@ -3118,8 +3177,22 @@ static jval nat_class_list(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    jobj *o = jd_classlist(J, x);
+    jobj *o = jd_token_list(J, x, 0);
     return o ? js_from_obj(o) : js_null();
+}
+
+static jval nat_rel_list(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    int x = jd_el_of(t);
+    if (x < 0) return js_undef();
+    jobj *o = jd_token_list(J, x, 1);
+    return o ? js_from_obj(o) : js_null();
+}
+
+static jval nat_set_rel_list(jctx *J, jval t, jval *a, int n) {
+    int x = jd_el_of(t);
+    if (x >= 0) jd_attr_set(x, "rel", jd_arg_str(J, a, n, 0)->s);
+    return js_undef();
 }
 
 static jval nat_set_class_list(jctx *J, jval t, jval *a, int n) {
@@ -7171,6 +7244,8 @@ static void jd_setup_node(jctx *J) {
     jd_method(J, tl, "supports", nat_cls_supports, 1);
     jd_method(J, tl, "forEach", nat_cls_foreach, 1);
     jd_method(J, tl, "values", nat_cls_values, 0);
+    jd_method(J, tl, "keys", nat_cls_keys, 0);
+    jd_method(J, tl, "entries", nat_cls_entries, 0);
     jd_method(J, tl, "toString", nat_cls_value, 0);
     js_method_key(J, tl, J->sym_iterator, "[Symbol.iterator]", nat_cls_values, 0);
     jd_accessor(J, tl, "value", nat_cls_value, nat_cls_set_value);
@@ -7200,11 +7275,13 @@ static void jd_setup_html(jctx *J) {
     jobj *p;
     jval text = jd_str("text");
     if ((p = jd_iface("HTMLAnchorElement"))) {
+        jd_accessor(J, p, "relList", nat_rel_list, nat_set_rel_list);
         jd_reflect(J, p, "href", "href", JR_URL);
         jd_reflect_strs(J, p, "target download rel hreflang type referrerPolicy ping");
         jd_accessor(J, p, "text", nat_text_content, nat_set_text_content);
     }
     if ((p = jd_iface("HTMLAreaElement"))) {
+        jd_accessor(J, p, "relList", nat_rel_list, nat_set_rel_list);
         jd_reflect(J, p, "href", "href", JR_URL);
         jd_reflect_strs(J, p, "alt coords shape target download rel referrerPolicy");
     }
@@ -7260,6 +7337,7 @@ static void jd_setup_html(jctx *J) {
         jd_accessor(J, p, "form", nat_form_of, 0);
     }
     if ((p = jd_iface("HTMLFormElement"))) {
+        jd_accessor(J, p, "relList", nat_rel_list, nat_set_rel_list);
         jd_accessor(J, p, "action", nat_form_action, 0);
         jd_reflect_as(J, p, "method", "method", JR_ENUM, jd_str("get"));
         jd_reflect_as(J, p, "enctype", "enctype", JR_ENUM, jd_str("application/x-www-form-urlencoded"));
@@ -7326,6 +7404,7 @@ static void jd_setup_html(jctx *J) {
         jd_accessor(J, p, "form", nat_form_of, 0);
     }
     if ((p = jd_iface("HTMLLinkElement"))) {
+        jd_accessor(J, p, "relList", nat_rel_list, nat_set_rel_list);
         jd_reflect(J, p, "href", "href", JR_URL);
         jd_reflect_strs(J, p, "rel as media type hreflang sizes integrity referrerPolicy imageSrcset imageSizes fetchPriority");
         jd_reflect_as(J, p, "crossOrigin", "crossorigin", JR_NULLSTR, js_null());
@@ -7800,6 +7879,7 @@ static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
 
     jd_k_svgclass = js_sym_new(&jd_J, "svgClass", 8);
     jd_k_svghref = js_sym_new(&jd_J, "svgHref", 7);
+    jd_k_rellist = js_sym_new(&jd_J, "relList", 7);
     jd_k_classlist = js_sym_new(&jd_J, "classList", 9);
     jd_k_style = js_sym_new(&jd_J, "style", 5);
     jd_k_dataset = js_sym_new(&jd_J, "dataset", 7);

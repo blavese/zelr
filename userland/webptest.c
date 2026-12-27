@@ -81,7 +81,8 @@ static void note(const char *what, int n, const char *unit) {
 static u8 *unbase64(const char *s, int *len) {
     int n = strlen(s);
     u8 *out = (u8 *)malloc((u64)n / 4 * 3 + 3);
-    int k = 0, acc = 0, bits = 0;
+    int k = 0, bits = 0;
+    u32 acc = 0;
     for (int i = 0; i < n; i++) {
         int c = s[i], v;
         if (c >= 'A' && c <= 'Z') v = c - 'A';
@@ -1014,17 +1015,28 @@ int main(void) {
         okn("  and a WebP of a chunk nobody knows", webp_decode(file, at, &p, 0) == WEBP_BAD,
             webp_decode(file, at, &p, 0));
 
-        /* Too big, by the lossless header and by the canvas: 5000 x 1,
-           which is too wide for a page but small enough to hold, so the
-           limit is the only thing that can refuse it. */
-        u8 body[16];
-        for (int i = 0; i < 16; i++) body[i] = 0;
+        /* A single colour needs no literal bits after the five codes. */
+        u8 body[32] = { 0 };
         bitw hw = { body, 0, 0, 0 };
         bw_put(&hw, 0x2F, 8);
-        bw_put(&hw, 5000 - 1, 14);
+        bw_put(&hw, 6144 - 1, 14);
+        bw_put(&hw, 128 - 1, 14);
+        bw_put(&hw, 0, 7); /* alpha hint, version, transforms, cache, meta */
+        put_simple1(&hw, 90); put_simple1(&hw, 60); put_simple1(&hw, 30);
+        put_simple1(&hw, 255); put_simple1(&hw, 0);
+        if (hw.bits) bw_put(&hw, 0, 8 - hw.bits);
+        at = wrap_lossless(file, body, hw.n);
+        int wide = webp_decode(file, at, &p, 0);
+        okn("  a 6144 by 128 strip reaches its final pixel", wide == WEBP_OK &&
+            p.w == 6144 && p.h == 128 && p.rgb[6144*128*3-1] == 30,wide);
+        if (wide == WEBP_OK) picture_free(&p);
+        hw = (bitw){ body, 0, 0, 0 };
+        bw_put(&hw, 0x2F, 8);
+        bw_put(&hw, WEBP_MAX_SIDE, 14);
         bw_put(&hw, 0, 14);
-        at = wrap_lossless(file, body, 16);
-        okn("  a lossless picture 5000 wide is refused as too big",
+        bw_put(&hw, 0, 4);
+        at = wrap_lossless(file, body, hw.n);
+        okn("  a lossless picture one pixel beyond the side limit is refused",
             webp_decode(file, at, &p, 0) == WEBP_TOO_BIG, webp_decode(file, at, &p, 0));
         /* The canvas alone too big: the picture in it is the small one made
            above, so nothing else can be what refuses it. */
