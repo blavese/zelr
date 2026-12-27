@@ -382,6 +382,90 @@ static const char *prepare_download(chip *c) {
     return 0;
 }
 
+/* Move from the temporary command-only partition to single-channel
+   PCIe station queues. Keep the RF transmitter and PCI bus master off.
+   Offsets are BAR2-relative. Page counts are chip-specific, not bytes. */
+static const char *station_memory(chip *c) {
+    enum { FUNC=0x8400, CLOCK=0x8404, FLOW=0x8a00, DLE=(1<<26)|(1<<23),
+           STOP=0x1010, BUSY_DMA=0x101c, CURSOR=0x1080 };
+    static const struct {u16 minimum,maximum;} packet[]={
+        {147,147}, {0,0}, {16,16}, {20,20}, {17,157}, {13,13},
+        {89,229}, {0,0}, {32,172}, {14,14}, {8,24}
+    };
+    static const unsigned desc[]={446,48,0,0,16};
+    u32 cursor=get(c,CURSOR);
+    if ((get(c,0x1e0)&255)==255 || (get(c,0x1e0)&0xe1)!=0xe0 ||
+        (get(c,PLATFORM)&3)!=3 || (get(c,POWER)&0x30300)!=0x30000 ||
+        (get(c,STOP)&0x1f0f03)!=0xf0f03 || (get(c,BUSY_DMA)&0x7f0f03) ||
+        (get(c,0x1000)&0x2808)!=0x800 || (get(c,FLOW)&9)!=8 ||
+        !(cursor&0xfff) || (cursor&0xfff)>=256 ||
+        (cursor&0xfff)!=((cursor>>16)&0xfff) ||
+        (get(c,0x9008)&0x1fff3f03)!=0x400801 ||
+        (get(c,0x8c08)&0x1fff3f03) || get(c,0x1100) || get(c,0x1108))
+        return "requires completed firmware transfer and unused RX rings";
+    /* Shut off host page requests before replacing the allocation.
+       The station has 510 linked descriptor pages and 496 packet pages.
+       The packet region begins on 8 KiB boundary number four. */
+    if (!change(c,FLOW,9,0) || (get(c,FLOW)&9)) return "page requests busy";
+    const u32 functions=0xfffd0000u&~DLE;
+    const u32 clocks=0x0b1f0000u;
+    set(c,FUNC,functions);
+    set(c,CLOCK,clocks|DLE);
+    if ((get(c,FUNC)&DLE) || (get(c,CLOCK)&DLE)!=DLE ||
+        !change(c,0x8c08,0x1fff3f03,510u<<16) ||
+        !change(c,0x9008,0x1fff3f03,(496u<<16)|(4<<8)|1))
+        return "station memory unavailable, power cycle required";
+    for (unsigned i=0;i<5;i++)
+        if (i!=2) set(c,0x8c40+4*i,desc[i]*0x10001u);
+    for (unsigned i=0;i<11;i++)
+        set(c,0x9040+4*i,packet[i].minimum|((u32)packet[i].maximum<<16));
+    set(c,FUNC,functions|DLE);
+    if (!wait_bits(c,0x8d00,3,3,2000) || !wait_bits(c,0x9100,3,3,2000) ||
+        (get(c,0x8c08)&0x1fff3f03)!=(510u<<16) ||
+        (get(c,0x9008)&0x1fff3f03)!=0x1f00401 ||
+        (get(c,BUSY_DMA)&0x7f0f03)) return "station FIFO failed, power cycle required";
+    /* Host channels 0-3 carry traffic, 8 and 9 carry management and
+       priority frames. The other channels have no page entitlement. */
+    for (unsigned i=0;i<12;i++) {
+        u32 pages=i<2 ? (341<<16)|5 : i<4 || i==8 || i==9 ? (342<<16)|4 : 0;
+        set(c,0x8a10+4*i,pages);
+    }
+    set(c,0x8a90,446);
+    set(c,0x8a94,446);
+    set(c,0x8aa0,0);
+    set(c,0x8aa4,0);
+    set(c,0x8a04,(40<<16)|2);
+    if (!change(c,FLOW,0xfff,0x19) || (get(c,FLOW)&0xfff)!=0x19 ||
+        get(c,0x8a94)!=446 || get(c,0x8a04)!=0x280002 ||
+        (get(c,STOP)&0x1f0f03)!=0xf0f03) return "flow control failed, power cycle required";
+    return 0;
+}
+
+bool wifi_station_test(void) {
+    void *mem=kcalloc(SPAN);
+    if (!mem) return false;
+    model m={0};
+    chip c={mem,&m};
+    set(&c,POWER,0x10000);
+    set(&c,PLATFORM,1);
+    set(&c,0x8d00,3);
+    set(&c,0x9100,3);
+    bool ok=!prepare_download(&c) && station_memory(&c);
+    set(&c,0x1e0,0xe0);
+    set(&c,PLATFORM,3);
+    set(&c,0x1080,0x10002);
+    ok=ok && station_memory(&c) && get(&c,0x8a00)==8;
+    set(&c,0x1080,0x20002);
+    set(&c,0x101c,1);
+    ok=ok && station_memory(&c) && get(&c,0x9008)==0x400801;
+    set(&c,0x101c,0);
+    ok=ok && !station_memory(&c) && get(&c,0x8c40)==0x1be01be &&
+        get(&c,0x9058)==0xe50059 && get(&c,0x8a30)==0x1560004 &&
+        get(&c,0x8a20)==0 && get(&c,0x8a00)==0x19 && station_memory(&c);
+    kfree(mem);
+    return ok;
+}
+
 bool wifi_buffer_test(void) {
     u32 *mem=kcalloc(SPAN);
     if (!mem) return false;
@@ -408,6 +492,9 @@ bool wifi_buffer_test(void) {
 
 /* With decoding disabled, size the low BAR before reaching into the
    extended PHY window. Preserve both address and command on exit. */
+static u64 station_bar;
+bool wifi_station_ready(u64 addr) { return addr && addr==station_bar; }
+bool wifi_loaded(const pci_dev_t *d,u64 bar);
 static void run_radio(enum wifi_action action,unsigned channel) {
     pci_dev_t d;
     if (!pci_find(0x10ec,0xb852,&d)) { kprintf("No RTL8852BE\n"); return; }
@@ -423,6 +510,10 @@ static void run_radio(enum wifi_action action,unsigned channel) {
     if (addr<0x100000 || addr>USER_SPACE_BASE-SPAN || (addr&4095) ||
         pci_read32(b,s,f,0)!=0xb85210ec || pci_read16(b,s,f,4)!=cmd) {
         kprintf("Invalid PCI mapping\n"); return;
+    }
+    if (action==WIFI_STATION && !wifi_loaded(&d,addr)) {
+        kprintf("Requires trusted firmware on this RTL8852BE\n");
+        return;
     }
     const char *error="BAR2 unavailable";
     saved_rf paths[2]={0};
@@ -443,6 +534,7 @@ static void run_radio(enum wifi_action action,unsigned channel) {
                 unsigned cut=(get(&c,0xf0)>>12)&15;
                 error="unsupported chip revision";
                 if (cut==2 || cut==3) {
+                    if (action==WIFI_STATION) error=station_memory(&c);
                     if (action==WIFI_TUNE) error=tune(&c,channel,&matched);
                     if (action==WIFI_PREPARE) error=prepare_download(&c);
                     if (action==WIFI_START) error=cold(&c);
@@ -458,7 +550,9 @@ static void run_radio(enum wifi_action action,unsigned channel) {
     if (!error && action==WIFI_PREPARE) cmd|=2;
     pci_write16(b,s,f,4,cmd);
     if (pci_read16(b,s,f,4)!=cmd) error="PCI restore failed";
+    if (!error && action==WIFI_STATION) station_bar=addr;
     if (error) kprintf("RTL8852BE  %s\n",error);
+    else if (action==WIFI_STATION) kprintf("Station packet buffers configured, radio offline\n");
     else if (action==WIFI_PREPARE) kprintf("Firmware packet memory ready, bus mastering off\n");
     else if (action==WIFI_TUNE) kprintf("RF locked to channel %u, receive only, offline\n",matched);
     else if (action==WIFI_MATCH) kprintf("Baseband matched RF channel %u (20 MHz), offline\n",matched);

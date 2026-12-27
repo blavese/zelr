@@ -8,6 +8,7 @@
 #include "paging.h"
 #include "printf.h"
 #include "timer.h"
+#include "sched.h"
 #include "string.h"
 
 static u32 little(const u8 *p) {
@@ -120,9 +121,71 @@ static bool consume(receiver *r) {
     return true;
 }
 
+/* The CMAC beacon route is a separate, reversible step. Keep data and
+   control subtypes out of host memory. Never enable TX or auto replies. */
+enum { CMAC=0xc000/4, CK=0xc004/4, PLCP=0xce04/4, OPT=0xce20/4,
+       CTRL=0xce24/4, MGMT=0xce28/4, DATA=0xce2c/4, MAC_CLOCKS=0x40000039,
+       MAC_LISTEN=MAC_CLOCKS|(1<<28) };
+typedef struct { u32 mac,clock,filter,ctrl,mgmt,data; u16 plcp; bool saved; } route;
+
+static bool enable_beacons(volatile u32 *m,route *old) {
+    if ((m[CMAC]&0x7000003f) || m[CK]==~0u ||
+        (m[0]&0x3c100)!=0x30100 || (m[0x8a00/4]&0xfff)!=0x19 ||
+        (m[0x9008/4]&0x1fff3f03)!=0x1f00401) return false;
+    old->mac=m[CMAC];
+    old->clock=m[CK];
+    m[CK]=old->clock|MAC_CLOCKS;
+    m[CMAC]=old->mac|MAC_CLOCKS;
+    if (m[CMAC]!=(old->mac|MAC_CLOCKS) || m[CK]!=(old->clock|MAC_CLOCKS) ||
+        m[OPT]==~0u) {
+        m[CMAC]=old->mac;
+        m[CK]=old->clock;
+        return false;
+    }
+    old->plcp=*(volatile u16 *)&m[PLCP];
+    old->filter=m[OPT]; old->ctrl=m[CTRL]; old->mgmt=m[MGMT]; old->data=m[DATA];
+    old->saved=true;
+    m[CTRL]=0;
+    m[DATA]=0;
+    m[MGMT]=1<<16; /* subtype 8, destination host */
+    m[OPT]=(3u<<24)|(12<<16)|4;
+    *(volatile u16 *)&m[PLCP]=127;
+    if (m[CTRL] || m[DATA] || m[MGMT]!=(1<<16) || m[OPT]!=0x030c0004) return false;
+    m[CMAC]=old->mac|MAC_LISTEN;
+    return m[CMAC]==(old->mac|MAC_LISTEN);
+}
+static bool restore_route(volatile u32 *m,route *old) {
+    if (!old->saved) return true;
+    m[CMAC]=old->mac|MAC_CLOCKS;
+    m[CTRL]=old->ctrl; m[DATA]=old->data; m[MGMT]=old->mgmt;
+    m[OPT]=old->filter;
+    *(volatile u16 *)&m[PLCP]=old->plcp;
+    m[CMAC]=old->mac;
+    m[CK]=old->clock;
+    return m[CMAC]==old->mac && m[CK]==old->clock;
+}
+bool wifi_route_test(void) {
+    u32 *m=kcalloc(65536);
+    if (!m) return false;
+    route r={0};
+    m[0]=0x30100;
+    m[0x8a00/4]=0x19;
+    m[0x9008/4]=0x1f00401;
+    m[CMAC]=1<<29;
+    bool ok=!enable_beacons(m,&r) && !r.saved;
+    m[CMAC]=0;
+    m[CTRL]=3; m[DATA]=5; m[MGMT]=7; m[OPT]=9; m[PLCP]=0xabcd0002;
+    ok=ok && enable_beacons(m,&r) && !m[DATA] && !m[CTRL] &&
+        m[MGMT]==0x10000 && !(m[CMAC]&(1<<29)) && m[PLCP]==0xabcd007f &&
+        restore_route(m,&r) && m[PLCP]==0xabcd0002 && m[DATA]==5 &&
+        m[CTRL]==3 && m[MGMT]==7 && m[OPT]==9 && !m[CK] && !m[CMAC];
+    kfree(m);
+    return ok;
+}
+
 static unsigned pinned;
 bool wifi_loaded(const pci_dev_t *d,u64 bar);
-static const char *listen_rx(receiver *r) {
+static const char *listen_rx(receiver *r,bool survey) {
     pci_dev_t d;
     if (!pci_find(0x10ec,0xb852,&d)) return "no RTL8852BE";
     u8 b=d.bus,s=d.slot,f=d.func;
@@ -134,7 +197,8 @@ static const char *listen_rx(receiver *r) {
     if ((low&7)==4) addr|=(u64)pci_read32(b,s,f,0x1c)<<32;
     else if (low&7) return "invalid BAR2";
     if (!wifi_loaded(&d,addr)) return "requires successful trusted firmware load";
-    r->reg=paging_map_device(addr,8192);
+    if (survey && !wifi_station_ready(addr)) return "run wifi station first";
+    r->reg=paging_map_device(addr,survey ? 65536:8192);
     if (!r->reg || !idle(r)) return "RXQ unavailable or DMA not isolated";
     if (__sync_lock_test_and_set(&pinned,1)) return "RXQ already used this boot";
     void *pool=kmalloc(sizeof(rxmem)+4095);
@@ -154,6 +218,12 @@ static const char *listen_rx(receiver *r) {
     /* Never free memory once a DMA address has been published. */
     if (!prepare(r) || m[STOP]!=stop || pci_read16(b,s,f,4)!=cmd)
         return "RXQ preparation failed";
+    route saved={0};
+    if (survey && !enable_beacons(m,&saved)) {
+        bool restored=restore_route(m,&saved);
+        m[CONFIG]=config;
+        return restored ? "beacon route unavailable":"restore failed, power cycle required";
+    }
     u32 active=(config&~RX_PACKET_SEPARATE)|RX_TRUNC|RX_ENABLE;
     m[CONFIG]=active;
     bool ok=m[CONFIG]==active && m[STOP]==stop;
@@ -164,10 +234,18 @@ static const char *listen_rx(receiver *r) {
     if (ok) {
         m[STOP]=stop&~1u;
         spin_deadline_t end;
-        spin_deadline_start(&end,250);
+        u64 until=timer_ticks()+30ull*timer_hz();
+        if (!survey) spin_deadline_start(&end,250);
         do {
-            ok=m[STOP]==(stop&~1u) && m[CONFIG]==active && consume(r);
-        } while (ok && r->received<512 && !spin_deadline_passed(&end));
+            ok=m[STOP]==(stop&~1u) && m[CONFIG]==active &&
+                (m[0x1e0/4]&0xe1)==0xe0 && consume(r);
+            if (!ok) break;
+            if (survey) {
+                if (m[CMAC]!=(saved.mac|MAC_LISTEN)) { ok=false; break; }
+                task_sleep(10);
+            }
+        } while (survey ? timer_ticks()<until :
+                 r->received<512 && !spin_deadline_passed(&end));
     }
     m[STOP]=stop;
     spin_deadline_t end;
@@ -177,13 +255,14 @@ static const char *listen_rx(receiver *r) {
     pci_write16(b,s,f,4,cmd);
     if (pci_read16(b,s,f,4)!=cmd || m[STOP]!=stop || (m[BUSY]&0x7f0f03))
         return "RX shutdown unconfirmed, power cycle required";
+    if (!restore_route(m,&saved)) ok=false;
     m[CONFIG]=config;
     memset(r->mem->page,0,sizeof r->mem->page);
     return ok && m[CONFIG]==config ? 0:"RX session failed";
 }
-void wifi_rx_probe(void) {
+void wifi_rx_probe(bool survey) {
     receiver r={0};
-    const char *why=listen_rx(&r);
+    const char *why=listen_rx(&r,survey);
     if (why) kprintf("RTL8852BE  %s\n",why);
     else kprintf("RXQ %u completions, %u frames, %u beacons. Offline.\n",
                  r.received,r.frames,r.beacons);

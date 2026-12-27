@@ -39,7 +39,8 @@ typedef struct {
     u32 timestamp, epoch_sample;
     u16 sequence;
     sbc_state encoder;
-    bool test,unplug;
+    bool test,unplug,query_boot,alternate_rate;
+    u64 boot_check;
     u32 reports;
 } session;
 static session link;
@@ -149,7 +150,9 @@ static void opened(session *s,int i) {
             transition(s,OPENING);
         } else {
             const u8 boot=0x70;
-            transition(s,BOOT); queue(s,s->ch[0].remote,&boot,1);
+            transition(s,BOOT);
+            s->boot_check=timer_ticks()+2ull*timer_hz();
+            queue(s,s->ch[0].remote,&boot,1);
         }
     } else if (!i) command(s,DISCOVER,1);
     else command(s,START,7);
@@ -339,7 +342,13 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
     }
     if (n<2 || p[1]!=s->pending_signal) return;
     if ((p[0]&15)==3 || (p[0]&15)==1) {
-        if (s->state==CAPS || s->state==SET) next_sink(s);
+        if (s->state==SET && s->alternate_rate && (p[0]&15)==3) {
+            /* Both rates advertised, but the sink rejected 48 kHz.
+               A fresh transaction label prevents a late reply matching. */
+            s->alternate_rate=false;
+            s->encoder.rate44=true;
+            command(s,SET,3);
+        } else if (s->state==CAPS || s->state==SET) next_sink(s);
         else abort_link(s);
         return;
     }
@@ -357,6 +366,7 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
             if (p[j]==7 && p[j+1]>=6 && p[j+2]==0 && p[j+3]==0 &&
                 (p[j+4]&0x30) && (p[j+4]&2) && (p[j+5]&0x18)==0x18 && (p[j+5]&3) &&
                 p[j+6]>=2 && p[j+6]<=32 && p[j+7]>=12 && p[j+7]>=p[j+6]) {
+                s->alternate_rate=(p[j+4]&0x30)==0x30;
                 s->encoder.rate44=!(p[j+4]&0x10);
                 s->encoder.pool=p[j+7]<32 ? p[j+7]:32;
                 s->encoder.loudness=!(p[j+5]&2);
@@ -375,6 +385,15 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
     }
 }
 
+/* Some boot keyboards switch modes but lose the SET_PROTOCOL reply
+   while waking. Ask for the mode once. Never guess a report layout. */
+static void query_mode(session *s) {
+    const u8 get_protocol=0x60;
+    s->query_boot=true;
+    s->retry_at=s->boot_check=0;
+    queue(s,s->ch[0].remote,&get_protocol,1);
+}
+
 static void data(session *s,u16 cid,const u8 *p,unsigned n) {
     if (s->state==DRAIN) return;
     if (cid==SIGNAL) {
@@ -391,8 +410,12 @@ static void data(session *s,u16 cid,const u8 *p,unsigned n) {
                Release held modifiers before asking HCI to close. */
             s->unplug=true;
             abort_link(s);
+        } else if (s->state==BOOT && s->query_boot) {
+            if (n==2 && p[0]==0xa0 && !p[1]) transition(s,KEYS_READY);
+            else if (!(n==1 && !p[0])) abort_link(s);
         } else if (s->state==BOOT && n==1) {
             if (!p[0]) transition(s,KEYS_READY);
+            else if (p[0]==3) query_mode(s);
             else if (p[0]==1 && s->boot_retries<3) {
                 /* HID NOT_READY while the keyboard is waking up. */
                 s->boot_retries++;
@@ -555,6 +578,11 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
         connect(s,1);
         if (s->state==ERROR) return;
     }
+    if (s->state==BOOT && s->boot_check && timer_ticks()>=s->boot_check &&
+        s->out==s->in && s->sent==s->total) {
+        query_mode(s);
+        if (s->state==ERROR) return;
+    }
     if (s->state==BOOT && s->retry_at && timer_ticks()>=s->retry_at) {
         const u8 boot=0x70;
         s->retry_at=0;
@@ -639,6 +667,22 @@ bool profile_test(void) {
     const u8 *request=s.tx[(s.in-1)%QUEUE].data;
     if (s.state!=BOOT || get(request+6)!=80 || request[8]!=0x70) return false;
     const u8 ok=0,not_ready=1;
+    const u8 unsupported=3,boot_mode[]={0xa0,0},report_mode[]={0xa0,1};
+    data(&s,LOCAL,&unsupported,1);
+    if (!s.query_boot || s.tx[(s.in-1)%QUEUE].data[8]!=0x60) return false;
+    data(&s,LOCAL+1,boot_mode,2);
+    if (s.state!=BOOT) return false;
+    data(&s,LOCAL,report_mode,2);
+    if (s.state!=ERROR) return false;
+    s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
+    connect(&s,0); test_open(&s,0);
+    s.interrupt_at=0; connect(&s,1); test_open(&s,1);
+    query_mode(&s);
+    data(&s,LOCAL,boot_mode,2);
+    if (s.state!=KEYS_READY) return false;
+    s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
+    connect(&s,0); test_open(&s,0);
+    s.interrupt_at=0; connect(&s,1); test_open(&s,1);
     data(&s,LOCAL,&not_ready,1);
     if (!s.retry_at || s.state!=BOOT || s.boot_retries!=1) return false;
     data(&s,LOCAL,&ok,1);
@@ -708,7 +752,13 @@ bool profile_test(void) {
     avdtp(&s,end_caps,sizeof end_caps);
     if (s.response_size!=sizeof caps || memcmp(s.response,caps,sizeof caps)) return false;
     if (s.state!=SET || s.tx[5].data[18]!=0x12) return false;
-    const u8 set[]={0x32,3},opened_ok[]={0x42,6},started[]={0x52,7};
+    const u8 refused[]={0x33,3,7,0x29},stale[]={0x32,3};
+    avdtp(&s,refused,sizeof refused);
+    if (s.state!=SET || !s.encoder.rate44 || s.alternate_rate ||
+        s.tx[(s.in-1)%QUEUE].data[18]!=0x22) return false;
+    avdtp(&s,stale,2);
+    if (s.state!=SET) return false;
+    const u8 set[]={0x42,3},opened_ok[]={0x52,6},started[]={0x62,7};
     avdtp(&s,set,2); avdtp(&s,opened_ok,2); test_open(&s,1);
     avdtp(&s,started,2);
     if (s.state!=PLAY) return false;
@@ -716,7 +766,7 @@ bool profile_test(void) {
     const u8 query[]={0x80,4,4};
     avdtp(&s,query,3);
     const u8 *reply=s.tx[s.out%QUEUE].data+8;
-    if (reply[0]!=0x82 || reply[9]!=0x1a || reply[10]!=32 || reply[11]!=32) return false;
+    if (reply[0]!=0x82 || reply[8]!=0x22 || reply[9]!=0x1a || reply[10]!=32 || reply[11]!=32) return false;
     s.out=s.in;
     avdtp(&s,query,2);
     if (s.tx[s.out%QUEUE].data[10]!=0x11) return false;

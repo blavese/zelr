@@ -17,6 +17,8 @@ typedef struct {
     work wd[TX_SLOTS];
     u8 bytes[TX_SLOTS][MAX_FRAME];
     unsigned write,read,channel;
+    u32 outstanding,finished,acked,failed;
+    u16 token[TX_SLOTS],serial;
 } txqueue;
 
 /* The station supplies complete non-QoS frames with sequence numbers,
@@ -37,11 +39,38 @@ static bool submit(txqueue *q,u32 dma,const u8 *mac,u32 n) {
     w->body[3]=(mac[22]>>4)|(mac[23]<<4);
     w->info[0]=1u<<30; /* fixed 1 Mbps, 2.4 GHz only */
     w->info[4]=1u<<31;
-    w->sequence[0]=0x8000|i;
+    /* Sequence is echoed by the release report. Use 12 generation
+       bits in addition to the slot so a duplicate cannot free a reused page. */
+    q->token[i]=((q->serial++&0xfff)<<3)|i;
+    w->sequence[0]=0x8000|q->token[i];
+    q->outstanding|=1u<<i;
     w->payload=(buffer){n,0x8001,dma+(u32)((u8 *)q->bytes[i]-(u8 *)q)};
     q->ring[i]=(buffer){sizeof *w,0x4000,dma+(u32)((u8 *)w-(u8 *)q)};
     __sync_synchronize();
     q->write=next;
+    return true;
+}
+
+/* AX PCIe release reports can arrive out of order. A fetched TXBD
+   alone does not mean its payload is reusable. Retire only contiguous
+   completed pages. MAC ID zero is the sole station in this transport. */
+static bool complete(txqueue *q,u32 report) {
+    unsigned token=(report>>16)&0x7fff,slot=token&(TX_SLOTS-1);
+    unsigned status=(report>>13)&7,queue=(report>>8)&31;
+    u32 bit=1u<<slot;
+    if ((report&0x800000ffu) || queue!=(q->channel==8 ? 0x12u:0u) ||
+        status>3 || q->token[slot]!=token || !(q->outstanding&bit) ||
+        (q->finished&bit)) return false;
+    if (status) q->failed++;
+    else q->acked++;
+    q->finished|=bit;
+    while (q->finished&(1u<<q->read)) {
+        unsigned i=q->read;
+        q->finished&=~(1u<<i);
+        q->outstanding&=~(1u<<i);
+        memset(q->bytes[i],0,MAX_FRAME);
+        q->read=(i+1)%TX_SLOTS;
+    }
     return true;
 }
 
@@ -55,13 +84,11 @@ static bool deliver(txqueue *q,u32 dma,void (*sink)(const u8 *,u32)) {
         bd.addr-dma!=(u32)((u8 *)&q->wd[i]-(u8 *)q)) return false;
     work *w=&q->wd[i];
     buffer b=w->payload;
-    if (w->sequence[0]!=(0x8000|i) || b.size<24 || b.size>MAX_FRAME ||
+    if (w->sequence[0]!=(0x8000|q->token[i]) || b.size<24 || b.size>MAX_FRAME ||
         b.flags!=0x8001 || (w->body[2]&0x3fff)!=b.size ||
         b.addr-dma!=(u32)(q->bytes[i]-(u8 *)q)) return false;
     if (sink) sink(q->bytes[i],b.size);
-    memset(q->bytes[i],0,b.size);
-    q->read=(i+1)%TX_SLOTS;
-    return true;
+    return complete(q,((u32)q->token[i]<<16)|((w->body[2]>>17&31)<<8));
 }
 
 void wifi_tx_loopback(const u8 *mac,u32 size,void (*sink)(const u8 *,u32)) {
@@ -88,6 +115,14 @@ bool wifi_tx_test(void) {
     q->wd[0].payload.addr--;
     for (int i=0;i<TX_SLOTS-1;i++) ok=ok && deliver(q,base,0);
     ok=ok && submit(q,base,frame,26) && deliver(q,base,0) && !q->read && !q->write;
+    ok=ok && submit(q,base,frame,26) && submit(q,base,frame,26);
+    u32 first=((u32)q->token[0]<<16)|0x1200;
+    u32 second=((u32)q->token[1]<<16)|0x3200;
+    ok=ok && !complete(q,0x1200) && !complete(q,first|1) &&
+        !complete(q,first^0x1200) && !complete(q,first|0x80000000u) &&
+        complete(q,second) && !complete(q,second) && !q->read &&
+        complete(q,first) && q->read==2 && !q->outstanding && q->failed==1 &&
+        q->acked==TX_SLOTS+1;
     kfree(q);
     return ok;
 }

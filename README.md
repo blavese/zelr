@@ -549,7 +549,8 @@ is supported. Examples below assume the first result.
   audio link without identity verification. This can send your audio to
   an impostor. Use it only if you trust the device and surroundings.
   It never permits keyboard input. Playback prefers 48 kHz stereo SBC and
-  negotiates 44.1 kHz when the headphones only offer that rate. The sound
+  accepts 44.1 kHz. If headphones advertise both rates and reject the
+  48 kHz setup, Zelr retries once at 44.1 kHz on the same endpoint. The sound
   device reports the negotiated rate to applications.
   Zelr negotiates SNR or loudness allocation with a bitpool of 12 to 32.
   It skips lower maxima to preserve stereo channel separation.
@@ -571,6 +572,9 @@ is supported. Examples below assume the first result.
 - When a sleeping device fails to answer the first connection request,
   Zelr retries one page without relying on the clock offset from discovery.
   An authentication failure is final.
+- When a keyboard rejects the boot protocol request as unsupported or
+  fails to acknowledge it, Zelr queries the current mode once. It accepts
+  input only after boot mode is confirmed. See the [Bluetooth HID profile](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/hid_v1-1-2_1761240898/HID_v1.1.2/out/en/index-en.html).
 - Caps Lock applies to letters on USB and Bluetooth boot keyboards.
   Shift reverses the case while pressed.
 - A keyboard can open its input channel while control configuration is
@@ -693,6 +697,17 @@ sequence can leave the chip partially powered. Power off before retrying.
   After claiming the queue it retains the DMA buffers until reboot, even
   on failure. The firmware queue alone cannot connect to an access point.
 
+- `wifi station` changes the firmware download partition into single-channel
+  station packet buffers. It checks the trusted handoff, firmware status,
+  command queue completion and stopped DMA engines before programming
+  buffer quotas and host flow control. This is an experimental hardware
+  operation. It leaves the network offline.
+- `wifi listen` requests a 30-second passive beacon count after `wifi station`.
+  The baseband must already be released and RF configured. It enables PCI
+  bus mastering, keeps transmit queues stopped, requests only beacon frames
+  and restores the previous filters on normal exit. It prints counts only.
+  It shares a once-per-boot receive queue with `wifi rx-test`. Choose one.
+  A failed shutdown may require powering off.
 - `wifi rx-test` opens the hardware receive queue once per boot after a
   successful trusted firmware load on the same idle PCI function. It
   enables bus mastering with transmit and report queues stopped. It counts
@@ -707,10 +722,11 @@ and passes raw frames to the station. Kernel tests drive simulated access
 point replies through both the descriptor boundary and station logic.
 In the same tests, management and data frames go through separate
 memory-backed AX transmit queues before the simulated access point sees
-them. These queues do not transmit over the air. A usable hardware station
-still needs board-specific RF and power tables, firmware validation on
-the card, station packet memory, live transmit completions and continuous
-reception. No simulated network is advertised as a real interface.
+them. Release reports retire completed buffers in order and reject
+duplicate or stale tokens in the simulated queues. These queues do not
+transmit over the air. A usable hardware station still needs verified RF
+and power tables, firmware validation on the card, live TX and report
+queue integration and continuous data reception. No simulated network is advertised as a real interface.
 
 Hardware references include the [firmware processor](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/mac.c.html),
 [baseband controls](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b_common.c.html),

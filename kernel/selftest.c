@@ -755,6 +755,8 @@ static void test_disk(void) {
 }
 
 static void test_net(void) {
+    ok("RTL8852BE receive-only beacon filters and restoration",wifi_route_test());
+    ok("RTL8852BE download-to-station handoff and DMA idle guards",wifi_station_test());
     ok("RTL8852BE TX descriptors, queue wrap, backpressure and bounds",wifi_tx_test());
     ok("RTL8852BE packet partitions, ownership and timeout",wifi_buffer_test());
     ok("RTL8852BE receiver tuning, path agreement and lock guards",wifi_tune_test());
