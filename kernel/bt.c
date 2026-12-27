@@ -121,11 +121,13 @@ static void send_patch(client *c) {
     step(c,PATCH,4);
     issue(c,0xfc20,packet,1+bytes);
 }
+static void scan(client *c);
 static void begin_patch(client *c,const char *path) {
     u32 bytes;
     bool dir;
-    if (c->state!=READY || !rtl_rom(c) || c->handle!=0xffff) {
-        kprintf("Run bt scan first. Requires idle RTL8852B USB ROM.\n");
+    if ((c->state!=IDLE && c->state!=READY && c->state!=FAILED) ||
+        c->handle!=0xffff || c->patch.file) {
+        kprintf("Requires an idle USB Bluetooth controller.\n");
         return;
     }
     if (!vfs_stat(path,&bytes,&dir) || dir || bytes<29 || bytes>1024*1024) {
@@ -139,8 +141,9 @@ static void begin_patch(client *c,const char *path) {
         return;
     }
     c->patch.file=file; c->patch.size=bytes;
-    step(c,ROM_QUERY,4);
-    issue(c,0xfc6d,0,0);
+    /* ROM-only adapters can fail inquiry before accepting their patch.
+       Identify the controller afresh before any vendor command. */
+    scan(c);
 }
 static bool same(client *c,const u8 *addr) {
     return c->selected<c->count && !memcmp(addr,c->peer[c->selected],6);
@@ -221,6 +224,11 @@ static void event(client *c,const u8 *e,unsigned size) {
             if (n!=12) { fail(c,"Invalid controller version"); return; }
             c->hci=p[4]; c->revision=word(p+5);
             c->maker=word(p+8); c->subversion=word(p+10);
+            if (c->state==VERSION && c->patch.file) {
+                if (!rtl_rom(c)) { fail(c,"Expected RTL8852B USB ROM"); return; }
+                step(c,ROM_QUERY,4); issue(c,0xfc6d,0,0);
+                return;
+            }
             if (c->state==VERIFY && (rtl_rom(c) || c->maker!=0x5d)) {
                 fail(c,"Patch not confirmed by controller"); return;
             }
@@ -565,6 +573,13 @@ bool bt_patch_test(void) {
     p[274]=18;
     if (select_patch(&c,2)) goto bad;
     p[274]=20;
+    scan(&c);
+    const u8 reset[]={14,4,1,3,12,0};
+    const u8 boot[]={14,12,1,1,16,0,11,11,0,11,0x5d,0,0x52,0x88};
+    event(&c,reset,sizeof reset);
+    if (last_op!=0x1001) goto bad;
+    event(&c,boot,sizeof boot);
+    if (last_op!=0xfc6d || c.state!=ROM_QUERY) goto bad;
     const u8 rom[]={14,5,1,0x6d,0xfc,0,2};
     event(&c,rom,sizeof rom);
     if (c.state!=PATCH || last_op!=0xfc20 || last_len!=253 || last_index || p[270]!=7) goto bad;

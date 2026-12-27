@@ -47,3 +47,7 @@ void wifi_inspect(const char *path);
 bool wifi_stage_test(void);
 void wifi_wake(void);
 bool wifi_power_test(void);
+bool wifi_queue_test(void);
+void wifi_load_trusted(const char *path);
+const char *wifi_submit(const u8 *image,u32 size,unsigned cut);
+void wifi_trim(void);

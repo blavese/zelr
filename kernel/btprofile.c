@@ -25,7 +25,7 @@ typedef struct {
     u8 pending_signal, boot_retries;
     u8 response[LIMIT], remaining;
     unsigned response_size;
-    u64 retry_at;
+    u64 retry_at, interrupt_at;
     struct { u16 size; u8 data[96]; } tx[QUEUE];
     unsigned in,out;
     /* One outbound L2CAP frame may span several HCI credits. */
@@ -141,7 +141,10 @@ static void opened(session *s,int i) {
     ch->open=true;
     if (s->role==KEYS) {
         /* Some keyboards wait for both channels before answering SET_PROTOCOL. */
-        if (!i) connect(s,1);
+        if (!i) {
+            s->interrupt_at=timer_ticks()+1+timer_hz()/10;
+            transition(s,OPENING);
+        }
         else {
             const u8 boot=0x70;
             transition(s,BOOT); queue(s,s->ch[0].remote,&boot,1);
@@ -153,7 +156,26 @@ static void opened(session *s,int i) {
 static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
     u8 reply[12]={0};
     if (!id) return;
-    if (code==2 && n==4) { /* decline unsolicited channels */
+    if (code==2 && n==4) {
+        /* An authenticated keyboard may initiate the interrupt channel
+           as soon as its control link is configured. Only accept the
+           expected PSM on this encrypted link, before a CID is bound. */
+        u16 remote=get(p+2);
+        if (s->role==KEYS && s->state==OPENING && s->ch[0].open &&
+            get(p)==0x13 && remote>=64 && remote!=s->ch[0].remote &&
+            !s->ch[1].remote && s->interrupt_at) {
+            channel *interrupt=&s->ch[1];
+            s->interrupt_at=0;
+            interrupt->req=id;
+            interrupt->remote=remote;
+            interrupt->mtu=672;
+            put(reply,LOCAL+1); put(reply+2,remote);
+            signal(s,3,id,reply,8);
+            put(reply,remote); put(reply+2,0);
+            reply[4]=1; reply[5]=2; put(reply+6,LIMIT);
+            signal(s,4,interrupt->config=++s->serial,reply,8);
+            return;
+        }
         put(reply+2,get(p+2)); put(reply+4,2); signal(s,3,id,reply,8); return;
     }
     if (code==10 && n==2) {
@@ -481,6 +503,11 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
     if (s->state==ERROR) return;
     if (s->state!=PLAY && s->state!=PAUSED && s->state!=KEYS_READY &&
         timer_ticks()>=s->deadline) { abort_link(s); return; }
+    if (s->state==OPENING && s->interrupt_at && timer_ticks()>=s->interrupt_at) {
+        s->interrupt_at=0;
+        connect(s,1);
+        if (s->state==ERROR) return;
+    }
     if (s->state==BOOT && s->retry_at && timer_ticks()>=s->retry_at) {
         const u8 boot=0x70;
         s->retry_at=0;
@@ -532,7 +559,17 @@ bool profile_test(void) {
     if (!s.ch[0].ours) return false;
     s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
     connect(&s,0); test_open(&s,0);
-    if (s.state!=OPENING || !s.ch[1].req) return false;
+    if (s.state!=OPENING || !s.interrupt_at || s.ch[1].req) return false;
+    const u8 inbound[]={0x13,0,81,0};
+    control(&s,2,12,inbound,4);
+    if (s.interrupt_at || s.ch[1].remote!=81 || s.ch[1].open) return false;
+    const u8 config_in[]={LOCAL+1,0,0,0,0,0};
+    control(&s,4,13,config_in,4);
+    control(&s,5,s.ch[1].config,config_in,6);
+    if (s.state!=BOOT) return false;
+    s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
+    connect(&s,0); test_open(&s,0);
+    s.interrupt_at=0; connect(&s,1);
     test_open(&s,1);
     const u8 *request=s.tx[(s.in-1)%QUEUE].data;
     if (s.state!=BOOT || get(request+6)!=80 || request[8]!=0x70) return false;

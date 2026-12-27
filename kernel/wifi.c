@@ -27,8 +27,8 @@ static const char *maker_of(u16 v) {
     }
 }
 
-/* RTL8852BE PCI preflight. Never enable DMA, run a blob from
-   writable media or claim the station until the radio can send frames. */
+/* Enumeration and inspection do not enable DMA. Firmware submission
+   requires an explicit console request and a station-labelled file. */
 static char report[128];
 static u32 le32(const u8 *p) {
     return p[0] | (u32)p[1]<<8 | (u32)p[2]<<16 | (u32)p[3]<<24;
@@ -178,6 +178,25 @@ static const char *stage_station(const u8 *data,u32 bytes,unsigned cut,u8 *page)
     stage_check check={.source=p+p[14]};
     if (!rtl_stage(p,len,cut,page,stage_block,&check)) return "NIC staging failed";
     return staged_ok;
+}
+
+void wifi_load_trusted(const char *path) {
+    if (silicon<0) { kprintf("No awake RTL8852BE, try wifi wake\n"); return; }
+    u32 bytes;
+    bool dir;
+    if (!vfs_stat(path,&bytes,&dir) || dir || bytes<32 || bytes>16u*1024*1024) {
+        kprintf("Expected a trusted NIC multi-image file up to 16 MiB\n");
+        return;
+    }
+    u8 *file=kmalloc(bytes);
+    if (!file) { kprintf("Insufficient memory\n"); return; }
+    u32 len;
+    const u8 *p=0;
+    if (vfs_read(path,file,bytes)==(int)bytes && file[0]==255)
+        p=station_image(file,bytes,silicon,&len);
+    if (p) kprintf("RTL8852BE  %s\n",wifi_submit(p,len,silicon));
+    else kprintf("No unique supported NIC image for this chip. No DMA started.\n");
+    kfree(file);
 }
 
 /* Explicit diagnostic only. No PE loader or DMA and no retained blob. */

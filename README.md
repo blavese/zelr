@@ -540,6 +540,8 @@ is supported. Examples below assume the first result.
   Input is accepted only after authenticated pairing and encryption.
   The driver opens both HID channels, then requests boot mode on the
   control channel and receives key reports on the interrupt channel.
+  The selected encrypted keyboard can open that second channel itself.
+  Otherwise Zelr requests it after a short wait.
   A keyboard that reports it is still waking up gets up to three retries.
   Boot keyboards with and without a keyboard report ID are supported.
 - For stereo headphones use `bt audio 1`, then `bt list`. On devices
@@ -574,8 +576,9 @@ unverified. Persistent bonds, LE, headset microphones and volume remote
 control remain unsupported.
 
 **Optional RTL8852B USB patch.** Only use a firmware file you trust.
-After a completed scan, if `bt info` identifies RTL8852B ROM, the console
-accepts `bt load-trusted /usb/rtl8852bu_fw.bin`. This sends executable
+An idle controller can now receive `bt load-trusted /usb/rtl8852bu_fw.bin`
+before its first scan. Zelr resets the controller and checks its identity
+before issuing a vendor command. This sends executable
 firmware to the controller. The checks establish format and revision
 compatibility only. They do not authenticate the file. No firmware is
 included or loaded automatically. Windows BTNIC003 data and v2 patches
@@ -584,7 +587,7 @@ queries the ROM, selects one matching patch, checks each acknowledgement
 and reads the version again before restarting discovery. Hardware testing
 is pending. See [Realtek USB Bluetooth](https://codebrowser.dev/linux/linux/drivers/bluetooth/btrtl.c.html).
 
-**RTL8852BE (experimental probe).** Zelr checks PCI power, BAR2 and chip
+**RTL8852BE (experimental).** Zelr checks PCI power, BAR2 and chip
 version. If PCI memory decoding is off and bus mastering is disabled,
 it temporarily enables memory decoding for the register read, then
 restores the original command word. The `wifi` console command rechecks
@@ -594,9 +597,9 @@ images and matching chip revisions. For the supported RTL8852B layout,
 Zelr validates a raw file or selects a single non-manufacturing NIC entry
 from a multi-image file. It rejects ambiguous entries, mismatched inner
 revisions and wake-only images. The payload passes through RAM only.
-No vendor image is included or executed. Run `python tools/rtl8852guest.py`
+No vendor image is bundled. Run `python tools/rtl8852guest.py`
 to test selection in a guest with synthetic firmware and no radio.
-Physical Wi-Fi requires additional radio initialization, firmware transfer,
+Physical Wi-Fi requires cold-start initialization, verified firmware transfer,
 calibration and a packet transport. The common wireless station accepts a
 driver-provided channel list for active and passive scanning, with separate
 5 GHz rates. This is covered by synthetic beacons. The simulated access
@@ -624,7 +627,26 @@ and [PCIe transport](https://codebrowser.dev/linux/linux/drivers/net/wireless/re
 The staging counters
 exclude the header and trailing data. All candidates remain untrusted.
 No Windows driver is executed and nothing is transferred to the radio.
-This build lacks the device-side transfer protocol and radio bring-up.
+
+**Hardware experiments.** These commands are unverified on physical
+hardware. Use a test machine. Neither runs during boot.
+
+- `wifi trims` temporarily powers the factory trim read path on a supported
+  idle device. It requests the power marker, thermal trim and PA bias for
+  each path and restores the previous power settings. It does not program
+  fuses or apply RF calibration.
+- `wifi load-trusted PATH` can execute firmware on the card and enables
+  PCI bus mastering during transfer. Only use a trusted multi-image binary
+  containing one matching NIC entry in the supported layout. Zelr cannot
+  authenticate its origin. Raw images and Windows drivers are rejected.
+  This command requires an awake, idle PCI function with memory decoding
+  enabled, command-ready ROM, an initialized transmit engine and unused,
+  isolated channel 12. It cannot establish those conditions from cold boot.
+  After claiming the queue it retains the DMA buffers until reboot, even
+  on failure. The firmware queue alone cannot connect to an access point.
+
+Hardware references include the [PCI register definitions](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/pci.h.html)
+and [RTL8852B factory trim layout](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b_common.c.html).
 
 The optional host checker uses the same parser. Build it with
 `zig cc -O2 tools/rtl8852inspect.c -o build/rtl8852inspect.exe` and pass
