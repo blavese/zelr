@@ -36,6 +36,7 @@ typedef struct {
     wc_mod *m;
     const u8 *p, *end;
     int bad, memory, table, data;
+    u32 elements;
     u32 ng, sp, depth;
     u8 globals[1024], locals[WC_LOCALS], stack[WC_VALUES];
     wc_block labels[WC_LABELS];
@@ -324,7 +325,7 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
         } else if (op==16 || op==17) {
             i->x=wc_u(r);
             if (op==17) {
-                if (!r->table || wc_u(r)!=0 || i->x>=m->types) return 0;
+                if (r->table!=1 || wc_u(r)!=0 || i->x>=m->types) return 0;
                 wc_pop(r,WC_I);
             } else if (i->x>=m->count) return 0;
             wc_sig *s=&m->sig[op==16?m->fn[i->x].type:i->x];
@@ -385,10 +386,22 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
                        op<=177||op==189||op>=194?WC_L:op<=182||op==190?WC_F:WC_D);
         } else if (op==252) {
             u32 mode=wc_u(r);
-            if (mode>11) return 0;
+            if (mode>16 || mode==15) return 0;
             i->base=mode;
             if (mode<8) {
                 wc_pop(r,mode&2?WC_D:WC_F); wc_push(r,mode<4?WC_I:WC_L);
+            } else if (mode>=12) {
+                /* table.init and elem.drop name an element segment.
+                   Index zero is the only supported table. */
+                if (mode==12 || mode==13) {
+                    i->x=wc_u(r);
+                    if (i->x>=r->elements || (mode==12 && r->table!=1)) return 0;
+                }
+                if (mode!=13) {
+                    if (!r->table || wc_u(r)!=0 || (mode==14 && wc_u(r)!=0)) return 0;
+                    if (mode==16) wc_push(r,WC_I);
+                    else { wc_pop(r,WC_I); wc_pop(r,WC_I); wc_pop(r,WC_I); }
+                }
             } else {
                 if (mode<=9) {
                     i->x=wc_u(r);
@@ -414,11 +427,11 @@ static jval wc_decode(jctx *J, jval self, jval *a, int n) {
     (void)self;
     const u8 *code,*types,*ids,*gl;
     u32 bytes,nt,nf,ng;
-    if (n!=8 || !tx_bytes_of(a[0],&code,&bytes) || bytes>2097152 ||
+    if (n!=9 || !tx_bytes_of(a[0],&code,&bytes) || bytes>2097152 ||
         !tx_bytes_of(a[1],&types,&nt) || nt%sizeof(wc_sig) || nt>1024*sizeof(wc_sig) ||
         !tx_bytes_of(a[2],&ids,&nf) || nf%2 || nf>16384*2 ||
         !tx_bytes_of(a[3],&gl,&ng) || ng>1024) return js_undef();
-    for (int j=4;j<8;j++) if (a[j].t!=JS_NUM) return js_undef();
+    for (int j=4;j<9;j++) if (a[j].t!=JS_NUM) return js_undef();
     u32 imports=js_d_to_i32(a[4].num);
     if (imports>nf/2) return js_undef();
     jobj *obj=js_object(J,JO_WASM);
@@ -447,7 +460,9 @@ static jval wc_decode(jctx *J, jval self, jval *a, int n) {
     if (!r) return js_undef();
     memset(r,0,sizeof(*r));
     r->m=m; r->p=code; r->end=code+bytes;
-    r->memory=a[5].num==1; r->table=a[6].num==1;
+    r->memory=a[5].num==1; r->table=a[6].num==1?1:a[6].num==2?2:0;
+    r->elements=(u32)js_d_to_i32(a[8].num);
+    if (r->elements>1024) { free(r); return js_undef(); }
     r->data=js_d_to_i32(a[7].num); r->ng=ng;
     memcpy(r->globals,gl,ng);
     int ok=1;
@@ -963,6 +978,26 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
         if (op==252) {
             u32 mode=i->base;
             if (mode<8) { wc_convert(&v[sp-1],mode,1); continue; }
+            if (mode>=12) {
+                args[0]=js_num(-9); args[1]=js_num(mode);
+                args[2]=js_num(mode==12 || mode==13?x:0);
+                int argc=3;
+                if (mode==12 || mode==14) {
+                    sp-=3;
+                    for (int j=0;j<3;j++) args[argc++]=js_num(v[sp+j].i);
+                    if (v[sp+2].i>16384) return "Table range out of bounds";
+                    u32 cost=v[sp+2].i>>4;
+                    if (cost>J->wasm_fuel) return "Instruction limit";
+                    J->wasm_fuel-=cost;
+                }
+                jval result=js_call(J,hook,js_undef(),args,argc);
+                if (J->sig!=JS_OK) return 0;
+                if (mode==16) {
+                    if (result.t!=JS_NUM) return "Missing table";
+                    v[sp++].i=(u32)js_d_to_i32(result.num);
+                }
+                continue;
+            }
             if (mode==9) {
                 args[0]=js_num(-7); args[1]=js_num(x);
                 js_call(J,hook,js_undef(),args,2);

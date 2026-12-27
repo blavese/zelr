@@ -2255,6 +2255,14 @@ static int jd_computed_value(int node, const cstyle *s, const char *prop, jtext 
     int bx, by, bw, bh;
     if (w_same(prop, "display")) {
         jd_put(t, s->display < sizeof(DISPLAY) / sizeof(DISPLAY[0]) ? DISPLAY[s->display] : "block");
+    } else if (w_same(prop, "opacity")) {
+        int alpha = s->opacity_pct;
+        if (!alpha || alpha==100) jd_put(t, alpha ? "1" : "0");
+        else {
+            jd_put(t, "0.");
+            jd_putc(t, '0'+alpha/10);
+            if (alpha%10) jd_putc(t, '0'+alpha%10);
+        }
     } else if (w_same(prop, "visibility")) jd_put(t, s->visible ? "visible" : "hidden");
     else if (w_same(prop, "color")) jd_css_colour(t, s->color);
     else if (w_same(prop, "background-color")) {
@@ -2296,7 +2304,7 @@ static int jd_computed_value(int node, const cstyle *s, const char *prop, jtext 
         /* What the layout moves the element by, which is all of a transform
            it draws: none, or a translation as the matrix a browser gives. */
         int w = 0, h = 0;
-        if (jd_box(node, &bx, &by, &bw, &bh)) { w = bw; h = bh; }
+        if ((s->tx_pct || s->ty_pct) && jd_box(node, &bx, &by, &bw, &bh)) { w = bw; h = bh; }
         int dx = s->tx_px + s->tx_pct * w / 100, dy = s->ty_px + s->ty_pct * h / 100;
         if (!s->tx_px && !s->ty_px && !s->tx_pct && !s->ty_pct) jd_put(t, "none");
         else {
@@ -2330,6 +2338,10 @@ static jval jd_computed_get_value(jctx *J, int node, int pe, const char *prop) {
     if (node < 0 || !jd_is_element(node)) return jd_str("");
     int content = w_same(prop, "content");
     if (content && !pe) return jd_str("normal");
+    /* getPropertyValue also receives vendor probes from animation
+       libraries. Unsupported names have no value, independent of style. */
+    if (!content && !jd_css_known(prop) && !w_same(prop,"border-top-color") &&
+        !w_same(prop,"visibility")) return jd_str("");
     if (pe) {
         /* A pseudo-element with no box has content none, and nothing else to say. */
         char raw[256];

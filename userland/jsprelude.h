@@ -1985,7 +1985,7 @@ static void jd_setup_prelude(jctx *J) {
     jsignal outer = J->sig;
     js_declare(J, J->global, js_str(J, "__wasmIndices"), js_from_obj(js_native_n(J, "__wasmIndices", wc_indices, 4)));
     js_declare(J, J->global, js_str(J, "__wasmData"), js_from_obj(js_native_n(J, "__wasmData", wc_data, 3)));
-    js_declare(J, J->global, js_str(J, "__wasmDecode"), js_from_obj(js_native_n(J, "__wasmDecode", wc_decode, 8)));
+    js_declare(J, J->global, js_str(J, "__wasmDecode"), js_from_obj(js_native_n(J, "__wasmDecode", wc_decode, 9)));
     js_declare(J, J->global, js_str(J, "__wasmInvoke"), js_from_obj(js_native_n(J, "__wasmInvoke", wc_run, 4)));
     J->own_src = J->nsrcs + 1;
     js_eval_source(J, js_str(J, JD_PRELUDE), J->global, J->global_lex, js_from_obj(J->global_obj));

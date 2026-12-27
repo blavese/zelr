@@ -187,6 +187,7 @@ typedef struct {
     const char *anim_name;
     unsigned short anim_len;
     unsigned char anim_fill, anim_once, anim_paused, anim_reverse;
+    unsigned char opacity_pct;
     unsigned char op_hidden;             /* an opacity near nothing (lay_style makes it hidden) */
     unsigned char bold, italic, mono, icon_font;
     unsigned char underline, strike;
@@ -392,7 +393,7 @@ enum { CB_FIRST = 0, CB_DESC, CB_CHILD, CB_NEXT, CB_LATER, CB_BRANCH = 8 };
 enum { PS_NONE = 0, PS_HOVER, PS_LINK, PS_VISITED, PS_FIRST_CHILD, PS_ROOT,
        PS_LAST_CHILD, PS_ONLY_CHILD, PS_FIRST_OF_TYPE, PS_LAST_OF_TYPE, PS_ONLY_OF_TYPE,
        PS_EMPTY, PS_CHECKED, PS_DISABLED, PS_ENABLED, PS_NEVER,
-       PS_SCOPE, PS_FOCUS, PS_FOCUS_WITHIN, PS_OPEN, PS_REQUIRED, PS_OPTIONAL, PS_HAS,
+       PS_SCOPE, PS_FOCUS, PS_FOCUS_WITHIN, PS_OPEN, PS_POPOVER, PS_REQUIRED, PS_OPTIONAL, PS_HAS,
        PS_NTH_CHILD, PS_NTH_OF_TYPE, PS_NTH_LAST_CHILD };
 
 typedef struct {
@@ -1515,6 +1516,7 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
             else if (css_named(nm, l, "focus")) ps = PS_FOCUS;
             else if (css_named(nm, l, "focus-within")) ps = PS_FOCUS_WITHIN;
             else if (css_named(nm, l, "open")) ps = PS_OPEN;
+            else if (css_named(nm, l, "popover-open")) ps = PS_POPOVER;
             else if (css_named(nm, l, "required")) ps = PS_REQUIRED;
             else if (css_named(nm, l, "optional")) ps = PS_OPTIONAL;
             else if (css_named(nm, l, "defined")) ps = PS_NONE;
@@ -3483,6 +3485,7 @@ static inline int css_part_matches(const csheet *s, const ddoc *d, int el,
             if (f != el) return 0;
             break;
         }
+        case PS_POPOVER: if (!dom_pop_open(d, el)) return 0; break;
         case PS_OPEN:
             if (!dom_attr(d, el, "open") || (!w_same_fold(dom_tag_name(d, el), "details")
                 && !w_same_fold(dom_tag_name(d, el), "dialog"))) return 0;
@@ -3659,6 +3662,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->anim_name = 0;
     st->anim_len = st->anim_fill = st->anim_paused = st->anim_reverse = 0;
     st->anim_once = 1;
+    st->opacity_pct = 100;
     st->op_hidden = 0;
     st->wbreak = 0;
     st->lspace = 0;
@@ -4860,6 +4864,9 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             break;
         }
         case P_GRID_ROW:
+            /* A later shorthand resets both earlier longhands, including
+               a mobile row-start overridden by grid-row:auto on desktop. */
+            st->grid_row_s = st->grid_row_e = 0;
             st->grid_row = v;
             break;
         case P_GRID_ROW_START:
@@ -4893,6 +4900,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             /* span N, or 1 / -1 for the whole row; a line number alone is
                one column, placed where the next free one is. The text is
                kept too, for a placement by line (lay_grid_place). */
+            st->gcol_s = st->gcol_e = 0;
             st->gcol = v;
             st->gspan = 0;
             const char *q = v;
@@ -5022,7 +5030,10 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                 }
                 int hundredths = whole * 100 + frac * 100 / scale;     /* the value, times a hundred */
                 if (*q == '%') hundredths /= 100;
-                if (any) st->op_hidden = (unsigned char)(hundredths < 20);
+                if (any) {
+                    st->opacity_pct = hundredths>100 ? 100 : hundredths;
+                    st->op_hidden = (unsigned char)(hundredths < 20);
+                }
             }
             break;
         case P_LINE_HEIGHT: {
@@ -5499,6 +5510,8 @@ static const char CSS_UA[] =
        the page's own display rules do not undo: the US government's sites
        set it on their banner's explanation, and their sheet's display:
        block drew it a word to a line across the top of every page. */
+    "[popover]:not(:popover-open){display:none!important}"
+    "[popover]:popover-open{position:fixed;top:12%;left:12%;max-width:76%;background:white;color:black;border:1px solid #aaa;padding:8px}"
     "[hidden]:not([hidden=until-found i]){display:none}"
     "[hidden=until-found i]{content-visibility:hidden}"
     "sup,sub{font-size:0.8em}"

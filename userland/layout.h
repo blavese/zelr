@@ -150,6 +150,10 @@ typedef struct {
 } lsticky;
 
 typedef struct {
+    int first, end, source, width;
+} lpopup;
+
+typedef struct {
     litem items[LAY_ITEMS];
     int   nitems;
     char  text[LAY_TEXT];
@@ -176,6 +180,8 @@ typedef struct {
     int   zsorted;
     int   nsticky;
     lsticky sticky[LAY_STICKY];
+    int npopup;
+    lpopup popup[32];
 } ldoc;
 
 /* --- form controls --------------------------------------------------------
@@ -1018,6 +1024,11 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                     w = tface_wn(cs, cn, face);
                 }
                 if (cn <= 0) continue;
+                if (!L->measuring && st->wbreak && w>L->line_width && L->line_width>0) {
+                    L->pending_space=0;
+                    lay_word(L,cs,cn,st,y,face);
+                    continue;
+                }
                 litem *it = lay_item(L);
                 if (!it) return;
                 it->kind = LK_TEXT;
@@ -1937,7 +1948,19 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
         out->bg_grad = 0;
         out->has_bg = 0;
     }
+    /* Horizontal scrollports have no scrollbar in this renderer. Keep
+       the line breaks and indentation of preformatted examples, but let
+       the contents wrap within a narrow grid track. An ordinary pre
+       outside a scrolling region retains its original white space. */
+    if (out->clip==2 && (out->white==WS_PRE || out->white==WS_PRE_WRAP)) {
+        out->white=WS_PRE_WRAP;
+        out->wbreak|=1;
+    }
     if (out->op_hidden) out->visible = 0;
+    if (L->d->npop && dom_pop_open(L->d, el)) {
+        out->z_set = 1;
+        out->zidx = 2000000000 + dom_pop_slot(L->d, el);
+    }
 
     if (lay_reading && out->display != D_NONE && out->visible) {
         int tag = L->d->nodes[el].tag;
@@ -4781,7 +4804,7 @@ static int lay_centres_table(const ddoc *d, int table) {
 #define LAY_GRID_COLS 32
 
 /* Auto columns take their measured width beside flexible tracks. */
-enum { GT_PX = 0, GT_PCT, GT_FR, GT_CAP, GT_EMPTY, GT_AUTO };
+enum { GT_PX = 0, GT_PCT, GT_FR, GT_CAP, GT_EMPTY, GT_AUTO, GT_MIN_FR };
 
 /* A line of a grid by name: grid-template-columns can name the lines
    between its tracks, [content-start] 1fr [content-end], and an item be
@@ -4803,7 +4826,10 @@ static const char *lay_grid_component(const char *p, const cstyle *st, int root_
         /* A length for the most it may be is a cap, not a size: the column
            of a page built as minmax(0, 1200px) between two 1fr margins is
            as wide as the window allows, up to 1200. */
-        if (*kind == GT_PX) *kind = GT_CAP;
+        /* Unlike bare 1fr, minmax(0,1fr) has an explicit minimum.
+           Do not turn an oversized descendant into its new minimum. */
+        if (*kind == GT_FR && (k2 == GT_PX || k2 == GT_PCT)) *kind = GT_MIN_FR;
+        else if (*kind == GT_PX) *kind = GT_CAP;
         else if (*kind == GT_PCT) { *kind = GT_CAP; *v = *v * cw / 100; }
         while (*p && *p != ')') p++;
         if (*p) p++;
@@ -4950,7 +4976,7 @@ static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items
     }
     /* Row and named-area callers do not measure auto columns. */
     if (!names || n < 2) {
-        for (int j = 0; j < n; j++) if (kind[j] == GT_AUTO) kind[j] = GT_FR;
+        for (int j = 0; j < n; j++) if (kind[j] == GT_AUTO || kind[j] == GT_MIN_FR) kind[j] = GT_FR;
     }
     return n;
 }
@@ -5367,6 +5393,7 @@ static int lay_grid_rows(lctx *L, const cstyle *st, int gap, int *rowh, int nrow
     }
     int ak = GT_FR, av = 1, am = 0;
     if (st->grid_auto_rows) lay_grid_track(st->grid_auto_rows, st, L->root_px, H > 0 ? H : 0, &ak, &av, &am);
+    if (ak == GT_MIN_FR) ak = GT_FR;
     if (nt > nrows) {
         for (int i = nrows; i < nt && i < LAY_GRID_ROWS; i++) rowh[i] = 0;
         nrows = nt < LAY_GRID_ROWS ? nt : LAY_GRID_ROWS;
@@ -5578,6 +5605,8 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
     int ncols = lay_grid_tracks(L, st, cw, gap, nitems, kind, val, base, names, &nnames, &empty);
     if (ncols == 0) { ncols = 1; kind[0] = GT_PX; val[0] = cw; base[0] = 0; }
     if (ncols > 1) {
+        int preferred[LAY_GRID_COLS];
+        for (int c = 0; c < ncols; c++) preferred[c] = 0;
         int col = 0, most = 0;
         lay_items_start(L, &it, node, st);
         while ((k = lay_items_next(L, &it, cw, &from, &positioned)) >= 0) {
@@ -5603,18 +5632,31 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
             if (span == 1) {
                 int m = lay_grid_least(L, k, ps, &own, cw);
                 if ((kind[col] == GT_FR || kind[col] == GT_AUTO) && m > base[col]) base[col] = m;
+                /* A clipped item's automatic minimum is zero. Its preferred
+                   width still counts in an auto track alongside 1fr. Give
+                   it available room up to its content width before sharing
+                   the rest; keep the minimum so narrow grids can shrink. */
+                if (kind[col] == GT_AUTO && own.clip) {
+                    int h, saved = L->flex_sized;
+                    if (own.width_pct) L->flex_sized = k;
+                    int fit = lay_measure(L, k, ps, cw, &h);
+                    L->flex_sized = saved;
+                    if (fit > preferred[col]) preferred[col] = fit;
+                }
                 if (m > most) most = m;
             }
             col += span;
         }
         int fractional = 0;
         for (int c = 0; c < ncols; c++) {
+            if (kind[c] == GT_MIN_FR) kind[c] = GT_FR;
             if (empty & (1u << c)) kind[c] = GT_EMPTY;
             else if (kind[c] == GT_FR) fractional = 1;
         }
         for (int c = 0; c < ncols; c++) if (kind[c] == GT_AUTO) {
-            kind[c] = fractional ? GT_PX : GT_FR;
-            if (fractional) val[c] = base[c];
+            if (!fractional) kind[c] = GT_FR;
+            else if (preferred[c] > base[c]) { kind[c] = GT_CAP; val[c] = preferred[c]; }
+            else { kind[c] = GT_PX; val[c] = base[c]; }
         }
         lay_grid_share(cw, gap, ncols, kind, val, base, width);
 
@@ -5961,6 +6003,14 @@ static void lay_block(lctx *L, int node, const cstyle *parent, int x,
             L->measure_right = held_reach;
         }
         if (!L->measuring) lay_translate(L, node, &probe, moved_from);
+        if (!L->measuring && L->d->npop && moved_from<L->out->nitems) {
+            int slot=dom_pop_slot(L->d,node);
+            if (slot>=0 && L->out->npopup<32) {
+                lpopup *p=L->out->popup+L->out->npopup++;
+                p->first=moved_from; p->end=L->out->nitems;
+                p->source=L->d->pop_source[slot]; p->width=css_view_w;
+            }
+        }
         if (by_bottom) {
             int b = L->nbots++;
             L->bot_first[b] = moved_from;
@@ -7085,7 +7135,7 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
     L.floating = -1;
     L.z_ctx = L.z_real = 0;
     L.z_layer = ZL_FLOW;
-    out->nsticky = 0;
+    out->nsticky = out->npopup = 0;
     out->nzctx = 1;
     out->zctx[0].parent = -1;
     out->zctx[0].z = 0;
@@ -7142,6 +7192,22 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
     } else if (start >= 0) lay_block(&L, start, &root, 0, width, &y);
     out->height = y;
     if (d->overflowed) out->overflowed = 1;
+    /* Resolve the invoker after grid/flex placement, including buttons
+       that occur after their panels in document order. */
+    for (int j=0; j<out->npopup; j++) {
+        lpopup *p=out->popup+j;
+        int node=p->source;
+        p->source=-1;
+        if (node<0) continue;
+        for (int i=0; i<out->nitems; i++) {
+            const litem *it=out->items+i;
+            if (it->node==node && it->w>0 && it->h>0 &&
+                (it->kind==LK_BOX || it->kind==LK_EDGE || it->kind==LK_FIELD)) {
+                if (i<p->first || i>=p->end) p->source=i;
+                break;
+            }
+        }
+    }
     lay_replaced_images(out, d);
     lay_z_order(out);
 }
@@ -7174,6 +7240,31 @@ static inline void lay_scroll_boxes(ldoc *o, int scroll, int height) {
         if (!delta) continue;
         for (int i = p->first; i < p->end; i++) o->items[i].y += delta;
         p->applied += delta;
+    }
+    /* A button at the right edge can leave its menu outside the
+       viewport when CSS anchor placement is unavailable. Align to
+       the opposite edge and flip above the button if needed. Move the
+       painted children and hit rectangles together, even after scroll. */
+    for (int n=o->npopup-1; n>=0; n--) {
+        const lpopup *p=o->popup+n;
+        if (p->first>=p->end || p->end>o->nitems) continue;
+        const litem *b=o->items+p->first;
+        if (b->kind!=LK_BOX && b->kind!=LK_EDGE) continue;
+        int x=b->x, y=b->y;
+        if (p->source>=0 && p->source<o->nitems) {
+            const litem *a=o->items+p->source;
+            x=a->x; y=a->y+a->h+4;
+            if (x+b->w>p->width-4) x=a->x+a->w-b->w;
+            if (y+b->h>scroll+height-4 && a->y-b->h-4>=scroll) y=a->y-b->h-4;
+        }
+        if (x+b->w>p->width-4) x=p->width-4-b->w;
+        if (x<4) x=4;
+        if (y+b->h>scroll+height-4) y=scroll+height-4-b->h;
+        if (y<scroll+4) y=scroll+4;
+        int dx=x-b->x, dy=y-b->y;
+        if (dx || dy) for (int i=p->first; i<p->end; i++) {
+            o->items[i].x+=dx; o->items[i].y+=dy;
+        }
     }
 }
 

@@ -171,6 +171,62 @@ int main(void) {
             "@keyframes reveal{to{opacity:0}}</style><div class=intro>settled</div>",400);
         ok("named end frames are case sensitive and use the last definition", word("settled") != 0);
 
+        lay("<style>[popover]{display:flex}</style><button popovertarget=pop id=show>Menu</button>"
+            "<div id=pop popover=auto>actions</div><p>article</p>", 600);
+        int target = -1, pop = dom_pop_target(&doc,by_id("show"),&target);
+        ok("a closed popover stays out of layout even with a flex rule",
+            pop==by_id("pop") && target==1 && word("article") && !word("actions"));
+        ok("open popover state belongs to the document",dom_pop_set(&doc,pop,1) && dom_pop_open(&doc,pop));
+        lay_again(600);
+        ok("an opened panel is painted without removing the rest of the page",word("actions") && word("article"));
+        lay("<style>#pop{width:190px;height:64px}</style>"
+            "<div style='margin-left:295px'><button id=show popovertarget=pop>Menu</button></div>"
+            "<div id=pop popover>actions</div>",400);
+        dom_pop_set(&doc,by_id("pop"),1);
+        doc.pop_source[0]=by_id("show");
+        lay_again(400);
+        lay_scroll_boxes(&page,0,300);
+        const litem *popup=box_of(by_id("pop")), *button=0;
+        for (int i=0;i<page.nitems;i++)
+            if (page.items[i].node==by_id("show") && page.items[i].kind==LK_FIELD) button=page.items+i;
+        int px=popup?popup->x:0, py=popup?popup->y:0;
+        lay_scroll_boxes(&page,0,300);
+        ok("right-edge button opens its menu inside the window with stable hit boxes",
+           button && popup && button->x>260 && px+popup->w<=400 && px==popup->x && py==popup->y &&
+           py==button->y+button->h+4 && word("actions") && word("actions")->x>=px);
+        lay("<style>pre{width:146px;padding:0;margin:0}code{display:grid;grid-template-columns:minmax(0,1fr);"
+            "overflow-x:auto}code span{min-width:0}</style><pre><code>"
+            "<span><span>const </span><span>ABC012345678901234567890123456789</span></span>"
+            "<span>next</span></code></pre>",700);
+        int chunks=0, edge=0, nbytes=0;
+        for (int i=0;i<page.nitems;i++) {
+            const litem *it=&page.items[i];
+            if (it->kind!=LK_TEXT || it->at<0) continue;
+            const char *p=page.text+it->at;
+            if ((*p>='0' && *p<='9') || *p=='A') {
+                chunks++; nbytes+=w_len(p);
+                if (it->x+it->w>155) edge++;
+            }
+        }
+        okn("scrollable code grid wraps long identifiers without covering adjacent columns",
+             chunks>=2 && nbytes==33 && !edge && word("next"),nbytes);
+        lay("<style>.bar{display:grid;grid-template-columns:auto auto 1fr;column-gap:16px;width:560px}"
+            ".bar>*{background:red;height:32px;overflow:hidden}.bar nav{display:flex;grid-row-start:2;"
+            "grid-column-start:1;grid-row:auto;grid-column:auto}.bar span{width:80px}</style>"
+            "<div class=bar><div id=logo style='width:40px'></div><nav id=menu><span>Docs</span>"
+            "<span>Help</span></nav><div id=search></div></div>",700);
+        const litem *brand=box_of(by_id("logo")), *menu=box_of(by_id("menu")), *search=box_of(by_id("search"));
+        ok("clipped auto columns in a responsive grid retain their preferred widths",
+           brand && menu && search && menu->x==brand->x+56 && menu->w>=155 && search->w>300);
+        ok("grid row and column shorthands clear earlier line numbers",
+           brand && menu && search && menu->y==brand->y && search->y==menu->y &&
+           search->x==menu->x+menu->w+16);
+        lay("<style>.g{display:grid;width:420px;grid-template-columns:repeat(2,minmax(0,1fr))}"
+            ".g>div{background:red}</style><div class=g><div id=wide><div style='width:360px'>"
+            "wide</div></div><div id=peer>peer</div></div>",700);
+        const litem *wide=box_of(by_id("wide")), *peer=box_of(by_id("peer"));
+        ok("explicit minmax tracks keep equal shares around an oversized child",
+           wide && peer && wide->w==210 && peer->w==210 && peer->x==wide->x+210);
         const char *intro = "<style>@keyframes load{to{opacity:1;transform:translateY(0)}}"
             "section>*{opacity:0;animation:.8s ease-out forwards paused load}</style>"
             "<section><h1>Intro</h1><div>Summary</div><div aria-hidden=true>Decor</div>"
@@ -976,6 +1032,27 @@ int main(void) {
         ok("Japanese source, reading, discussion and reference labels resolve without duplicate entries",
            sorted && wk_index(0x5178)>=0 && wk_index(0x95b2)>=0 && wk_index(0x89a7)>=0 &&
            wk_index(0x8b70)>=0 && wk_index(0x8ad6)>=0 && wk_index(0x53c2)>=0 && wk_index(0x6ce8)>=0);
+        int cells=0, faults=0;
+        for (unsigned cp=0x2500;cp<=0x28ff;cp++) {
+            if (cp>=0x25a0 && cp<0x2800) continue;
+            const u8 *mask;
+            const face_glyph *cell=wt_glyph(font,cp,&mask);
+            int filled=0;
+            for(int j=0;j<cell->w*cell->h;j++) filled+=mask[j]!=0;
+            if ((filled==0)!=(cp==0x2800) || cell->w!=cell->advance ||
+                wt_advance(font,cp)!=cell->advance || (cp==0x2588 && filled!=cell->w*cell->h)) faults++;
+            cells++;
+        }
+        okn("box lines, shaded blocks and braille use 416 aligned cells",cells==416 && faults==0,faults);
+        unsigned sounds[]={0x251,0x252,0x254,0x259,0x25b,0x25c,0x261,0x26a,0x279,0x283,0x28a,0x28c,
+                           0x292,0x2c8,0x2cc,0x2d0,0x2d1};
+        int pronounced=0;
+        for (unsigned j=0;j<sizeof(sounds)/sizeof(*sounds);j++) {
+            const u8 *mask;
+            const face_glyph *g=wt_glyph(font,sounds[j],&mask);
+            for (int i=0;i<g->w*g->h;i++) if (mask[i] && wt_units(sounds[j])) { pronounced++; break; }
+        }
+        okn("IPA vowels, consonants, stress and length marks have ink",pronounced==17,pronounced);
         int syllables=0, groups=0, bad=0;
         for (unsigned cp=0xac00;cp<=0xd7a3;cp++) {
             if (wt_advance(font,cp)!=font->size) bad++;

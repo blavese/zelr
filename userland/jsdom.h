@@ -611,6 +611,7 @@ static int jd_attr_remove(int el, const char *name) {
         for (int k = i; k + 1 < x->attr_n; k++)
             jd_doc->attrs[x->attr_at + k] = jd_doc->attrs[x->attr_at + k + 1];
         x->attr_n--;
+        if (w_same_fold(name, "popover")) dom_pop_set(jd_doc, el, 0);
         jd_touched();
         if (w_same_fold(name, "style")) jd_mark_restyle(el);
         /* The value's bytes are still in the arena where they were. */
@@ -712,6 +713,8 @@ static void jd_remove(int child) {
     int was_in = jd_ncustom && jd_connected_deep(child);
     int prev = jd_doc->nodes[child].prev, next = jd_doc->nodes[child].next;
     dom_unlink(jd_doc, child);
+    for (int i=jd_doc->npop-1; i>=0; i--)
+        if (!jd_connected(jd_doc->popover[i])) dom_pop_set(jd_doc, jd_doc->popover[i], 0);
     jd_record_children(parent, -1, child, prev, next);
     jd_touched();
     jd_slots_touch(parent, child);
@@ -4081,17 +4084,8 @@ static jval nat_label_control(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    const char *f = jd_attr(x, "for");
-    if (f) {
-        for (int i = jd_walk_first(-1); i >= 0; i = jd_walk_next(i, -1)) {
-            const char *id = jd_is_element(i) ? jd_attr(i, "id") : 0;
-            if (id && w_same(id, f)) return jd_el_value(J, i);
-        }
-        return js_null();
-    }
-    for (int i = jd_walk_first(x); i >= 0; i = jd_walk_next(i, x))
-        if (jd_is_element(i) && jd_is_form_control(i)) return jd_el_value(J, i);
-    return js_null();
+    int target = dom_label_control(jd_doc,x);
+    return target>=0 ? jd_el_value(J,target) : js_null();
 }
 
 static jval nat_select_text(jctx *J, jval t, jval *a, int n) {
@@ -5258,6 +5252,12 @@ static void jd_toggle_due(jval arg) {
     if (el < jd_doc->count) jd_fire_simple(el, "toggle", 0, 0);
 }
 
+static void jd_queue_toggle(int el) {
+    if (!(jd_toggle_pending[el >> 3] & (1 << (el & 7))) &&
+        jd_later_native(jd_toggle_due, js_num(el), 0))
+        jd_toggle_pending[el >> 3] |= (u8)(1 << (el & 7));
+}
+
 static void jd_details_changed(int el, int opening) {
     if (!dom_other_is(jd_doc, el, "details")) return;
     const char *group = jd_attr(el, "name");
@@ -5268,14 +5268,81 @@ static void jd_details_changed(int el, int opening) {
             if (other && w_same(other, group)) jd_attr_remove(i, "open");
         }
     }
-    if (!(jd_toggle_pending[el >> 3] & (1 << (el & 7))) &&
-        jd_later_native(jd_toggle_due, js_num(el), 0))
-        jd_toggle_pending[el >> 3] |= (u8)(1 << (el & 7));
+    jd_queue_toggle(el);
 }
 
 static void jd_toggle_details(int el) {
     if (jd_attr(el, "open")) jd_attr_remove(el, "open");
     else jd_attr_set(el, "open", "");
+}
+
+/* Keep state in the document so CSS and script agree even after the
+   layout builds a temporary tree for generated content. */
+static int jd_pop_busy;
+static int jd_pop_change(ddoc *d, int el, int show) {
+    if (dom_pop_open(d,el)==show || jd_pop_busy) return 0;
+    int live = jd_open && jd_doc==d && !jd_spent();
+    if (live) {
+        jd_pop_busy=1;
+        int cancel=jd_fire_simple(el,"beforetoggle",0,show);
+        jd_pop_busy=0;
+        if (cancel || !jd_connected(el) || !jd_attr(el,"popover")) return 0;
+    }
+    if (!dom_pop_set(d,el,show)) return 0;
+    if (live) { jd_touched(); jd_queue_toggle(el); }
+    return 1;
+}
+
+/* Manual popovers stay open. Preserve an outer menu while moving
+   between its controls. Snapshot the list in case event handlers edit it. */
+static int jd_pop_dismiss(ddoc *d, int inside, int one) {
+    int active[32], n=d->npop, changed=0;
+    for (int i=0; i<n; i++) active[i]=d->popover[i];
+    for (int j=n-1; j>=0; j--) {
+        int el=active[j];
+        if (!dom_pop_auto(d,el)) continue;
+        int at=inside;
+        while (at>=0 && at!=el) at=d->nodes[at].parent;
+        if (at==el) break;
+        changed|=jd_pop_change(d,el,0);
+        if (one && changed) break;
+    }
+    return changed;
+}
+
+static void jd_pop_show(ddoc *d, int el, int show, int source) {
+    if (show && !dom_pop_open(d,el) && dom_pop_auto(d,el))
+        jd_pop_dismiss(d,source,0);
+    if (jd_pop_change(d,el,show) && show && source!=el) {
+        while (source>=0 && d->nodes[source].tag!=T_BUTTON && d->nodes[source].tag!=T_INPUT)
+            source=d->nodes[source].parent;
+        int slot=dom_pop_slot(d,el);
+        if (slot>=0) d->pop_source[slot]=source;
+    }
+}
+
+static int jd_pop_click(ddoc *d, int node, int trusted) {
+    int action=0, el=dom_pop_target(d,node,&action);
+    if (el>=0) { jd_pop_show(d,el,action,node); return 1; }
+    if (trusted && d->npop) jd_pop_dismiss(d,node,0);
+    return 0;
+}
+
+static jval nat_popover(jctx *J, jval t, jval *a, int n) {
+    int el=jd_el_of(t);
+    if (el<0) return jd_illegal(J);
+    if (!jd_attr(el,"popover")) return js_throw_dom(J,"NotSupportedError","Missing popover attribute");
+    if (!jd_connected(el)) return js_throw_dom(J,"InvalidStateError","Detached popover");
+    int toggle=J->callee->name->s[0]=='t';
+    int show=J->callee->name->s[0]=='s';
+    if (toggle) {
+        jval force=js_arg(a,n,0);
+        if (js_is_obj(force)) force=js_get(J,force,js_str(J,"force"));
+        if (J->sig!=JS_OK) return js_undef();
+        show=force.t==JS_UNDEF?!dom_pop_open(jd_doc,el):js_to_bool(force);
+    }
+    jd_pop_show(jd_doc,el,show,el);
+    return toggle?js_bool(dom_pop_open(jd_doc,el)):js_undef();
 }
 
 static int jd_fire_click(int node, int trusted, int x, int y) {
@@ -5287,9 +5354,12 @@ static int jd_fire_click(int node, int trusted, int x, int y) {
     if (trusted) jd_activation = 1;
     int prevented = jd_dispatch_to(ev, tv, tv);
     jd_activation = was;
+    if (!prevented && jd_pop_click(jd_doc,node,trusted)) return 1;
     if (trusted || prevented) return prevented;
 
     /* What a click does, for one a script asked for. */
+    int target=dom_label_target(jd_doc,node);
+    if (target>=0) return jd_fire_click(target,0,0,0);
     int details = dom_details_target(jd_doc, node);
     if (details >= 0) { jd_toggle_details(details); return 0; }
     for (int at = node; at >= 0; at = jd_doc->nodes[at].parent) {
@@ -7213,6 +7283,9 @@ static void jd_setup_node(jctx *J) {
     jd_reflect_as(J, he, "tabIndex", "tabindex", JR_INT, js_num(-1));
     jd_reflect_as(J, he, "contentEditable", "contenteditable", JR_ENUM, jd_str("inherit"));
     jd_method(J, he, "click", nat_click, 0);
+    jd_method(J, he, "showPopover", nat_popover, 0);
+    jd_method(J, he, "hidePopover", nat_popover, 0);
+    jd_method(J, he, "togglePopover", nat_popover, 0);
     jd_method(J, he, "focus", nat_focus, 0);
     jd_method(J, he, "blur", nat_blur, 0);
     jd_accessor(J, jd_p[JI_SVGELEMENT], "style", nat_style, nat_set_style);

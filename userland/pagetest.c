@@ -744,6 +744,80 @@ int main(void) {
                "109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,11,1,9,0,65,42,253,17,253,27,4,"
                "11]))].join();</script>"),
         "42,5,42,false");
+    oks("popover controls, nested click targets, forced states and CSS agree",
+        titled("<body><button id=trigger popovertarget=panel><b id=part>Actions</b></button>"
+               "<div id=panel popover>Tools</div><script>var t=document.getElementById('panel'),"
+               "p=document.getElementById('part'),r=[];function check(){r.push(t.matches(':popover-open'))}"
+               "check();p.click();check();r.push(t.togglePopover(true));p.click();check();t.showPopover();"
+               "check();t.hidePopover();check();r.push(t.togglePopover({force:false}));document.title=r.join()</script>"),
+        "false,true,true,false,true,false,false");
+    oks("a nested label icon activates its hidden checkbox once and honours cancellation",
+        titled("<body><input id=toggle type=checkbox style='display:none'><label for=toggle><b id=icon>Open</b></label>"
+               "<script>var el=document.getElementById('toggle'),icon=document.getElementById('icon'),n=0;"
+               "el.addEventListener('change',function(){n++});icon.click();"
+               "var r=[el.checked,n,document.body.matches(':has(#toggle:checked)')];"
+               "el.addEventListener('click',function(e){e.preventDefault()});icon.click();"
+               "document.title=r.join()+','+el.checked+','+n</script>"),"true,1,true,true,1");
+    oks("an implicit label skips hidden fields and does not double toggle or enable a disabled control",
+        titled("<body><label id=l><input type=hidden><input type=checkbox id=c></label>"
+               "<script>var l=document.getElementById('l'),c=document.getElementById('c');"
+               "l.click();var r=[l.control===c,c.checked];c.click();r.push(c.checked);"
+               "c.disabled=true;l.click();r.push(c.checked);document.title=r.join()</script>"),"true,true,false,false");
+    oks("a second auto popover closes the first, manual ones persist and detach clears their state",
+        titled("<body><div id=a popover></div><div id=b popover=auto></div><div id=c popover=manual></div>"
+               "<script>var x=document.getElementById('a'),y=document.getElementById('b'),z=document.getElementById('c');"
+               "function count(){return document.querySelectorAll(':popover-open').length}"
+               "x.showPopover();z.showPopover();var r=[count()];y.showPopover();r.push(count(),x.matches(':popover-open'));"
+               "z.remove();document.body.appendChild(z);r.push(count());y.removeAttribute('popover');r.push(count());"
+               "document.title=r.join()</script>"),"2,2,false,1,0");
+    oks("cancelled popover entrance stays closed and non-popover calls throw",
+        titled("<body><div id=panel popover></div><script>var p=document.getElementById('panel');"
+               "p.addEventListener('beforetoggle',function(e){e.preventDefault()});var r=[p.togglePopover()];"
+               "try{document.body.showPopover()}catch(e){r.push(e.name)}document.title=r.join()</script>"),
+        "false,NotSupportedError");
+    oks("WebAssembly initialises a passive function range and copies overlapping slots in both directions",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,19,4,96,0,1,127,96,3,127,127,127,0,96"
+               ",0,0,96,1,127,1,127,3,8,7,0,0,1,1,2,0,3,4,5,1,112,1,4,8,7,33,8,1,116,1,0,1,97,0,0,1,98,0,1,1,105,0,2,1,9"
+               "9,0,3,1,100,0,4,1,115,0,5,1,102,0,6,9,22,3,1,0,2,0,1,7,112,1,210,0,11,6,0,65,3,11,112,1,208,112,11,10,57"
+               ",7,4,0,65,42,11,4,0,65,23,11,12,0,32,0,32,1,32,2,252,12,0,0,11,12,0,32,0,32,1,32,2,252,14,0,0,11,5,0,252"
+               ",13,0,11,5,0,252,16,0,11,7,0,32,0,17,0,0,11]),r=[];var m=new W.Module(b),e=new W.Instance(m).exports,t=e"
+               ".t;e.i(0,0,2);e.c(1,0,2);r.push(e.s(),e.f(0),e.f(1),e.f(2),t.get(2)===e.b,t.get(3)===null);e.c(0,1,2);r."
+               "push(e.f(1));t.grow(2);e.c(4,0,2);e.i(3,1,1);r.push(e.s(),e.f(3),e.f(4),e.f(5));document.title=r.join();"
+               "</script>"),
+        "4,42,42,23,true,true,23,6,23,42,23");
+    oks("WebAssembly checks table bounds before writing and drops elements per instance",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,19,4,96,0,1,127,96,3,127,127,127,0,96"
+               ",0,0,96,1,127,1,127,3,8,7,0,0,1,1,2,0,3,4,5,1,112,1,4,8,7,33,8,1,116,1,0,1,97,0,0,1,98,0,1,1,105,0,2,1,9"
+               "9,0,3,1,100,0,4,1,115,0,5,1,102,0,6,9,22,3,1,0,2,0,1,7,112,1,210,0,11,6,0,65,3,11,112,1,208,112,11,10,57"
+               ",7,4,0,65,42,11,4,0,65,23,11,12,0,32,0,32,1,32,2,252,12,0,0,11,12,0,32,0,32,1,32,2,252,14,0,0,11,5,0,252"
+               ",13,0,11,5,0,252,16,0,11,7,0,32,0,17,0,0,11]),r=[];var m=new W.Module(b),e=new "
+               "W.Instance(m).exports,t=e.t;function trap(fn){try{fn()}catch(x){r.push(x.name)}}e.i(0,0,2);trap(()=>e.c("
+               "3,1,2));trap(()=>e.i(2,1,2));r.push(t.get(3)===null,t.get(2)===null);e.d();e.d();e.i(4,0,0);trap(()=>e.i"
+               "(0,0,1));trap(()=>e.i(0,1,0));var z=new "
+               "W.Instance(m).exports;z.i(0,1,1);r.push(z.f(0),e.f(0));document.title=r.join();</script>"),
+        "RuntimeError,RuntimeError,true,true,RuntimeError,RuntimeError,23,42");
+    oks("WebAssembly shared tables invalidate cached local functions without losing foreign entries",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,19,4,96,0,1,127,96,3,127,127,127,0,96"
+               ",0,0,96,1,127,1,127,3,8,7,0,0,1,1,2,0,3,4,5,1,112,1,4,8,7,33,8,1,116,1,0,1,97,0,0,1,98,0,1,1,105,0,2,1,9"
+               "9,0,3,1,100,0,4,1,115,0,5,1,102,0,6,9,22,3,1,0,2,0,1,7,112,1,210,0,11,6,0,65,3,11,112,1,208,112,11,10,57"
+               ",7,4,0,65,42,11,4,0,65,23,11,12,0,32,0,32,1,32,2,252,12,0,0,11,12,0,32,0,32,1,32,2,252,14,0,0,11,5,0,252"
+               ",13,0,11,5,0,252,16,0,11,7,0,32,0,17,0,0,11]),r=[];var m=new W.Module(b),e=new "
+               "W.Instance(m).exports,t=e.t;e.i(0,0,2);var q=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,"
+               "0,0,0,1,19,4,96,0,1,127,96,3,127,127,127,0,96,0,0,96,1,127,1,127,2,10,1,1,101,1,116,1,112,1,4,8,3,8,7,0,"
+               "0,1,1,2,0,3,7,33,8,1,116,1,0,1,97,0,0,1,98,0,1,1,105,0,2,1,99,0,3,1,100,0,4,1,115,0,5,1,102,0,6,9,22,3,1"
+               ",0,2,0,1,7,112,1,210,0,11,6,0,65,3,11,112,1,208,112,11,10,57,7,4,0,65,42,11,4,0,65,23,11,12,0,32,0,32,1,"
+               "32,2,252,12,0,0,11,12,0,32,0,32,1,32,2,252,14,0,0,11,5,0,252,13,0,11,5,0,252,16,0,11,7,0,32,0,17,0,0,11]"
+               ")),{e:{t:t}}).exports;q.i(0,1,1);r.push(e.f(0),t.get(0)===q.b);q.c(2,0,2);r.push(t.get(2)===q.b,t.get(3)"
+               "===e.b);q.i(3,0,1);e.c(1,3,1);r.push(q.f(1),t.get(1)===q.a);document.title=r.join();</script>"),
+        "23,true,true,true,42,true");
+    oks("WebAssembly validates segment, table and function indices",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,19,4,96,0,1,127,96,3,127,127,127,0,96"
+               ",0,0,96,1,127,1,127,3,8,7,0,0,1,1,2,0,3,4,5,1,112,1,4,8,7,33,8,1,116,1,0,1,97,0,0,1,98,0,1,1,105,0,2,1,9"
+               "9,0,3,1,100,0,4,1,115,0,5,1,102,0,6,9,22,3,1,0,2,0,1,7,112,1,210,0,11,6,0,65,3,11,112,1,208,112,11,10,57"
+               ",7,4,0,65,42,11,4,0,65,23,11,12,0,32,0,32,1,32,2,252,12,0,0,11,12,0,32,0,32,1,32,2,252,14,0,0,11,5,0,252"
+               ",13,0,11,5,0,252,16,0,11,7,0,32,0,17,0,0,11]),r=[];var v=W.validate;r.push(v(b));b[128]=3;r.push(v(b));b"
+               "[128]=0;b[142]=1;r.push(v(b));b[142]=0;b[93]=7;r.push(v(b));b[93]=0;document.title=r.join();</script>"),
+        "true,false,false,false");
     oks("WebAssembly widening loads read exactly eight bytes and require a legal alignment",
         titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,"
                "5,3,1,0,1,7,5,1,1,102,0,0,10,13,1,11,0,32,0,253,1,3,0,253,27,0,11]);"

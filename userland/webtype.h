@@ -265,12 +265,14 @@ static inline int wt_cyr_width(unsigned cp) {
 }
 
 /* Advance in hundredths of an em. */
+static int wt_cell(unsigned cp);
 static int wk_index(unsigned cp);
 static int wth_mark(unsigned cp);
 static int wth_width(unsigned cp);
 static unsigned wk_voice(unsigned cp, unsigned mark);
 
 static inline int wt_units(unsigned cp) {
+    if (cp>=0x2500 && wt_cell(cp)) return 64;
     if ((cp>=0xe01 && cp<=0xe3a) || (cp>=0xe3f && cp<=0xe5b)) return wth_width(cp);
     if (cp>=0x3000 && wk_index(cp)!=-1) return 100;
     if ((cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) return 100;
@@ -278,6 +280,11 @@ static inline int wt_units(unsigned cp) {
     if (cp >= 0x386 && cp <= 0x3ce) return wt_greek_width(cp);
     if (wt_cyrillic(cp)) return wt_cyr_width(cp);
     switch (cp) {
+        case 0x2c8: case 0x2cc: case 0x2d0: case 0x2d1: return 26;
+        case 0x26a: return 35;
+        case 0x283: return 42;
+        case 0x251: case 0x252: case 0x254: case 0x259: case 0x25b:
+        case 0x25c: case 0x261: case 0x279: case 0x28a: case 0x28c: case 0x292: return 56;
         case 0x2039: case 0x203a: return 43;
         case 0x2303: case 0x2304: case 0x2315: case 0x25d0: case 0x22ee:
         case 0x2318: case 0x2325: case 0x21e7: case 0x23ce: case 0x232b: return 87;
@@ -479,6 +486,7 @@ static void wt_stroke(wt_tile *t, int x0, int y0, int x1, int y1, int width) {
 #include "webhangul.h"
 #include "webkana.h"
 #include "webthai.h"
+#include "webgrid.h"
 
 static void wt_mark(wt_tile *t, int x, int y, int mark, int p) {
     switch (mark) {
@@ -658,6 +666,34 @@ static void wt_greek_draw(wt_tile *t, unsigned cp, int pen) {
         case 0x3c9: WT_PATH(15,46,8,32,8,15,13,6,22,4,31,7,37,17,37,33,-1,37,17,43,7,52,4,61,6,66,15,66,32,59,46); break;
     }
 #undef WT_PATH
+}
+
+/* Pronunciation keys. Stress marks sit above or below the vowel,
+   length marks point inwards rather than using a punctuation colon. */
+static void wt_phonetic(wt_tile *t, unsigned cp, int pen) {
+#define PH(...) wt_path(t,pen,0,(const signed char[]){__VA_ARGS__,-2})
+    switch (cp) {
+        case 0x2c8: PH(13,74,13,53); break;
+        case 0x2cc: PH(13,6,13,-14); break;
+        case 0x2d0: case 0x2d1:
+            PH(7,45,19,45,13,35,7,45);
+            if (cp==0x2d0) PH(7,7,19,7,13,17,7,7);
+            break;
+        case 0x251: PH(47,48,47,4,-1,47,38,36,47,21,47,10,39,8,25,11,12,22,4,36,5,47,15); break;
+        case 0x252: PH(9,48,9,4,-1,9,38,20,47,35,47,46,39,48,25,45,12,34,4,20,5,9,15); break;
+        case 0x254: PH(10,42,21,48,34,47,44,40,48,27,45,13,35,5,21,4,10,10); break;
+        case 0x259: PH(10,42,23,48,36,46,45,37,47,24,8,24,10,14,17,6,29,4,41,9,47,24); break;
+        case 0x25b: PH(45,42,35,48,19,47,10,39,13,30,24,26,34,26,-1,24,26,12,22,8,13,16,5,33,4,46,10); break;
+        case 0x25c: PH(11,42,21,48,37,47,46,39,43,30,32,26,22,26,-1,32,26,44,22,48,13,40,5,23,4,10,10); break;
+        case 0x261: PH(47,48,47,0,42,-12,27,-17,12,-12,-1,47,38,36,47,21,47,10,39,8,25,11,12,22,4,36,5,47,15); break;
+        case 0x26a: PH(7,46,28,46,-1,17,46,17,4,-1,7,4,28,4); break;
+        case 0x279: PH(9,9,18,5,32,9,43,25,-1,43,4,43,47); break;
+        case 0x283: PH(36,68,27,69,21,62,21,-9,15,-16,6,-15); break;
+        case 0x28a: PH(17,47,9,47,8,23,12,11,21,4,34,4,44,11,48,23,47,47,39,47); break;
+        case 0x28c: PH(7,4,27,47,29,47,49,4); break;
+        case 0x292: PH(10,46,44,46,21,20,37,20,46,12,47,-2,39,-12,25,-16,10,-11); break;
+    }
+#undef PH
 }
 
 static void wt_symbol(wt_tile *t, unsigned cp, int p) {
@@ -892,6 +928,8 @@ static const face_glyph *wt_glyph_colour(const face_t *f, unsigned cp, const u8 
     else if ((cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) wh_draw(t,cp,f->bold);
     else if (cp>=0xe01 && cp<=0xe5b) wth_draw(t,cp,f->bold);
     else if (wk_index(cp)!=-1) wk_draw(t,cp,f->bold);
+    else if (cp>=0x250 && cp<=0x2d1) wt_phonetic(t,cp,f->bold ? 10 : 7);
+    else if (wt_cell(cp)) wt_draw_cell(t,cp);
     else wt_symbol(t,cp,f->bold ? 10 : 8);
     if (letter || mark >= 0) {
         int high = (latin >= 'A' && latin <= 'Z') || latin == 'l' || latin == 'h' ||

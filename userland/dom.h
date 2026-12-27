@@ -70,6 +70,9 @@ typedef struct {
 } dnode;
 
 typedef struct {
+    /* Open popovers belong to the document, not to the attributes a
+       script can read, clone or serialise. Entries are in opening order. */
+    int popover[32], pop_source[32], npop;
     dnode nodes[DOM_NODES];
     int   count;
     dattr attrs[DOM_ATTRS];
@@ -834,7 +837,7 @@ static inline void dom_parse_into(ddoc *d, const char *p, int len, int parent) {
 
 static inline void dom_parse(ddoc *d, const char *p, int len) {
     if (!d->arena) dom_use_arena(d, 0, 0);
-    d->count = 0; d->nattrs = 0; d->used = 0;
+    d->count = 0; d->nattrs = 0; d->used = 0; d->npop = 0;
     d->title = -1; d->overflowed = 0;
     d->root = d->body = d->head = -1;
     d->standards = 0;
@@ -874,6 +877,92 @@ static inline int dom_by_id(const ddoc *d, const char *id) {
         if (d->nodes[i].kind != DN_ELEMENT) continue;
         const char *v = dom_attr(d, i, "id");
         if (v && w_same(v, id)) return i;
+    }
+    return -1;
+}
+
+/* Labels often hold only a menu icon. The associated checkbox can
+   be CSS-hidden, so finding it must not depend on a painted field. */
+static inline int dom_labelable(const ddoc *d, int i) {
+    if (i<0 || d->nodes[i].kind!=DN_ELEMENT) return 0;
+    int tag=d->nodes[i].tag;
+    if (tag==T_INPUT) {
+        const char *type=dom_attr(d,i,"type");
+        return !type || !w_same_fold(type,"hidden");
+    }
+    return tag==T_BUTTON || tag==T_SELECT || tag==T_TEXTAREA;
+}
+
+static inline int dom_label_control(const ddoc *d, int label) {
+    const char *id=dom_attr(d,label,"for");
+    if (id) {
+        if (!*id) return -1;
+        for (int i=d->root; i>=0; i=dom_next(d,i,d->root)) {
+            const char *v=d->nodes[i].kind==DN_ELEMENT?dom_attr(d,i,"id"):0;
+            if (v && w_same(v,id)) return dom_labelable(d,i)?i:-1;
+        }
+    } else {
+        for (int i=d->nodes[label].first; i>=0; i=dom_next(d,i,label))
+            if (dom_labelable(d,i)) return i;
+    }
+    return -1;
+}
+
+static inline int dom_label_target(const ddoc *d, int node) {
+    for (int i=node; i>=0; i=d->nodes[i].parent) {
+        if (d->nodes[i].kind!=DN_ELEMENT) continue;
+        int tag=d->nodes[i].tag;
+        if (tag==T_LABEL) {
+            int ctl=dom_label_control(d,i);
+            return ctl>=0 && !dom_attr(d,ctl,"disabled")?ctl:-1;
+        }
+        if (tag==T_A || dom_labelable(d,i)) break;
+    }
+    return -1;
+}
+
+static inline int dom_pop_slot(const ddoc *d, int el) {
+    for (int i=d->npop-1; i>=0; i--) if (d->popover[i]==el) return i;
+    return -1;
+}
+
+static inline int dom_pop_open(const ddoc *d, int el) {
+    return d->npop && dom_pop_slot(d,el)>=0 && dom_attr(d,el,"popover");
+}
+
+static inline int dom_pop_set(ddoc *d, int el, int show) {
+    int slot=dom_pop_slot(d,el);
+    if (!show && slot>=0) {
+        for (int i=slot+1; i<d->npop; i++) {
+            d->popover[i-1]=d->popover[i];
+            d->pop_source[i-1]=d->pop_source[i];
+        }
+        d->npop--;
+        return 1;
+    }
+    if (show && slot<0 && d->npop<32 && dom_attr(d,el,"popover")) {
+        d->pop_source[d->npop]=-1;
+        d->popover[d->npop++]=el;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int dom_pop_auto(const ddoc *d, int el) {
+    const char *v=dom_attr(d,el,"popover");
+    return v && (!*v || w_same_fold(v,"auto") || w_same_fold(v,"hint"));
+}
+
+static inline int dom_pop_target(const ddoc *d, int node, int *action) {
+    for (int i=node; i>=0; i=d->nodes[i].parent) {
+        int tag=d->nodes[i].tag;
+        if (tag!=T_BUTTON && tag!=T_INPUT) continue;
+        const char *id=dom_attr(d,i,"popovertarget"), *v=dom_attr(d,i,"popovertargetaction");
+        if (!id || !*id || dom_attr(d,i,"disabled")) return -1;
+        int el=dom_by_id(d,id);
+        if (el<0 || !dom_attr(d,el,"popover")) return -1;
+        *action=v && w_same_fold(v,"show")?1:v && w_same_fold(v,"hide")?0:!dom_pop_open(d,el);
+        return el;
     }
     return -1;
 }
@@ -1053,6 +1142,11 @@ static inline int dom_flat(ddoc *out, const ddoc *d, const int *hosts, const int
     out->count = d->count;
     for (int i = 0; i < d->nattrs; i++) out->attrs[i] = d->attrs[i];
     out->nattrs = d->nattrs;
+    out->npop = d->npop;
+    for (int i=0; i<d->npop; i++) {
+        out->popover[i] = d->popover[i];
+        out->pop_source[i] = d->pop_source[i];
+    }
     out->arena = d->arena;
     out->arena_cap = d->arena_cap;
     out->used = d->used;

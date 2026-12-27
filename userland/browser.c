@@ -3140,12 +3140,40 @@ static void restyle_changed(void);
 
 static int style_in_drawn(const ddoc *d, int node, cstyle *out);
 
+static unsigned page_loads;      /* moved on by every page built (build) */
 static int computed_style(int node, cstyle *out) {
     if (node < 0 || node >= doc.count || doc.nodes[node].kind != DN_ELEMENT) return 0;
-    /* From the page as it is drawn, so that one in a shadow tree has its
-       tree's rules and inherits from where it is shown. */
+    /* An animation often reads ten properties of one element in a row.
+       Reuse the last cascade only while its arena, rules and selector
+       inputs are unchanged. The generation also changes on layout and
+       pseudo-element queries. Never carry the result across page loads. */
+    static struct {
+        cstyle style;
+        const char *arena;
+        unsigned dom, css, generation, load_id;
+        int node, width, height, root, hover, focus, scope;
+    } cache;
+    unsigned dv=jsdom_dom_version(), cv=jsdom_css_version();
+    if (cache.arena && cache.arena==doc.arena && cache.generation==lay_gen && cache.load_id==page_loads &&
+        cache.dom==dv && cache.css==cv && cache.node==node && cache.width==css_view_w &&
+        cache.height==css_view_h && cache.root==root_px && cache.hover==match.hover &&
+        cache.focus==match.focus && cache.scope==match.scope) {
+        lay_cs(out,&cache.style);
+        return 1;
+    }
     sheets_follow_if_changed();
-    return style_in_drawn(page_drawn(0), node, out);
+    /* Only shadow trees change the ancestors used for inheritance.
+       Generated ::before and ::after boxes have no place in the source
+       tree. Rebuilding all of them on every style mutation is expensive. */
+    trees_gather();
+    const ddoc *tree=trees_n?page_drawn(0):&doc;
+    if (!style_in_drawn(tree,node,out)) return 0;
+    cache.arena=doc.arena; cache.load_id=page_loads;
+    cache.generation=lay_gen; cache.dom=dv; cache.css=cv; cache.node=node;
+    cache.width=css_view_w; cache.height=css_view_h; cache.root=root_px;
+    cache.hover=match.hover; cache.focus=match.focus; cache.scope=match.scope;
+    lay_cs(&cache.style,out);
+    return 1;
 }
 
 /* An element's ::before (pe 1) or ::after (2), for getComputedStyle with a
@@ -3362,7 +3390,6 @@ static void title_take(void) {
     }
 }
 
-static unsigned page_loads;      /* moved on by every page built (build) */
 
 /* Select an article from the words the user can already see. On a front
    page with many small articles, keep the main listing instead. The document
@@ -3417,7 +3444,9 @@ static void relayout(int width) {
     lay_hits_keep = hp == hit_print;
     hit_print = hp;
     if (reading && (reading > doc.count || reading > d->count || !pic_in_page(reading - 1))) reading = 0;
-    lay_static_intro = painting_preview || script_err[0];
+    /* Image work can trigger several layouts before an entrance script
+       resumes. Do not flash the heading off between these paints. */
+    lay_static_intro = painting_preview || script_err[0] || (scripts_ran && npic_wait);
     lay_reading = reading;
     lay_run(&page, d, &sheet, &index_, &match, inl, lay_sizes, nsizes,
             width, root_px + (reading ? 2 : 0));
@@ -4310,7 +4339,11 @@ static void build_document(const char *html, int len, int width, int want_sheets
 
     hover_node = -1;
     hover_n = 0;
+    /* Keep introductory text readable until the first real layout has
+       delivered dimensions to intersection and resize observers. */
+    painting_preview = loading_frame && scripts_ran;
     relayout(width);
+    painting_preview = 0;
     if (want_sheets) gather_backgrounds();
     find_item = -1;
     publish_text();
@@ -9485,6 +9518,10 @@ int main(int argc, char **argv) {
             field_sync();
             if (kept) {
                 dirty = 1;
+            } else if (k == 27 && doc.npop && jd_pop_dismiss(&doc,-1,1)) {
+                lay_hits_forget();
+                relayout(view_w - UI_PAD * 2);
+                dirty = 1;
             } else if (k == '\t') {
                 int at = tab_next(in.key_shift[ki]);
                 if (at >= 0 && (at < scroll || at > scroll + view_h - 40)) scroll = at - view_h / 3;
@@ -10149,6 +10186,33 @@ int main(int argc, char **argv) {
                 say("a script stopped: ", jsdom_error());
             }
             if (stop) in.released = 0;
+        }
+        if (in.released && !reading && !jsdom_live() && node_under>=0) {
+            int old=doc.npop;
+            int hit=jd_pop_click(&doc,node_under,1);
+            if (hit || old!=doc.npop) {
+                lay_hits_forget();
+                relayout(view_w - UI_PAD * 2);
+                dirty=1;
+            }
+            if (hit) in.released=0;
+        }
+        /* A label activates its control only after the original click has
+           bubbled without cancellation. Give the control its own cancellable
+           click, then use the ordinary focus, checked and change paths. */
+        if (in.released && !reading && node_under>=0) {
+            int ctl=dom_label_target(&doc,node_under);
+            if (ctl>=0) {
+                node_under=ctl;
+                if (jsdom_live()) {
+                    if (jsdom_click_with(ctl,dx,in.my-view_y,in.ctrl,in.shift) ||
+                        !jd_connected(ctl) || dom_attr(&doc,ctl,"disabled")) in.released=0;
+                    if (jsdom_changed()) {
+                        relayout(view_w - UI_PAD * 2);
+                        dirty=1;
+                    }
+                }
+            }
         }
         /* Native disclosure also works on pages with scripts disabled. */
         if (in.released && !reading && node_under >= 0) {
