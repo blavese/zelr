@@ -80,7 +80,7 @@ typedef struct {
     union { struct { unsigned char bt, br, bb, bl; }; u32 text_rgba; };
     unsigned char has_bg;
     unsigned char ofit;           /* LK_IMAGE: its object-fit (css.h, cstyle.obj_fit) */
-    short bgi;                    /* LK_BOX: its background picture in bgs, or -1 */
+    short bgi;                    /* Box background or text gradient in bgs, or -1 */
     unsigned short zc;            /* its stacking context, in zctx (lay_z_enter) */
     unsigned char zl;             /* and its layer there: ZL_BG, ZL_FLOW or ZL_POS */
     signed char ls;               /* LK_TEXT: letter-spacing, pixels after each letter */
@@ -359,6 +359,8 @@ typedef struct {
     int word_node;                /* the element the words being laid out are in */
     int list_depth;
     int list_count[LAY_DEPTH];
+    int cq_depth;
+    struct { const char *names; int width; } cq[LAY_DEPTH];
 
     /* What an absolutely positioned box is measured from.
      *
@@ -734,14 +736,27 @@ static inline int lay_word_w(const char *s, int n, int face, int ls) {
 
 /* Text does not need box colours or widths. Reuse those slots for the
    other shadow and the uncomposited ink, without enlarging the item list. */
+static inline void lay_gradient(lbg *b, const char *g, const cstyle *st, int root_px);
+
 static inline void lay_ink(lctx *L, litem *it, const cstyle *st, const char *s, int n) {
     it->color = css_ink(st);
     it->text_rgba = st->color | ((u32)st->ink_alpha << 24);
+    if (st->text_gradient) {
+        /* Keep the words readable even when the gradient table fills. */
+        if (L->out->nbgs < LAY_BGS) {
+            lbg *g = &L->out->bgs[L->out->nbgs];
+            g->url = -1;
+            g->nstops = 0;
+            lay_gradient(g, st->text_gradient, st, L->root_px);
+            if (g->nstops) it->bgi = (short)L->out->nbgs++;
+        }
+        it->text_rgba |= 0xff000000u;
+    }
     it->shadow = st->text_shadow[0];
     it->second_shadow = st->text_shadow[1];
     if (it->shadow.spread) it->shadow.rgba = it->text_rgba;
     if (it->second_shadow.spread) it->second_shadow.rgba = it->text_rgba;
-    if (st->ink_alpha >= 13 || ((it->shadow.rgba | it->second_shadow.rgba) >> 24))
+    if (st->text_gradient || st->ink_alpha >= 13 || ((it->shadow.rgba | it->second_shadow.rgba) >> 24))
         it->at = lay_put(L, s, n);
 }
 
@@ -1512,6 +1527,41 @@ static int lay_placeholder(const ddoc *d, int node) {
     return 0;
 }
 
+static inline void lay_container_push(lctx *L, const cstyle *s, int width) {
+    if (!s->container_width || L->cq_depth >= LAY_DEPTH) return;
+    L->cq[L->cq_depth].names = s->container_names;
+    L->cq[L->cq_depth++].width = width > 0 ? width : 0;
+}
+
+static inline int lay_container_named(const char *list, const char *name) {
+    while (list && *list) {
+        while (css_space(*list)) list++;
+        if (!*list || *list == '/') break;
+        int k = 0;
+        while (list[k] && !css_space(list[k]) && list[k] != '/') k++;
+        if (k == w_len(name)) {
+            int i = 0;
+            while (i < k && list[i] == name[i]) i++;
+            if (i == k) return 1;
+        }
+        list += k;
+    }
+    return 0;
+}
+
+static inline int lay_container_matches(const lctx *L, int index) {
+    while (index > 0) {
+        const css_container *q = &L->s->containers[index - 1];
+        int at = L->cq_depth - 1;
+        if (q->name >= 0)
+            while (at >= 0 && !lay_container_named(L->cq[at].names, L->s->text + q->name)) at--;
+        /* The nearest qualifying ancestor wins even if too narrow. */
+        if (at < 0 || L->cq[at].width < q->lo || L->cq[at].width > q->hi) return 0;
+        index = q->parent;
+    }
+    return 1;
+}
+
 static inline void lay_style(lctx *L, int el, const cstyle *parent,
                              cstyle *out, int pct_of) {
     if (el == L->pct_node) pct_of = L->pct_w;
@@ -1558,10 +1608,28 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
             rules = loose;
         }
     }
+    /* Selector hits can be shared between measurements. The assigned
+       width can change on the final pass, so filter after that cache and
+       before resolving any custom properties. */
+    int conditional = 0;
+    if (L->s->ncontainers) {
+        static int active[CSS_HITS];
+        int count = 0;
+        for (int i = 0; i < n; i++) {
+            int cq = L->s->rules[rules[i]].container;
+            if (cq) {
+                conditional = 1;
+                if (!lay_container_matches(L, cq)) continue;
+            }
+            active[count++] = rules[i];
+        }
+        rules = active;
+        n = count;
+    }
     /* The custom properties first, in the order the cascade applies them,
        worked out once per element for the chain it inherits. */
     int head = out->vars;
-    if (el >= 0 && el < DOM_NODES && lay_var_gen[el] == lay_gen && lay_var_in[el] == head) {
+    if (!conditional && el >= 0 && el < DOM_NODES && lay_var_gen[el] == lay_gen && lay_var_in[el] == head) {
         head = lay_var_out[el];
     } else {
         int h = head;
@@ -1579,7 +1647,7 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
                 const cdecl *dc = &L->s->decls[L->inl[el].at + k];
                 if (CSS_PROP(dc->prop) == P_CUSTOM) h = lay_var_push_own(h, head, L->s->text + dc->value);
             }
-        if (el >= 0 && el < DOM_NODES) {
+        if (!conditional && el >= 0 && el < DOM_NODES) {
             lay_var_gen[el] = lay_gen;
             lay_var_in[el] = head;
             lay_var_out[el] = h;
@@ -1602,6 +1670,8 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
        layer's display: flex had drawn it as a white bar over the page.
        (The order of layers is not turned round for them, as the standard
        has it.) Passed over when nothing matched says it. */
+    int old_cq_width = css_container_w;
+    css_container_w = L->cq_depth ? L->cq[L->cq_depth - 1].width : -1;
     L->saw_important = 0;
     for (int pass = 1; pass <= 2; pass++)
     for (int imp = 0; imp <= 1; imp++) {
@@ -1625,6 +1695,12 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
     }
     L->font_pass = 0;
     L->imp_pass = 0;
+    css_container_w = old_cq_width;
+    if (out->bg_clip_text && out->bg_grad) {
+        out->text_gradient = out->bg_grad;
+        out->bg_grad = 0;
+        out->has_bg = 0;
+    }
     if (out->op_hidden) out->visible = 0;
 
     if (lay_reading && out->display != D_NONE && out->visible) {
@@ -3224,7 +3300,7 @@ static int lay_measure(lctx *L, int node, const cstyle *parent, int avail,
     unsigned char sized = (unsigned char)(L->flex_sized == node);
     unsigned slot = ((unsigned)node * 2654435761u ^ (unsigned)avail * 40503u ^ sized) % LAY_MCACHE;
     lmcache *mc = &lay_mcache[slot];
-    if (mc->gen == lay_gen && mc->node == node && mc->avail == avail && mc->sized == sized) {
+    if (!L->cq_depth && mc->gen == lay_gen && mc->node == node && mc->avail == avail && mc->sized == sized) {
         if (sized) L->flex_sized = -1;
         *height = mc->h;
         return mc->right;
@@ -3297,7 +3373,7 @@ static int lay_measure(lctx *L, int node, const cstyle *parent, int avail,
     L->fl_seq = s_floats;
     L->fl_floor = s_floor;
 
-    mc->gen = lay_gen; mc->node = node; mc->avail = avail; mc->sized = sized;
+    mc->gen = L->cq_depth ? 0 : lay_gen; mc->node = node; mc->avail = avail; mc->sized = sized;
     mc->right = right; mc->h = *height;
     return right;
 }
@@ -3925,7 +4001,10 @@ static int lay_table_next(lctx *L, int table, const cstyle *tst, int at, int *ki
     }
     while (n >= 0) {
         if (d->nodes[n].kind != DN_ELEMENT) { n = lay_past(d, n, table); continue; }
-        if (d->nodes[n].tag == T_CAPTION) { n = lay_past(d, n, table); continue; }
+        if (d->nodes[n].tag == T_CAPTION || dom_other_is(d, n, "colgroup") || dom_other_is(d, n, "col")) {
+            n = lay_past(d, n, table);
+            continue;
+        }
         int disp = lay_display_of(L, n, tst);
         if (disp == D_NONE) { n = lay_past(d, n, table); continue; }
         if (disp == D_TABLE_ROW) { *kind = TR_ROW; return n; }
@@ -3980,6 +4059,81 @@ static void lay_row_style(lctx *L, int table, const cstyle *tst, int row, cstyle
     lay_cs(out, &up);
 }
 
+/* Fixed layout uses column hints, then the first visible row. Later
+   data has no say in the widths. In particular a long unbroken cell
+   must not shrink every other column as a page fills in asynchronously. */
+static int lay_fixed_columns(lctx *L, int table, const cstyle *tst, int avail, ltable *T) {
+    const ddoc *d = L->d;
+    int n = 0, spacing = T->spacing;
+    for (int i = 0; i < LAY_TCOLS; i++) T->col_w[i] = -1;
+    for (int group = d->nodes[table].first; group >= 0 && n < LAY_TCOLS; group = d->nodes[group].next) {
+        int grouped = dom_other_is(d, group, "colgroup");
+        if (!grouped && !dom_other_is(d, group, "col")) continue;
+        cstyle gs;
+        lay_style(L, group, tst, &gs, avail);
+        int before = n;
+        if (grouped) {
+            for (int c = d->nodes[group].first; c >= 0 && n < LAY_TCOLS; c = d->nodes[c].next) {
+                if (!dom_other_is(d, c, "col")) continue;
+                cstyle cs;
+                lay_style(L, c, &gs, &cs, avail);
+                int span = lay_span_attr(d, c, "span", LAY_TCOLS - n);
+                for (int k = 0; k < span; k++) T->col_w[n++] = cs.width >= 0 ? cs.width : gs.width;
+            }
+        }
+        if (n == before) {
+            int span = lay_span_attr(d, group, "span", LAY_TCOLS - n);
+            for (int k = 0; k < span; k++) T->col_w[n++] = gs.width;
+        }
+    }
+    int kind = 0;
+    for (int row = lay_table_next(L, table, tst, -1, &kind); row >= 0;
+         row = lay_table_next(L, table, tst, row, &kind)) {
+        if (kind == TR_BLOCK) continue;
+        cstyle rst;
+        lay_row_style(L, table, tst, kind == TR_ROW ? row : d->nodes[row].parent, &rst);
+        int col = 0;
+        for (int cell = lay_row_cell(L, row, kind, &rst, -1); cell >= 0 && col < LAY_TCOLS;
+             cell = lay_row_cell(L, row, kind, &rst, cell)) {
+            int span = lay_span_attr(d, cell, "colspan", LAY_TCOLS - col);
+            cstyle cs;
+            lay_style(L, cell, &rst, &cs, avail);
+            if (cs.width >= 0) {
+                int left = cs.width + (cs.border_box ? 0 : cs.bl + cs.br + cs.pl + cs.pr) - (span-1)*spacing;
+                int free = 0;
+                for (int k = col; k < col+span; k++)
+                    if (T->col_w[k] >= 0) left -= T->col_w[k]; else free++;
+                if (left < 0) left = 0;
+                for (int k = col; k < col+span; k++) if (T->col_w[k] < 0) {
+                    T->col_w[k] = left / free--;
+                    left -= T->col_w[k];
+                }
+            }
+            col += span;
+        }
+        if (col > n) n = col;
+        if (col) break;
+    }
+    if (!n) return 0;
+    int used = (n+1)*spacing, free = 0;
+    for (int k = 0; k < n; k++) {
+        if (T->col_w[k] < 0) free++;
+        else used += T->col_w[k];
+    }
+    int left = avail > used ? avail - used : 0;
+    int count = free ? free : n;
+    for (int k = 0; k < n; k++) {
+        if (free && T->col_w[k] >= 0) continue;
+        int extra = left / count--;
+        left -= extra;
+        T->col_w[k] = (free ? 0 : T->col_w[k]) + extra;
+        used += extra;
+    }
+    T->ncols = n;
+    T->width = used;
+    return 1;
+}
+
 /* The columns: how many, and how wide. `avail` is the room inside the
    table's own padding and border; `fill` says the table was given a width
    and fills it rather than shrinking to its columns. */
@@ -3991,6 +4145,7 @@ static void lay_table_plan(lctx *L, int table, const cstyle *tst, int avail, int
     T->collapse = tst->collapse;
     T->ncols = 0;
     T->width = 0;
+    if (fill && tst->table_fixed && lay_fixed_columns(L, table, tst, avail, T)) return;
 
     int mn[LAY_TCOLS], mx[LAY_TCOLS], fixed[LAY_TCOLS], busy[LAY_TCOLS];
     for (int c = 0; c < LAY_TCOLS; c++) { mn[c] = mx[c] = busy[c] = 0; fixed[c] = -1; }
@@ -4547,6 +4702,10 @@ static void lay_grid_share(int cw, int gap, int n, const int *kind, const int *v
         }
         if (!again) break;
     }
+    /* Round shared edges, not every column separately. Otherwise two
+       nested 24-column grids can lose dozens of pixels at their ends. */
+    long long edge = 0;
+    int previous = 0;
     for (int i = 0; i < n; i++) {
         if (kind[i] == GT_EMPTY) { width[i] = 0; continue; }
         if (kind[i] == GT_PX) width[i] = val[i];
@@ -4554,7 +4713,10 @@ static void lay_grid_share(int cw, int gap, int n, const int *kind, const int *v
         else if (kind[i] == GT_CAP) width[i] = cap[i];
         else if (held[i] || frs <= 0) width[i] = base[i];
         else {
-            width[i] = left > 0 ? (int)((long long)left * val[i] / frs) : 0;
+            if (left > 0) edge += (long long)left * val[i];
+            int end = (int)(edge / frs);
+            width[i] = end - previous;
+            previous = end;
             if (width[i] < base[i]) width[i] = base[i];
         }
         if (width[i] < 1) width[i] = 1;
@@ -5731,6 +5893,8 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
        in one column as wide as a column, and dealt into the columns after
        (below, lay_columns). As many as the width allows when a width is
        given, no more than the count; the gap is the column gap, or 1em. */
+    int saved_cq = L->cq_depth;
+    lay_container_push(L, &st, cw);
     int ncol = 1, colgap = 0, col_top = *y;
     if (!L->measuring && (st.col_n > 1 || st.col_w > 0) && !is_table && st.display != D_FLEX
         && st.display != D_INLINE_FLEX && st.display != D_GRID) {
@@ -6234,6 +6398,7 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
         bg->radius = (unsigned char)(st.radius > 40 ? 40 : st.radius);
     }
     L->box_node = node;
+    L->cq_depth = saved_cq;
     L->box_w = shrunk >= 0 ? shrunk : box_w;
     L->box_h = box_h;
 
@@ -6363,6 +6528,7 @@ static int lay_generated(ddoc *out, const csheet *s, const cindex *x, const cmat
             const char *val = 0;
             for (int i = 0; i < nh; i++) {
                 const crule *r = &s->rules[hits[i].rule];
+                if (r->container) continue; /* generated before box sizes are known */
                 for (int k = 0; k < r->decl_n; k++) {
                     const cdecl *dc = &s->decls[r->decl_at + k];
                     if (CSS_PROP(dc->prop) == P_CONTENT) val = s->text + dc->value;
@@ -6509,6 +6675,7 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
     L.line_top = 0; L.line_h = 0; L.line_base = 0;
     L.line_left = 0; L.line_width = width; L.align = A_LEFT;
     L.list_depth = 0;
+    L.cq_depth = 0;
     for (int i = 0; i < LAY_DEPTH; i++) L.list_count[i] = 0;
 
     /* With nothing positioned above it, an absolutely positioned box is

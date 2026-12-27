@@ -2829,6 +2829,19 @@ int main(void) {
                "document.title = [a[1], a[3], b[3], p[0], p[3], p[5], p[7], made.width, made.data.length, bad].join(' ');"
                "</script>"),
         "255 255 0 9 200 7 100 3 24 TypeError");
+    oks("SVG class and link strings retain identity and track attribute edits",
+        titled("<body><div id=plain class=html></div><svg id=icon class=start></svg><script>"
+               "var iconNode=document.getElementById('icon'),cls=iconNode.className;"
+               "var use=document.createElementNS('http://www.w3.org/2000/svg','use');"
+               "var checks=[cls instanceof SVGAnimatedString,cls===iconNode.className,cls.baseVal,"
+               "document.getElementById('plain').className,use instanceof SVGUseElement];"
+               "cls.baseVal='fresh';checks.push(iconNode.classList.contains('fresh'),cls.animVal);"
+               "iconNode.setAttribute('class','changed');checks.push(cls.baseVal);"
+               "use.setAttribute('xlink:href','#one');var link=use.href;checks.push(link.animVal);"
+               "use.setAttribute('href','#two');checks.push(link.baseVal);link.baseVal='#three';"
+               "checks.push(use.getAttribute('href'),use.getAttribute('xlink:href'));"
+               "document.title=checks.join(' ');</script>"),
+        "true true start html true true fresh changed #one #two #three #one");
     oks("named elements follow the connected tree and leave existing globals alone",
         titled("<body><canvas id=field></canvas><b id=location></b><p id=toString></p><script>"
                "var cv=document.getElementById('field');var a=[field===cv,window.field===cv,'field' in window,"
@@ -2846,6 +2859,17 @@ int main(void) {
                "item.matches(':has(~ input:required)'),item.matches(':has(input)'),"
                "document.querySelectorAll('main:has(> div) span').length].join(' ');</script>"),
         "true false true true false true false 1");
+    oks("queries retry nested ancestors and siblings, and relative paths try all branches",
+        titled("<body><main><div class=wrap><div class=wrap><b>OK</b></div></div>"
+               "<section></section><section><a href='/'>Read</a></section></main>"
+               "<aside></aside><i></i><i></i><em>OK</em><script>"
+               "document.title=[document.querySelector('main > .wrap b').textContent,"
+               "document.querySelector('aside + i ~ em').textContent,"
+               "document.querySelector('main').matches(':has(> header, > section > a[href])'),"
+               "document.querySelector('main').matches(':has(> section + section a)'),"
+               "document.querySelector('main').matches(':has(section em)'),"
+               "CSS.supports('selector(:has(> div >))')].join(' ');</script>"),
+        "OK OK true true false false");
     oks("scope stays on the query root and focus follows controls",
         titled("<body><div id=area><input id=entry required><div><input></div></div><input type=hidden>"
                "<script>var box=document.getElementById('area'),e=document.getElementById('entry');e.focus();"
@@ -3008,7 +3032,7 @@ int main(void) {
     oks("CSS.supports probes actual relative selector syntax without adding rules",
         titled("<script>document.title = [CSS.supports('selector(section:has(> b))'),"
                " CSS.supports('selector(:has(> div > b))'),CSS.supports('selector(:unsupported)')].join(' ');</script>"),
-        "true false false");
+        "true true false");
     oks("CSS.supports says what @supports would, and CSS.escape writes an identifier",
         titled("<script>document.title = [CSS.supports('display', 'flex'), CSS.supports('display: grid'),"
                " CSS.escape('1a b')].join(' ');</script>"),

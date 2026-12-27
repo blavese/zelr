@@ -19,7 +19,13 @@ main { background: #b45309; width: 100%; height: 112px }
     @media (orientation: portrait) { main { background: #572b91 } }
   }
 }
-</style><main>Resize test</main>"""
+#grid { display:grid; grid-template-columns:1fr 1fr }
+article { container:card / inline-size }
+#indicator { height:54px; background:#cf4567 }
+@container card (min-width:355px) { #indicator { background:#226bba } }
+@container card (width >= 500px) { #indicator { background:#11705b } }
+</style><main>Resize test</main>
+<div id="grid"><article><div id="indicator"></div></article><article>Second column</article></div>"""
 COMPACT, WIDE, TALL = (180,83,9), (22,122,96), (87,43,145)
 
 
@@ -46,10 +52,13 @@ def main():
             def check(label, colour, chord=None):
                 if chord:
                     mon.send("sendkey "+chord, settle=0.45)
+                card = {COMPACT: (34,107,186), WIDE: (17,112,91), TALL: (207,69,103)}[colour]
+
                 def matches(w, h, pixels):
                     if (w,h)!=(1280,800):
                         return False
-                    return count_in(pixels,w,(0,40,w,400),colour)>36000
+                    return (count_in(pixels,w,(0,40,w,400),colour)>36000
+                            and count_in(pixels,w,(0,40,w,540),card)>9500)
                 _, _, _, shot, ok = mon.wait_screen("responsive-"+label, matches, timeout=16)
                 if not ok:
                     print(vm.serial()[mark:][-800:])

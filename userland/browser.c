@@ -723,14 +723,64 @@ static radial_box radial_geometry(const lbg *g, int w, int h) {
     return (radial_box){x, y, rx > 0 ? 1/rx : 0, ry > 0 ? 1/ry : 0};
 }
 
+/* Use the same stops, angles, radial geometry and alpha blending for
+   backgrounds and for individual covered pixels of a glyph. */
+typedef struct { int w, h, sn, cs; long long len; radial_box radial; } gradient_box;
+
+static gradient_box gradient_geometry(const lbg *g, int bw, int bh) {
+    int sn = sin65536(g->angle), cs = sin65536(g->angle + 90);
+    long long len = ((long long)bw * (sn < 0 ? -sn : sn) + (long long)bh * (cs < 0 ? -cs : cs)) >> 16;
+    if (len < 1) len = 1;
+    radial_box r = {0};
+    if (g->radial) r = radial_geometry(g, bw, bh);
+    return (gradient_box){bw, bh, sn, cs, len, r};
+}
+
+static inline u32 gradient_pixel(const gradient_box *box, const lbg *g, int col, int row, u32 under) {
+    int n = g->nstops, bw = box->w, bh = box->h, sn = box->sn, cs = box->cs;
+    long long len = box->len, yy = 2LL * row + 1 - bh;
+    radial_box r = box->radial;
+    float ry = (row+0.5f-r.cy)*r.inv_y;
+    long long t;
+    if (g->radial) {
+        float rx = (col+0.5f-r.cx)*r.inv_x;
+        float d2 = rx*rx + ry*ry;
+        t = d2 >= 1 || !r.inv_x || !r.inv_y ? 10000 : (int)(sv_sqrt(d2)*10000);
+    } else {
+        long long xx = 2LL * col + 1 - bw;
+        long long along = (xx * sn - yy * cs) >> 16;
+        t = 5000 + along * 5000 / len;
+    }
+    if (t < 0) t = 0;
+    if (t > 10000) t = 10000;
+    int k = 0;
+    while (k < n - 1 && t > g->stop_p[k + 1] * 100) k++;
+    int p0 = g->stop_p[k] * 100, p1 = k < n - 1 ? g->stop_p[k + 1] * 100 : p0;
+    int f = p1 > p0 ? (int)((t - p0) * 256 / (p1 - p0)) : 0;
+    if (f < 0) f = 0;
+    if (f > 256) f = 256;
+    int k1 = k < n - 1 ? k + 1 : k;
+    u32 c0 = g->stop_c[k], c1 = g->stop_c[k1];
+    int a0 = g->stop_a[k], a1 = g->stop_a[k1];
+    int al = (a0 * (256 - f) + a1 * f) >> 8;
+    if (!al) return under;
+    /* premultiplied, so a stop that is clear adds no colour of its own */
+    int pr = ((int)((c0 >> 16) & 255) * a0 * (256 - f) + (int)((c1 >> 16) & 255) * a1 * f) >> 8;
+    int pg = ((int)((c0 >> 8) & 255) * a0 * (256 - f) + (int)((c1 >> 8) & 255) * a1 * f) >> 8;
+    int pb = ((int)(c0 & 255) * a0 * (256 - f) + (int)(c1 & 255) * a1 * f) >> 8;
+    int back = 255 - al;
+    int r2 = (pr + (int)((under >> 16) & 255) * back) / 255;
+    int g2 = (pg + (int)((under >> 8) & 255) * back) / 255;
+    int b2 = (pb + (int)(under & 255) * back) / 255;
+    return ((u32)(r2 > 255 ? 255 : r2) << 16) | ((u32)(g2 > 255 ? 255 : g2) << 8)
+       | (u32)(b2 > 255 ? 255 : b2);
+}
+
 /* Sample at pixel centres, clipping before the loops so a very large
    background costs only the visible part of the viewport. */
 static void draw_gradient(surface *s, const litem *it, const lbg *g, int x, int sy, int ox, int oy, int vw, int vh) {
     int bw = it->w, bh = it->h;
-    int sn = sin65536(g->angle), cs = sin65536(g->angle + 90);
-    long long len = ((long long)bw * (sn < 0 ? -sn : sn) + (long long)bh * (cs < 0 ? -cs : cs)) >> 16;
-    if (len < 1) len = 1;
-    int n = g->nstops;
+    gradient_box box = gradient_geometry(g, bw, bh);
     int left = ox < 0 ? 0 : ox, top = oy < 0 ? 0 : oy;
     int right = ox+vw > s->w ? s->w : ox+vw;
     int bottom = oy+vh > s->h ? s->h : oy+vh;
@@ -738,50 +788,13 @@ static void draw_gradient(surface *s, const litem *it, const lbg *g, int x, int 
         (long long)x+bw <= left || (long long)sy+bh <= top) return;
     int first = x < left ? left-x : 0, last = bw < right-x ? bw : right-x;
     int end = bh < bottom-sy ? bh : bottom-sy;
-    radial_box r = {0};
-    if (g->radial) r = radial_geometry(g, bw, bh);
     for (int row = sy < top ? top-sy : 0; row < end; row++) {
         int dy = sy + row;
         int inset = web_inset(row, bw, bh, it->radius);
         int limit = last < bw-inset ? last : bw-inset;
-        long long yy = 2LL * row + 1 - bh;
-        float ry = (row+0.5f-r.cy)*r.inv_y;
         for (int col = first > inset ? first : inset; col < limit; col++) {
-            int dx = x + col;
-            long long t;
-            if (g->radial) {
-                float rx = (col+0.5f-r.cx)*r.inv_x;
-                float d2 = rx*rx + ry*ry;
-                t = d2 >= 1 || !r.inv_x || !r.inv_y ? 10000 : (int)(sv_sqrt(d2)*10000);
-            } else {
-                long long xx = 2LL * col + 1 - bw;
-                long long along = (xx * sn - yy * cs) >> 16;
-                t = 5000 + along * 5000 / len;
-            }
-            if (t < 0) t = 0;
-            if (t > 10000) t = 10000;
-            int k = 0;
-            while (k < n - 1 && t > g->stop_p[k + 1] * 100) k++;
-            int p0 = g->stop_p[k] * 100, p1 = k < n - 1 ? g->stop_p[k + 1] * 100 : p0;
-            int f = p1 > p0 ? (int)((t - p0) * 256 / (p1 - p0)) : 0;
-            if (f < 0) f = 0;
-            if (f > 256) f = 256;
-            int k1 = k < n - 1 ? k + 1 : k;
-            u32 c0 = g->stop_c[k], c1 = g->stop_c[k1];
-            int a0 = g->stop_a[k], a1 = g->stop_a[k1];
-            int al = (a0 * (256 - f) + a1 * f) >> 8;
-            if (!al) continue;
-            /* premultiplied, so a stop that is clear adds no colour of its own */
-            int pr = ((int)((c0 >> 16) & 255) * a0 * (256 - f) + (int)((c1 >> 16) & 255) * a1 * f) >> 8;
-            int pg = ((int)((c0 >> 8) & 255) * a0 * (256 - f) + (int)((c1 >> 8) & 255) * a1 * f) >> 8;
-            int pb = ((int)(c0 & 255) * a0 * (256 - f) + (int)(c1 & 255) * a1 * f) >> 8;
-            u32 *d = &s->px[(u32)dy * s->w + dx];
-            int back = 255 - al;
-            int r2 = (pr + (int)((*d >> 16) & 255) * back) / 255;
-            int g2 = (pg + (int)((*d >> 8) & 255) * back) / 255;
-            int b2 = (pb + (int)(*d & 255) * back) / 255;
-            *d = ((u32)(r2 > 255 ? 255 : r2) << 16) | ((u32)(g2 > 255 ? 255 : g2) << 8)
-               | (u32)(b2 > 255 ? 255 : b2);
+            u32 *d = &s->px[(u32)dy * s->w + x + col];
+            *d = gradient_pixel(&box, g, col, row, *d);
         }
     }
 }
@@ -1703,41 +1716,7 @@ static const char *why_heading(int rc) {
    and re-parsing the same declarations on every frame of a window drag is
    the difference between a reflow and a stutter. */
 static void inline_style_of(int i) {
-    {
-        inl[i].at = 0;
-        inl[i].n = 0;
-        if (doc.nodes[i].kind != DN_ELEMENT) return;
-        const char *st = dom_attr(&doc, i, "style");
-        if (!st || !*st) return;
-        int at = sheet.ndecls;
-        /* The same reader as a block between braces, given a run with no
-           braces around it. */
-        int p = 0, len = w_len(st);
-        while (p < len) {
-            while (p < len && css_space(st[p])) p++;
-            int ns = p;
-            while (p < len && st[p] != ':' && st[p] != ';') p++;
-            int nl = p - ns;
-            while (nl > 0 && css_space(st[ns + nl - 1])) nl--;
-            if (p >= len || st[p] != ':') {
-                while (p < len && st[p] != ';') p++;
-                if (p < len) p++;
-                continue;
-            }
-            p++;
-            int vs = p, depth = 0;
-            while (p < len) {
-                if (st[p] == '(') depth++;
-                else if (st[p] == ')') { if (depth) depth--; }
-                else if (!depth && st[p] == ';') break;
-                p++;
-            }
-            css_declare(&sheet, st + ns, nl, st + vs, p - vs);
-            if (p < len) p++;
-        }
-        inl[i].at = at;
-        inl[i].n = sheet.ndecls - at;
-    }
+    css_parse_inline(&sheet, &doc, i, &inl[i]);
 }
 
 static void gather_inline_styles(void) {
@@ -2010,7 +1989,7 @@ static int gather_linked_sheets(int *fetched, int *skipped) {
  * and one linked for another medium, and the page is told whether each
  * arrived (jsdom_link_loaded): webpack waits for that before it runs the
  * code the sheet came with. */
-typedef struct { int nrules, nsels, ndecls, nnegs, used, nlayers, overflowed; } sheet_mark_t;
+typedef struct { int nrules, nsels, ndecls, nnegs, ncontainers, used, nlayers, overflowed; } sheet_mark_t;
 static sheet_mark_t base_mark;
 static int base_decl_n[CSS_RULES];
 #define SOURCES_MAX 512
@@ -2276,6 +2255,7 @@ static void styles_base(void) {
     base_mark.nsels = sheet.nsels;
     base_mark.ndecls = sheet.ndecls;
     base_mark.nnegs = sheet.nnegs;
+    base_mark.ncontainers = sheet.ncontainers;
     base_mark.used = sheet.used;
     base_mark.nlayers = sheet.nlayers;
     base_mark.overflowed = sheet.overflowed;
@@ -2316,6 +2296,7 @@ static void sheets_remake(void) {
     sheet.nsels = base_mark.nsels;
     sheet.ndecls = base_mark.ndecls;
     sheet.nnegs = base_mark.nnegs;
+    sheet.ncontainers = base_mark.ncontainers;
     sheet.used = base_mark.used;
     sheet.nlayers = base_mark.nlayers;
     sheet.overflowed = base_mark.overflowed;
@@ -3108,6 +3089,7 @@ static int pseudo_style(int node, int pe, cstyle *out, char *content, int cap) {
     const char *val = "";
     for (int i = 0; i < nh; i++) {
         const crule *r = &sheet.rules[hits[i].rule];
+        if (r->container) continue;
         for (int k = 0; k < r->decl_n; k++) {
             const cdecl *dc = &sheet.decls[r->decl_at + k];
             if (CSS_PROP(dc->prop) == P_CONTENT) val = sheet.text + dc->value;
@@ -3157,6 +3139,16 @@ static int style_in_drawn(const ddoc *d, int node, cstyle *out) {
     cstyle *cur = &a, *next = &b;
     for (int i = n - 1; i >= 0; i--) {
         lay_style(&L, chain[i], cur, next, width);
+        if ((sheet.ncontainers || next->container_width) && next->display != D_INLINE && next->display != D_CONTENTS) {
+            int frame = next->pl + next->pr + next->bl + next->br;
+            int margin = (next->ml == CSS_AUTO_OFF ? 0 : next->ml) + (next->mr == CSS_AUTO_OFF ? 0 : next->mr);
+            int w = next->width >= 0 ? next->width - (next->border_box ? frame : 0)
+                                     : width - frame - margin;
+            int max = next->max_width - (next->border_box ? frame : 0);
+            if (next->max_width >= 0 && w > max) w = max;
+            width = w > 0 ? w : 0;
+            lay_container_push(&L, next, width);
+        }
         if (i == n - 1 && next->font_px > 0) L.root_px = next->font_px;   /* a rem, as lay_run has it */
         cstyle *t = cur; cur = next; next = t;
     }
@@ -5939,7 +5931,12 @@ static void glyph_blur(u8 *mask, int w, int h, int r) {
     }
 }
 
-static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int which, int spacing, int blur) {
+static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int which, int spacing,
+                      int blur, const litem *gradient_text) {
+    const lbg *gradient = gradient_text ? &page.bgs[gradient_text->bgi] : 0;
+    gradient_box box;
+    int left = x;
+    if (gradient) box = gradient_geometry(gradient, gradient_text->w, gradient_text->h);
     int alpha = rgba >> 24;
     if (!alpha) return;
     u32 fg = rgba & 0xffffff;
@@ -5974,14 +5971,15 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
                 if (!a || sx < 0 || sx >= s->w) continue;
                 if (alpha != 255) a = (a*alpha+127)/255;
                 u32 *slot = &s->px[(u32)sy*s->w+sx];
-                *slot = a == 255 ? fg : mix(*slot, fg, a);
+                u32 ink = gradient ? gradient_pixel(&box, gradient, sx-left, sy-y, *slot) : fg;
+                *slot = a == 255 ? ink : mix(*slot, ink, a);
             }
         }
     }
 }
 
 static void tface_draw_sp(surface *s, int x, int y, const char *str, u32 fg, int which, int spacing) {
-    glyph_run(s, x, y, str, fg | 0xff000000u, which, spacing, 0);
+    glyph_run(s, x, y, str, fg | 0xff000000u, which, spacing, 0, 0);
 }
 
 /* A player from another site, where the frame would be: dark, a play mark,
@@ -6531,12 +6529,14 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         if (it->link >= 0 && it->link == over_link) col = 0x0842A0;
 
         cshadow back = it->second_shadow, front = it->shadow;
-        if (back.rgba >> 24) glyph_run(s, x+back.x, sy+back.y, str, back.rgba, it->face, it->ls, back.blur);
-        if (front.rgba >> 24) glyph_run(s, x+front.x, sy+front.y, str, front.rgba, it->face, it->ls, front.blur);
+        if (back.rgba >> 24) glyph_run(s, x+back.x, sy+back.y, str, back.rgba, it->face, it->ls, back.blur, 0);
+        if (front.rgba >> 24) glyph_run(s, x+front.x, sy+front.y, str, front.rgba, it->face, it->ls, front.blur, 0);
         if (!(it->text_rgba >> 24)) continue;
-        if ((it->text_rgba >> 24) == 255 || col != it->color)
+        if (it->kind == LK_TEXT && it->bgi >= 0 && col == it->color)
+            glyph_run(s, x, sy, str, it->text_rgba, it->face, it->ls, 0, it);
+        else if ((it->text_rgba >> 24) == 255 || col != it->color)
             tface_draw_sp(s, x, sy, str, col, it->face, it->ls);
-        else glyph_run(s, x, sy, str, it->text_rgba, it->face, it->ls, 0);
+        else glyph_run(s, x, sy, str, it->text_rgba, it->face, it->ls, 0, 0);
 
         if (it->under || (it->link >= 0 && it->link == over_link)) {
             /* Carried across the space to the next word when that word is

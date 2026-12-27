@@ -89,7 +89,7 @@ static void lay_again(int width) {
         }
     }
 
-    for (int i = 0; i < doc.count; i++) { inl[i].at = 0; inl[i].n = 0; }
+    for (int i = 0; i < doc.count; i++) css_parse_inline(&sheet, &doc, i, &inl[i]);
     css_index(&sheet, &index_);
     match.hover = hover_id ? dom_by_id(&doc, hover_id) : -1;
     match.focus = match.scope = 0;
@@ -873,6 +873,29 @@ int main(void) {
      * run together as words, which reads for one row and for nothing else:
      * a table inside a cell ran all its rows into one paragraph. */
     {
+        lay("<div id=quoted style=\"font-family:'a;b(c';width:123px;background:red\">ok</div>",400);
+        const litem *quoted = box_of(by_id("quoted"));
+        ok("punctuation in quoted inline CSS preserves the following declarations", quoted && quoted->w == 123);
+        lay("<style>table{width:500px;border-spacing:0;table-layout:fixed}th,td{padding:0;background:#fff}"
+            "thead{height:0}th{height:0;font-size:0}.skip{display:none}</style>"
+            "<table><thead><tr><th class=skip colspan=2></th><th style='width:40%'></th>"
+            "<th></th><th style='width:100px'></th></tr></thead>"
+            "<tr><td id=file>src</td><td id=message>longlonglonglonglonglonglonglonglonglonglonglong</td>"
+            "<td id=date>Monday</td></tr></table>",700);
+        {
+            const litem *file = box_of(by_id("file")), *msg = box_of(by_id("message")), *date = box_of(by_id("date"));
+            ok("fixed tables preserve header widths when a later cell is long",
+               file && msg && date && msg->x-file->x==200 && date->x-msg->x==200 && date->w==100);
+        }
+        lay("<style>table{width:460px;border-spacing:0;table-layout:fixed}td{padding:0;background:#ddd}</style>"
+            "<table><colgroup><col style='width:100px'><col span=2></colgroup>"
+            "<tr><td colspan=2 style='width:260px'>group</td><td>extra</td></tr>"
+            "<tr><td id=one>A</td><td id=two>B</td><td id=three>C</td></tr></table>",600);
+        {
+            const litem *one = box_of(by_id("one")), *two = box_of(by_id("two")), *three = box_of(by_id("three"));
+            ok("fixed column hints take precedence inside a spanning header",
+               one && two && three && two->x-one->x==100 && three->x-two->x==160 && three->w==200);
+        }
         lay("<table><tr><td>short</td><td>x</td></tr>"
             "<tr><td>a much longer cell</td><td>y</td></tr></table>", 600);
         const litem *x = word("x"), *y = word("y"), *cell = word("cell");
@@ -1163,6 +1186,35 @@ int main(void) {
         ok("and @supports not (grid) leaves the fallback inactive", n && n->color != 0x00FF00);
         ok("and @supports for anything read is taken", f && f->color == 0x0000FF);
 
+        lay("<style>.wide{container:story / inline-size;width:600px}.narrow{container-type:inline-size;width:240px}"
+            ".title{color:#123456}.unit{background:red;width:50cqi}"
+            "@container (min-width:400px){.title{color:#345678}}"
+            "@container story (inline-size >= 550px){.note{--ink:#456789;color:var(--ink)}"
+            "@container (max-width:250px){.inside{color:#56789a}}}"
+            "@container (height>0px){.title{color:#ff0000}}</style>"
+            "<div class=wide><p class=title>broad</p><div class=narrow><p class=title>small</p>"
+            "<p class=note>named</p><p class=inside>nested</p><div id=unit class=unit>unit</div></div></div>"
+            "<p class=title>outside</p>",800);
+        ok("nearest width container decides a query and siblings do not inherit it",
+           word("broad") && word("broad")->color==0x345678 && word("small") && word("small")->color==0x123456 &&
+           word("outside") && word("outside")->color==0x123456);
+        ok("named and nested queries combine with custom properties",
+           word("named") && word("named")->color==0x456789 && word("nested") && word("nested")->color==0x56789a);
+        ok("inline container units use the nearest content box",
+           box_of(by_id("unit")) && box_of(by_id("unit"))->w==120);
+        lay("<style>.shelf{display:grid;grid-template-columns:150px 1fr;gap:20px}.shelf section{container-type:inline-size}"
+            "span{color:#123456}@supports (container-type:inline-size){@container (width > 200px) and (width < 500px)"
+            "{span{color:#abcdef}}}</style><div class=shelf><section><span>leftcard</span></section>"
+            "<section><span>rightcard</span></section></div>",600);
+        ok("grid items respond to assigned widths on the same page", word("leftcard") &&
+           word("leftcard")->color==0x123456 && word("rightcard") && word("rightcard")->color==0xabcdef);
+        {
+            int widths[24], kind[24], base[24], val[24], total=0;
+            for(int i=0;i<24;i++) { kind[i]=GT_FR; val[i]=100; base[i]=0; }
+            lay_grid_share(796,16,24,kind,val,base,widths);
+            for(int i=0;i<24;i++) total+=widths[i];
+            ok("fractional grid tracks distribute the remaining pixels",total+23*16==796);
+        }
         int old_h=css_view_h;
         css_view_h=800;
         lay("<style>@media ( orientation: portrait) and (min-height:700px){#t{color:#223344}}"
@@ -1949,6 +2001,20 @@ int main(void) {
         okn("and one set to initial is none, so var() takes its fallback", vf && vf->w == 70, vf ? vf->w : -1);
     }
 
+    lay("<style>.paint{background:linear-gradient(90deg,#123456,#aabbcc);"
+        "-webkit-background-clip:text;color:transparent}</style>"
+        "<div class=paint>gradientword</div><p>ordinaryword</p>",600);
+    {
+        const litem *paint = word("gradientword"), *plain = word("ordinaryword");
+        ok("a gradient clipped to transparent text is painted on its glyphs",
+           paint && paint->bgi >= 0 && page.bgs[paint->bgi].nstops == 2 &&
+           (paint->text_rgba >> 24) == 255 && plain && plain->bgi < 0);
+    }
+    lay("<style>main > .wrap b{color:#654321}section:has(> span + span a){color:#345678}</style>"
+        "<main><div class=wrap><div class=wrap><b>retryword</b></div></div></main>"
+        "<section>related<span></span><span><a>next</a></span></section>",600);
+    ok("ancestor fallback and chained relative selectors apply to rendered styles",
+       word("retryword") && word("retryword")->color==0x654321 && word("related") && word("related")->color==0x345678);
     lay("<style>@supports selector(:has(*)){section:has(> img, > b) span{color:#531756}}</style>"
         "<section><b>item</b><span>inside</span></section><section><span>outside</span></section>",600);
     ok("a card can select itself by its children", word("inside") && word("inside")->color == 0x531756 &&

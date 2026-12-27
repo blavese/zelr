@@ -56,7 +56,7 @@
 
 enum {
     P_NONE = 0,
-    P_COLOR, P_BACKGROUND, P_DISPLAY, P_FONT_SIZE, P_FONT_WEIGHT,
+    P_COLOR, P_BACKGROUND, P_BG_CLIP, P_CONTAINER, P_CONTAINER_NAME, P_CONTAINER_TYPE, P_DISPLAY, P_FONT_SIZE, P_FONT_WEIGHT,
     P_FONT_STYLE, P_FONT_FAMILY, P_TEXT_ALIGN, P_TEXT_DECORATION,
     P_MARGIN_T, P_MARGIN_R, P_MARGIN_B, P_MARGIN_L,
     P_PADDING_T, P_PADDING_R, P_PADDING_B, P_PADDING_L,
@@ -66,7 +66,7 @@ enum {
     P_FLEX_DIR, P_JUSTIFY, P_ALIGN_ITEMS, P_FLEX_WRAP, P_GAP, P_FLEX_GROW,
     P_MIN_WIDTH, P_MIN_HEIGHT, P_MAX_HEIGHT, P_BOX_SIZING,
     P_POSITION, P_TOP, P_RIGHT, P_BOTTOM, P_LEFT,
-    P_VALIGN, P_SPACING, P_COLLAPSE, P_OVERFLOW, P_CLIP, P_FLOAT, P_CLEAR, P_TRANSFORM,
+    P_VALIGN, P_SPACING, P_COLLAPSE, P_TABLE_LAYOUT, P_OVERFLOW, P_CLIP, P_FLOAT, P_CLEAR, P_TRANSFORM,
     P_GRID_COLS, P_GRID_COLUMN, P_GRID_AREAS, P_GRID_AREA, P_GRID_FLOW, P_GRID_AUTO_COLS,
     P_GRID_COL_START, P_GRID_COL_END, P_GRID_ROW, P_GRID_ROW_START, P_GRID_ROW_END, P_GRID_ROWS, P_GRID_AUTO_ROWS,
     P_TEXT_TRANSFORM, P_ORDER, P_ALIGN_SELF, P_FLEX, P_FLEX_BASIS, P_FLEX_SHRINK, P_ASPECT,
@@ -138,6 +138,7 @@ enum { U_PX = 0, U_EM, U_REM, U_PCT, U_VW, U_VH, U_AUTO };
    comes out an inch wide, and everything the page put inside it is folded
    into a column one word across. */
 static int css_view_w;
+static int css_container_w = -1;    /* content width while applying a declaration */
 static int css_view_h;
 /* What a media query's width adds to it: a viewport's width counts the
    scroll bar drawn beside it, as the standard has it and as every browser
@@ -228,7 +229,7 @@ typedef struct {
        whether its cells share their borders (border-collapse, inherited);
        and a cell's own vertical-align. */
     short spacing;
-    unsigned char collapse;
+    unsigned char collapse, table_fixed;
     unsigned char valign;
 
     /* Something written to be read aloud and not seen: clipped to nothing,
@@ -265,7 +266,8 @@ typedef struct {
     const char *bg_img;
     /* And a linear or radial gradient among the layers: its text, or null, and
        whether it is under the picture (written after it) or over it. */
-    const char *bg_grad;
+    const char *bg_grad, *text_gradient;
+    unsigned char bg_clip_text;
     unsigned char bg_grad_under;
     unsigned char bg_mask, bg_fit, bg_rep, bg_swp, bg_shp, bg_ppx, bg_ppy;
     short bg_sw, bg_sh, bg_px, bg_py;
@@ -287,6 +289,8 @@ typedef struct {
     /* A grid's columns, as the text of grid-template-columns (an offset into
        the sheet's text, -1 for none), read by lay_grid; and how many columns
        an item spans (0 one, -1 all of them). */
+    const char *container_names;
+    unsigned char container_width;
     const char *grid_cols, *grid_areas, *garea;  /* the texts, or null; the layout keeps them alive */
 
     /* grid-auto-columns, the size of a column the items make for
@@ -380,7 +384,8 @@ typedef struct {
     short nneg;               /* and how many in a row there, :not(a, b, c) */
 } csel;
 
-enum { CB_FIRST = 0, CB_DESC, CB_CHILD, CB_NEXT, CB_LATER };
+enum { CB_FIRST = 0, CB_DESC, CB_CHILD, CB_NEXT, CB_LATER, CB_BRANCH = 8 };
+#define CSS_RELATIVE_PARTS 32
 enum { PS_NONE = 0, PS_HOVER, PS_LINK, PS_VISITED, PS_FIRST_CHILD, PS_ROOT,
        PS_LAST_CHILD, PS_ONLY_CHILD, PS_FIRST_OF_TYPE, PS_LAST_OF_TYPE, PS_ONLY_OF_TYPE,
        PS_EMPTY, PS_CHECKED, PS_DISABLED, PS_ENABLED, PS_NEVER,
@@ -400,13 +405,20 @@ typedef struct {
     /* The window widths the rule is for, from the media queries round it:
        at least mq_lo and at most mq_hi pixels, -1 for no bound. */
     short mq_lo, mq_hi;
-    short mq_shortest, mq_tallest;
+    short mq_shortest, mq_tallest, container;
     unsigned char mq_orientation;
     short layer;              /* its @layer's rank (css_layer), or CSS_UNLAYERED */
     short pe;                 /* 0 for the element, or the ::before (1) or ::after (2) it styles */
 } crule;
 
+/* Width queries are evaluated at layout time, after a grid or flex
+   container has assigned the ancestor its actual content width. */
+#define CSS_CONTAINERS 1024
+typedef struct { int name; short lo, hi, parent; } css_container;
+
 typedef struct {
+    css_container containers[CSS_CONTAINERS];
+    int ncontainers;
     crule rules[CSS_RULES];
     int   nrules;
     int   ua_rules;           /* how many of them are the browser's own */
@@ -954,12 +966,17 @@ static inline clen css_len(const char *s) {
        65 pixels wide, and a hero of min-height: 100dvh 100 pixels tall. A
        character's width and an x's height are taken as Chromium's sans
        serif has them, about 0.55em and 0.5em. The small, large and dynamic
-       viewports are the one window here, and with no containers to query a
-       container's units are the window's, as the standard has it. */
+       viewports are the one window here. Container units fall back to that
+       window when no matching size container is available. */
     else if (ul == 2 && w_starts_fold(s, "ch")) { L.v = L.v * 11 / 20; L.unit = U_EM; }
     else if (ul == 2 && w_starts_fold(s, "ex")) { L.v /= 2; L.unit = U_EM; }
     else if (ul == 3 && (w_starts_fold(s, "dvh") || w_starts_fold(s, "svh") || w_starts_fold(s, "lvh")
                          || w_starts_fold(s, "cqh") || w_starts_fold(s, "cqb"))) L.unit = U_VH;
+    else if (ul == 3 && css_container_w >= 0 && (w_starts_fold(s, "cqw") || w_starts_fold(s, "cqi"))) {
+        long long px = (long long)L.v * css_container_w / 100;
+        L.v = px > 1000000 ? 1000000 : px < -1000000 ? -1000000 : (int)px;
+        L.unit = U_PX;
+    }
     else if (ul == 3 && (w_starts_fold(s, "dvw") || w_starts_fold(s, "svw") || w_starts_fold(s, "lvw")
                          || w_starts_fold(s, "cqw") || w_starts_fold(s, "cqi"))) L.unit = U_VW;
     else if (ul == 4 && (w_starts_fold(s, "vmin") || w_starts_fold(s, "vmax"))) {
@@ -1012,6 +1029,8 @@ static const cprop CSS_PROPS[] = {
     { "color", P_COLOR },
     { "background-color", P_BACKGROUND },
     { "background", P_BACKGROUND },
+    { "container", P_CONTAINER }, { "container-name", P_CONTAINER_NAME },
+    { "container-type", P_CONTAINER_TYPE },
     { "display", P_DISPLAY },
     { "content", P_CONTENT },
     { "flex-direction", P_FLEX_DIR },
@@ -1098,6 +1117,7 @@ static const cprop CSS_PROPS[] = {
     { "-webkit-mask", P_MASK_LAYER },
     { "-webkit-mask-image", P_MASK },
     { "background-image", P_BG_IMAGE },
+    { "background-clip", P_BG_CLIP }, { "-webkit-background-clip", P_BG_CLIP },
     { "object-fit", P_OBJECT_FIT }, { "object-position", P_OBJECT_POS },
     { "text-shadow", P_TEXT_SHADOW },
     { "box-shadow", P_BOX_SHADOW }, { "-webkit-box-shadow", P_BOX_SHADOW },
@@ -1140,7 +1160,7 @@ static const cprop CSS_PROPS[] = {
     { "opacity", P_OPACITY },
     { "vertical-align", P_VALIGN },
     { "border-spacing", P_SPACING },
-    { "border-collapse", P_COLLAPSE },
+    { "border-collapse", P_COLLAPSE }, { "table-layout", P_TABLE_LAYOUT },
     { "overflow", P_OVERFLOW },
     { "overflow-x", P_OVERFLOW },
     { "clip", P_CLIP },
@@ -1168,6 +1188,7 @@ static inline int css_ident(char c) {
 static inline void css_init(csheet *s) {
     s->nrules = s->nsels = s->ndecls = s->used = 0;
     s->nnegs = 0;
+    s->ncontainers = 0;
     s->ua_rules = 0;
     s->plain_at = s->plain_end = 0;
     s->overflowed = 0;
@@ -1376,11 +1397,12 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
                     c->pseudo = css_named(nm, l, "nth-child") ? PS_NTH_CHILD
                               : css_named(nm, l, "nth-of-type") ? PS_NTH_OF_TYPE : PS_NTH_LAST_CHILD;
                 } else if (css_named(nm, l, "has") && !inner) {
-                    /* One relative compound per branch. Share the reserved
-                       table with :not(), including for script queries. */
+                    /* Mark the first step of each relative path so that
+                       each alternative starts again from the subject. */
                     if (c->pseudo != PS_NONE || close < open || p[close] != ')') return -1;
-                    int first = s->nnegs, best = 0, q = open;
+                    int first = s->nnegs, best = 0, q = open, steps = 0, score = 0;
                     for (;;) {
+                        if (steps >= CSS_RELATIVE_PARTS) return -1;
                         if (s->nnegs >= CSS_NEGS - (s->query ? 0 : CSS_QUERY_NEGS)) return -1;
                         while (q < close && css_space(p[q])) q++;
                         int join = p[q] == '>' ? CB_CHILD : p[q] == '+' ? CB_NEXT :
@@ -1391,12 +1413,16 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
                         int sp = 0, pe = css_parsed_pe;
                         int got = css_parse_compound(s, p, close, &q, part, &sp, 1);
                         if (got <= 0 || css_parsed_pe != pe) return -1;
-                        part->combinator = (short)join;
+                        part->combinator = (short)(join | (steps ? 0 : CB_BRANCH));
+                        steps++;
                         s->nnegs++;
-                        if (sp > best) best = sp;
+                        score += sp;
+                        if (score > best) best = score;
+                        int end = q;
                         while (q < close && css_space(p[q])) q++;
                         if (q == close) break;
-                        if (p[q++] != ',') return -1;
+                        if (p[q] == ',') { q++; steps = 0; score = 0; }
+                        else if (q == end && p[q] != '>' && p[q] != '+' && p[q] != '~') return -1;
                     }
                     c->pseudo = PS_HAS;
                     c->nth_a = (short)first;
@@ -2173,12 +2199,11 @@ static inline int css_past_string(const char *p, int len, int i) {
     return i < len && p[i] == q ? i + 1 : i;
 }
 
-static inline void css_parse_block(csheet *s, const char *p, int len, int *at,
-                                   int *decl_at, int *decl_n) {
+/* Both style attributes and rule bodies admit quoted punctuation. */
+static inline void css_parse_declarations(csheet *s, const char *p, int len, int *at,
+                                          int *decl_at, int *decl_n) {
     int i = *at;
     *decl_at = s->ndecls;
-    while (i < len && p[i] != '{') i++;
-    if (i < len) i++;
     for (;;) {
         i = css_skip(p, len, i);
         if (i >= len || p[i] == '}') { if (i < len) i++; break; }
@@ -2205,6 +2230,22 @@ static inline void css_parse_block(csheet *s, const char *p, int len, int *at,
     }
     *decl_n = s->ndecls - *decl_at;
     *at = i;
+}
+
+static inline void css_parse_block(csheet *s, const char *p, int len, int *at,
+                                   int *decl_at, int *decl_n) {
+    while (*at < len && p[*at] != '{') (*at)++;
+    if (*at < len) (*at)++;
+    css_parse_declarations(s, p, len, at, decl_at, decl_n);
+}
+
+static inline void css_parse_inline(csheet *s, const ddoc *d, int i, cinline *out) {
+    out->at = out->n = 0;
+    if (d->nodes[i].kind != DN_ELEMENT) return;
+    const char *st = dom_attr(d, i, "style");
+    if (!st || !*st) return;
+    int start = 0;
+    css_parse_declarations(s, st, w_len(st), &start, &out->at, &out->n);
 }
 
 /* --- media queries -------------------------------------------------------
@@ -2246,7 +2287,7 @@ static inline int css_mq_word(const char *p, int n, const char *w) {
 }
 
 /* One comma-separated part: whether it can apply at all, and its bounds. */
-typedef struct { short min_h,max_h; unsigned char orientation; } css_view_filter;
+typedef struct { short min_h,max_h; unsigned char orientation; short container; } css_view_filter;
 static inline int css_mq_part(const char *p, int n, int *lo, int *hi, css_view_filter *view) {
     *lo = -1; *hi = -1;
     int never = 0, negate = 0, first = 1, foreign = 0;
@@ -2464,7 +2505,14 @@ static inline int css_supports(csheet *s, const char *p, int n) {
         }
         if (k + 12 <= n && css_named(p + k, 8, "gradient") && p[k + 8] == '(' && css_named(p + k + 9, 2, "in")
             && p[k + 11] == ' ') no = 1;
-        if (css_named(p + k, (k + 9 <= n ? 9 : n - k), "container")) no = 1;
+        if (k + 9 <= n && css_named(p + k, 9, "container") && (k == 0 || !css_ident(p[k-1]))) {
+            int j = k + 9;
+            if (j + 5 <= n && css_named(p + j, 5, "-type")) {
+                j = css_skip(p, n, j+5);
+                if (j < n && p[j] == ':') j = css_skip(p, n, j+1);
+                if (j+11 > n || !css_named(p+j,11,"inline-size")) no = 1;
+            }
+        }
         if (k + 9 <= n && css_named(p + k, 8, "selector") && p[k + 8] == '(') {
             int start = k + 9, end = start, depth = 1;
             char quote = 0;
@@ -2481,6 +2529,78 @@ static inline int css_supports(csheet *s, const char *p, int n) {
         }
     }
     return negate ? no : !no;
+}
+
+/* A single width test, or a conjunction of them. Never apply a
+   height, style or unknown query to all widths by accident. */
+static inline int css_container_query(csheet *s, const char *p, int n, css_view_filter *view) {
+    if (s->ncontainers >= CSS_CONTAINERS) return 0;
+    int i = css_skip(p, n, 0), start = i, lo = 0, hi = 32767;
+    while (i < n && css_ident(p[i])) i++;
+    int name_len = i - start;
+    i = css_skip(p, n, i);
+    for (;;) {
+        if (i >= n || p[i++] != '(') return 0;
+        int begin = i;
+        while (i < n && p[i] != ')') i++;
+        if (i == n || i - begin > 126) return 0;
+        char part[128];
+        int len = 0;
+        for (int j = begin; j < i;) {
+            if (j + 11 <= i && css_named(p + j, 11, "inline-size")) {
+                for (int z = 0; z < 5; z++) part[len++] = "width"[z];
+                j += 11;
+            } else part[len++] = w_lower(p[j++]);
+        }
+        part[len] = 0;
+        int a = css_skip(part, len, 0), b = len;
+        while (b > a && css_space(part[b-1])) b--;
+        int min = 0, max = 0;
+        if (a + 9 <= b && css_named(part+a,9,"min-width")) { min=1; a+=9; }
+        else if (a + 9 <= b && css_named(part+a,9,"max-width")) { max=1; a+=9; }
+        else if (a + 5 <= b && css_named(part+a,5,"width")) a+=5;
+        else return 0;
+        a = css_skip(part, b, a);
+        if (a >= b) return 0;
+        int op = part[a++], strict = 0;
+        if (op == ':') {
+            if (!min && !max) min = max = 1;
+        } else if (!min && !max && (op == '>' || op == '<' || op == '=')) {
+            min = op != '<'; max = op != '>';
+            if (op != '=') {
+                if (a < b && part[a] == '=') a++;
+                else strict = 1;
+            }
+        } else return 0;
+        a = css_skip(part, b, a);
+        int unit = a, digits = 0, dots = 0;
+        while (unit < b) {
+            if (part[unit] >= '0' && part[unit] <= '9') digits++;
+            else if (part[unit] == '.' && !dots) dots++;
+            else break;
+            unit++;
+        }
+        if (!digits || !(css_named(part+unit,b-unit,"px") || css_named(part+unit,b-unit,"em") ||
+            css_named(part+unit,b-unit,"rem") || (unit == b && b == a+1 && part[a] == '0'))) return 0;
+        int px = css_mq_px(part+a, b-a);
+        if (px < 0) return 0;
+        if (min && px + strict > lo) lo = px + strict;
+        if (max && px - strict < hi) hi = px - strict;
+        if (hi < lo) return 0;
+        i = css_skip(p, n, i + 1);
+        if (i == n) break;
+        if (i + 3 > n || !css_named(p + i, 3, "and")) return 0;
+        i = css_skip(p, n, i + 3);
+    }
+    int name = name_len ? css_put(s, p+start, name_len) : -1;
+    if (name_len && name < 0) return 0;
+    css_container *q = &s->containers[s->ncontainers++];
+    q->name = name;
+    q->lo = (short)lo;
+    q->hi = (short)hi;
+    q->parent = view->container;
+    view->container = (short)s->ncontainers;
+    return 1;
 }
 
 /* Skips an at-rule. Media queries are opened rather than skipped when they
@@ -2501,6 +2621,10 @@ static inline int css_at_rule(csheet *s, const char *p, int len, int i, int *ope
     if (i < len && p[i] == ';') { *open_body = 0; return i + 1; }
 
     *lo = *hi = -1;
+    if (css_named(p + nstart, nlen, "container") && css_container_query(s, p + qstart, i - qstart, view)) {
+        *open_body = 1;
+        return i + 1;
+    }
     if (supports && css_supports(s, p + qstart, i - qstart)) { *open_body = 1; return i + 1; }
     if (media) {
         /* Retain simple height and orientation conditions with the rule,
@@ -2967,7 +3091,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
     /* The widths each open query allows, the outer ones included, and the
        layer each is in. */
     short mlo[17], mhi[17], mlayer[17];
-    css_view_filter views[17]={{0,32767,0}};
+    css_view_filter views[17]={{0,32767,0,0}};
     mlo[0] = (short)lo;
     mhi[0] = (short)hi;
     mlayer[0] = CSS_UNLAYERED;
@@ -3079,6 +3203,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
             r->spec = specs[k];
             r->order = s->nrules;
             css_view_filter view=views[nested<16 ? nested : 16];
+            r->container=view.container;
             r->mq_shortest=view.min_h;
             r->mq_tallest=view.max_h;
             r->mq_orientation=view.orientation;
@@ -3208,6 +3333,53 @@ static inline int css_attr_test(const char *have, const char *tv) {
 }
 
 static inline int css_part_matches(const csheet *s, const ddoc *d, int el,
+                                   const csel *c, const cmatch *m);
+
+/* Walk a relative selector forward. Each step remembers where to resume if
+   its next step fails. A path stays inside its own subtree unless the next
+   combinator explicitly asks for a sibling. */
+static int css_has_path(const csheet *s, const ddoc *d, int el, const csel *parts,
+                        int count, const cmatch *m) {
+    int roots[CSS_RELATIVE_PARTS], next[CSS_RELATIVE_PARTS];
+    int remaining = DOM_NODES;
+    for (int first = 0; first < count;) {
+        int end = first + 1;
+        while (end < count && !(parts[end].combinator & CB_BRANCH)) end++;
+        if (end - first > CSS_RELATIVE_PARTS) return 0;
+        int level = 0;
+        roots[0] = el;
+        next[0] = -2;
+        while (level >= 0) {
+            const csel *part = parts + first + level;
+            int join = part->combinator & ~CB_BRANCH, root = roots[level];
+            int at = next[level];
+            if (at == -2) {
+                if (join == CB_NEXT || join == CB_LATER) at = d->nodes[root].next;
+                else at = dom_other_is(d, root, "template") ? -1 : d->nodes[root].first;
+            }
+            if (at < 0) { level--; continue; }
+            if (--remaining < 0) return 0;
+            int element = d->nodes[at].kind == DN_ELEMENT;
+            if (join == CB_DESC) {
+                if (d->nodes[at].first >= 0 && !dom_other_is(d, at, "template"))
+                    next[level] = d->nodes[at].first;
+                else {
+                    int p = at;
+                    while (p >= 0 && p != root && d->nodes[p].next < 0) p = d->nodes[p].parent;
+                    next[level] = p < 0 || p == root ? -1 : d->nodes[p].next;
+                }
+            } else next[level] = join == CB_NEXT && element ? -1 : d->nodes[at].next;
+            if (!element || !css_part_matches(s, d, at, part, m)) continue;
+            if (first + level + 1 == end) return 1;
+            roots[++level] = at;
+            next[level] = -2;
+        }
+        first = end;
+    }
+    return 0;
+}
+
+static inline int css_part_matches(const csheet *s, const ddoc *d, int el,
                                    const csel *c, const cmatch *m) {
     const dnode *n = &d->nodes[el];
     if (n->kind != DN_ELEMENT) return 0;
@@ -3263,33 +3435,9 @@ static inline int css_part_matches(const csheet *s, const ddoc *d, int el,
             if (!dom_attr(d, el, "open") || (!w_same_fold(dom_tag_name(d, el), "details")
                 && !w_same_fold(dom_tag_name(d, el), "dialog"))) return 0;
             break;
-        case PS_HAS: {
-            int matched = 0, remaining = DOM_NODES;
-            for (int k = 0; k < c->nth_b && !matched; k++) {
-                const csel *part = &s->negs[c->nth_a + k];
-                int join = part->combinator;
-                int at = join == CB_NEXT || join == CB_LATER ? n->next : n->first;
-                while (at >= 0) {
-                    if (--remaining < 0) return 0;
-                    const dnode *child = &d->nodes[at];
-                    if (child->kind == DN_ELEMENT) {
-                        if (css_part_matches(s, d, at, part, m)) { matched = 1; break; }
-                        if (join == CB_NEXT) break;
-                    }
-                    if (join == CB_DESC) {
-                        if (child->first >= 0 && !dom_other_is(d, at, "template")) {
-                            at = child->first;
-                            continue;
-                        }
-                        while (at != el && at >= 0 && d->nodes[at].next < 0) at = d->nodes[at].parent;
-                        if (at == el || at < 0) break;
-                    }
-                    at = d->nodes[at].next;
-                }
-            }
-            if (!matched) return 0;
+        case PS_HAS:
+            if (!css_has_path(s, d, el, s->negs + c->nth_a, c->nth_b, m)) return 0;
             break;
-        }
         case PS_REQUIRED: case PS_OPTIONAL:
             if (n->tag != T_INPUT && n->tag != T_TEXTAREA && n->tag != T_SELECT) return 0;
             if (n->tag == T_INPUT) {
@@ -3382,30 +3530,36 @@ static inline int css_matches(const csheet *s, const ddoc *d, int el,
     const csel *c = &s->sels[r->sel_at + k];
     if (!css_part_matches(s, d, el, c, m)) return 0;
 
-    int at = el;
-    for (k--; k >= 0; k--) {
-        const csel *want = &s->sels[r->sel_at + k];
-        int join = s->sels[r->sel_at + k + 1].combinator;
-        if (join == CB_CHILD) {
-            at = d->nodes[at].parent;
-            if (at < 0 || !css_part_matches(s, d, at, want, m)) return 0;
-        } else if (join == CB_NEXT || join == CB_LATER) {
-            int q = d->nodes[at].prev;
-            for (;;) {
-                while (q >= 0 && d->nodes[q].kind != DN_ELEMENT) q = d->nodes[q].prev;
-                if (q < 0) return 0;
-                if (css_part_matches(s, d, q, want, m)) break;
-                if (join == CB_NEXT) return 0;
-                q = d->nodes[q].prev;
-            }
-            at = q;
-        } else {
-            int p = d->nodes[at].parent;
-            while (p >= 0 && !css_part_matches(s, d, p, want, m))
-                p = d->nodes[p].parent;
-            if (p < 0) return 0;
-            at = p;
+    /* A nearer matching ancestor or sibling can fail the rest of the
+       selector. Keep alternatives only for non-deterministic steps.
+       Fixed storage and a visit budget bound repeated descendant chains. */
+    int retry_at[DOM_DEPTH], retry_k[DOM_DEPTH], retries = 0;
+    int at = el, remaining = DOM_NODES;
+    while (k > 0) {
+        int join = s->sels[r->sel_at + k].combinator;
+        int sibling = join == CB_NEXT || join == CB_LATER;
+        const csel *want = &s->sels[r->sel_at + k - 1];
+        int candidate = at;
+        for (;;) {
+            candidate = sibling ? d->nodes[candidate].prev : d->nodes[candidate].parent;
+            if (candidate < 0) break;
+            if (--remaining < 0) return 0;
+            if (sibling && d->nodes[candidate].kind != DN_ELEMENT) continue;
+            if (css_part_matches(s, d, candidate, want, m)) break;
+            if (join == CB_CHILD || join == CB_NEXT) { candidate = -1; break; }
         }
+        if (candidate < 0) {
+            if (!retries) return 0;
+            k = retry_k[--retries];
+            at = retry_at[retries];
+            continue;
+        }
+        if (k > 1 && (join == CB_DESC || join == CB_LATER) && retries < DOM_DEPTH) {
+            retry_k[retries] = k;
+            retry_at[retries++] = candidate;
+        }
+        at = candidate;
+        k--;
     }
     return 1;
 }
@@ -3481,6 +3635,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->indent = 0;
     st->spacing = -1;
     st->collapse = 0;
+    st->table_fixed = 0;
     st->valign = VA_BASELINE;
     st->clip = st->gone = 0;
     st->floated = st->clear = st->flow_root = st->cv_hidden = 0;
@@ -3489,7 +3644,8 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->obj_pos = (cposition){50, 50, 1, 1};
     st->shadow = (cshadow){0};
     st->bg_img = 0;
-    st->bg_grad = 0;
+    st->bg_grad = st->text_gradient = 0;
+    st->bg_clip_text = 0;
     st->bg_grad_under = 0;
     st->bg_mask = st->bg_fit = st->bg_rep = st->bg_swp = st->bg_shp = 0;
     st->bg_sw = st->bg_sh = -1;
@@ -3499,6 +3655,8 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->color_up = st->color;
     st->background_up = st->background;
     st->tx_px = st->ty_px = st->tx_pct = st->ty_pct = 0;
+    st->container_names = 0;
+    st->container_width = 0;
     st->grid_cols = st->grid_areas = st->garea = st->grid_auto = 0;
     st->grid_rows = st->grid_auto_rows = 0;
     st->gflow_col = 0;
@@ -3533,6 +3691,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
 static inline void css_inherit(cstyle *child, const cstyle *parent) {
     css_default_style(child, parent->font_px);
     child->color = parent->color;
+    child->text_gradient = parent->text_gradient;
     child->font_px = child->font_up = parent->font_px;
     child->display_up = parent->display;
     child->ratio_up_w = parent->ratio_w;
@@ -3995,6 +4154,19 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             break;
         }
         case P_BORDER_COLOR: css_color_at(v, &st->border_color, st->color, 0); break;
+        case P_BG_CLIP:
+            st->bg_clip_text = w_same_fold(v, "text");
+            break;
+        case P_CONTAINER_NAME: case P_CONTAINER:
+            st->container_names = css_reset_word(v) || w_same_fold(v, "none") ? 0 : v;
+            if (prop == P_CONTAINER_NAME) break;
+            while (*v && *v != '/') v++;
+            if (*v) v++;
+            while (*v == ' ') v++;
+            /* fall through */
+        case P_CONTAINER_TYPE:
+            st->container_width = w_same_fold(v, "inline-size") || w_same_fold(v, "size");
+            break;
         case P_DISPLAY:
             /* Not inherited, but it can be asked for: Apple's menu is a list
                of display: contents inside display: inherit inside display:
@@ -4618,6 +4790,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                 st->valign = VA_BOTTOM;
             else st->valign = VA_BASELINE;
             break;
+        case P_TABLE_LAYOUT: st->table_fixed = w_same_fold(v, "fixed"); break;
         case P_SPACING: {
             clen L = css_len(v);
             int px = css_px(L, st->font_px, root_px, pct_of);

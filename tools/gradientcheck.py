@@ -18,7 +18,8 @@ header{width:300px;height:10px;background:#1abf7c}
 #b{background:radial-gradient(ellipse closest-side,white,black)}
 #c{background:radial-gradient(circle at left top,white,transparent)}
 #d{background:linear-gradient(1.571rad,red,blue)}
-</style><body><header></header><div id=a></div><div id=b></div><div id=c></div><div id=d></div>"""
+strong{font-size:36px;background:linear-gradient(90deg,red 0% 50%,blue 50% 100%);background-clip:text;color:transparent}
+</style><body><header></header><div id=a></div><div id=b></div><div id=c></div><div id=d></div>\n<strong>MMMMMM</strong>"""
 MARKER = (26, 191, 124)
 BASE = (33, 27, 48)
 
@@ -63,6 +64,16 @@ def main():
             check("linear rounded corner", 2, 332, BASE)
             check("radians left", 30, 385, (229, 0, 26))
             check("radians right", 270, 385, (25, 0, 230))
+            # Both stops must reach the glyphs while the gaps between
+            # strokes keep the body colour. A filled rectangle fails.
+            top = bottom + 441
+            area = (left, top, left + 220, top + 52)
+            red = count_in(px, w, area, (255, 0, 0))
+            blue = count_in(px, w, area, (0, 0, 255))
+            paper = count_in(px, w, area, BASE)
+            if min(red, blue) < 60 or paper < 7400:
+                raise SystemExit(f"FAIL gradient lettering {red} {blue} {paper} {shot}")
+            print("PASS gradient lettering", red, blue, paper)
         finally:
             vm.stop()
 

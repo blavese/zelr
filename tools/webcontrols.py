@@ -19,10 +19,14 @@ article{background:#efa735;height:40px}section{background:#a461a8}
 <details id=panel><summary><b>Read more</b></summary>
 <article><a href="/next">Follow this article</a></article></details>
 <section id=search><input id=term required placeholder="Search"></section>
-<div id=status></div>
+<div id=status></div><svg id=badge width="16" height="16"></svg>
 <script>
 panel.addEventListener('toggle',function(){
- if(panel.open && search.matches(':has(> input:required)') &&
+ var cls=document.getElementById('badge').className;
+ cls.baseVal='expanded';
+ if(cls instanceof SVGAnimatedString && cls.animVal==='expanded' &&
+    document.body.matches(':has(> details > article a)') &&
+    panel.open && search.matches(':has(> input:required)') &&
     search.querySelector(':scope > input:required')===term)
    document.getElementById('status').className='ready';
 });

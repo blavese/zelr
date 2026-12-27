@@ -344,7 +344,7 @@ static void jd_tag_name_into(int n, char *out, int cap, int upper) {
  * inherits from when that is not HTMLElement itself. */
 enum {
     JI_EVENTTARGET, JI_NODE, JI_CHARDATA, JI_TEXT, JI_COMMENT, JI_ELEMENT, JI_HTMLELEMENT,
-    JI_SVGELEMENT, JI_SVGSVG, JI_DOCUMENT, JI_HTMLDOCUMENT, JI_FRAGMENT,
+    JI_SVGELEMENT, JI_SVGSVG, JI_SVGSTRING, JI_SVGUSE, JI_SVGIMAGE, JI_SVGA, JI_DOCUMENT, JI_HTMLDOCUMENT, JI_FRAGMENT,
     JI_NODELIST, JI_HTMLCOLLECTION, JI_TOKENLIST, JI_STYLEDECL, JI_STRINGMAP,
     JI_NAMEDNODEMAP, JI_ATTR, JI_WINDOW, JI_EVENT, JI_XHR, JI_DOMRECT,
     JI_COUNT
@@ -450,7 +450,14 @@ static jobj *jd_proto_for(int node) {
         default: break;
     }
     const dnode *x = &jd_doc->nodes[node];
-    if (jd_is_svg(node)) return x->tag == T_SVG ? jd_p[JI_SVGSVG] : jd_p[JI_SVGELEMENT];
+    if (jd_is_svg(node)) {
+        if (x->tag == T_SVG) return jd_p[JI_SVGSVG];
+        const char *name = dom_tag_name(jd_doc, node);
+        if (w_same(name, "use")) return jd_p[JI_SVGUSE];
+        if (w_same(name, "image")) return jd_p[JI_SVGIMAGE];
+        if (w_same(name, "a")) return jd_p[JI_SVGA];
+        return jd_p[JI_SVGELEMENT];
+    }
     if (x->tag != T_OTHER) {
         if (!jd_tag_proto[x->tag]) jd_tag_proto[x->tag] = jd_html_proto_by_name(HTML_TAGS[x->tag]);
         return jd_tag_proto[x->tag];
@@ -487,6 +494,7 @@ static jval jd_node_or_doc(jctx *J, int node) {
 /* Things kept on a node's object where no script will stumble on them: its
    classList, style and dataset, made once so that `el.style === el.style`,
    and a template's contents. Keyed by symbols made for this world. */
+static jstr *jd_k_svgclass, *jd_k_svghref;
 static jstr *jd_k_classlist, *jd_k_style, *jd_k_dataset, *jd_k_attrs, *jd_k_children,
             *jd_k_childnodes, *jd_k_content, *jd_k_evflags, *jd_k_evpath, *jd_k_signal,
             *jd_k_shadow, *jd_k_host, *jd_k_mode;
@@ -3037,6 +3045,57 @@ static jval nat_el_set_id(jctx *J, jval t, jval *a, int n) {
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
     jd_attr_set(x, "id", jd_arg_str(J, a, n, 0)->s);
+    return js_undef();
+}
+
+/* SVG exposes a stable, live object for these attributes. With no
+   active animation, animVal reads the same attribute as baseVal. */
+static jval jd_svg_string(jctx *J, jval t, jstr *key) {
+    int node = jd_el_of(t);
+    if (node < 0 || !jd_is_svg(node)) return jd_illegal(J);
+    jval cached = jd_kept(t.obj, key);
+    if (js_is_obj(cached)) return cached;
+    jobj *o = js_object_with(J, JO_PLAIN, jd_p[JI_SVGSTRING]);
+    if (!o) return js_undef();
+    jd_keep(o, key, t);
+    jd_keep(t.obj, key, js_from_obj(o));
+    return js_from_obj(o);
+}
+
+static jval nat_svg_class(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    return jd_svg_string(J, t, jd_k_svgclass);
+}
+
+static jval nat_svg_href(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    return jd_svg_string(J, t, jd_k_svghref);
+}
+
+static int jd_svg_binding(jval t, const char **name) {
+    if (!js_is_obj(t)) return -1;
+    int el = jd_el_of(jd_kept(t.obj, jd_k_svgclass));
+    if (el >= 0) { *name = "class"; return el; }
+    el = jd_el_of(jd_kept(t.obj, jd_k_svghref));
+    if (el >= 0) *name = jd_attr(el, "href") || !jd_attr(el, "xlink:href") ? "href" : "xlink:href";
+    return el;
+}
+
+static jval nat_svg_value(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    const char *name;
+    int el = jd_svg_binding(t, &name);
+    if (el < 0) return jd_illegal(J);
+    const char *value = jd_attr(el, name);
+    return jd_str(value ? value : "");
+}
+
+static jval nat_svg_set_value(jctx *J, jval t, jval *a, int n) {
+    const char *name;
+    int el = jd_svg_binding(t, &name);
+    if (el < 0) return jd_illegal(J);
+    jstr *value = jd_arg_str(J, a, n, 0);
+    if (value && J->sig == JS_OK) jd_attr_set(el, name, value->s);
     return js_undef();
 }
 
@@ -7505,6 +7564,16 @@ static void jd_setup(jctx *J) {
     jd_p[JI_HTMLELEMENT] = jd_interface(J, "HTMLElement", jd_p[JI_ELEMENT], nat_html_element_ctor, 0);
     jd_p[JI_SVGELEMENT] = jd_interface(J, "SVGElement", jd_p[JI_ELEMENT], 0, 0);
     jd_p[JI_SVGSVG] = jd_interface(J, "SVGSVGElement", jd_p[JI_SVGELEMENT], 0, 0);
+    jd_p[JI_SVGSTRING] = jd_interface(J, "SVGAnimatedString", 0, 0, 0);
+    jd_p[JI_SVGUSE] = jd_interface(J, "SVGUseElement", jd_p[JI_SVGELEMENT], 0, 0);
+    jd_p[JI_SVGIMAGE] = jd_interface(J, "SVGImageElement", jd_p[JI_SVGELEMENT], 0, 0);
+    jd_p[JI_SVGA] = jd_interface(J, "SVGAElement", jd_p[JI_SVGELEMENT], 0, 0);
+    jd_accessor(J, jd_p[JI_SVGSTRING], "baseVal", nat_svg_value, nat_svg_set_value);
+    jd_accessor(J, jd_p[JI_SVGSTRING], "animVal", nat_svg_value, 0);
+    jd_accessor(J, jd_p[JI_SVGELEMENT], "className", nat_svg_class, 0);
+    jd_accessor(J, jd_p[JI_SVGUSE], "href", nat_svg_href, 0);
+    jd_accessor(J, jd_p[JI_SVGIMAGE], "href", nat_svg_href, 0);
+    jd_accessor(J, jd_p[JI_SVGA], "href", nat_svg_href, 0);
     jd_p[JI_DOCUMENT] = jd_interface(J, "Document", jd_p[JI_NODE], 0, 0);
     jd_p[JI_HTMLDOCUMENT] = jd_interface(J, "HTMLDocument", jd_p[JI_DOCUMENT], 0, 0);
     jd_p[JI_FRAGMENT] = jd_interface(J, "DocumentFragment", jd_p[JI_NODE], nat_fragment_ctor, 0);
@@ -7729,6 +7798,8 @@ static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
        and an object for one of those has to land somewhere. */
     jd_wrap = (jobj **)js_alloc(&jd_J, (u32)sizeof(jobj *) * (u32)JD_WRAPS);
 
+    jd_k_svgclass = js_sym_new(&jd_J, "svgClass", 8);
+    jd_k_svghref = js_sym_new(&jd_J, "svgHref", 7);
     jd_k_classlist = js_sym_new(&jd_J, "classList", 9);
     jd_k_style = js_sym_new(&jd_J, "style", 5);
     jd_k_dataset = js_sym_new(&jd_J, "dataset", 7);
