@@ -15,7 +15,7 @@ typedef struct {
     u8 req, config;
     bool ours, theirs, open, retried;
 } channel;
-enum stage { DOWN, OPENING, BOOT, KEYS_READY, DISCOVER, CAPS, SET, OPEN, START, PLAY, PAUSED, ERROR };
+enum stage { DOWN, OPENING, BOOT, KEYS_READY, DISCOVER, CAPS, SET, OPEN, START, PLAY, PAUSED, DRAIN, ERROR };
 typedef struct {
     int role, state;
     u16 handle, mtu, credits, max_credits;
@@ -142,11 +142,11 @@ static void opened(session *s,int i) {
     ch->open=true;
     if (s->role==KEYS) {
         /* Some keyboards wait for both channels before answering SET_PROTOCOL. */
-        if (!i) {
-            s->interrupt_at=timer_ticks()+1+timer_hz()/10;
+        if (!s->ch[1].open || !s->ch[0].open) {
+            if (s->ch[0].open && !s->ch[1].req)
+                s->interrupt_at=timer_ticks()+1+timer_hz()/10;
             transition(s,OPENING);
-        }
-        else {
+        } else {
             const u8 boot=0x70;
             transition(s,BOOT); queue(s,s->ch[0].remote,&boot,1);
         }
@@ -154,17 +154,30 @@ static void opened(session *s,int i) {
     else command(s,START,7);
 }
 
+/* Stop delivering input/audio now, but keep the link until the peer's
+   close acknowledgment has left the controller or the deadline passes. */
+static void drain(session *s) {
+    if (s->state==ERROR) return;
+    stop_output(s);
+    transition(s,DRAIN);
+    s->deadline=timer_ticks()+timer_hz();
+}
+static bool drained(session *s) {
+    return (s->out==s->in && s->sent==s->total && s->credits==s->max_credits) ||
+        timer_ticks()>=s->deadline;
+}
+
 static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
     u8 reply[12]={0};
-    if (!id) return;
+    if (!id || s->state==DRAIN) return;
     if (code==2 && n==4) {
         /* An authenticated keyboard may initiate the interrupt channel
-           as soon as its control link is configured. Only accept the
+           while its control link is being configured. Only accept the
            expected PSM on this encrypted link, before a CID is bound. */
         u16 remote=get(p+2);
-        if (s->role==KEYS && s->state==OPENING && s->ch[0].open &&
+        if (s->role==KEYS && s->state==OPENING && s->ch[0].remote &&
             get(p)==0x13 && remote>=64 && remote!=s->ch[0].remote &&
-            !s->ch[1].remote && s->interrupt_at) {
+            !s->ch[1].remote && !s->ch[1].req) {
             channel *interrupt=&s->ch[1];
             s->interrupt_at=0;
             interrupt->req=id;
@@ -224,7 +237,7 @@ static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
         if (get(p+4) || get(p+2)) { abort_link(s); return; }
         ch->ours=true;
     } else if (code==6 && n==4 && get(p+2)==ch->remote) {
-        signal(s,7,id,p,4); abort_link(s); return;
+        signal(s,7,id,p,4); drain(s); return;
     }
     if (s->state!=ERROR) opened(s,i);
 }
@@ -266,6 +279,16 @@ static void sink_request(session *s,const u8 *p,unsigned n) {
             reply[9]=s->encoder.loudness ? 0x19:0x1a;
             reply[10]=reply[11]=sbc_pool(&s->encoder);
             bytes=sizeof reply;
+        }
+    } else if (p[1]==8 || p[1]==10) {
+        if (n!=3 || p[2]!=4 || (!active && s->state!=OPEN && s->state!=START)) {
+            reply[0]|=1;
+            reply[2]=n!=3 ? 0x11 : p[2]!=4 ? 0x12 : 0x31;
+            bytes=3;
+        } else {
+            queue(s,s->ch[0].remote,reply,bytes);
+            drain(s);
+            return;
         }
     } else if (p[1]==7 || p[1]==9) {
         if (n!=3 || p[2]!=4 || (p[1]==7 ? s->state!=PAUSED : s->state!=PLAY)) {
@@ -350,6 +373,7 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
 }
 
 static void data(session *s,u16 cid,const u8 *p,unsigned n) {
+    if (s->state==DRAIN) return;
     if (cid==SIGNAL) {
         while (n>=4 && s->state!=ERROR) {
             unsigned size=get(p+2);
@@ -519,6 +543,7 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
         if (!reading) { abort_link(s); return; }
     }
     if (s->state==ERROR) return;
+    if (s->state==DRAIN && drained(s)) { s->unplug=true; return; }
     if (s->state!=PLAY && s->state!=PAUSED && s->state!=KEYS_READY &&
         timer_ticks()>=s->deadline) { abort_link(s); return; }
     if (s->state==OPENING && s->interrupt_at && timer_ticks()>=s->interrupt_at) {
@@ -544,6 +569,7 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
 }
 const char *profile_status(void) {
     switch (link.state) {
+    case DRAIN: return "Closing Bluetooth channels";
     case DOWN: return "Encrypted link";
     case PAUSED: return "SBC stereo suspended";
     case PLAY: return "SBC stereo streaming";
@@ -585,6 +611,23 @@ bool profile_test(void) {
     control(&s,4,13,config_in,4);
     control(&s,5,s.ch[1].config,config_in,6);
     if (s.state!=BOOT) return false;
+    /* Interrupt configuration may finish first. Do not select the boot
+       protocol until both channels have been fully configured. */
+    s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
+    connect(&s,0);
+    control(&s,3,s.ch[0].req,peer,8);
+    control(&s,2,12,inbound,4);
+    control(&s,4,13,config_in,4);
+    control(&s,5,s.ch[1].config,config_in,6);
+    if (s.state!=OPENING || s.ch[0].open || !s.ch[1].open) return false;
+    control(&s,4,14,peer+2,4);
+    control(&s,5,s.ch[0].config,peer+2,6);
+    if (s.state!=BOOT || s.interrupt_at) return false;
+    const u8 close[]={LOCAL+1,0,81,0};
+    control(&s,6,15,close,4);
+    if (s.state!=DRAIN || drained(&s) || s.tx[(s.in-1)%QUEUE].data[8]!=7) return false;
+    s.out=s.in;
+    if (!drained(&s)) return false;
     s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
     connect(&s,0); test_open(&s,0);
     s.interrupt_at=0; connect(&s,1);
@@ -696,6 +739,9 @@ bool profile_test(void) {
             get(part+2)!=n-4 || memcmp(part+4,payload+4+off,n-4)) return false;
     }
     if (s.sent!=161 || s.credits) return false;
+    const u8 stop[]={0xd0,8,4};
+    avdtp(&s,stop,3);
+    if (s.state!=DRAIN || s.tx[(s.in-1)%QUEUE].data[8]!=0xd2) return false;
     /* Two silent frames, stereo, sequence zero, no write past end. */
     return get(payload)==0x2001 && get(payload+2)==161 && get(payload+4)==157 &&
            get(payload+6)==81 && payload[8]==0x80 && payload[20]==2 &&

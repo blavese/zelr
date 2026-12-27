@@ -555,7 +555,9 @@ is supported. Examples below assume the first result.
   It reassembles split capability responses from headsets. Both profiles
   can retry channel configuration once if the peer requests a smaller MTU.
   A connected sink can query its negotiated SBC configuration and
-  suspend or restart the stream over AVDTP.
+  suspend or restart the stream over AVDTP. On remote close or abort,
+  Zelr stops audio and waits up to one second for acknowledgment delivery
+  before closing the link.
   The Bluetooth route stays reserved while suspended. Zelr can split
   outgoing frames across smaller controller packets and continue a
   partial frame when the controller returns buffer credits.
@@ -564,6 +566,8 @@ is supported. Examples below assume the first result.
 - `bt pair 1` opens a link only. When two devices show comparison codes,
   enter `bt confirm NNNNNN` only if the six digits agree. Use `bt cancel`
   at the confirmation prompt to decline.
+- A keyboard can open its input channel while control configuration is
+  still pending. Both channels must be ready before boot protocol starts.
 - If a keyboard sends Virtual Cable Unplug on its control channel,
   Zelr releases held keys and requests disconnection.
 - Check `bt list` for status. Use `bt disconnect` to end the session.
@@ -639,12 +643,16 @@ sequence can leave the chip partially powered. Power off before retrying.
   or 3 in PCI D0. It sequences the platform reset, crystal interface and
   isolation controls. It leaves power on. It does not initialize the packet
   buffers, firmware processor or baseband.
+- `wifi baseband` releases both baseband resets, sequences the analog
+  interface and selects PHY register timing. It requires an idle powered
+  MAC with the firmware processor stopped. It does not program board
+  parameters, select a channel or set transmit power.
 - `wifi calibrate` is a separate receive RC experiment requiring an
   already released baseband, idle firmware and responsive RF paths.
   The early power sequence alone cannot satisfy these requirements.
   It saves both paths, triggers a measurement on each and tries to
   restore the previous codes if either fails. This does not perform
-  transmitter calibration or enable association. Both commands temporarily
+  transmitter calibration or enable association. All three temporarily
   disable PCI memory decoding to check BAR2 size and refuse active bus
   mastering. Use a dedicated test system with no active Bluetooth session.
 
@@ -657,12 +665,24 @@ sequence can leave the chip partially powered. Power off before retrying.
   containing one matching NIC entry in the supported layout. Zelr cannot
   authenticate its origin. Raw images and Windows drivers are rejected.
   This command requires an awake, idle PCI function with memory decoding
-  enabled, command-ready ROM, an initialized transmit engine and unused,
-  isolated channel 12. It cannot establish those conditions from cold boot.
+  enabled, an initialized transmit engine and unused, isolated channel 12.
+  It accepts a command-ready ROM or starts an idle firmware processor
+  in download mode, then waits for command readiness before arming DMA.
+  It does not initialize the packet buffer engine or isolate active queues.
   After claiming the queue it retains the DMA buffers until reboot, even
   on failure. The firmware queue alone cannot connect to an access point.
 
-Hardware references include the [MAC power sequence](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b.c.html),
+The AX receive decoder validates completed single-buffer PCIe packets
+and passes raw frames to the station. Kernel tests drive simulated access
+point replies through both the descriptor boundary and station logic.
+Live receive ring ownership, data transmit queues, channel tables and
+physical association are still missing. No simulated network is advertised
+as a real interface.
+
+Hardware references include the [firmware processor](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/mac.c.html),
+[baseband controls](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b_common.c.html),
+[AX descriptors](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/txrx.h.html),
+[MAC power sequence](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b.c.html),
 [receiver calibration](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b_rfk.c.html),
 [PHY interface](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/phy.c.html),
 [PCI register definitions](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/pci.h.html)

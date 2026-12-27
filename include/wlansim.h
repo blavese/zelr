@@ -35,3 +35,5 @@ void wlansim_deauth(int code);
    message's replay counter; 0 right again. And a frame in the clear. */
 void wlansim_misbehave(int how);
 void wlansim_plain(void);
+
+void wlansim_ax_receive(bool enabled);

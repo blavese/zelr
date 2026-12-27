@@ -91,6 +91,38 @@ static const char *cold(chip *c) {
     return 0;
 }
 
+/* Release both baseband resets on an idle MAC. This prepares register
+   access only. No channel, gain or transmit power tables are inferred. */
+static const char *baseband(chip *c) {
+    enum { SUPPLY=0x200, RF=0x2f0, CYCLE=0x8040, AFE=1<<17 };
+    volatile u8 *bytes=(volatile u8 *)c->io;
+    if ((get(c,POWER)&0x30300)!=0x30000 || (get(c,0)&0x3c100)!=0x100 ||
+        (get(c,PLATFORM)&3)!=1 || (get(c,0x1e0)&255) ||
+        (get(c,0x101c)&0x7f0f03) || (get(c,XTAL)>>31))
+        return "requires idle MAC with both baseband resets asserted";
+    u32 supply=get(c,SUPPLY),rf=get(c,RF);
+    if (supply==~0u || rf==~0u) return "baseband controls unavailable";
+    u8 reset=bytes[2];
+    bytes[2]=reset|3;
+    bool ok=(bytes[2]&3)==3 && change(c,SUPPLY,3<<17,AFE) &&
+        change(c,RF,0,AFE) && change(c,RF,AFE,0) && change(c,RF,0,AFE);
+    for (unsigned path=0;ok && path<2;path++) {
+        set(c,XTAL,0x80ffc780u+path);
+        ok=wait_bits(c,XTAL,0x80000000u,0,50000);
+    }
+    if (ok) {
+        bytes[CYCLE]=14;
+        if (bytes[CYCLE]==14 && wait_bits(c,STATUS,BUSY,0,1000)) return 0;
+    }
+    /* A crystal command can still be in flight. Do not issue another. */
+    if (get(c,POWER)!=~0u) {
+        change(c,RF,AFE,rf&AFE);
+        bytes[2]=reset;
+        change(c,SUPPLY,3<<17,supply&(3<<17));
+    }
+    return "baseband startup failed, power cycle required";
+}
+
 static bool fetch(chip *c,unsigned path,unsigned reg,u32 *value) {
     if (!wait_bits(c,STATUS,BUSY,0,30) ||
         !change(c,READ,0x7ff,(path<<8)|reg)) return false;
@@ -153,7 +185,7 @@ static const char *calibrate(chip *c,saved_rf *r) {
 
 /* With decoding disabled, size the low BAR before reaching into the
    extended PHY window. Preserve both address and command on exit. */
-void wifi_radio(bool rc) {
+void wifi_radio(enum wifi_action action) {
     pci_dev_t d;
     if (!pci_find(0x10ec,0xb852,&d)) { kprintf("No RTL8852BE\n"); return; }
     u8 b=d.bus,s=d.slot,f=d.func;
@@ -171,7 +203,7 @@ void wifi_radio(bool rc) {
     }
     const char *error="BAR2 unavailable";
     saved_rf paths[2]={0};
-    u32 size=rc ? SPAN : 4096;
+    u32 size=action==WIFI_START ? 4096 : SPAN;
     pci_write16(b,s,f,4,cmd&~2);
     if (pci_read16(b,s,f,4)==(cmd&~2)) {
         pci_write32(b,s,f,0x18,~0u);
@@ -186,14 +218,19 @@ void wifi_radio(bool rc) {
             if (c.io && pci_read16(b,s,f,4)==(cmd|2)) {
                 unsigned cut=(get(&c,0xf0)>>12)&15;
                 error="unsupported chip revision";
-                if (cut==2 || cut==3) error=rc ? calibrate(&c,paths):cold(&c);
+                if (cut==2 || cut==3) {
+                    if (action==WIFI_START) error=cold(&c);
+                    if (action==WIFI_BASEBAND) error=baseband(&c);
+                    if (action==WIFI_CALIBRATE) error=calibrate(&c,paths);
+                }
             }
         }
     }
     pci_write16(b,s,f,4,cmd);
     if (pci_read16(b,s,f,4)!=cmd) error="PCI restore failed";
     if (error) kprintf("RTL8852BE  %s\n",error);
-    else if (rc) kprintf("Receive RC codes A %u B %u, offline\n",paths[0].result,paths[1].result);
+    else if (action==WIFI_BASEBAND) kprintf("Baseband resets released, PHY tables still required\n");
+    else if (action==WIFI_CALIBRATE) kprintf("Receive RC codes A %u B %u, offline\n",paths[0].result,paths[1].result);
     else kprintf("MAC power sequence complete, firmware and baseband still required\n");
 }
 
@@ -207,7 +244,8 @@ bool wifi_radio_test(void) {
     set(&c,0,0xc000);
     bool ok=!cold(&c) && m.commands==11 && get(&c,PAD)==96 &&
             !get(&c,GATE) && cold(&c) && calibrate(&c,r);
-    set(&c,0,0x30100);
+    ok=ok && !baseband(&c) && get(&c,0)==0x30100 && baseband(&c) &&
+        m.commands==13 && get(&c,0x8040)==14 && get(&c,0x2f0)==(1<<17);
     for (int i=0;i<2;i++) {
         m.rf[i][0]=0x10001;
         m.rf[i][5]=7;
@@ -222,6 +260,13 @@ bool wifi_radio_test(void) {
     memset(mem,0,SPAN);
     m.stall=m.commands+2;
     ok=ok && cold(&c) && m.commands==m.stall && !get(&c,GATE);
+    memset(mem,0,SPAN);
+    set(&c,POWER,0x10000);
+    set(&c,PLATFORM,1);
+    set(&c,0,0x100);
+    m.stall=m.commands+2;
+    ok=ok && baseband(&c) && m.commands==m.stall && get(&c,0)==0x100 &&
+       !get(&c,0x200) && !get(&c,0x2f0);
     kfree(mem);
     return ok;
 }

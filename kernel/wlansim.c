@@ -17,6 +17,7 @@
  * sends a beacon every tenth time it is asked for what it has.
  */
 #include "wlansim.h"
+#include "wifi.h"
 #include "wpa.h"
 #include "ccmp.h"
 #include "crypto.h"
@@ -32,6 +33,8 @@ static const u8 AP_RSN[22] = { 0x30, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 
 #define CHANNEL 6
 
 static wlan_radio sim_radio;
+static bool ax_test;
+void wlansim_ax_receive(bool enabled) { ax_test=enabled; }
 static int sta_channel;
 static u8 sta[6];
 static u8 sta_rsn[64];
@@ -390,7 +393,14 @@ void wlansim_pump(void) {
         memcpy(f, q[0], n);
         for (int i = 1; i < qn; i++) { memcpy(q[i - 1], q[i], qlen[i]); qlen[i - 1] = qlen[i]; }
         qn--;
-        if (sta_channel == CHANNEL) wlan_rx(f, n, -40);
+        if (sta_channel != CHANNEL) continue;
+        if (!ax_test) { wlan_rx(f,n,-40); continue; }
+        /* Test-only PCIe loopback through the short descriptor path. */
+        static u8 bd[20+sizeof f];
+        bd[0]=20+n; bd[1]=0xc0|((20+n)>>8);
+        bd[4]=n; bd[5]=n>>8;
+        memcpy(bd+20,f,n);
+        wifi_ax_receive(bd,20+n,-40);
     }
 }
 

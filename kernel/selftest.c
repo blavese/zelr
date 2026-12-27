@@ -5979,6 +5979,8 @@ static void test_wlan(void) {
     wlan_bss list[3];
     ok("ignore off-plan and incomplete beacons",wlan_networks(list,3)==2);
     static const u8 mac[6] = { 0x02, 0x00, 0x00, 0x5A, 0x45, 0x4C };
+    ok("AX PCIe receive bounds, descriptor offsets and error flags",wifi_rx_test());
+    wlansim_ax_receive(true);
     wlan_attach(wlansim_reset(mac));
     wlan_on_eth(wlan_take);
     wlan_scan();
@@ -6094,6 +6096,7 @@ static void test_wlan(void) {
        !wlan_send_eth(arp, 42));
     wlan_on_eth(0);
     wlan_attach(0);
+    wlansim_ax_receive(false);
 }
 
 static void test_wpa(void) {

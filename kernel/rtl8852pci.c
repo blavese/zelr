@@ -1,4 +1,4 @@
-/* RTL8852BE, AX FWCMD transport only. The ROM must already accept H2C.
+/* RTL8852BE, AX FWCMD transport only. Boot idle ROM or use an existing H2C handoff.
    No writes on enumeration. Never reuse an address while DMA may be live. */
 #include "wifi.h"
 #include "printf.h"
@@ -65,6 +65,33 @@ static bool wait_path(command_queue *q,unsigned mask) {
     } while (!q->simulate && !spin_deadline_passed(&limit));
     return false;
 }
+/* No reset of a running processor. Only allow the download boot path
+   after a caller has selected one trusted NIC image, with DMA disabled.
+   Preserve reserved bits and the security policy outside the IDMEM field. */
+static bool start_rom(command_queue *q) {
+    enum { PLATFORM=0x88, CLOCK=8, MEMORY=0xc00, REASON=0x1e6 };
+    if (!isolated(q)) return false;
+    if (q->regs[FW]) return wait_path(q,3);
+    u32 platform=read_reg(q,PLATFORM),clock=read_reg(q,CLOCK);
+    u32 mem=read_reg(q,MEMORY),ctrl=read_reg(q,FW);
+    u16 reason=*(volatile u16 *)(q->regs+REASON);
+    if ((platform&3)!=1 || (clock&0x4000) || mem==~0u ||
+        reason==0xffff || (ctrl&255) || (read_reg(q,4)&0x30300)!=0x30000)
+        return false;
+    static const u16 mailbox[]={0x1f4,0x1f8,0x160,0x164,0x168,0x16c};
+    for (unsigned i=0;i<sizeof mailbox/sizeof mailbox[0];i++)
+        write_reg(q,mailbox[i],0);
+    write_reg(q,CLOCK,clock|0x4000);
+    write_reg(q,FW,ctrl|1);
+    write_reg(q,MEMORY,(mem&~0x30000u)|0x20000);
+    write_half(q,REASON,reason&~7);
+    if ((read_reg(q,MEMORY)&0x30000)!=0x20000 || q->regs[FW]!=1 ||
+        !(read_reg(q,CLOCK)&0x4000) || !isolated(q)) return false;
+    write_reg(q,PLATFORM,platform|2);
+    if (q->simulate) q->regs[FW]|=2;
+    return wait_path(q,3);
+}
+
 static bool send_frame(void *ctx,unsigned section,const u8 *packet,u32 n) {
     command_queue *q=ctx;
     unsigned i=q->producer;
@@ -114,7 +141,6 @@ const char *wifi_submit(const u8 *image,u32 size,unsigned cut) {
     if (addr<0x100000 || (addr&8191) || addr>USER_SPACE_BASE-8192) return "invalid BAR2";
     command_queue q={.regs=paging_map_device(addr,8192)};
     if (!q.regs || ((read_reg(&q,0xf0)>>12)&15)!=cut) return "chip revision changed";
-    if (!wait_path(&q,3)) return "ROM not accepting firmware commands";
     if (!isolated(&q)) return "PCIe queues not isolated or already owned";
     if (__sync_lock_test_and_set(&claimed,1)) return "transfer already attempted";
     void *pool=kmalloc(sizeof(storage)+4095);
@@ -127,6 +153,10 @@ const char *wifi_submit(const u8 *image,u32 size,unsigned cut) {
         kfree(pool);
         __sync_lock_release(&claimed);
         return "DMA mapping or device state changed";
+    }
+    if (!start_rom(&q) || pci_read16(b,s,f,4)!=cmd || !isolated(&q)) {
+        kfree(pool);
+        return "ROM handoff failed, no DMA started. Power cycle before retry";
     }
     /* Once the address is visible keep this allocation until reboot,
        including on timeout or surprise removal. */
@@ -242,7 +272,16 @@ bool wifi_queue_test(void) {
     write_reg(&q,BUSY,CH12);
     bool ok=!configure(&q);
     write_reg(&q,BUSY,0);
-    ok=ok && configure(&q);
+    write_reg(&q,4,0x30000);
+    write_reg(&q,0x88,3);
+    ok=ok && !start_rom(&q) && !read_reg(&q,8);
+    write_reg(&q,0x88,1);
+    write_reg(&q,0xc00,0x42010002);
+    write_half(&q,0x1e6,0xa5af);
+    ok=ok && start_rom(&q) && read_reg(&q,0xc00)==0x42020002 &&
+        read_reg(&q,0x88)==3 && read_reg(&q,8)==0x4000 &&
+        read_reg(&q,0x1e4)==0xa5a80000 && q.regs[FW]==3 &&
+        start_rom(&q) && configure(&q);
     u8 header[32]={[2]=12,[8]=8},data[25]={[2]=28,[8]=1,[24]=99};
     q.regs[FW]=3;
     ok=ok && send_frame(&q,RTL_HEADER,header,sizeof header) &&
