@@ -48,6 +48,9 @@ typedef struct {
     void (*poll)(void);                       /* hands what it has heard to wlan_rx */
     const char *name;
     u8   mac[6];
+    /* Driver-supplied regulatory plan. Positive entries allow probes,
+       negative entries listen for beacons only. Zero ends the plan. */
+    const i16 *channels;
 } wlan_radio;
 
 typedef enum {

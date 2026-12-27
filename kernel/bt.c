@@ -9,11 +9,13 @@
 #include "printf.h"
 
 enum phase { OFF, IDLE, RESET, MASK, SIMPLE, SCAN, READY, CONNECT, AUTH,
-             CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED };
+             CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING };
 enum { PEERS=8, EVENTS=16 };
 typedef struct {
     enum phase state;
     u8 peer[PEERS][6], count, selected;
+    u8 repetition[PEERS], clock[PEERS][2], major[PEERS];
+    char name[PEERS][40];
     u16 handle, mtu, credits;
     int role;
     bool keyboard, no_display, passkey, consent;
@@ -65,9 +67,50 @@ static void issue(client *c,u16 op,const u8 *p,u8 n) {
 static bool same(client *c,const u8 *addr) {
     return c->selected<c->count && !memcmp(addr,c->peer[c->selected],6);
 }
-static void remember(client *c,const u8 *addr) {
-    for (int i=0;i<c->count;i++) if (!memcmp(addr,c->peer[i],6)) return;
-    if (c->count<PEERS) memcpy(c->peer[c->count++],addr,6);
+/* A device name is untrusted display text, never a pairing identity. */
+static void name_of(char *dst,const u8 *data,unsigned n) {
+    unsigned i=0;
+    for (;i<n && i<39 && data[i];i++)
+        dst[i]=data[i]>=32 && data[i]<127 ? data[i]:'?';
+    dst[i]=0;
+}
+static void remember(client *c,const u8 *p,u8 kind) {
+    int i=0;
+    while (i<c->count && memcmp(p,c->peer[i],6)) i++;
+    if (i==PEERS) return;
+    if (i==c->count) {
+        c->count++;
+        memcpy(c->peer[i],p,6);
+        c->name[i][0]=0;
+    }
+    unsigned k=kind==2 ? 9:8;
+    c->repetition[i]=p[6]<=2 ? p[6]:2;
+    c->major[i]=p[k+1]&31;
+    c->clock[i][0]=p[k+3];
+    c->clock[i][1]=p[k+4]|0x80;
+    if (kind==0x2f) {
+        for (unsigned j=14;j<254 && p[j];j+=1+p[j]) {
+            if (p[j]>=254-j) break;
+            if (p[j+1]==8 || p[j+1]==9) {
+                name_of(c->name[i],p+j+2,p[j]-1);
+                if (p[j+1]==9) break;
+            }
+        }
+    }
+}
+static void address_args(client *c,u8 *a,unsigned i) {
+    memcpy(a,c->peer[i],6);
+    a[6]=c->repetition[i];
+    a[7]=0;
+    memcpy(a+8,c->clock[i],2);
+}
+static void request_name(client *c,unsigned i) {
+    if (i>=c->count || c->state!=READY) return;
+    u8 a[10];
+    address_args(c,a,i);
+    c->selected=i;
+    step(c,NAMING,8);
+    issue(c,0x0419,a,10);
 }
 static void event(client *c,const u8 *e,unsigned size) {
     if (size<2 || e[1]+2u!=size) return;
@@ -95,16 +138,25 @@ static void event(client *c,const u8 *e,unsigned size) {
         break;
     }
     case 0x0f:
-        if (n>=4 && p[0]) fail(c,"Controller refused operation");
+        if (n>=4 && p[0]) {
+            if (c->state==NAMING && word(p+2)==0x0419) step(c,READY,0);
+            else fail(c,"Controller refused operation");
+        }
+        break;
+    case 7:
+        if (n>=7 && c->state==NAMING && same(c,p+1)) {
+            if (!p[0]) name_of(c->name[c->selected],p+7,n-7);
+            step(c,READY,0);
+        }
         break;
     case 0x02: /* inquiry results */
     case 0x22:
     case 0x2f:
         if (c->state!=SCAN || !n || !p[0]) return;
         if (e[0]==0x2f) {
-            if (n==255 && p[0]==1) remember(c,p+1);
+            if (n==255 && p[0]==1) remember(c,p+1,e[0]);
         } else if (n==1+14u*p[0]) {
-            for (int i=0;i<p[0];i++) remember(c,p+1+14*i);
+            for (int i=0;i<p[0];i++) remember(c,p+1+14*i,e[0]);
         }
         break;
     case 1:
@@ -199,8 +251,9 @@ static void pair(client *c,unsigned i) {
     c->keyboard=c->passkey=c->no_display=c->consent=false;
     c->selected=i; c->authenticated=c->comparable=false;
     u8 a[13]={0};
-    memcpy(a,c->peer[i],6);
-    a[6]=0x18; a[7]=0xcc; a[8]=2; a[12]=1;
+    address_args(c,a,i);
+    memmove(a+8,a+6,4);
+    a[6]=0x18; a[7]=0xcc; a[12]=1;
     step(c,CONNECT,15); issue(c,0x0405,a,sizeof a);
 }
 static void confirm(client *c,const char *code) {
@@ -302,7 +355,10 @@ void bt_service(void) {
     if (radio.state==ONLINE) profile_run(radio.handle,radio.role,radio.mtu,radio.credits);
     else profile_stop();
     if (radio.deadline && timer_ticks()>=radio.deadline) {
-        if (radio.state==CHECK) confirm(&radio,"");
+        if (radio.state==NAMING) {
+            step(&radio,READY,0);
+            issue(&radio,0x041a,radio.peer[radio.selected],6);
+        } else if (radio.state==CHECK) confirm(&radio,"");
         else fail(&radio,"Bluetooth operation timed out");
     }
 }
@@ -312,7 +368,7 @@ const char *bt_status(void) {
         "No compatible USB radio","Classic radio ready, use bt scan","Resetting","Configuring",
         "Starting pairing mode","Discovering Classic devices","Scan complete, use bt list",
         "Connecting","Authenticating","Compare numbers with bt list","Waiting for peer",
-        "Enabling encryption","Encrypted link","Disconnecting","Failed"};
+        "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list"};
     if (radio.state==ONLINE) return profile_status();
     if (radio.state==APPROVED && radio.passkey) return "Keyboard passkey, use bt list";
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
@@ -324,6 +380,8 @@ void bt_command(u32 argc,char **argv) {
     if (slot && argc>=2) {
         if (!strcmp(argv[1],"scan") && !overflow &&
             (c->state==IDLE || c->state==READY || c->state==FAILED)) scan(c);
+        else if (argc==3 && !strcmp(argv[1],"name") && argv[2][0] && !argv[2][1])
+            request_name(c,(unsigned)(argv[2][0]-'1'));
         else if (c->state==READY && argc==3 && argv[2][0] && !argv[2][1] &&
                  (!strcmp(argv[1],"pair") || !strcmp(argv[1],"keyboard") || !strcmp(argv[1],"audio"))) {
             c->role=!strcmp(argv[1],"keyboard") ? KEYS : !strcmp(argv[1],"audio") ? AUDIO : LINK;
@@ -344,13 +402,15 @@ void bt_command(u32 argc,char **argv) {
         for (int i=0;i<c->count;i++) {
             if (c->state==CHECK && i!=c->selected) continue;
             const u8 *a=c->peer[i];
-            kprintf("%d  %02x:%02x:%02x:%02x:%02x:%02x\n",i+1,a[5],a[4],a[3],a[2],a[1],a[0]);
+            const char *type=c->major[i]==4 ? "Audio" : c->major[i]==5 ? "Peripheral" : "Device";
+            kprintf("%d  %02x:%02x:%02x:%02x:%02x:%02x  %s  %s\n",
+                    i+1,a[5],a[4],a[3],a[2],a[1],a[0],type,c->name[i]);
         }
         if (c->state==CHECK && c->no_display)
             kprintf("No identity check. Only for trusted headphones. bt confirm audio-only or bt cancel.\n");
         else if (c->state==CHECK)
             kprintf("Compare %06u on BOTH screens. Only if identical enter bt confirm %06u, otherwise bt cancel.\n",c->number,c->number);
-        else kprintf("Use bt keyboard N, bt audio N or bt pair N, then bt list.\n");
+        else kprintf("Use bt name N, bt keyboard N, bt audio N or bt pair N, then bt list.\n");
     }
 }
 
@@ -369,6 +429,12 @@ bool bt_test(void) {
     if (c.count) return false;
     EV(2,15,1,1,2,3,4,5,6,1,0,0,0,0,0,0,0);
     EV(1,1,0);
+    request_name(&c,0);
+    if (last_op!=0x0419 || c.state!=NAMING) return false;
+    EV(7,10,0,1,2,3,4,5,7,'B','a','d');
+    if (c.state!=NAMING) return false;
+    EV(7,10,0,1,2,3,4,5,6,'K',10,'B');
+    if (c.state!=READY || strcmp(c.name[0],"K?B")) return false;
     pair(&c,0);
     if (last_op!=0x0405) return false;
     EV(3,11,0,7,0,1,2,3,4,5,6,1,0);

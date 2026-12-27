@@ -102,7 +102,7 @@ static void cmd_help(void) {
             "  format          erase the disk and start clean\n"
             "  net             network status\n"
             "  dhcp            ask the network for an address\n"
-            "  bt scan | list | keyboard N | audio N | pair N | confirm CODE | cancel | disconnect\n"
+            "  bt scan | list | name N | keyboard N | audio N | pair N | confirm CODE | cancel | disconnect\n"
             "  wifi [scan | join NETWORK [PASSWORD] | leave]   wireless networks\n"
             "  ping ADDRESS    ping a host by ip or name\n"
             "  resolve HOST    look up a hostname\n"

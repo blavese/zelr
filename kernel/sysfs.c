@@ -263,7 +263,7 @@ static u32 render_hardware(char *b, u32 cap) {
         u32 mbps = gbe_speed();
         if (mbps) put(&o, "Network  RTL8168/8111  %d Mbps\n", mbps);
         else put(&o, "Network  RTL8168/8111  check cable\n");
-        put(&o, "Traffic  %d received, %d queued, %d dropped\n",
+        put(&o, "Traffic  %d received, %d sent, %d dropped\n",
             gbe_rx_count(), gbe_tx_count(), gbe_drops());
     } else if (netdev_up()) put(&o, "Network  %s driver active\n", netdev_name());
     else if (netdev_undriven(&vendor, &device)) {
@@ -285,7 +285,8 @@ static u32 render_hardware(char *b, u32 cap) {
     put(&o, "Touchpad  %s\n", syn_present() ? "Synaptics PS/2 active" : "No Synaptics PS/2 pad detected");
     put(&o, "Display  %dx%d  %s\n", fb_width(), fb_height(),
         svga_present() ? "VMware SVGA" : fb_mode_settable() ? "VGA" : "Firmware mode");
-    put(&o, "Graphics  CPU rendering, one display\n");
+    if (svga_present()) put(&o, "Graphics  Batched SVGA, %u sync timeouts\n",svga_timeouts());
+    else put(&o, "Graphics  CPU rendering, one display\n");
     if (blk_storage_disabled()) put(&o, "Disk  Live mode, storage disabled\n");
     else if (blk_present()) put(&o, "Disk  %s  %d MiB\n", blk_driver(), blk_sectors()/2048);
     put(&o, "Files  %s\n", vfs_disk_backed() ? "Persistent volume mounted" : "Memory only, lost at shutdown");
@@ -304,6 +305,8 @@ static u32 render_net(char *b, u32 cap) {
     put(&o, "state     %s\n", net_ip() ? "configured" : "no address yet");
     put(&o, "dhcp      %s\n", net_dhcp_status());
     put(&o, "packets   %d in, %d out\n", net_rx_packets(), net_tx_packets());
+    if (gbe_up()) put(&o, "ethernet  %u Mbps, %u pending, %u deferred, %u drops\n",
+                       gbe_speed(),gbe_pending(),gbe_deferred(),gbe_drops());
     put(&o, "queue     %d waiting, %d deepest, %d dropped\n",
         net_rx_queued(), net_rx_deepest(), net_rx_dropped());
     /* What the connection had to cope with. Segments arriving in the wrong

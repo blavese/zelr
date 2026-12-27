@@ -15,6 +15,7 @@
  * debugging it.
  */
 #include "svga.h"
+#include "timer.h"
 #include "pci.h"
 #include "io.h"
 #include "paging.h"
@@ -79,52 +80,73 @@ bool svga_present(void) { return present; }
 
 /* Waits for the adapter to finish what it has been given. Also the only way
    to make room in a full queue. */
-static void sync_fifo(void) {
-    reg_write(SVGA_REG_SYNC, 1);
-    while (reg_read(SVGA_REG_BUSY))
-        ;
-}
+static bool pending;
+static u32 timeouts;
+u32 svga_timeouts(void) { return timeouts; }
 
-static void fifo_put(u32 value) {
-    u32 min  = fifo[FIFO_MIN];
-    u32 max  = fifo[FIFO_MAX];
-    u32 next = fifo[FIFO_NEXT_CMD];
-
-    /* Where the next word would land, wrapping at the end. Leaving it equal
-       to STOP is how the queue says empty, so a write that would do that is
-       a full queue and has to wait rather than look like nothing to do. */
-    u32 after = next + 4;
-    if (after >= max) after = min;
-
-    if (after == fifo[FIFO_STOP]) {
-        sync_fifo();
-        /* After a sync the adapter has consumed everything, so there is
-           room; re-read rather than assume where it left the cursor. */
-        next  = fifo[FIFO_NEXT_CMD];
-        after = next + 4;
-        if (after >= max) after = min;
+static bool sync_fifo(void) {
+    reg_write(SVGA_REG_SYNC,1);
+    if (reg_read(SVGA_REG_BUSY)) {
+        spin_deadline_t until;
+        spin_deadline_start(&until,100);
+        while (reg_read(SVGA_REG_BUSY)) {
+            if (spin_deadline_passed(&until)) { timeouts++; return false; }
+            __asm__ volatile ("pause");
+        }
     }
-
-    fifo[next / 4] = value;
-    fifo[FIFO_NEXT_CMD] = after;
+    pending=false;
+    return true;
 }
 
-void svga_update(u32 x, u32 y, u32 w, u32 h) {
-    if (!present || !w || !h) return;
-    if (x >= mode_w || y >= mode_h) return;
-    if (x + w > mode_w) w = mode_w - x;
-    if (y + h > mode_h) h = mode_h - y;
+/* Leave one word free so the producer can never alias the reader.
+   Publish NEXT_CMD only after the entire rectangle is visible. */
+static bool append_update(volatile u32 *q,u32 bytes,u32 x,u32 y,u32 w,u32 h) {
+    u32 next=q[FIFO_NEXT_CMD], stop=q[FIFO_STOP];
+    if (q[FIFO_MIN]!=FIFO_HEADER || q[FIFO_MAX]!=bytes ||
+        ((next|stop|bytes)&3) || next<FIFO_HEADER || next>=bytes ||
+        stop<FIFO_HEADER || stop>=bytes) return false;
+    u32 room=stop>next ? stop-next : (bytes-next)+(stop-FIFO_HEADER);
+    const u32 cmd[]={SVGA_CMD_UPDATE,x,y,w,h};
+    if (room<=sizeof cmd) return false;
+    for (unsigned i=0;i<5;i++) {
+        q[next/4]=cmd[i];
+        next+=4;
+        if (next==bytes) next=FIFO_HEADER;
+    }
+    __sync_synchronize();
+    q[FIFO_NEXT_CMD]=next;
+    return true;
+}
 
-    fifo_put(SVGA_CMD_UPDATE);
-    fifo_put(x);
-    fifo_put(y);
-    fifo_put(w);
-    fifo_put(h);
-    sync_fifo();
+bool svga_queue_test(void) {
+    u32 q[12]={16,48,40,32};
+    if (!append_update(q,48,2,3,4,5) || q[2]!=28 || q[10]!=1 ||
+        q[11]!=2 || q[4]!=3 || q[5]!=4 || q[6]!=5) return false;
+    if (append_update(q,48,0,0,1,1) || q[2]!=28 || q[7]) return false;
+    q[3]=52;
+    return !append_update(q,48,0,0,1,1);
+}
+
+void svga_queue(u32 x,u32 y,u32 w,u32 h) {
+    if (!present || !w || !h || x>=mode_w || y>=mode_h) return;
+    if (w>mode_w-x) w=mode_w-x;
+    if (h>mode_h-y) h=mode_h-y;
+    if (!append_update(fifo,fifo_bytes,x,y,w,h)) {
+        if (!sync_fifo() || !append_update(fifo,fifo_bytes,x,y,w,h)) return;
+    }
+    pending=true;
+}
+void svga_present_frame(void) {
+    if (present && pending) sync_fifo();
+}
+void svga_update(u32 x,u32 y,u32 w,u32 h) {
+    svga_queue(x,y,w,h);
+    svga_present_frame();
 }
 
 bool svga_init(u32 width, u32 height, svga_mode_t *out) {
     present = false;
+    pending = false;
 
     pci_dev_t dev;
     if (!pci_find(SVGA_VENDOR, SVGA_DEVICE, &dev)) return false;
@@ -160,7 +182,7 @@ bool svga_init(u32 width, u32 height, svga_mode_t *out) {
     fifo_bytes    = reg_read(SVGA_REG_MEM_SIZE);
     u32 pitch     = reg_read(SVGA_REG_BYTES_PER_LINE);
 
-    if (!fb_phys || !fifo_phys || fifo_bytes < FIFO_HEADER + 16) return false;
+    if (!fb_phys || !fifo_phys || (fifo_bytes&3) || fifo_bytes < FIFO_HEADER + 24) return false;
     if (pitch < width * 4) return false;
 
     /* The device answers with what it can do, which need not be what was

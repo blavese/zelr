@@ -670,9 +670,10 @@ void fb_flush(void) {
             u32 y  = i * BAND_ROWS + band_begin[i]/pitch;
             u32 y2 = j * BAND_ROWS + (band_end[j]+pitch-1)/pitch;
             if (y2 > height) y2 = height;
-            svga_update(0, y, width, y2 - y);
+            svga_queue(0, y, width, y2 - y);
             i = j + 1;
         }
+        svga_present_frame();
     }
 
 done:

@@ -31,7 +31,15 @@ static u64 tx_pn;
 static u64 rx_pn[16], rx_gpn;              /* per priority for the pairwise key; the group key's */
 static u16 seq;
 static int timer, tries;                   /* polls since the last step; how many times it was tried */
-static int scan_ch, scan_dwell;
+static int scan_ch, scan_dwell, scan_index;
+static const i16 legacy_plan[]={1,2,3,4,5,6,7,8,9,10,11,12,13,0};
+static const i16 *plan(void) { return radio->channels ? radio->channels : legacy_plan; }
+static bool permitted(int channel) {
+    const i16 *p=plan();
+    for (int i=0;i<64 && p[i];i++)
+        if (p[i]==channel || p[i]==-channel) return true;
+    return false;
+}
 
 #define WLAN_RETRY_POLLS  20               /* 200 ms before a request is sent again */
 #define WLAN_TRIES        4
@@ -96,7 +104,10 @@ static u32 put_ie(u8 *f, u32 n, int id, const void *data, u32 len) {
 }
 
 /* The rates of 802.11b and g, the first four basic. */
-static u32 put_rates(u8 *f, u32 n) {
+static u32 put_rates(u8 *f, u32 n, int channel) {
+    /* 5 GHz does not use the four legacy DSSS rates. */
+    static const u8 OFDM[8]={0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c};
+    if (channel>14) return put_ie(f,n,1,OFDM,8);
     static const u8 RATES[8] = { 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24 };
     static const u8 EXT[4] = { 0x30, 0x48, 0x60, 0x6C };
     n = put_ie(f, n, 1, RATES, 8);
@@ -108,7 +119,7 @@ static void send_probe(void) {
     u8 f[128];
     u32 n = mgmt_head(f, 4, bcast, bcast);
     n = put_ie(f, n, 0, "", 0);                /* any network */
-    n = put_rates(f, n);
+    n = put_rates(f,n,scan_ch);
     radio->tx(f, n);
 }
 
@@ -128,7 +139,7 @@ static void send_assoc(void) {
     f[n++] = (u8)cap; f[n++] = (u8)(cap >> 8);
     f[n++] = 10; f[n++] = 0;                   /* listen interval */
     n = put_ie(f, n, 0, cur.ssid, (u32)strlen(cur.ssid));
-    n = put_rates(f, n);
+    n = put_rates(f,n,cur.channel);
     if (cur.secure) { memcpy(f + n, OUR_RSN, sizeof(OUR_RSN)); n += sizeof(OUR_RSN); }
     radio->tx(f, n);
 }
@@ -205,10 +216,16 @@ static void heard_bss(const u8 *f, u32 len, int signal) {
     u16 cap = (u16)(f[34] | f[35] << 8);
     int privacy = (cap & 0x10) != 0;
     b.signal = signal;
-    for (u32 at = 36; at + 2 <= len && at + 2 + f[at + 1] <= len; at += 2 + f[at + 1]) {
+    int primary=0;
+    bool named=false;
+    for (u32 at=36;at<len;) {
+        if (len-at<2 || f[at+1]>len-at-2) return;
         int id = f[at], n = f[at + 1];
         const u8 *v = f + at + 2;
-        if (id == 0 && n <= WLAN_SSID_MAX) {
+        at+=2+n;
+        if (id==0) {
+            if (named || n>WLAN_SSID_MAX) return;
+            named=true;
             /* The shell and /sys/wifi represent a network on one line.
                Never turn a truncated or control-containing name into a
                different selectable network. */
@@ -216,12 +233,16 @@ static void heard_bss(const u8 *f, u32 len, int signal) {
             memcpy(b.ssid, v, (u32)n);
             b.ssid[n] = 0;
         }
-        else if (id == 3 && n >= 1) b.channel = v[0];
+        else if (id==3 && n==1) b.channel=v[0];
+        else if (id==61 && n>=1) primary=v[0];
         else if (id == 48 && n + 2 <= (int)sizeof(b.rsn)) {
-            memcpy(b.rsn, f + at, (u32)n + 2);
+            memcpy(b.rsn, v - 2, (u32)n + 2);
             b.rsn_len = n + 2;
         }
     }
+    if (b.channel && primary && b.channel!=primary) return;
+    if (!b.channel) b.channel=primary ? primary : state==WLAN_SCANNING ? scan_ch : 0;
+    if (!b.channel || !permitted(b.channel)) return;
     if (!b.ssid[0]) return;                    /* a hidden network: not offered */
     b.secure = !privacy ? 0 : b.rsn_len && rsn_ours(b.rsn, (u32)b.rsn_len) ? 1 : -1;
     for (int i = 0; i < nbss; i++)
@@ -229,15 +250,22 @@ static void heard_bss(const u8 *f, u32 len, int signal) {
     if (nbss < WLAN_BSS_MAX) bss[nbss++] = b;
 }
 
+static void next_channel(void) {
+    int entry=scan_index<64 ? plan()[scan_index++]:0;
+    if (!entry) { state=WLAN_IDLE; why="not joined"; return; }
+    scan_ch=entry<0 ? -entry : entry;
+    scan_dwell=0;
+    radio->channel(scan_ch);
+    if (entry>0) send_probe();
+}
+
 void wlan_scan(void) {
     if (!radio) return;
     nbss = 0;
     state = WLAN_SCANNING;
     why = "looking for networks";
-    scan_ch = 1;
-    scan_dwell = 0;
-    radio->channel(scan_ch);
-    send_probe();
+    scan_index=0;
+    next_channel();
 }
 
 /* --- joining ------------------------------------------------------------------------ */
@@ -256,6 +284,7 @@ int wlan_join(const char *ssid, const char *passphrase) {
         if (k < 0 || bss[i].signal > bss[k].signal) k = i;
     }
     if (k < 0) { why = "no such network was heard"; return -1; }
+    if (!permitted(bss[k].channel)) { why="channel no longer available"; return -1; }
     if (bss[k].secure < 0) { why = "that network is protected in a way this does not do"; return -1; }
     u32 size = passphrase ? strlen(passphrase) : 0;
     if (bss[k].secure && (size < 8 || size > 63)) {
@@ -504,10 +533,7 @@ void wlan_poll(void) {
     switch (state) {
         case WLAN_SCANNING:
             if (++scan_dwell < WLAN_DWELL) break;
-            scan_dwell = 0;
-            if (++scan_ch > 13) { state = WLAN_IDLE; why = "not joined"; break; }
-            radio->channel(scan_ch);
-            send_probe();
+            next_channel();
             break;
         case WLAN_AUTH: case WLAN_ASSOC:
             if (timer < WLAN_RETRY_POLLS) break;

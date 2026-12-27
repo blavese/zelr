@@ -21,10 +21,14 @@ typedef struct {
     u16 handle, mtu, credits, max_credits;
     channel ch[2];
     u8 serial, label, sink;
+    u64 candidates;
+    u8 pending_signal;
     struct { u16 size; u8 data[96]; } tx[QUEUE];
     unsigned in,out;
     u8 packet[LIMIT+4];
     unsigned used;
+    u8 usb[LIMIT+8];
+    unsigned received;
     u64 deadline, epoch;
     u32 timestamp;
     u16 sequence;
@@ -35,7 +39,7 @@ typedef struct {
 static session link;
 static u8 slot, input, output;
 static u8 *rx,*tx;
-static u32 mark;
+static u32 mark, max_packet;
 static bool reading;
 static u16 get(const u8 *p) { return p[0]|(p[1]<<8); }
 static void put(u8 *p,u16 v) { p[0]=v; p[1]=v>>8; }
@@ -89,7 +93,7 @@ void profile_attach(u8 id,const u8 *cfg,u32 len) {
     }
     if (!xhci_open_endpoint(id,ep[0],XHCI_EP_BULK_OUT,size[0],0) ||
         !xhci_open_endpoint(id,ep[1],XHCI_EP_BULK_IN,size[1],0)) return;
-    slot=id; input=ep[1]; output=ep[0];
+    slot=id; input=ep[1]; output=ep[0]; max_packet=size[1];
 }
 
 static void queue(session *s,u16 cid,const u8 *p,unsigned n) {
@@ -116,7 +120,9 @@ static void connect(session *s,int i) {
 }
 static void command(session *s,int state,u8 code) {
     u8 b[]={0,code,s->sink,4,1,0,7,6,0,0,0x12,0x1a,32,32};
-    b[0]=(++s->label&15)<<4;
+    s->label=(s->label+1)&15;
+    b[0]=s->label<<4;
+    s->pending_signal=code;
     transition(s,state);
     queue(s,s->ch[0].remote,b,code==1 ? 2 : code==3 ? sizeof b : 3);
 }
@@ -177,15 +183,35 @@ static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
     if (s->state!=ERROR) opened(s,i);
 }
 
+/* A headset may advertise several codecs in any order. Visit each
+   unused audio sink once, including when a capability request is refused. */
+static void next_sink(session *s) {
+    for (int id=1;id<=62;id++) {
+        u64 bit=1ull<<id;
+        if (!(s->candidates&bit)) continue;
+        s->candidates&=~bit;
+        s->sink=id<<2;
+        command(s,CAPS,2);
+        return;
+    }
+    abort_link(s);
+}
+
 static void avdtp(session *s,const u8 *p,unsigned n) {
-    if (n<2 || (p[0]>>4)!=s->label || (p[0]&15)!=2) return;
+    if (n<2 || (p[0]>>4)!=s->label || p[1]!=s->pending_signal || !s->pending_signal) return;
+    if ((p[0]&15)==3 || (p[0]&15)==1) {
+        if (s->state==CAPS || s->state==SET) next_sink(s);
+        else abort_link(s);
+        return;
+    }
+    if ((p[0]&15)!=2) return;
+    s->pending_signal=0;
     if (s->state==DISCOVER && p[1]==1) {
         for (unsigned j=2;j+1<n;j+=2) {
-            if ((p[j]&2) || (p[j+1]&0xf8)!=8 || !(p[j]>>2)) continue;
-            s->sink=p[j]&0xfc;
-            command(s,CAPS,2); return;
+            if ((p[j]&2) || (p[j+1]&0xf8)!=8) continue;
+            s->candidates|=1ull<<(p[j]>>2);
         }
-        abort_link(s);
+        next_sink(s);
     } else if (s->state==CAPS && p[1]==2) {
         for (unsigned j=2;j+2<=n;) {
             if (p[j+1]>n-j-2) break;
@@ -194,7 +220,7 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
                 p[j+6]<=32 && p[j+7]>=32) { command(s,SET,3); return; }
             j+=2+p[j+1];
         }
-        abort_link(s);
+        next_sink(s);
     } else if (s->state==SET && p[1]==3) command(s,OPEN,6);
     else if (s->state==OPEN && p[1]==6) connect(s,1);
     else if (s->state==START && p[1]==7) {
@@ -214,11 +240,22 @@ static void data(session *s,u16 cid,const u8 *p,unsigned n) {
         }
     } else if (cid==LOCAL && s->ch[0].open) {
         if (s->role==AUDIO) avdtp(s,p,n);
-        else if (s->state==BOOT && n==1 && !p[0]) connect(s,1);
+        else if (s->state==BOOT && n==1) {
+            if (!p[0]) connect(s,1);
+            else abort_link(s);
+        }
     } else if (cid==LOCAL+1 && s->state==KEYS_READY && s->role==KEYS &&
-               n==10 && p[0]==0xa1 && p[1]==1 && !p[3]) {
-        for (int i=4;i<10;i++) if (p[i] && p[i]<4) return;
-        if (!s->test) usb_bt_keys(p+2);
+               (n==9 || n==10) && p[0]==0xa1) {
+        /* Only boot reports on the already authenticated HID channel.
+           Some keyboards omit the keyboard report ID in boot mode. */
+        if (n==10 && p[1]!=1) return;
+        const u8 *keys=p+n-8;
+        if (keys[1]) return;
+        for (int i=2;i<8;i++) {
+            if (keys[i] && keys[i]<4) return;
+            for (int j=2;j<i;j++) if (keys[i] && keys[i]==keys[j]) return;
+        }
+        if (!s->test) usb_bt_keys(keys);
         s->reports++;
     }
 }
@@ -237,6 +274,25 @@ static void acl(session *s,const u8 *p,unsigned n) {
     if (size<=LIMIT && size+4>s->used) return;
     if (size+4==s->used) data(s,get(s->packet+2),s->packet+4,size);
     s->used=0;
+}
+
+/* An ACL packet can end at an exact multiple of the USB packet size.
+   Consume one endpoint packet at a time so no short transfer is needed
+   to release a finished report. L2CAP fragmentation is separate. */
+static void usb_bytes(session *s,const u8 *p,unsigned n) {
+    while (n && s->state!=ERROR) {
+        unsigned goal=s->received<4 ? 4 : 4u+get(s->usb+2);
+        if (goal>sizeof s->usb) { abort_link(s); return; }
+        unsigned take=goal-s->received;
+        if (take>n) take=n;
+        memcpy(s->usb+s->received,p,take);
+        s->received+=take;
+        p+=take; n-=take;
+        if (s->received>=4 && s->received==4u+get(s->usb+2)) {
+            acl(s,s->usb,s->received);
+            s->received=0;
+        }
+    }
 }
 
 static bool send_packet(session *s,const u8 *p,u32 len) {
@@ -290,7 +346,7 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
     if (s->state==DOWN) {
         /* A completion left by the previous handle cannot be input for
            the newly selected peer, even if the controller reused its ID. */
-        if (reading && xhci_bulk_finished(slot,input,2048,mark)!=XHCI_NOT_YET)
+        if (reading && xhci_bulk_finished(slot,input,max_packet,mark)!=XHCI_NOT_YET)
             reading=false;
         if (!slot || mtu<48 || !credits) { abort_link(s); return; }
         s->handle=handle; s->role=role; s->mtu=mtu;
@@ -299,15 +355,15 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
     }
     if (s->handle!=handle || s->role!=role) { abort_link(s); return; }
     if (reading) {
-        int bytes=xhci_bulk_finished(slot,input,2048,mark);
+        int bytes=xhci_bulk_finished(slot,input,max_packet,mark);
         if (bytes!=XHCI_NOT_YET) {
             reading=false;
             if (bytes<0) { abort_link(s); return; }
-            if (bytes) acl(s,rx,bytes);
+            if (bytes) usb_bytes(s,rx,bytes);
         }
     }
     if (!reading) {
-        reading=xhci_bulk_queue(slot,input,rx,2048,&mark);
+        reading=xhci_bulk_queue(slot,input,rx,max_packet,&mark);
         if (!reading) { abort_link(s); return; }
     }
     while (s->out!=s->in && s->credits) {
@@ -350,6 +406,30 @@ bool profile_test(void) {
     if (s.reports) return false;
     end[0]=1; acl(&s,end,sizeof end);
     if (s.reports!=1) return false;
+    u8 boot[]={0xa1,2,0,4,0,0,0,0,0};
+    data(&s,LOCAL+1,boot,sizeof boot);
+    boot[4]=4;
+    data(&s,LOCAL+1,boot,sizeof boot);
+    if (s.reports!=2) return false;
+    /* Each report crosses an endpoint boundary and an ACL boundary. */
+    for (unsigned i=0;i<sizeof first;i++) usb_bytes(&s,first+i,1);
+    usb_bytes(&s,end,8); usb_bytes(&s,end+8,4);
+    if (s.reports!=3 || s.received || s.used) return false;
+    u8 bad[]={1,32,255,255,0};
+    usb_bytes(&s,bad,sizeof bad);
+    if (s.state!=ERROR) return false;
+    s=(session){.test=true,.role=AUDIO,.mtu=1024,.state=DISCOVER,
+                .pending_signal=1,.label=14};
+    s.ch[0].remote=80;
+    const u8 list[]={0xe2,1,4,8,8,8,12,8,18,8};
+    const u8 other[]={0xf2,2,7,6,0,2,0,0,0,0};
+    const u8 reject[]={0x03,2,0x31};
+    avdtp(&s,list,sizeof list);
+    if (s.sink!=4) return false;
+    avdtp(&s,other,sizeof other);
+    if (s.sink!=8 || s.label!=0) return false;
+    avdtp(&s,reject,sizeof reject);
+    if (s.sink!=12 || s.state!=CAPS) return false;
     s=(session){.test=true,.role=AUDIO,.mtu=1024,.handle=1};
     connect(&s,0); test_open(&s,0);
     const u8 sinks[]={0x12,1,4,8};

@@ -23,7 +23,8 @@ from harness import Guest, Checks, build_once, ROOT      # noqa: E402
 
 DISK = os.path.join(ROOT, "usbcheck.%d.img" % os.getpid())
 
-USB = ["-device", "qemu-xhci,id=xhci",
+OFFLINE = ["-nic", "none", "-audio", "none"]
+USB = OFFLINE + ["-device", "qemu-xhci,id=xhci",
        "-device", "usb-kbd,bus=xhci.0",
        "-device", "usb-mouse,bus=xhci.0"]
 
@@ -37,14 +38,14 @@ USB = ["-device", "qemu-xhci,id=xhci",
 # chipset rather than on a port of the controller itself. A driver that walks
 # only root ports finds nothing on a machine like this and is not obviously
 # broken until somebody tries it on hardware.
-HUB = ["-device", "qemu-xhci,id=xhci",
+HUB = OFFLINE + ["-device", "qemu-xhci,id=xhci",
        "-device", "usb-hub,bus=xhci.0,port=1",
        "-device", "usb-kbd,bus=xhci.0,port=1.1",
        "-device", "usb-mouse,bus=xhci.0,port=1.2"]
 
 # A machine that starts with a mouse and no keyboard on USB at all, so that
 # a keyboard turning up later is unambiguous.
-HOTPLUG = ["-device", "qemu-xhci,id=xhci",
+HOTPLUG = OFFLINE + ["-device", "qemu-xhci,id=xhci",
            "-device", "usb-mouse,bus=xhci.0,id=mouse"]
 
 # A stick is a drive plus a usb-storage device in front of it, the same
@@ -291,7 +292,7 @@ def check_a_stick(c):
     pass the last of those.
     """
     img = os.path.join(ROOT, "stick.%d.img" % os.getpid())
-    extra = ["-device", "qemu-xhci,id=xhci"] + make_stick(img)
+    extra = OFFLINE + ["-device", "qemu-xhci,id=xhci"] + make_stick(img)
 
     vm = Guest(os.path.join(ROOT, "usbstick.%d.img" % os.getpid()),
                memory=256, machine="q35", extra=extra)

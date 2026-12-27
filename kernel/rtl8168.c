@@ -9,7 +9,7 @@
 #include "net.h"
 #include "timer.h"
 
-enum { N = 64, BUFSZ = 2048, MAX_FRAME = 1518 };
+enum { N = 64, WAIT = 16, BUFSZ = 2048, MAX_FRAME = 1518 };
 enum { OWN = 1u<<31, END = 1u<<30, FIRST = 1u<<29, LAST = 1u<<28, BAD = 1u<<21 };
 typedef struct { volatile u32 flags, extra; volatile u64 addr; } desc;
 _Static_assert(sizeof(desc) == 16, "Realtek descriptor size");
@@ -17,6 +17,8 @@ typedef struct {
     desc rx[N], tx[N];
     u8 in[N][BUFSZ], out[N][BUFSZ];
     u32 head, tail, received, sent, dropped;
+    struct { u16 length; u8 data[MAX_FRAME]; } pending[WAIT];
+    u32 first, count, deferred, lost;
 } rings;
 static rings *queues;
 static volatile u8 *bar;
@@ -64,11 +66,47 @@ static u16 length(u32 status) {
     return bytes >= 18 && bytes <= MAX_FRAME+4 ? bytes-4 : 0;
 }
 
-bool gbe_send(const void *data, u16 n) {
-    if (!gbe_link() || !enqueue(queues,data,n)) return false;
-    barrier();
-    bar[0x38] = 0x40;
+/* The network stack reuses its transmit buffer as soon as send returns.
+   Retain a bounded private copy when every hardware descriptor is busy. */
+static void pump(rings *r,bool link) {
+    if (!link) {
+        r->lost+=r->count;
+        r->count=0;
+        return;
+    }
+    while (r->count) {
+        unsigned i=r->first;
+        if (!enqueue(r,r->pending[i].data,r->pending[i].length)) break;
+        r->first=(i+1)%WAIT;
+        r->count--;
+    }
+}
+
+static bool submit(rings *r,const void *data,u16 n) {
+    if (!data || n<14 || n>MAX_FRAME) return false;
+    pump(r,true);
+    if (!r->count && enqueue(r,data,n)) return true;
+    if (r->count==WAIT) { r->lost++; return false; }
+    unsigned i=(r->first+r->count)%WAIT;
+    r->pending[i].length=n;
+    memcpy(r->pending[i].data,data,n);
+    r->count++;
+    r->deferred++;
     return true;
+}
+
+static void kick(u32 before) {
+    if (queues->sent==before) return;
+    barrier();
+    bar[0x38]=0x40;
+}
+
+bool gbe_send(const void *data, u16 n) {
+    if (!gbe_link()) return false;
+    u32 before=queues->sent;
+    bool accepted=submit(queues,data,n);
+    kick(before);
+    return accepted;
 }
 
 void gbe_poll(void) {
@@ -76,6 +114,11 @@ void gbe_poll(void) {
     if (!queues || draining) return;
     draining = true;
     rings *r = queues;
+    if (r->count) {
+        u32 before=r->sent;
+        pump(r,gbe_link());
+        kick(before);
+    }
     for (unsigned k = 0; k < N; k++) {
         unsigned i = r->head;
         u32 status = r->rx[i].flags;
@@ -184,7 +227,9 @@ const char *gbe_status(void) { return state; }
 const u8 *gbe_mac(void) { return mac; }
 u32 gbe_rx_count(void) { return queues ? queues->received : 0; }
 u32 gbe_tx_count(void) { return queues ? queues->sent : 0; }
-u32 gbe_drops(void) { return queues ? queues->dropped : 0; }
+u32 gbe_drops(void) { return queues ? queues->dropped+queues->lost : 0; }
+u32 gbe_pending(void) { return queues ? queues->count : 0; }
+u32 gbe_deferred(void) { return queues ? queues->deferred : 0; }
 
 /* A detached queue. Never touch PCI configuration or the live NIC. */
 bool gbe_ring_test(void) {
@@ -201,8 +246,16 @@ bool gbe_ring_test(void) {
              r->tx[i].flags == (OWN|FIRST|LAST|(i==N-1?END:0)|60) &&
              r->rx[i].flags == (OWN|(i==N-1?END:0)|BUFSZ);
     ok = ok && !enqueue(r,pkt,64) && !r->tail;
-    r->tx[0].flags = 0;
-    ok = ok && enqueue(r,pkt,64) && r->tail==1;
+    for (unsigned j=0;j<WAIT;j++) {
+        pkt[0]=j+1;
+        ok=ok && submit(r,pkt,64);
+    }
+    ok=ok && !submit(r,pkt,64) && r->lost==1 && r->count==WAIT;
+    r->tx[0].flags=r->tx[1].flags=0;
+    pump(r,true);
+    ok=ok && r->out[0][0]==1 && r->out[1][0]==2 && r->count==WAIT-2 && r->tail==2;
+    pump(r,false);
+    ok=ok && r->lost==WAIT-1 && !r->count;
     u32 good = FIRST|LAST|64;
     ok = ok && length(good)==60 && !length(good|BAD) && !length(good|OWN) &&
          !length(FIRST|64) && !length(LAST|64) && !length(FIRST|LAST|17) &&

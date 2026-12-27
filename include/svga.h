@@ -36,3 +36,9 @@ bool vmfit_ready(void);
 bool vmfit_size(const char *request, u32 *w, u32 *h);
 void vmfit_poll(bool (*resize)(u32, u32));
 void vmfit_close(void);
+
+/* Batch adjacent changes and synchronize once at the end of the frame. */
+void svga_queue(u32 x,u32 y,u32 w,u32 h);
+void svga_present_frame(void);
+u32 svga_timeouts(void);
+bool svga_queue_test(void);

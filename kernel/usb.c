@@ -350,7 +350,7 @@ static void on_report(u8 slot, u8 dci, u32 residual) {
  * depending on.
  */
 static u8 *bounce;
-#define BOUNCE_MAX 512
+#define BOUNCE_MAX 4096
 
 /* Every request in this file goes through here: the eight bytes saying what
    is being asked, and a buffer for whatever comes back. */
@@ -755,8 +755,10 @@ static void enumerate(const xhci_where_t *where, u8 tier) {
 
     /* Now that it has said, tell the controller, or every descriptor read
        after this one comes back cut short at eight bytes. */
-    if (dev.max_packet0 && dev.max_packet0 != 8)
-        xhci_set_packet_size(slot, dev.max_packet0);
+    if (where->speed==XHCI_SPEED_FULL && dev.max_packet0!=8) {
+        if (dev.max_packet0!=16 && dev.max_packet0!=32 && dev.max_packet0!=64) return;
+        if (!xhci_set_packet_size(slot,dev.max_packet0)) return;
+    }
 
     config_desc_t head;
     memset(&head, 0, sizeof head);
@@ -888,8 +890,11 @@ static void describe(void) {
 }
 
 void usb_init(void) {
-    bounce = (u8 *)kmalloc(BOUNCE_MAX);
-    if (!bounce) return;
+    /* Long composite configurations must not cross an xHCI 64K
+       transfer boundary. A page-aligned page also covers those devices. */
+    void *raw=kmalloc(2*BOUNCE_MAX-1);
+    if (!raw) return;
+    bounce=(u8 *)(((u64)raw+BOUNCE_MAX-1)&~(u64)(BOUNCE_MAX-1));
     if (!xhci_init()) {
         kformat(description, sizeof description, "no controller");
         return;

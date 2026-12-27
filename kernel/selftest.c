@@ -1,3 +1,4 @@
+#include "svga.h"
 #include "sbc.h"
 #include "btprofile.h"
 #include "wifi.h"
@@ -758,7 +759,7 @@ static void test_net(void) {
     ok("Bluetooth SBC allocation, silent frame CRC and channel separation",sbc_test());
     ok("Bluetooth HID and AVDTP negotiation and fragmented input",profile_test());
     ok("Bluetooth Classic inquiry, comparison, rejection and encrypted link events",bt_test());
-    ok("RTL8168 ring wrap, ownership, padding and receive bounds", gbe_ring_test());
+    ok("RTL8168 ring wrap, burst backlog, link loss and receive bounds", gbe_ring_test());
     /* Before the skip, because the interesting case for this one is the
        machine that has no driven card: a network controller sitting on the
        bus with nothing here able to drive it must be reported as that and
@@ -947,6 +948,7 @@ static void test_tcp(void) {
 
 
 static void test_video(void) {
+    ok("SVGA queues whole commands across wrap and rejects a full FIFO",svga_queue_test());
     if (!fb_active()) { kprintf("  SKIP  no framebuffer\n"); return; }
     ok("mode is the one that was asked for", fb_width() == 1024 && fb_height() == 768);
     ok("pitch matches the width", fb_pitch() == fb_width() * 4);
@@ -5941,7 +5943,36 @@ static void wlan_run(int polls, wlan_state_t until) {
     }
 }
 
+static int tuned, probes;
+static void test_tune(int ch) { tuned=ch; }
+static void test_probe(const u8 *f,u32 bytes) {
+    if (bytes>=36 && f[0]==0x40 && f[26]==1 && f[27]==8 && f[28]==0x8c) probes++;
+}
 static void test_wlan(void) {
+    static const i16 channels[]={-52,36,0};
+    static const wlan_radio test={.channel=test_tune,.tx=test_probe,.channels=channels};
+    probes=0;
+    wlan_attach(&test);
+    wlan_scan();
+    u8 beacon[48]={[0]=0x80,[16]=2,[34]=1,[36]=0,3,'a','p','1',61,1,52};
+    wlan_rx(beacon,44,-55);
+    wlan_bss heard;
+    ok("passive scan uses the primary channel without sending probes",
+       !probes && tuned==52 && wlan_networks(&heard,1)==1 && heard.channel==52);
+    for (int i=0;i<12;i++) wlan_poll();
+    beacon[16]=4;
+    wlan_rx(beacon,41,-36);
+    ok("active 5 GHz probes use OFDM and missing channel uses tuned frequency",
+       tuned==36 && probes==1 && wlan_networks(&heard,1)==1);
+    wlan_bss pair[2];
+    ok("scan retains a beacon without a DS element",
+       wlan_networks(pair,2)==2 && pair[1].channel==36);
+    beacon[16]=6;
+    beacon[43]=157;
+    wlan_rx(beacon,44,-42);
+    wlan_rx(beacon,43,-42);
+    wlan_bss list[3];
+    ok("ignore off-plan and incomplete beacons",wlan_networks(list,3)==2);
     static const u8 mac[6] = { 0x02, 0x00, 0x00, 0x5A, 0x45, 0x4C };
     wlan_attach(wlansim_reset(mac));
     wlan_on_eth(wlan_take);

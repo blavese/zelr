@@ -529,14 +529,20 @@ enter `bt scan`, wait about eight seconds, then enter `bt list`. Check
 the device address before selecting its number. Only one session at a time
 is supported. Examples below assume the first result.
 
+- To look up a name, use `bt name 1` and then `bt list`. Names and
+  categories come from the device and do not verify its identity.
+  Zelr uses the timing information from discovery when connecting.
+
 - For a Classic boot keyboard use `bt keyboard 1`, then `bt list`. If
   prompted, type all six digits on the new keyboard and press Enter.
   Input is accepted only after authenticated pairing and encryption.
+  Boot keyboards with and without a keyboard report ID are supported.
 - For stereo headphones use `bt audio 1`, then `bt list`. On devices
   with no display, `bt confirm audio-only` explicitly allows an encrypted
   audio link without identity verification. This can send your audio to
   an impostor. Use it only if you trust the device and surroundings.
   It never permits keyboard input. Playback uses 48 kHz stereo SBC.
+  The driver checks other advertised sinks if one rejects the format.
 - `bt pair 1` opens a link only. When two devices show comparison codes,
   enter `bt confirm NNNNNN` only if the six digits agree. Use `bt cancel`
   at the confirmation prompt to decline.
@@ -557,7 +563,10 @@ existing firmware directories under `/firmware` and `/usb/firmware` for
 `rtw8852b_fw-1.bin` or `rtw8852b_fw.bin`. It checks table bounds, overlapping
 images and matching chip revisions. No vendor image is included or executed.
 Physical Wi-Fi requires additional radio initialization, firmware transfer,
-calibration and a packet transport.
+calibration and a packet transport. The common wireless station accepts a
+driver-provided channel list for active and passive scanning, with separate
+5 GHz rates. This is covered by synthetic beacons. The simulated access
+point remains a test fixture.
 
 **Device Manager.** Open Settings > System or run `settings devices` to
 see hardware, driver status, and unsupported formats. Performance and
@@ -951,7 +960,10 @@ default with a circular receive buffer and four transmit descriptors.
 An experimental polling driver for RTL8168/8111 (PCI 10ec:8168) uses
 descriptor rings and relies on firmware for PHY setup. DHCP follows cable
 changes and retries when a network takes time to respond. Device Manager
-reports negotiated speed. Ring logic has
+reports negotiated speed. A 16-packet queue absorbs bursts when all 64
+transmit descriptors are busy. Check `cat /sys/net` for pending frames,
+deferrals and drops. Pending packets are discarded on link loss.
+Ring logic has
 synthetic tests. Physical link and traffic still need hardware validation.
 If none
 of them matches, the machine says which controller it found and that there is

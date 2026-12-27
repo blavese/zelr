@@ -13,3 +13,6 @@ u32 gbe_tx_count(void);
 u32 gbe_drops(void);
 const char *gbe_status(void);
 bool gbe_ring_test(void);
+
+u32 gbe_pending(void);
+u32 gbe_deferred(void);
