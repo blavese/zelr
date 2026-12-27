@@ -4030,9 +4030,82 @@ static jval jd_rejected_dom(jctx *J, const char *name, const char *what) {
     return js_from_obj(p);
 }
 
+/* The selected candidate can change between a request and its event, for
+   instance when a media query changes. Keep decode waiters on the element,
+   rooted with its wrapper, and identify the request by its candidate key. */
+static int (*jd_image_state)(int node, u32 *key);
+static jstr *jd_k_decodes;
+
+static int jd_img_state(int node, u32 *key) {
+    *key = 0;
+    if (node < 0 || node >= jd_doc->count) return -1;
+    if (jd_image_state) return jd_image_state(node, key);
+    int w, h;
+    return jd_picture_size && jd_picture_size(node, &w, &h) ? 1 : -1;
+}
+
+static jval nat_img_complete(jctx *J, jval t, jval *a, int n) {
+    (void)J; (void)a; (void)n;
+    u32 key;
+    return js_bool(jd_img_state(jd_el_of(t), &key) != 0);
+}
+
+static void jd_img_finish(jobj *el, jobj *list, int ok) {
+    jd_keep(el, jd_k_decodes, js_undef());
+    jval reason = js_undef();
+    if (!ok) {
+        jobj *e = js_domexc_new(&jd_J, 0, js_str(&jd_J, "Image could not be decoded"),
+                                js_str(&jd_J, "EncodingError"));
+        if (e) reason = js_from_obj(e);
+    }
+    for (u32 i = 1; i < list->len; i++)
+        js_promise_settle(&jd_J, list->items[i].obj, ok, reason);
+}
+
 static jval nat_img_decode(jctx *J, jval t, jval *a, int n) {
-    (void)t; (void)a; (void)n;
-    return jd_resolved_promise(J, js_undef());
+    (void)a; (void)n;
+    u32 key;
+    int state = jd_img_state(jd_el_of(t), &key);
+    if (state > 0) return jd_resolved_promise(J, js_undef());
+    if (state < 0) return jd_rejected_dom(J, "EncodingError", "Image could not be decoded");
+    jval v = jd_kept(t.obj, jd_k_decodes);
+    jobj *list = js_is_obj(v) ? v.obj : 0;
+    if (list && list->items[0].num != (double)key) {
+        jd_img_finish(t.obj, list, 0);
+        list = 0;
+    }
+    if (!list) {
+        list = js_array(J);
+        if (!list) return js_undef();
+        js_arr_push(J, list, js_num(key));
+        if (!list->len) return js_undef();
+        jd_keep(t.obj, jd_k_decodes, js_from_obj(list));
+    }
+    jobj *p = js_promise_new(J);
+    if (!p) return js_undef();
+    js_arr_push(J, list, js_from_obj(p));
+    return js_from_obj(p);
+}
+
+/* Run outside the image queue. A handler may remove the element, change
+   its source or navigate. Never dispatch the old event to a new source. */
+static void jd_img_due(jval arg) {
+    unsigned long long id = (unsigned long long)arg.num;
+    int node = (int)(id % DOM_NODES);
+    u32 which = (u32)(id / DOM_NODES), key;
+    if (node >= jd_doc->count) return;
+    int state = jd_img_state(node, &key);
+    jobj *el = jd_wrap ? jd_wrap[node] : 0;
+    jval pending = jd_kept(el, jd_k_decodes);
+    if (js_is_obj(pending) && pending.obj->items[0].num == (double)which && (key != which || state))
+        jd_img_finish(el, pending.obj, key == which && state > 0);
+    if (key == which && state) jd_fire_simple(node, state > 0 ? "load" : "error", 0, 0);
+}
+
+static void jd_img_settled(int node, u32 key) {
+    if (!jd_open || jd_spent() || node < 0 || node >= jd_doc->count) return;
+    /* 32 bits of key and 18 of node fit in a Number without rounding. */
+    jd_later_native(jd_img_due, js_num((double)key * DOM_NODES + node), 0);
 }
 
 /* The window's document: an accessor of the window's own, as the standard
@@ -7080,10 +7153,7 @@ static void jd_setup_html(jctx *J) {
         jd_accessor(J, p, "height", nat_img_height, nat_img_set_height);
         jd_accessor(J, p, "naturalWidth", nat_img_natural_w, 0);
         jd_accessor(J, p, "naturalHeight", nat_img_natural_h, 0);
-        /* Every picture the browser will fetch is fetched before a script
-           runs, and one that will not come is broken, which is complete
-           too as the standard counts it. */
-        jd_accessor(J, p, "complete", nat_true_getter, 0);
+        jd_accessor(J, p, "complete", nat_img_complete, 0);
         jd_method(J, p, "decode", nat_img_decode, 0);
     }
     if ((p = jd_iface("HTMLInputElement"))) {
@@ -7579,6 +7649,7 @@ static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
     jd_k_classlist = js_sym_new(&jd_J, "classList", 9);
     jd_k_style = js_sym_new(&jd_J, "style", 5);
     jd_k_dataset = js_sym_new(&jd_J, "dataset", 7);
+    jd_k_decodes = js_sym_new(&jd_J, "decodes", 7);
     jd_k_attrs = js_sym_new(&jd_J, "attributes", 10);
     jd_k_children = js_sym_new(&jd_J, "children", 8);
     jd_k_childnodes = js_sym_new(&jd_J, "childNodes", 10);

@@ -45,6 +45,8 @@ These are captures from a 1280 × 800 QEMU guest using [the desktop test](tools/
 ## Compatibility
 
 - **Web** — Zelr has its own HTML, CSS and JavaScript engines. Responsive rules can change when a window rotates or resizes. Pages can read files and blobs already in memory with FileReader, clone requests, combine cancellation signals, measure fetch and XMLHttpRequest durations, schedule idle work and check which H.264 and AAC formats Zelr can decode. The browser estimates smoothness for software decoding. HTTPS pages get a small in-memory response cache that clears on navigation. Complex web apps may still render differently or fail to run.
+- **Reading** — Press **F9** on an article or blog for a centered column with larger type. Press it again to return to the original layout and scroll position. The browser uses the loaded document and opens ordinary links directly. Switch back for forms and other interactive controls. It looks for an article or main section and falls back to the page body, so unrelated content may remain on some sites.
+- **Pictures** — Pages can wait for image decoding and handle load failures. The browser prioritizes visible images, shares repeated raster images on a page and displays background images on inline elements. Large galleries still have memory and image count limits.
 - **Tabs** — Up to eight open tabs keep their documents, form entries, scroll positions and scripts in memory. Background tabs pause playback and script execution. A link opened in the background loads on first selection. Reopening a closed tab restores its navigation history without recovering its form entries. Links within a page and Back/Forward between states of the same document work without fetching it again.
 - **Streaming** — The player supports H.264/AAC in compatible HLS streams. It tracks resolution changes, skips late frames when needed and retries audio samples the device could not accept. Software decoding can drop frames under heavy load. Live seeking depends on the segments the server still offers. Media requests take priority over queued background reports. YouTube verification can interrupt playback after about a minute or block an earlier seek. If YouTube refuses a jump while the previous position is still buffered, Zelr tries to resume there. Use **Open page** to look for a site prompt. **Reload video** reopens the watch page. To revisit the last ten buffered seconds, use **Replay 10s** or **R**. In a larger player, click the blue bar on the verification screen to replay any part of the longest continuous stretch of buffered audio and video. These controls can only play data the site has already sent. On a live Twitch channel, choose **Watch live** or click the preview to open the player. Availability depends on a working playlist and compatible rendition. Past broadcasts remain preview-only.
 - **Display** — Window surfaces support up to 8,294,400 pixels with a 4096-pixel limit per side, including 3840 × 2160 and 2160 × 3840. The adapter must expose the mode and have enough video memory. Automatic fit depends on host support.
@@ -64,6 +66,7 @@ For targeted checks, run the scripts from the repository root. The media tests u
 
 ```sh
 python tools/livetabs.py --stress
+python tools/webimages.py
 python tools/reflowcheck.py
 python tools/glasscheck.py --uhd
 python tools/glasscheck.py --portrait

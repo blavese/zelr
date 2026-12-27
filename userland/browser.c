@@ -217,6 +217,7 @@ static char  title[160];
 static char  status[URL_TEXT + 96];
 static char  address[URL_TEXT];       /* what the bar says; the window's, below */
 static int   scroll;
+static int   reading, reading_scroll;  /* one plus this tab's reading root */
 static int   over_link = -1;
 static int   hover_node = -1;
 TAB_STATE_END
@@ -348,7 +349,7 @@ static const picture *drawing_of(const litem *it) {
  * is behind it rather than on a white square. A drawing is kept as its markup
  * and made at the size it is drawn at, the last size kept. One that will not
  * decode is kept as a failure, so it is not fetched again every frame. */
-#define BGPICS_MAX 32
+#define BGPICS_MAX 128
 #define BGPICS_BYTES (16 * 1024 * 1024)
 
 typedef struct {
@@ -358,7 +359,8 @@ typedef struct {
     int w, h;                    /* the picture's size, or the drawing's own */
     u8 *rgb, *a;                 /* colour times alpha, and alpha (null when opaque) */
     char *svg;                   /* a drawing's markup */
-    int svglen, dw, dh;          /* and the size its pixels were made at */
+    int svglen, dw, dh;
+    int target_w, target_h, top;          /* and the size its pixels were made at */
 } bgpic;
 
 static bgpic bgpics[BGPICS_MAX];
@@ -373,13 +375,14 @@ static int nbgpics, bgpics_bytes;
 #define PIC_ACCEPT "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml;q=0.9,*/*;q=0.1\r\n"
 
 typedef struct {
-    int  node, bg, ask;
+    int  node, bg, ask, priority;
     u32  key;                    /* the address, hashed (pic_key) */
     char url[URL_TEXT];
 } pic_wait_t;
 
 static pic_wait_t pic_wait[PIC_WAIT];
 static int npic_wait;
+static int pic_reorder, pic_scroll;
 
 /* Icon sprites in files of their own: <svg><use href="/icons.svg#name"/>,
  * how GitLab and a great many design systems draw every icon. A <use> could
@@ -416,7 +419,7 @@ static int sprite_take(int slot, const u8 *body, int len) {
 static u32 pic_key(const char *s) {
     u32 h = 2166136261u;
     for (; *s; s++) h = (h ^ (u8)*s) * 16777619u;
-    return h;
+    return h ? h : 1;
 }
 
 static void pic_wait_add(int node, int bg, const url_t *u) {
@@ -425,6 +428,7 @@ static void pic_wait_add(int node, int bg, const url_t *u) {
     w->node = node;
     w->bg = bg;
     w->ask = 0;
+    pic_reorder = 1;
     url_text(u, w->url, sizeof(w->url));
     w->key = pic_key(w->url);
 }
@@ -432,7 +436,7 @@ static void pic_wait_add(int node, int bg, const url_t *u) {
 /* Elements whose picture would not come or not decode, and from where: not
    asked for again every time the page is laid out, unless their source
    changes. */
-#define PIC_TRIED 64
+#define PIC_TRIED (2 * PICS_MAX)
 static struct { int node; u32 key; } pic_tried[PIC_TRIED];
 static int npic_tried;
 static int pics_follow_on;               /* this page's pictures are fetched (build's want_sheets) */
@@ -571,6 +575,8 @@ static int bg_raster(const u8 *body, int len, u32 bg, picture *out) {
 
 static int pic_data_uri(const char *src, char *out, int cap);
 
+static void pic_shrink(picture *p, u8 **alpha, int f);
+
 /* A background's bytes made into what is drawn: 1 when it could be. */
 static int bg_take(bgpic *b, const u8 *body, int len) {
     if (len > 3 && body[0] == 0xFF && body[1] == 0xD8) {
@@ -583,8 +589,15 @@ static int bg_take(bgpic *b, const u8 *body, int len) {
     } else {
         picture k, wh;
         if (bg_raster(body, len, 0x000000, &k)) {
-            if (!bg_raster(body, len, 0xFFFFFF, &wh)) { picture_free(&k); return 0; }
-            b->ok = bg_merge(&k, &wh, b);
+            if (!pic_may_be_clear(body, len)) {
+                b->rgb = k.rgb;
+                b->w = b->dw = k.w;
+                b->h = b->dh = k.h;
+                b->ok = 1;
+            } else {
+                if (!bg_raster(body, len, 0xFFFFFF, &wh)) { picture_free(&k); return 0; }
+                b->ok = bg_merge(&k, &wh, b);
+            }
         } else {
             int at = 0;
             while (at < len && (body[at] == ' ' || body[at] == '\n' || body[at] == '\r'
@@ -607,7 +620,19 @@ static int bg_take(bgpic *b, const u8 *body, int len) {
     if (b->ok && !b->svg) {
         /* Only a picture we keep takes room. Charging one we threw away
            left no room for even the smallest picture after it. */
-        long long bytes = (long long)b->dw * b->dh * 4;
+        /* Retain intrinsic size for cover/contain and tiling. A gallery of
+           small cards should not exhaust the budget with full-size photos. */
+        if (b->target_w > 0 && b->target_h > 0) {
+            int f = b->w / b->target_w;
+            if (f > b->h / b->target_h) f = b->h / b->target_h;
+            if (f > 1) {
+                picture p;
+                p.w = b->w; p.h = b->h; p.rgb = b->rgb;
+                pic_shrink(&p, &b->a, f);
+                b->dw = p.w; b->dh = p.h; b->rgb = p.rgb;
+            }
+        }
+        long long bytes = (long long)b->dw * b->dh * (b->a ? 4 : 3);
         if (bytes > BGPICS_BYTES - bgpics_bytes) { bg_pixels_free(b); b->ok = 0; }
         else bgpics_bytes += (int)bytes;
     }
@@ -623,8 +648,16 @@ static void gather_backgrounds(void) {
         if (it->kind != LK_BOX || it->bgi < 0 || it->w <= 0 || it->h <= 0) continue;
         if (page.bgs[it->bgi].url < 0) continue;              /* a gradient alone */
         const char *src = page.text + page.bgs[it->bgi].url;
-        if (bg_find(src)) continue;
-        bgpic *b = &bgpics[nbgpics++];
+        bgpic *b = bg_find(src);
+        if (b) {
+            if (it->w > b->target_w) b->target_w = it->w;
+            if (it->h > b->target_h) b->target_h = it->h;
+            continue;
+        }
+        b = &bgpics[nbgpics++];
+        b->target_w = it->w;
+        b->target_h = it->h;
+        b->top = it->y;
         b->key = bg_hash(src, &b->keylen);
         b->ok = 0;
         b->w = b->h = b->dw = b->dh = 0;
@@ -870,14 +903,22 @@ static void pic_wait_drop(void) {
     npic_wait = 0;
 }
 
+/* Identical raster requests on a page share immutable pixels. The last
+   element holding those pixels frees them, even after a source change. */
+static void pic_release(int i) {
+    for (int j = 0; j < npics; j++)
+        if (j != i && pics[j].pic.rgb == pics[i].pic.rgb) return;
+    picture_free(&pics[i].pic);
+    if (pics[i].alpha) free(pics[i].alpha);
+    pics[i].alpha = 0;
+}
+
 static void pics_drop(void) {
     pic_wait_drop();
-    for (int i = 0; i < npics; i++) {
-        picture_free(&pics[i].pic);
-        if (pics[i].alpha) free(pics[i].alpha);
-        pics[i].alpha = 0;
+    while (npics) {
+        pic_release(npics - 1);
+        npics--;
     }
-    npics = 0;
     npic_sizes = 0;
     pics_skipped = 0;
     npic_tried = 0;
@@ -3142,7 +3183,7 @@ static const u8 *image_pixels(int node, int *w, int *h, const u8 **alpha) {
     return p->rgb;
 }
 
-static void script_scroll(int y) { scroll = y < 0 ? 0 : y; }
+static void script_scroll(int y) { if (!reading) scroll = y < 0 ? 0 : y; }
 
 /* document.cookie, from the jar and into it, for the page's address: what a
    request there would send, less what is HttpOnly (fetch.h). */
@@ -3233,6 +3274,7 @@ static int script_history_length(void) { return hist_n > 0 ? hist_n : 1; }
 
 static int page_unhidden;      /* it was laid out a second time, shown anyway */
 
+static int pic_in_page(int el);
 static void pictures_follow(void);
 static void sprites_follow(void);
 
@@ -3251,6 +3293,32 @@ static void title_take(void) {
 }
 
 static unsigned page_loads;      /* moved on by every page built (build) */
+
+/* Select an article from the words the user can already see. On a front
+   page with many small articles, keep the main listing instead. The document
+   body works for older sites that use neither landmark. */
+static int reading_start(void) {
+    int article = -1, main = -1, prose = 0, words = 0;
+    for (int i = 0; i < page.nitems; i++) {
+        const litem *it = &page.items[i];
+        if (it->kind != LK_TEXT || it->at < 0) continue;
+        int n = page_node(it->node);
+        words++;
+        for (int k = 0; n >= 0 && k < LAY_DEPTH; k++, n = doc.nodes[n].parent) {
+            int tag = doc.nodes[n].tag;
+            if (tag == T_ARTICLE) {
+                if (article == -1) article = n;
+                if (n != article) article = -2;
+                if (it->link < 0) prose++;
+            }
+            if (tag == T_MAIN) { main = n; break; }
+        }
+    }
+    if (!words) return 0;
+    if (article >= 0 && prose >= 30) return article + 1;
+    if (main >= 0) return main + 1;
+    return (doc.body >= 0 ? doc.body : doc.root) + 1;
+}
 
 static int find_reflow;
 static void relayout(int width) {
@@ -3277,8 +3345,16 @@ static void relayout(int width) {
     for (unsigned k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) hp = (hp ^ parts[k]) * 16777619u;
     lay_hits_keep = hp == hit_print;
     hit_print = hp;
+    if (reading && (reading > doc.count || reading > d->count || !pic_in_page(reading - 1))) reading = 0;
+    lay_reading = reading;
     lay_run(&page, d, &sheet, &index_, &match, inl, lay_sizes, nsizes,
-            width, root_px);
+            width, root_px + (reading ? 2 : 0));
+    lay_reading = 0;
+    if (reading && !lay_words(&page)) {
+        reading = 0;
+        scroll = reading_scroll;
+        lay_run(&page, d, &sheet, &index_, &match, inl, lay_sizes, nsizes, width, root_px);
+    }
 
     /* A page that hides its whole self until its script has rebuilt it.
        Measured rather than guessed at: not a word came out of a document
@@ -3305,6 +3381,7 @@ static void relayout(int width) {
        (SoundCloud's carousel slides). Those already asked for are passed
        over. */
     if (pics_follow_on) gather_backgrounds();
+    pic_reorder = 1;
 }
 
 /* What this system thinks a link looks like, which is the accent the rest of
@@ -3454,8 +3531,7 @@ static int pic_data_uri(const char *src, char *out, int cap) {
 /* The k'th picture let go, and the size the layout was told for it. */
 static void pic_drop(int k) {
     int node = pics[k].node;
-    picture_free(&pics[k].pic);
-    if (pics[k].alpha) free(pics[k].alpha);
+    pic_release(k);
     for (int m = k + 1; m < npics; m++) {
         pics[m - 1].node = pics[m].node;
         pics[m - 1].pic = pics[m].pic;
@@ -3598,11 +3674,11 @@ static void gather_pictures(void) {
         if (!src) continue;
 
         if (w_starts_fold(src, "data:")) {
-            /* A one-pixel placeholder is not worth a slot; anything else is
-               decoded where it lies, with no fetch at all. */
+            /* Small icons and spacer GIFs can be shorter than 100 bytes. */
             int dn = pic_data_uri(src, cssbuf, CSS_MAX);
-            if (dn < 100) continue;
-            if (pic_take(i, (const u8 *)cssbuf, dn)) pics[npics - 1].key = pic_key(src);
+            u32 key = pic_key(src);
+            if (dn > 0 && pic_take(i, (const u8 *)cssbuf, dn)) pics[npics - 1].key = key;
+            else if (npic_tried < PIC_TRIED) { pic_tried[npic_tried].node = i; pic_tried[npic_tried++].key = key; }
         } else {
             url_t u;
             if (!url_join(&base, src, &u)) { pics_skipped++; continue; }
@@ -3729,6 +3805,79 @@ static u32 pic_wanted(int i, url_t *u) {
     return pic_key(text);
 }
 
+/* The DOM queries the selected URL, not the old bitmap retained while
+   another candidate downloads. An empty or broken image is complete too. */
+static int picture_state(int node, u32 *key) {
+    url_t u;
+    *key = pics_follow_on ? pic_wanted(node, &u) : 0;
+    if (!*key) return -1;
+    int replacing = 0;
+    for (int i = 0; i < npics; i++) if (pics[i].node == node) {
+        if (pics[i].key == *key) return 1;
+        replacing = 1;
+    }
+    for (int i = 0; i < npic_tried; i++)
+        if (pic_tried[i].node == node && pic_tried[i].key == *key) return -1;
+    for (int i = 0; i < npic_wait; i++)
+        if (pic_wait[i].node == node && pic_wait[i].key == *key) return 0;
+    /* A script can set src and call decode() before the next layout. */
+    return (replacing || npics + npic_wait < PICS_MAX) && npic_wait < PIC_WAIT ? 0 : -1;
+}
+
+/* Recompute priorities when the page or viewport moves. Pending requests
+   stay in front so a full socket pool cannot prevent them being polled.
+   An image awaiting its first layout may only have an alt text run. */
+static void pic_priorities(void) {
+    static u8 band[DOM_NODES];
+    pic_reorder = 0;
+    pic_scroll = scroll;
+    for (int k = 0; k < npic_wait; k++) {
+        int n = pic_wait[k].node;
+        if (n >= 0 && n < doc.count) band[n] = 2;
+    }
+    int height = css_view_h > 0 ? css_view_h : 600;
+    for (int k = 0; k < page.nitems; k++) {
+        const litem *it = &page.items[k];
+        int n = it->node;
+        if (!it->kind || n < 0 || n >= doc.count || doc.nodes[n].tag != T_IMG) continue;
+        int y = it->y - scroll;
+        if (y + it->h <= 0 || y >= height * 2) continue;
+        int b = y < height ? 0 : 1;
+        if (b < band[n]) band[n] = (u8)b;
+    }
+    for (int k = 0; k < npic_wait; k++) {
+        pic_wait_t *w = &pic_wait[k];
+        w->priority = 3;
+        if (w->bg >= 0 && w->bg < nbgpics) {
+            bgpic *b = &bgpics[w->bg];
+            int y = b->top - scroll;
+            w->priority = y + b->target_h <= 0 || y >= 2 * height ? 10 : y < height ? 2 : 6;
+        }
+        if (w->node < 0 || w->node >= doc.count) continue;
+        const char *hint = dom_attr(&doc, w->node, "fetchpriority");
+        const char *lazy = dom_attr(&doc, w->node, "loading");
+        int rank = hint && w_same_fold(hint, "high") ? 0 :
+                   hint && w_same_fold(hint, "low") ? 2 : 1;
+        w->priority = band[w->node] * 4 + rank;
+        if (band[w->node] && lazy && w_same_fold(lazy, "lazy")) w->priority++;
+    }
+}
+
+static void pic_wait_copy(pic_wait_t *to, const pic_wait_t *from) {
+    to->node = from->node;
+    to->bg = from->bg;
+    to->ask = from->ask;
+    to->key = from->key;
+    to->priority = from->priority;
+    w_copy(to->url, URL_TEXT, from->url, URL_TEXT);
+}
+
+static void pic_wait_remove(int k) {
+    for (int m = k + 1; m < npic_wait; m++)
+        pic_wait_copy(&pic_wait[m - 1], &pic_wait[m]);
+    npic_wait--;
+}
+
 /* Pictures and asks whose elements a script took out of the page: handed to
    an element put in with the same address, which a framework that renders
    the page again on top of the server's copy does with every picture
@@ -3754,7 +3903,9 @@ static void pics_rehome(void) {
             if (out[k] && pics[k].key == key) {
                 for (int m = 0; m < npic_sizes; m++)
                     if (pic_sizes[m].node == pics[k].node) pic_sizes[m].node = i;
+                jd_img_settled(pics[k].node, key);
                 pics[k].node = i;
+                jd_img_settled(i, key);
                 out[k] = 0;
                 pics_moved = 1;
                 break;
@@ -3762,25 +3913,19 @@ static void pics_rehome(void) {
         if (k < npics) continue;
         for (k = 0; k < npic_wait; k++)
             if (pic_wait[k].bg == -1 && pic_wait[k].key == key && !pic_in_page(pic_wait[k].node)) {
+                jd_img_settled(pic_wait[k].node, key);
                 pic_wait[k].node = i;
                 break;
             }
     }
     for (int k = npics - 1; k >= 0; k--)
-        if (out[k]) pic_drop(k);
+        if (out[k]) { jd_img_settled(pics[k].node, pics[k].key); pic_drop(k); }
     /* An ask not yet started for an element gone is not started. */
     for (int k = 0; k < npic_wait; k++) {
         pic_wait_t *w = &pic_wait[k];
         if (w->bg != -1 || w->ask || pic_in_page(w->node)) continue;
-        for (int m = k + 1; m < npic_wait; m++) {
-            pic_wait[m - 1].node = pic_wait[m].node;
-            pic_wait[m - 1].bg = pic_wait[m].bg;
-            pic_wait[m - 1].ask = pic_wait[m].ask;
-            pic_wait[m - 1].key = pic_wait[m].key;
-            w_copy(pic_wait[m - 1].url, URL_TEXT, pic_wait[m].url, URL_TEXT);
-        }
-        npic_wait--;
-        k--;
+        jd_img_settled(w->node, w->key);
+        pic_wait_remove(k--);
     }
 }
 
@@ -3796,8 +3941,9 @@ static void pictures_follow(void) {
             u32 key = pic_key(src);
             if (pic_known(i, key)) continue;
             int dn = pic_data_uri(src, cssbuf, CSS_MAX);
-            if (dn >= 100 && pic_take(i, (const u8 *)cssbuf, dn)) pics[npics - 1].key = key;
+            if (dn > 0 && pic_take(i, (const u8 *)cssbuf, dn)) pics[npics - 1].key = key;
             else if (npic_tried < PIC_TRIED) { pic_tried[npic_tried].node = i; pic_tried[npic_tried++].key = key; }
+            jd_img_settled(i, key);
             continue;
         }
         url_t u;
@@ -3815,14 +3961,50 @@ static void pictures_follow(void) {
     }
 }
 
+/* One URL can occur hundreds of times on a gallery page. Compare the
+   complete resolved URL and share only raster results. SVGs can be rendered
+   at different sizes for different elements. */
+static void pic_share_waiting(int k) {
+    pic_wait_t *from = &pic_wait[k];
+    for (int m = k + 1; m < npic_wait && npics < PICS_MAX && npic_sizes < PICS_MAX; m++) {
+        pic_wait_t *w = &pic_wait[m];
+        if (w->bg != -1 || w->key != from->key || !w_same(w->url, from->url)) continue;
+        url_t u;
+        int n = w->node;
+        if (n < 0 || n >= doc.count || pic_of(n) || pic_wanted(n, &u) != w->key) continue;
+        if (w->ask) ask_end(w->ask - 1);
+        memcpy(&pics[npics], &pics[npics-1], sizeof(shown));
+        pics[npics].node = n;
+        pic_sizes[npic_sizes].node = n;
+        pic_sizes[npic_sizes].w = pics[npics].nat_w;
+        pic_sizes[npic_sizes].h = pics[npics].nat_h;
+        npic_sizes++;
+        npics++;
+        jd_img_settled(n, w->key);
+        pic_wait_remove(m--);
+    }
+}
+
 /* The pictures waiting, a pass at a time: each started as a way out comes
    free, each that has come made. Bit 1 when an element's came (the page is
    laid out again), 2 when a background's did (only drawn), 4 when any was
    settled either way (the status says so). */
 static int pictures_pump(void) {
     int what = 0;
+    if (pic_reorder || pic_scroll != scroll) pic_priorities();
     for (int k = 0; k < npic_wait; k++) {
         pic_wait_t *w = &pic_wait[k];
+        if (!w->ask) {
+            int best = k;
+            for (int j = k + 1; j < npic_wait; j++)
+                if (pic_wait[j].priority < pic_wait[best].priority) best = j;
+            if (best != k) {
+                pic_wait_t next;
+                pic_wait_copy(&next, &pic_wait[best]);
+                for (int j = best; j > k; j--) pic_wait_copy(&pic_wait[j], &pic_wait[j-1]);
+                pic_wait_copy(w, &next);
+            }
+        }
         int done = 0, ok = 0;
         /* A resize or script may have selected a different candidate while
            this request was queued. Never replace the current picture with it. */
@@ -3844,7 +4026,12 @@ static int pictures_pump(void) {
             if (st > 0 && rp.status < 400 && rp.len > 0) {
                 if (w->bg >= 0) ok = bg_take(&bgpics[w->bg], (const u8 *)rp.body, rp.len);
                 else if (w->bg <= -2) ok = sprite_take(-2 - w->bg, (const u8 *)rp.body, rp.len);
-                else if ((ok = pic_take(w->node, (const u8 *)rp.body, rp.len)) != 0) pics[npics - 1].key = w->key;
+                else if ((ok = pic_take(w->node, (const u8 *)rp.body, rp.len)) != 0) {
+                    pics[npics - 1].key = w->key;
+                    u8 first = (u8)rp.body[0];
+                    if (first == 137 || first == 255 || first == 'G' || first == 'R')
+                        pic_share_waiting(k);
+                }
             }
             ask_end(w->ask - 1);
         }
@@ -3863,17 +4050,8 @@ static int pictures_pump(void) {
             what |= 4;
         }
 remove_wait:
-        /* Field by field: assigning the whole would be a memcpy, which a
-           program here does not have. */
-        for (int m = k + 1; m < npic_wait; m++) {
-            pic_wait[m - 1].node = pic_wait[m].node;
-            pic_wait[m - 1].bg = pic_wait[m].bg;
-            pic_wait[m - 1].ask = pic_wait[m].ask;
-            pic_wait[m - 1].key = pic_wait[m].key;
-            w_copy(pic_wait[m - 1].url, URL_TEXT, pic_wait[m].url, URL_TEXT);
-        }
-        npic_wait--;
-        k--;
+        if (w->bg == -1) jd_img_settled(w->node, w->key);
+        pic_wait_remove(k--);
     }
     return what;
 }
@@ -3912,6 +4090,7 @@ static void build_document(const char *html, int len, int width, int want_sheets
     jsdom_close();
     css_view_w = width;  /* picture media queries run before the first layout */
     page_loads++;
+    reading = reading_scroll = 0;
     nsources = 0;
     nreported = 0;
     styles_live = 0;
@@ -3994,6 +4173,11 @@ static void build_document(const char *html, int len, int width, int want_sheets
         jsdom_boxes_with(box_of);
         jsdom_points_with(node_at_point);
         jsdom_pictures_with(picture_size);
+        jd_image_state = picture_state;
+        /* Embedded images were decoded before this document had a script
+           environment. Post their events after handlers can be registered. */
+        for (int i = 0; i < npics; i++) jd_img_settled(pics[i].node, pics[i].key);
+        for (int i = 0; i < npic_tried; i++) jd_img_settled(pic_tried[i].node, pic_tried[i].key);
         jsdom_image_pixels_with(image_pixels);
         jsdom_scroll_with(script_scroll);
         jsdom_navigate_with(script_navigate);
@@ -5263,6 +5447,7 @@ static void browser_settings(int width) {
         "<p>Right-click a link to open it in a tab. Ctrl+Shift+K duplicates a tab. "
         "Ctrl+Shift+T restores up to eight recently closed regular tabs, newest first, while history is on. "
         "Each tab keeps its own text zoom.</p>"
+        "<p>Press F9 on an article for a simpler reading view. Press F9 again to return to your place.</p>"
         "<a href='about:settings?private'>New private tab</a> (Ctrl+Shift+P)"
         "<p>Private tabs share temporary cookies until the last private tab closes. "
         "Bookmarks and saved files remain. Sites and your network can still see visits.</p></div>"
@@ -8817,6 +9002,32 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
+            if (k == KEY_F1 + 8 && !theater && !want_load) {
+                int next = reading ? 0 : reading_start();
+                if (!reading && !next) { say("No readable text on this page", 0); dirty = 1; continue; }
+                if (focus_node >= 0) give_focus(-1);
+                if (find_field.focused) find_close();
+                bar.focused = bar_fresh = 0;
+                suggest_clear();
+                sel_on = menu_open = 0;
+                if (next) { reading_scroll = scroll; scroll = 0; }
+                else scroll = reading_scroll;
+                reading = next;
+                relayout(view_w - UI_PAD * 2);
+                /* Skip decorative lead-ins taller than the reading area.
+                   Scrolling up still reaches the original lead image. */
+                if (reading) {
+                    for (int i = 0; i < page.nitems; i++) {
+                        const litem *it = &page.items[i];
+                        if (it->kind != LK_TEXT || it->at < 0 || it->w <= 0) continue;
+                        if (it->y >= view_h - 40) scroll = it->y - 24;
+                        break;
+                    }
+                }
+                publish_text();
+                dirty = 1;
+                continue;
+            }
             /* Ctrl+F is the desktop's search. Ctrl+G searches the entire
                page, including words beyond the desktop's 4 KiB sample. */
             if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'g') {
@@ -9617,7 +9828,11 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (in.released && node_under >= 0 && jsdom_live()) {
+        /* In reading view, ordinary links follow their actual destination
+           even on pages with a JavaScript router that cannot render it. */
+        url_t reading_url;
+        int direct = reading && in.released && over_link >= 0 && link_target(over_link, &reading_url);
+        if (in.released && node_under >= 0 && jsdom_live() && !direct) {
             int stop = jsdom_click_with(node_under, dx, in.my - view_y, in.ctrl, in.shift);
 
             /* A handler that changed the document changed what is on the
@@ -9831,7 +10046,8 @@ int main(int argc, char **argv) {
         /* --- and what it is doing ------------------------------------------ */
         {
             const char *left = watch_verify && yt_is_watch(&here) ?
-                "YouTube requires verification for more video." : status;
+                "YouTube requires verification for more video." :
+                reading ? "Reading view   /   F9 to return" : status;
             char hover[URL_TEXT];
             if (over_link >= 0) {
                 url_t u;

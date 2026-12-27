@@ -388,6 +388,14 @@ static const u8 *half_pixels(int node, int *w, int *h, const u8 **alpha) {
     return px;
 }
 
+static int img_status;
+static u32 img_choice;
+static int test_image_state(int node, u32 *key) {
+    (void)node;
+    *key = img_choice;
+    return img_status;
+}
+
 static int half_natural(int node, int *w, int *h) {
     (void)node;
     *w = 4;
@@ -2821,6 +2829,39 @@ int main(void) {
                "document.title = [a[1], a[3], b[3], p[0], p[3], p[5], p[7], made.width, made.data.length, bad].join(' ');"
                "</script>"),
         "255 255 0 9 200 7 100 3 24 TypeError");
+    jd_image_state = test_image_state;
+    img_choice = 0xfedcba98u;
+    img_status = 0;
+    oks("an image and both decode calls wait for its pixels",
+        titled("<body><img id=i src=a><script>var i=document.getElementById('i');document.title=String(i.complete);"
+               "i.onload=function(){document.title+=' load'+this.complete};"
+               "i.decode().then(function(){document.title+=' decoded'});"
+               "i.decode().then(function(){document.title+=' again'});</script>"),
+        "false");
+    img_status = 1;
+    jd_img_settled(dom_by_id(&page, "i"), img_choice);
+    pump_until(1, 300);
+    oks("load and both decode promises see the completed image",
+        page.title >= 0 ? page.arena + page.title : "", "false loadtrue decoded again");
+    img_status = 0;
+    titled("<body><img id=i src=a><script>var i=document.getElementById('i');document.title='start';"
+           "i.onerror=function(){document.title+=' error'+this.complete};"
+           "i.decode().catch(function(e){document.title+=' '+e.name});</script>");
+    img_status = -1;
+    jd_img_settled(dom_by_id(&page, "i"), img_choice);
+    pump_until(1, 300);
+    oks("an undecodable image is complete and rejects with EncodingError",
+        page.title >= 0 ? page.arena + page.title : "", "start errortrue EncodingError");
+    img_status = 0;
+    titled("<body><img id=i src=a><script>var i=document.getElementById('i');document.title='start';"
+           "i.onload=i.onerror=function(){document.title+=' stale'};"
+           "i.decode().catch(function(e){document.title+=' '+e.name});</script>");
+    jd_img_settled(dom_by_id(&page, "i"), img_choice);
+    img_choice++;
+    pump_until(1, 300);
+    oks("switching image candidates discards stale events and rejects the old decode",
+        page.title >= 0 ? page.arena + page.title : "", "start EncodingError");
+    jd_image_state = 0;
     jsdom_image_pixels_with(half_pixels);
     jsdom_pictures_with(half_natural);
     oks("a picture kept smaller than it is is drawn on a canvas at its natural size",

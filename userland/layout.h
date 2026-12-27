@@ -63,6 +63,9 @@ enum { LK_BOX = 1, LK_TEXT, LK_BULLET, LK_IMAGE, LK_FIELD, LK_EDGE };
  * means what it says, and a page that works is not improved by having its
  * closed menus drawn over it. */
 static int lay_show_hidden;
+/* One plus the start node during a reading pass only. The live DOM, inline
+   rules and author sheets stay untouched for scripts and the normal view. */
+static int lay_reading;
 
 typedef struct {
     int x, y, w, h;               /* y is down the document, not the window */
@@ -1498,6 +1501,17 @@ static inline void lay_cs(cstyle *d, const cstyle *s) {
     for (unsigned k = sizeof(cstyle) / 8 * 8; k < sizeof(cstyle); k++) ac[k] = bc[k];
 }
 
+static int lay_placeholder(const ddoc *d, int node) {
+    const char *src = dom_attr(d, node, "src");
+    if (!src || w_starts_fold(src, "data:")) return 0;
+    const char *file = src;
+    for (const char *p = src; *p && *p != '?' && *p != '#'; p++)
+        if (*p == '/') file = p + 1;
+    for (const char *p = file; *p && *p != '?' && *p != '#'; p++)
+        if ((p == file || p[-1] == '-' || p[-1] == '_') && w_starts_fold(p, "placeholder.")) return 1;
+    return 0;
+}
+
 static inline void lay_style(lctx *L, int el, const cstyle *parent,
                              cstyle *out, int pct_of) {
     if (el == L->pct_node) pct_of = L->pct_w;
@@ -1612,6 +1626,46 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
     L->font_pass = 0;
     L->imp_pass = 0;
     if (out->op_hidden) out->visible = 0;
+
+    if (lay_reading && out->display != D_NONE && out->visible) {
+        int tag = L->d->nodes[el].tag;
+        const char *role = dom_attr(L->d, el, "role");
+        const char *hidden = dom_attr(L->d, el, "aria-hidden");
+        int next = L->d->nodes[el].next;
+        if (tag == T_IMG && next >= 0 && L->d->nodes[next].tag == T_IMG &&
+            lay_image_of(L, next) && lay_placeholder(L->d, el)) {
+            out->display = D_NONE;
+            return;
+        }
+        /* An icon can lose the rule that made it 16 pixels wide. Retain
+           article diagrams in figures and explicitly labelled illustrations. */
+        int icon = tag == T_SVG && !(role && w_same_fold(role, "img"));
+        for (int p = L->d->nodes[el].parent, k = 0; icon && p >= 0 && k < LAY_DEPTH;
+             p = L->d->nodes[p].parent, k++)
+            if (L->d->nodes[p].tag == T_FIGURE) icon = 0;
+        if (tag == T_NAV || tag == T_ASIDE || tag == T_FOOTER || tag == T_IFRAME
+            || icon || tag == T_BUTTON || tag == T_INPUT || tag == T_SELECT || tag == T_TEXTAREA
+            || (role && (w_same_fold(role, "button") || w_same_fold(role, "toolbar")))
+            || (hidden && w_same_fold(hidden, "true"))
+            || (role && (w_same_fold(role, "navigation") || w_same_fold(role, "complementary")
+                         || w_same_fold(role, "dialog") || w_same_fold(role, "banner")))) {
+            out->display = D_NONE;
+            return;
+        }
+        /* Leave hidden content hidden. Reapply the built-in typography to
+           visible elements, without columns, sticky bars or fixed widths. */
+        css_inherit(out, parent);
+        for (int pass = 1; pass <= 2; pass++) {
+            L->font_pass = pass;
+            for (int i = 0; i < n; i++)
+                if (rules[i] < ua) lay_apply_rule(L, rules[i], out, pct_of);
+        }
+        L->font_pass = 0;
+        if (tag == T_PRE) out->white = WS_PRE_WRAP;
+        if (tag == T_P || tag == T_LI) out->line_h = 165;
+        if (tag >= T_H1 && tag <= T_H6) out->line_h = 125;
+        if (el == lay_reading - 1) out->display = D_BLOCK;
+    }
 
     /* What is inside noscript is for a browser that runs no scripts, and
        this one runs them, so it is never drawn whatever the page's rules
@@ -2296,7 +2350,7 @@ static inline void lay_inline_open(lctx *L, int node, const cstyle *st,
     *top = L->line_top;
     *slot = -1;
 
-    if (st->has_bg || (st->shadow.rgba >> 24) || st->bt || st->br || st->bb || st->bl) {
+    if (st->has_bg || st->bg_img || st->bg_grad || (st->shadow.rgba >> 24) || st->bt || st->br || st->bb || st->bl) {
         litem *bg = lay_item(L);
         if (bg) {
             *slot = L->out->nitems - 1;
@@ -2324,6 +2378,7 @@ static inline void lay_inline_close(lctx *L, const cstyle *st, int x0,
     bg->w = L->pen - bg->x - (st->mr > 0 ? st->mr : 0);
     bg->h = L->line_h > 0 ? L->line_h : st->font_px;
     if (bg->w < 0) bg->w = 0;
+    bg->bgi = (short)lay_bg(L, st);
     bg->bg = st->background;
     bg->has_bg = st->has_bg;
     bg->shadow = st->shadow;
@@ -6340,6 +6395,28 @@ static void lay_z_emit(ldoc *o, int c, int *n) {
     for (; k < nk; k++) lay_z_emit(o, kid[k], n);
 }
 
+/* Some galleries leave an absolutely positioned placeholder in front of
+   its replacement until their script unmounts it. Retire only an explicitly
+   named placeholder with a decoded sibling covering the same rectangle.
+   Leave the slot in flow, and leave intentional overlays alone. */
+static void lay_replaced_images(ldoc *o, const ddoc *d) {
+    for (int i = 0; i + 1 < o->nitems; i++) {
+        litem *a = &o->items[i];
+        if (a->kind != LK_IMAGE || a->node < 0 || a->node >= d->count
+            || d->nodes[a->node].tag != T_IMG || !a->zc) continue;
+        if (!lay_placeholder(d, a->node)) continue;
+        for (int j = i + 1; j < o->nitems && j <= i + 8; j++) {
+            const litem *b = &o->items[j];
+            if (b->kind != LK_IMAGE) continue;
+            if (b->node >= 0 && b->node < d->count && d->nodes[b->node].tag == T_IMG
+                && d->nodes[b->node].parent == d->nodes[a->node].parent
+                && a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h)
+                a->kind = 0;
+            break;
+        }
+    }
+}
+
 static void lay_z_order(ldoc *o) {
     int any = o->nzctx > 1;
     for (int i = 0; i < o->nitems && !any; i++) any = o->items[i].zl == ZL_POS;
@@ -6469,9 +6546,21 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
 
     int y = 0;
     int start = d->body >= 0 ? d->body : d->root;
-    if (start >= 0) lay_block(&L, start, &root, 0, width, &y);
+    if (lay_reading && lay_reading <= d->count) {
+        int gap = width > 760 ? (width - 704) / 2 : width > 320 ? 24 : 8;
+        int column = width > 2 * gap ? width - 2 * gap : 1;
+        y = 20;
+        out->has_canvas = 1;
+        out->canvas = 0xFCFBF8;
+        root.color = 0x222833;
+        L.cont_left = gap;
+        L.cont_width = column;
+        lay_block(&L, lay_reading - 1, &root, gap, column, &y);
+        y += 32;
+    } else if (start >= 0) lay_block(&L, start, &root, 0, width, &y);
     out->height = y;
     if (d->overflowed) out->overflowed = 1;
+    lay_replaced_images(out, d);
     lay_z_order(out);
 }
 

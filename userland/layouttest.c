@@ -152,6 +152,52 @@ int main(void) {
     puts("where things end up\n");
 
     {
+        lay("<style>.tile{background-image:url(/photo.webp);background-size:cover}</style>"
+            "<p><span id=t class=tile>Preview</span></p>", 600);
+        const litem *tile = box_of(by_id("t"));
+        ok("inline tiles keep their CSS background image", tile && tile->bgi >= 0 &&
+            page.bgs[tile->bgi].url >= 0 && w_same(page.text + page.bgs[tile->bgi].url, "/photo.webp"));
+        const char *html = "<style>.wrap{position:relative;width:300px}img{width:100%}"
+            "#a{position:absolute;top:0;left:0}</style><div class=wrap>"
+            "<img id=a src=/grey-placeholder.png><img id=b src=/photo.jpg></div>";
+        lay(html, 600);
+        picture_at("a", 160, 90);
+        lay(html, 600);
+        ok("a gallery keeps its placeholder until the photo arrives", image_of(by_id("a")) != 0);
+        picture_at("b", 480, 270);
+        lay(html, 600);
+        ok("a loaded photo replaces a covering placeholder", !image_of(by_id("a")) && image_of(by_id("b")));
+        lay("<style>.wrap{position:relative;width:300px}img{width:100%}"
+            "#a{position:absolute;top:0;left:0}</style><div class=wrap>"
+            "<img id=a src=/watermark.png><img id=b src=/photo.jpg></div>", 600);
+        ok("real overlays stay visible", image_of(by_id("a")) && image_of(by_id("b")));
+        nfake = 0;
+        lay("<p>cafe\xcc\x81 \xef\xbc\xa1\xef\xbc\xa2</p>", 600);
+        ok("combining accents keep the base letter and fullwidth Latin stays readable", word("cafe") && word("AB"));
+    }
+
+    {
+        const char *story = "<style>article{width:120px;position:relative}p{font-size:10px}"
+            ".off{display:none}</style><body><nav>Menu</nav><article id=s><h1>Headline</h1>"
+            "<button>Share</button><svg id=icon viewBox='0 0 16 16'></svg>"
+            "<aside>Sidebar</aside><p>Paragraph <a href=/next>Next</a></p><p class=off>Hidden</p>"
+            "</article></body>";
+        lay(story, 1000);
+        int node = by_id("s");
+        lay_reading = node + 1;
+        lay_again(1000);
+        ok("reading view keeps the article and its links, with hidden text still hidden",
+           word("Headline") && word("Paragraph") && word("Next") && word("Next")->link >= 0 &&
+           !word("Menu") && !word("Sidebar") && !word("Hidden"));
+        ok("reading view removes controls and decorative icons", !word("Share") && !image_of(by_id("icon")));
+        ok("reading view centers a bounded column", word("Paragraph") && word("Paragraph")->x == 148);
+        lay_reading = 0;
+        lay_again(1000);
+        ok("returning from reading view restores the original layout",
+           word("Menu") && word("Sidebar") && word("Paragraph") && word("Paragraph")->x < 148);
+    }
+
+    {
         int previous = css_view_w;
         css_view_w = 800;
         char out[96];

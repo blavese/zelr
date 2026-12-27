@@ -112,6 +112,13 @@ static inline int html_fold_cp(unsigned cp, char *out) {
         "AAAAAAACEEEEIIIIDNOOOOOx0UUUUYPB"      /* c0..df */
         "aaaaaaaceeeeiiiionooooo/0uuuuypy";     /* e0..ff */
 
+    /* The built-in faces use ASCII approximations. Keep the base
+       letter of decomposed text and discard its combining accents.
+       Fullwidth Latin and digits use the same glyphs as ASCII. */
+    if ((cp >= 0x300 && cp <= 0x36f) || (cp >= 0x1ab0 && cp <= 0x1aff)
+        || (cp >= 0x1dc0 && cp <= 0x1dff) || (cp >= 0xfe20 && cp <= 0xfe2f)) return 0;
+    if (cp >= 0xff01 && cp <= 0xff5e) cp -= 0xfee0;
+    if ((cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x3000) cp = ' ';
     if (cp < 0x80) { out[0] = (char)cp; return 1; }
     if (cp >= 0xC0 && cp <= 0xFF) { out[0] = LATIN[cp - 0xC0]; return 1; }
 
