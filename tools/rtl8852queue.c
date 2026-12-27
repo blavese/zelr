@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../kernel/rtl8852pci.c"
+void spin_delay_ms(u32 ms) {(void)ms; abort();}
 void spin_deadline_start(spin_deadline_t *t,u32 n) {t->left=n;}
 bool spin_deadline_passed(spin_deadline_t *t) {return !--t->left;}
 void kprintf(const char *fmt,...) {(void)fmt; abort();}

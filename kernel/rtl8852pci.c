@@ -338,6 +338,53 @@ static bool crystal_test(void) {
     return m.writes==6 && m.cap[0]==37 && m.cap[1]==37;
 }
 
+static bool otp_snapshot(command_queue q,unsigned cut,board_info *info,u8 *values) {
+    u16 iso=*(volatile u16 *)q.regs;
+    u8 gate=q.regs[0xcc];
+    if ((cut!=2 && cut!=3) || (iso&0xc100)!=0x100 || (gate&4) ||
+        (read_reg(&q,0x38)&0x300) || !(read_reg(&q,4)&(1<<17))) {
+        return false;
+    }
+    const u16 offsets[]={0x5e9,0x5df,0x5de,0x5dc,0x5db};
+    q.regs[0xcc]=gate|4;
+    write_half(&q,0,iso|0x4000);
+    spin_delay_ms(1);
+    write_half(&q,0,iso|0xc000);
+    write_half(&q,0,(iso|0xc000)&~0x100);
+    bool ok=(*(volatile u16 *)q.regs&0xc100)==0xc000;
+    if (info) ok=ok && read_board(&q,trim_byte,info);
+    else for (unsigned i=0;ok && i<5;i++) ok=trim_byte(&q,offsets[i],&values[i]);
+    write_half(&q,0,iso|0xc000);
+    write_half(&q,0,iso|0x4000);
+    spin_delay_ms(1);
+    write_half(&q,0,iso);
+    q.regs[0xcc]=gate;
+    if (!ok || *(volatile u16 *)q.regs!=iso || q.regs[0xcc]!=gate) {
+        return false;
+    }
+    return true;
+}
+
+static unsigned reading;
+/* Called only on an already mapped, quiescent device. Require both
+   paths and the calibration marker, never substitute another board. */
+bool wifi_factory_rf(volatile u32 *regs,u32 fields[4]) {
+    command_queue q={.regs=(volatile u8 *)regs};
+    if (claimed || __sync_lock_test_and_set(&reading,1)) return false;
+    u8 values[5];
+    bool ok=otp_snapshot(q,(read_reg(&q,0xf0)>>12)&15,0,values) && values[0]==0xaa;
+    for (unsigned p=0;ok && p<2;p++) {
+        trim t;
+        ok=decode_trim(values[1+p*2],values[2+p*2],&t);
+        if (ok) {
+            fields[p*2]=(u32)t.thermal<<16;
+            fields[p*2+1]=((u32)t.bias_2g<<12)|((u32)t.bias_5g<<16);
+        }
+    }
+    __sync_lock_release(&reading);
+    return ok;
+}
+
 static void factory(bool board,bool apply) {
     pci_dev_t d;
     if (!pci_find(0x10ec,0xb852,&d)) { kprintf("No RTL8852BE on PCI\n"); return; }
@@ -354,30 +401,11 @@ static void factory(bool board,bool apply) {
     command_queue q={.regs=paging_map_device(addr,8192)};
     if (!q.regs) return;
     unsigned cut=(read_reg(&q,0xf0)>>12)&15;
-    u16 iso=*(volatile u16 *)q.regs;
-    u8 gate=q.regs[0xcc];
-    if ((cut!=2 && cut!=3) || (iso&0xc100)!=0x100 || (gate&4) ||
-        (read_reg(&q,0x38)&0x300) || !(read_reg(&q,4)&(1<<17))) {
-        kprintf("Factory trim bank unavailable or busy\n"); return;
-    }
-    const u16 offsets[]={0x5e9,0x5df,0x5de,0x5dc,0x5db};
-    u8 values[5]={0};
-    q.regs[0xcc]=gate|4;
-    write_half(&q,0,iso|0x4000);
-    spin_delay_ms(1);
-    write_half(&q,0,iso|0xc000);
-    write_half(&q,0,(iso|0xc000)&~0x100);
-    bool ok=(*(volatile u16 *)q.regs&0xc100)==0xc000;
     board_info info;
-    if (board) ok=ok && read_board(&q,trim_byte,&info);
-    else for (unsigned i=0;ok && i<5;i++) ok=trim_byte(&q,offsets[i],&values[i]);
-    write_half(&q,0,iso|0xc000);
-    write_half(&q,0,iso|0x4000);
-    spin_delay_ms(1);
-    write_half(&q,0,iso);
-    q.regs[0xcc]=gate;
-    if (!ok || *(volatile u16 *)q.regs!=iso || q.regs[0xcc]!=gate) {
-        kprintf("Trim read or power restoration failed\n"); return;
+    u8 values[5];
+    if (!otp_snapshot(q,cut,board ? &info:0,values)) {
+        kprintf("Factory bank unavailable or read failed. Check power before retry.\n");
+        return;
     }
     if (board) {
         kprintf("RTL8852BE cut %u, PCI subsystem %x\n",cut,pci_read32(b,s,f,0x2c));
@@ -405,7 +433,6 @@ static void factory(bool board,bool apply) {
     }
 }
 
-static unsigned reading;
 static void factory_request(bool board,bool apply) {
     if (__sync_lock_test_and_set(&reading,1)) { kprintf("Factory read busy\n"); return; }
     factory(board,apply);

@@ -34,17 +34,15 @@ static u32 le32(const u8 *p) {
     return p[0] | (u32)p[1]<<8 | (u32)p[2]<<16 | (u32)p[3]<<24;
 }
 
-/* The chip cut, image role (NIC = 0) and manufacturing bit must
-   all agree. Never treat a wake-only image as station firmware. */
-static bool station_entry(const u8 *entry,unsigned cut) {
-    return entry[0]==cut && !entry[1] && !entry[2];
-}
-
-static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
+/* RTL8852B prefers the CE station build (5) over normal (1).
+   Type 3 is wake-only. Require an exact cut and exclude MP images.
+   Keep selection and validation in one pass over the same snapshot. */
+enum { NIC_NORMAL=1, NIC_CE=5 };
+static int select_entry(const u8 *p,u32 n,u32 bytes,unsigned cut,const u8 **winner) {
     if (n<16 || p[0]!=255 || !p[1] || bytes>16u*1024*1024) return -1;
     u32 end=16u+16u*p[1];
     if (end>n || n>bytes) return -1;
-    int match=0;
+    int match=0,rank=0;
     for (u32 i=16;i<end;i+=16) {
         u32 at=le32(p+i+4), size=le32(p+i+8);
         if (at<end || at>bytes || size<32 || size>bytes-at) return -1;
@@ -52,9 +50,18 @@ static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
             u32 start=le32(p+j+4), stop=start+le32(p+j+8);
             if (start<at+size && at<stop) return -1;
         }
-        if (station_entry(p+i,cut)) match++;
+        unsigned type=p[i+1];
+        if (p[i]!=cut || p[i+2] || (type!=NIC_NORMAL && type!=NIC_CE)) continue;
+        int priority=type==NIC_CE ? 2:1;
+        if (priority<rank) continue;
+        if (priority>rank) { rank=priority; match=0; }
+        if (winner) *winner=p+i;
+        match++;
     }
     return match;
+}
+static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
+    return select_entry(p,n,bytes,cut,0);
 }
 
 /* Resolve against the same snapshot used for the payload. Only accept
@@ -62,10 +69,8 @@ static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
 static const u8 *station_image(const u8 *p,u32 bytes,unsigned cut,u32 *length) {
     if (!bytes) return 0;
     if (p[0]==255) {
-        if (directory(p,bytes,bytes,cut)!=1) return 0;
-        const u8 *entry=p+16, *end=entry+16u*p[1];
-        while (entry<end && !station_entry(entry,cut)) entry+=16;
-        if (entry==end) return 0;
+        const u8 *entry=0;
+        if (select_entry(p,bytes,bytes,cut,&entry)!=1) return 0;
         p+=le32(entry+4);
         bytes=le32(entry+8);
     }
@@ -114,23 +119,31 @@ bool wifi_stage_test(void) {
     u32 len=0;
     if (station_image(sample,sizeof sample,2,&len)!=sample || len!=sizeof sample ||
         station_image(sample,sizeof sample,3,&len)) return false;
-    static u8 package[32+sizeof sample]={255,1,[16]=2,[20]=32,
+    static u8 package[32+sizeof sample]={255,1,[16]=2,[17]=NIC_NORMAL,[20]=32,
         [24]=sizeof sample&255,[25]=sizeof sample>>8};
+    package[17]=NIC_NORMAL;
     memcpy(package+32,sample,sizeof sample);
     if (station_image(package,sizeof package,2,&len)!=package+32) return false;
-    package[17]=1;
+    package[17]=3;
     bool wake_only=!station_image(package,sizeof package,2,&len);
-    package[17]=0;
+    package[17]=NIC_CE;
     package[32]=3;
     return rejected && malformed && wake_only && !station_image(package,sizeof package,2,&len);
 }
 
 bool wifi_directory_test(void) {
-    u8 dir[32]={255,1,[16]=2,[20]=32,[24]=64};
+    u8 dir[32]={255,1,[16]=2,[17]=NIC_NORMAL,[20]=32,[24]=64};
     if (directory(dir,32,96,2)!=1 || directory(dir,32,96,1)!=0 ||
         directory(dir,31,96,2)>=0 || directory(dir,32,95,2)>=0) return false;
-    u8 pair[48]={255,2,[16]=2,[20]=48,[24]=64,[32]=2,[36]=112,[40]=64};
+    u8 pair[48]={255,2,[16]=2,[17]=NIC_NORMAL,[20]=48,[24]=64,[32]=2,[33]=NIC_NORMAL,[36]=112,[40]=64};
     if (directory(pair,48,176,2)!=2) return false;
+    const u8 *choice=0;
+    pair[33]=NIC_CE;
+    if (select_entry(pair,48,176,2,&choice)!=1 || choice!=pair+32) return false;
+    pair[17]=NIC_CE;
+    if (directory(pair,48,176,2)!=2) return false;
+    pair[33]=NIC_NORMAL;
+    if (select_entry(pair,48,176,2,&choice)!=1 || choice!=pair+16) return false;
     pair[34]=1;
     if (directory(pair,48,176,2)!=1) return false;
     pair[36]=111;

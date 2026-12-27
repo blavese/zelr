@@ -13,7 +13,7 @@ enum { POWER=4, PAD=0x18, LDO=0x20, PLATFORM=0x88, GATE=0xcc,
        BUSY=3<<24, DONE=1<<26, RF_MASK=0xfffff, SPAN=0x20000 };
 typedef struct {
     u32 rf[2][256];
-    unsigned commands,stall;
+    unsigned commands,stall,rf_writes,drop_write;
     bool timeout;
 } model;
 typedef struct { volatile u32 *io; model *test; } chip;
@@ -28,6 +28,7 @@ static void set(chip *c,unsigned offset,u32 v) {
     if (offset==XTAL && ++m->commands!=m->stall) c->io[XTAL/4]=v&0xffffff;
     if (offset==READ) c->io[STATUS/4]=DONE|m->rf[(v>>8)&1][v&255];
     if (offset==WRITE) {
+        if (++m->rf_writes==m->drop_write) return;
         unsigned path=(v>>28)&1,reg=(v>>20)&255;
         m->rf[path][reg]=v&RF_MASK;
         if (reg==27 && (v&RF_MASK)==0x240 && !m->timeout) {
@@ -138,6 +139,41 @@ static bool send(chip *c,unsigned path,unsigned reg,u32 value) {
     if (!wait_bits(c,STATUS,BUSY,0,30)) return false;
     set(c,WRITE,(path<<28)|(reg<<20)|value);
     return wait_bits(c,STATUS,BUSY,0,30);
+}
+
+/* Volatile factory trims only. These are not channel power limits.
+   Take a snapshot of both paths before changing either one. */
+static bool trim_write(chip *c,unsigned i,u32 v) {
+    unsigned path=i/2,reg=(i&1) ? 0x60:0x43;
+    u32 check;
+    return send(c,path,reg,v) && fetch(c,path,reg,&check) && check==v;
+}
+static const char *rf_trim(chip *c,const u32 *sim) {
+    if ((get(c,POWER)&0x30300)!=0x30000 || (get(c,0)&0x3c100)!=0x30100 ||
+        (get(c,PLATFORM)&3)!=1 || (get(c,0x1e0)&255) || (get(c,0x1000)&0x2808) ||
+        (get(c,0x101c)&0x7f0f03) || (get(c,0xc000)&0x70000000))
+        return "requires idle released baseband before firmware";
+    u32 old[4],fields[4],next[4];
+    if (c->test) memcpy(fields,sim,sizeof fields);
+    else if (!wifi_factory_rf(c->io,fields)) return "missing factory trims or OTP read failed";
+    for (unsigned i=0;i<4;i++) {
+        unsigned path=i/2;
+        u32 mode,mask=(i&1) ? 0xff000:0xf0000;
+        if (!fetch(c,path,0,&mode) || (mode>>16)!=3 ||
+            !fetch(c,path,(i&1) ? 0x60:0x43,&old[i]) || (fields[i]&~mask))
+            return "both RF paths must be in receive mode";
+        next[i]=(old[i]&~mask)|fields[i];
+        if (next[i]==RF_MASK) return "invalid factory trim";
+    }
+    for (unsigned i=0;i<4;i++) {
+        if (old[i]==next[i] || trim_write(c,i,next[i])) continue;
+        bool restored=true;
+        for (unsigned k=i+1;k;k--)
+            if (old[k-1]!=next[k-1] && !trim_write(c,k-1,old[k-1])) restored=false;
+        return restored ? "RF trim failed, original settings restored":
+                          "RF trim restore failed, power cycle required";
+    }
+    return 0;
 }
 
 typedef struct { u32 mode,reset,control,result; } saved_rf;
@@ -571,6 +607,7 @@ static void run_radio(enum wifi_action action,unsigned channel) {
                     if (action==WIFI_START) error=cold(&c);
                     if (action==WIFI_BASEBAND) error=baseband(&c);
                     if (action==WIFI_MATCH) error=match_channel(&c,&matched);
+                    if (action==WIFI_RF_TRIM) error=rf_trim(&c,0);
                     if (action==WIFI_CALIBRATE) error=calibrate(&c,paths);
                 }
             }
@@ -588,6 +625,7 @@ static void run_radio(enum wifi_action action,unsigned channel) {
     else if (action==WIFI_TUNE) kprintf("RF locked to channel %u, receive only, offline\n",matched);
     else if (action==WIFI_MATCH) kprintf("Baseband matched RF channel %u (20 MHz), offline\n",matched);
     else if (action==WIFI_BASEBAND) kprintf("Baseband resets released, PHY tables still required\n");
+    else if (action==WIFI_RF_TRIM) kprintf("Both factory thermal and PA trims verified. TX disabled.\n");
     else if (action==WIFI_CALIBRATE) kprintf("Receive RC codes A %u B %u, offline\n",paths[0].result,paths[1].result);
     else kprintf("MAC power sequence complete, firmware and baseband still required\n");
 }
@@ -611,6 +649,16 @@ bool wifi_radio_test(void) {
     ok=ok && !calibrate(&c,r) && m.rf[0][27]==12 && m.rf[1][27]==13 &&
         m.rf[0][5]==7 && m.rf[1][0]==0x10001;
     unsigned matched=0;
+    const u32 fields[]={0xb0000,0x32000,0x50000,0x76000};
+    ok=ok && rf_trim(&c,fields);
+    m.rf[0][0]=m.rf[1][0]=0x30001;
+    m.rf[0][0x60]=0xabc; m.rf[1][0x43]=0x1234;
+    m.drop_write=m.rf_writes+4;
+    ok=ok && rf_trim(&c,fields) && !m.rf[0][0x43] && m.rf[0][0x60]==0xabc &&
+        m.rf[1][0x43]==0x1234 && !m.rf[1][0x60] && !rf_trim(&c,fields) &&
+        m.rf[0][0x43]==0xb0000 && m.rf[0][0x60]==0x32abc &&
+        m.rf[1][0x43]==0x51234 && m.rf[1][0x60]==0x76000;
+    m.rf[0][0]=m.rf[1][0]=0x10001;
     m.rf[0][24]=0x1c06;
     m.rf[1][24]=0x1c01;
     ok=ok && match_channel(&c,&matched) && !get(&c,0x149c0);

@@ -24,14 +24,24 @@ def main():
     build_once()
     buf, _, starts = fixture()
     raw = buf[starts[0]:starts[1]]
-    nic = (2, 0, raw)
-    other = (2, 1, raw)
+    nic = (2, 1, raw)
+    ce = (2, 5, raw)
+    other = (2, 3, raw)
+    broken = (2, 1, bytes(len(raw)))
+    manufacturing = package(ce)
+    manufacturing[18] = 1
     cases = {
         'raw': (raw, 'cut 2 NIC image staged in RAM'),
         'mixed': (package(other, nic), 'cut 2 NIC image staged in RAM'),
+        'ce': (package(ce), 'cut 2 NIC image staged in RAM'),
+        'first': (package(ce, broken), 'cut 2 NIC image staged in RAM'),
+        'last': (package(broken, ce), 'cut 2 NIC image staged in RAM'),
+        'dupce': (package(ce, nic, ce), 'cut 2 ambiguous NIC images'),
+        'none': (package((2, 0, raw)), 'cut 2 no matching NIC image'),
+        'mp': (manufacturing, 'cut 2 no matching NIC image'),
         'wake': (package(other), 'cut 2 no matching NIC image'),
         'double': (package(nic, nic), 'cut 2 ambiguous NIC images'),
-        'badcut': (package((3, 0, raw)), 'cut 3 unsupported NIC image'),
+        'badcut': (package((3, 1, raw)), 'cut 3 unsupported NIC image'),
         'short': (package(nic)[:-1], 'cut 2 bad firmware table'),
     }
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
@@ -48,6 +58,7 @@ def main():
             '-device', 'usb-storage,bus=xhci.0,drive=stick'])
         try:
             assert guest.wait_boot()
+            assert 'No RTL8852BE' in guest.fresh('wifi rf-trim')
             for command in ('wifi board', 'wifi crystal'):
                 assert 'No RTL8852BE on PCI' in guest.fresh(command)
             assert 'Expected RTL8852B ECO 2 DAT' in guest.fresh('bt inspect /usb/raw.bin')
@@ -65,7 +76,7 @@ def main():
             for name, (_, expected) in cases.items():
                 output = guest.fresh('wifi inspect /usb/'+name+'.bin')
                 assert expected in output, output
-                assert output.count('NIC image staged') == int(name in ('raw', 'mixed')), output
+                assert output.count('NIC image staged') == int('staged in RAM' in expected), output
                 print('PASS', name)
         finally:
             guest.stop()

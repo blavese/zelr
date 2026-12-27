@@ -540,7 +540,10 @@ is supported. Examples below assume the first result.
   Input is accepted only after authenticated pairing and encryption.
   The driver opens both HID channels, then requests boot mode on the
   control channel and receives key reports on the interrupt channel.
-  The selected encrypted keyboard can open that second channel itself.
+  Zelr lets the selected encrypted keyboard or headset initiate its own
+  control channel before starting an outgoing request. It accepts only
+  the service selected by the user. A keyboard can open the second
+  channel itself.
   Otherwise Zelr requests it after a short wait.
   A keyboard that reports it is still waking up gets up to three retries.
   Boot keyboards with and without a keyboard report ID are supported.
@@ -554,7 +557,8 @@ is supported. Examples below assume the first result.
   device reports the negotiated rate to applications.
   Zelr negotiates SNR or loudness allocation with a bitpool of 12 to 32.
   It skips lower maxima to preserve stereo channel separation.
-  The driver checks other advertised sinks if one rejects the format.
+  If a sink advertises both allocation methods and rejects the SNR
+  configurations, Zelr retries with loudness before trying another sink.
   It reassembles split capability responses from headsets. Both profiles
   can retry channel configuration once if the peer requests a smaller MTU.
   A connected sink can query its negotiated SBC configuration and
@@ -626,8 +630,13 @@ existing firmware directories under `/firmware` and `/usb/firmware` for
 `rtw8852b_fw-1.bin` or `rtw8852b_fw.bin`. It checks table bounds, overlapping
 images and matching chip revisions. For the supported RTL8852B layout,
 Zelr validates a raw file or selects a single non-manufacturing NIC entry
-from a multi-image file. It rejects ambiguous entries, mismatched inner
-revisions and wake-only images. The payload passes through RAM only.
+from a multi-image file. For an exact chip revision it prefers CE (type 5)
+over normal (type 1). Duplicate entries at the preferred rank are rejected.
+Type 0 and wake-only type 3 cannot authorize a station load. See the
+[firmware type definitions](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/core.h.html#4637)
+and [RTL8852B CE preference](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b.c.html#894).
+The selected image must also match the revision in its inner header.
+Inspection stages the payload in RAM only.
 No vendor image is bundled. Run `python tools/rtl8852guest.py`
 to test selection in a guest with synthetic firmware and no radio.
 Physical Wi-Fi requires cold-start initialization, verified firmware transfer,
@@ -711,9 +720,15 @@ sequence can leave the chip partially powered. Power off before retrying.
   idle device. It requests the power marker, thermal trim and PA bias for
   each path and restores the previous power settings. It does not program
   fuses or apply RF calibration.
+- `wifi rf-trim` applies the card's factory thermal offsets and 2.4 and
+  5 GHz amplifier bias values to both receive-mode paths. This requires
+  a released, idle baseband before firmware startup and a complete
+  factory calibration record. It checks readback and attempts rollback
+  on failure. Power off if rollback fails. The trims do not establish
+  per-channel transmit power limits. Transmission stays disabled.
 - `wifi load-trusted PATH` can execute firmware on the card and enables
   PCI bus mastering during transfer. Only use a trusted multi-image binary
-  containing one matching NIC entry in the supported layout. Zelr cannot
+  with a unique preferred station image in the supported layout. Zelr cannot
   authenticate its origin. Raw images and Windows drivers are rejected.
   This command requires an awake, idle PCI function with memory decoding
   enabled, an initialized transmit engine and unused, isolated channel 12.
@@ -732,19 +747,21 @@ sequence can leave the chip partially powered. Power off before retrying.
   The baseband must already be released and RF configured. It enables PCI
   bus mastering, keeps transmit queues stopped, requests only beacon frames
   and restores the previous filters on normal exit. It prints counts only.
-  It shares a once-per-boot receive queue with `wifi rx-test`. Choose one.
+  It shares a receive queue with `wifi rx-test`. Only one can run at a time.
+  Clean shutdown disables bus mastering, clears the RX cursor and
+  detaches the ring. The next session reuses the same reserved pages.
   A failed shutdown may require powering off.
 - For continuous reception use `wifi listen start` instead of the timed
   command. Check `wifi listen status` for startup errors and frame counts.
   `wifi listen list` prints up to 16 named networks advertising channels
-  1 through 11 on the current tuning. Names appear on the console only
-  on explicit request. `wifi listen stop` requests shutdown. Check status
+  in the supported 2.4 and 5 GHz ranges on the current tuning. Names
+  appear on the console only on explicit request. `wifi listen stop` requests shutdown. Check status
   again for completion. Entries are cleared on exit. The receiver never
-  joins a network or changes channels, and cannot restart until reboot.
+  joins a network or changes channels. Restart only after a clean stop.
   Host transmit descriptors and release batches are tested in simulation.
   Board-specific RF initialization and power limits remain unresolved.
   Physical station transmission stays disabled.
-- `wifi rx-test` opens the hardware receive queue once per boot after a
+- `wifi rx-test` opens the hardware receive queue after a
   successful trusted firmware load on the same idle PCI function. It
   enables bus mastering with transmit and report queues stopped. It counts
   completions, valid frames and beacons for about 250 ms or until a batch

@@ -25,7 +25,7 @@ typedef struct {
     u8 pending_signal, boot_retries;
     u8 response[LIMIT], remaining;
     unsigned response_size;
-    u64 retry_at, interrupt_at;
+    u64 retry_at, interrupt_at, initiate_at;
     struct { u16 size; u8 data[96]; } tx[QUEUE];
     unsigned in,out;
     /* One outbound L2CAP frame may span several HCI credits. */
@@ -39,7 +39,7 @@ typedef struct {
     u32 timestamp, epoch_sample;
     u16 sequence;
     sbc_state encoder;
-    bool test,unplug,query_boot,alternate_rate;
+    bool test,unplug,query_boot,alternate_rate,alternate_method,both_rates;
     u64 boot_check;
     u32 reports;
 } session;
@@ -175,23 +175,26 @@ static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
     u8 reply[12]={0};
     if (!id || s->state==DRAIN) return;
     if (code==2 && n==4) {
-        /* An authenticated keyboard may initiate the interrupt channel
-           while its control link is being configured. Only accept the
-           expected PSM on this encrypted link, before a CID is bound. */
-        u16 remote=get(p+2);
-        if (s->role==KEYS && s->state==OPENING && s->ch[0].remote &&
-            get(p)==0x13 && remote>=64 && remote!=s->ch[0].remote &&
-            !s->ch[1].remote && !s->ch[1].req) {
-            channel *interrupt=&s->ch[1];
-            s->interrupt_at=0;
-            interrupt->req=id;
-            interrupt->remote=remote;
-            interrupt->mtu=672;
-            put(reply,LOCAL+1); put(reply+2,remote);
+        /* Profiles run only after authentication and encryption. Some
+           devices initiate the signalling link immediately after pairing.
+           Accept only the selected service and one channel per purpose. */
+        u16 remote=get(p+2),psm=get(p);
+        int i=(s->role==KEYS && psm==0x13) ? 1:0;
+        bool expected=s->role==KEYS ? (i ? s->ch[0].remote!=0:psm==0x11)
+                                     : s->role==AUDIO && psm==0x19;
+        channel *ch=&s->ch[i];
+        if (expected && s->state==OPENING && remote>=64 && remote!=s->ch[1-i].remote &&
+            !ch->remote && !ch->req) {
+            if (i) s->interrupt_at=0;
+            else s->initiate_at=0;
+            ch->req=id;
+            ch->remote=remote;
+            ch->mtu=672;
+            put(reply,LOCAL+i); put(reply+2,remote);
             signal(s,3,id,reply,8);
             put(reply,remote); put(reply+2,0);
             reply[4]=1; reply[5]=2; put(reply+6,LIMIT);
-            signal(s,4,interrupt->config=++s->serial,reply,8);
+            signal(s,4,ch->config=++s->serial,reply,8);
             return;
         }
         put(reply+2,get(p+2)); put(reply+4,2); signal(s,3,id,reply,8); return;
@@ -348,6 +351,12 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
             s->alternate_rate=false;
             s->encoder.rate44=true;
             command(s,SET,3);
+        } else if (s->state==SET && s->alternate_method && (p[0]&15)==3) {
+            s->alternate_method=false;
+            s->encoder.loudness=true;
+            s->alternate_rate=s->both_rates;
+            if (s->both_rates) s->encoder.rate44=false;
+            command(s,SET,3);
         } else if (s->state==CAPS || s->state==SET) next_sink(s);
         else abort_link(s);
         return;
@@ -366,7 +375,8 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
             if (p[j]==7 && p[j+1]>=6 && p[j+2]==0 && p[j+3]==0 &&
                 (p[j+4]&0x30) && (p[j+4]&2) && (p[j+5]&0x18)==0x18 && (p[j+5]&3) &&
                 p[j+6]>=2 && p[j+6]<=32 && p[j+7]>=12 && p[j+7]>=p[j+6]) {
-                s->alternate_rate=(p[j+4]&0x30)==0x30;
+                s->both_rates=s->alternate_rate=(p[j+4]&0x30)==0x30;
+                s->alternate_method=(p[j+5]&3)==3;
                 s->encoder.rate44=!(p[j+4]&0x10);
                 s->encoder.pool=p[j+7]<32 ? p[j+7]:32;
                 s->encoder.loudness=!(p[j+5]&2);
@@ -554,7 +564,8 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
         if (!slot || mtu<48 || !credits) { abort_link(s); return; }
         s->handle=handle; s->role=role; s->mtu=mtu;
         s->credits=s->max_credits=credits;
-        connect(s,0);
+        transition(s,OPENING);
+        s->initiate_at=timer_ticks()+1+timer_hz()/8;
     }
     if (s->handle!=handle || s->role!=role) { abort_link(s); return; }
     if (reading) {
@@ -573,6 +584,11 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
     if (s->state==DRAIN && drained(s)) { s->unplug=true; return; }
     if (s->state!=PLAY && s->state!=PAUSED && s->state!=KEYS_READY &&
         timer_ticks()>=s->deadline) { abort_link(s); return; }
+    if (s->state==OPENING && s->initiate_at && timer_ticks()>=s->initiate_at) {
+        s->initiate_at=0;
+        connect(s,0);
+        if (s->state==ERROR) return;
+    }
     if (s->state==OPENING && s->interrupt_at && timer_ticks()>=s->interrupt_at) {
         s->interrupt_at=0;
         connect(s,1);
@@ -620,6 +636,19 @@ static void test_open(session *s,int i) {
 }
 bool profile_test(void) {
     static session s;
+    for (int k=0;k<2;k++) {
+        s=(session){.test=true,.role=k ? AUDIO:KEYS,.handle=1,.state=OPENING,.initiate_at=10};
+        u8 inbound[]={k ? 0x11:0x19,0,80,0};
+        control(&s,2,8,inbound,4);
+        if (!s.initiate_at || s.ch[0].remote || get(s.tx[0].data+16)!=2) return false;
+        inbound[0]=k ? 0x19:0x11;
+        control(&s,2,9,inbound,4);
+        if (s.initiate_at || s.ch[0].remote!=80 || get(s.tx[1].data+12)!=LOCAL) return false;
+        u8 config[]={LOCAL,0,0,0,0,0};
+        control(&s,4,10,config,4);
+        control(&s,5,s.ch[0].config,config,6);
+        if (!s.ch[0].open || (k ? s.state!=DISCOVER:!s.interrupt_at)) return false;
+    }
     s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
     connect(&s,0);
     u8 peer[]={80,0,LOCAL,0,0,0,0,0};
@@ -758,6 +787,15 @@ bool profile_test(void) {
         s.tx[(s.in-1)%QUEUE].data[18]!=0x22) return false;
     avdtp(&s,stale,2);
     if (s.state!=SET) return false;
+    /* Exercise a receiver rejecting both SNR rates before accepting
+       loudness allocation. Keep the normal success path below intact. */
+    static session fallback;
+    fallback=s;
+    fallback.out=fallback.in;
+    const u8 retry[]={0x43,3,7,0x29};
+    avdtp(&fallback,retry,sizeof retry);
+    if (fallback.state!=SET || !fallback.encoder.loudness || fallback.encoder.rate44 ||
+        fallback.alternate_method || fallback.tx[fallback.out%QUEUE].data[19]!=0x19) return false;
     const u8 set[]={0x42,3},opened_ok[]={0x52,6},started[]={0x62,7};
     avdtp(&s,set,2); avdtp(&s,opened_ok,2); test_open(&s,1);
     avdtp(&s,started,2);

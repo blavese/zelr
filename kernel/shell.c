@@ -104,7 +104,7 @@ static void cmd_help(void) {
             "  dhcp            ask the network for an address\n"
             "  bt inspect PATH | load-trusted PATH\n"
             "  bt scan | list | info | name N | keyboard N | audio N | pair N | confirm CODE | cancel | disconnect\n"
-            "  wifi start | prepare | station | baseband | match | calibrate | rx-test   experimental radio tests\n"
+            "  wifi start | prepare | station | baseband | match | calibrate | rf-trim | rx-test   experimental radio tests\n"
             "  wifi listen [start|status|list|stop]   passive, default 30s\n"
             "  wifi tune CHANNEL   receive only, 2.4 GHz channels 1 to 11\n"
             "  wifi board | crystal | trims | load-trusted PATH   experimental RTL8852BE only\n"
@@ -403,6 +403,7 @@ static void cmd_wifi(u32 argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],"station")) { wifi_radio(WIFI_STATION); return; }
     if (argc==2 && !strcmp(argv[1],"prepare")) { wifi_radio(WIFI_PREPARE); return; }
     if (argc==2 && !strcmp(argv[1],"baseband")) { wifi_radio(WIFI_BASEBAND); return; }
+    if (argc==2 && !strcmp(argv[1],"rf-trim")) { wifi_radio(WIFI_RF_TRIM); return; }
     if (argc==2 && !strcmp(argv[1],"calibrate")) { wifi_radio(WIFI_CALIBRATE); return; }
     if (argc==2 && !strcmp(argv[1],"board")) { wifi_board(false); return; }
     if (argc==2 && !strcmp(argv[1],"crystal")) { wifi_board(true); return; }

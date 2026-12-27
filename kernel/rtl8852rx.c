@@ -59,11 +59,11 @@ bool wifi_rx_test(void) {
     return !unpack(packet,sizeof packet,&n);
 }
 
-/* RXQ only, one session after the trusted firmware handoff.
+/* RXQ only, one active session after the trusted firmware handoff.
    Keep all TX channels, write pointers and the report queue stopped.
    A diagnostic must never inject another device's frames into wlan_rx. */
 enum { SLOTS=128, PAGE_BYTES=4096, CONFIG=0x1000/4, STOP=0x1010/4,
-       BUSY=0x101c/4, COUNT=0x1020/4, INDEX=0x1050/4,
+       CLEAR=0x1018/4, BUSY=0x101c/4, COUNT=0x1020/4, INDEX=0x1050/4,
        HIGH=0x10f4/4, BASE=0x1100/4, BLOCKED=0xf0f03,
        RX_ENABLE=1<<13, RX_PACKET_SEPARATE=1<<18, RX_TRUNC=16 };
 typedef struct { u16 capacity,options; u32 address; } rxbd;
@@ -89,7 +89,10 @@ static const char *result;
 
 static void remember(receiver *r,const u8 *mac,u32 n) {
     wlan_bss b;
-    if (!r->table || !wlan_decode_bss(mac,n,0,0,&b) || b.channel>11) return;
+    if (!r->table || !wlan_decode_bss(mac,n,0,0,&b)) return;
+    int ch=b.channel;
+    if (!((ch>=1 && ch<=13) || (ch>=36 && ch<=64 && !(ch%4)) ||
+          (ch>=100 && ch<=144 && !(ch%4)) || (ch>=149 && ch<=177 && ch%4==1))) return;
     unsigned i=0;
     while (i<r->count && memcmp(r->table[i].bssid,b.bssid,6)) i++;
     if (i==WLAN_BSS_MAX) return;
@@ -213,7 +216,30 @@ bool wifi_route_test(void) {
     return ok;
 }
 
+/* Never hand previously published DMA pages to another subsystem.
+   A clean stop can detach and later reuse this same allocation. A
+   timeout, ownership loss or unexpected cursor quarantines it. */
+static rxmem *reserved;
 static unsigned pinned;
+static bool detach_rx(receiver *r,u16 old_count,bool model) {
+    volatile u32 *m=r->reg;
+    if ((m[CONFIG]&(RX_ENABLE|8)) || (m[BUSY]&0x7f0f03) ||
+        (m[STOP]&(BLOCKED|(1<<20)))!=BLOCKED || m[BASE+1] || m[HIGH] ||
+        m[BASE]!=(u32)(u64)r->mem || (m[COUNT]&65535)!=SLOTS ||
+        (m[INDEX]&0xfff)!=r->next || ((m[INDEX]>>16)&0xfff)>=SLOTS) return false;
+    /* Only clear RXQ. Bit 1 belongs to the independent report queue. */
+    m[CLEAR]=1;
+    if (model) m[INDEX]=0;
+    spin_deadline_t limit;
+    spin_deadline_start(&limit,50);
+    while (m[INDEX]) if (spin_deadline_passed(&limit)) return false;
+    m[BASE]=0;
+    *(volatile u16 *)&m[COUNT]=old_count;
+    if (!idle(r) || (m[COUNT]&65535)!=old_count) return false;
+    memset(r->mem,0,sizeof *r->mem);
+    r->next=0;
+    return true;
+}
 bool wifi_loaded(const pci_dev_t *d,u64 bar);
 static const char *listen_rx(receiver *r,bool survey) {
     pci_dev_t d;
@@ -229,11 +255,15 @@ static const char *listen_rx(receiver *r,bool survey) {
     if (!wifi_loaded(&d,addr)) return "requires successful trusted firmware load";
     if (survey && !wifi_station_ready(addr)) return "run wifi station first";
     r->reg=paging_map_device(addr,survey ? 65536:8192);
-    if (!r->reg || !idle(r)) return "RXQ unavailable or DMA not isolated";
-    if (__sync_lock_test_and_set(&pinned,1)) return "RXQ already used this boot";
-    void *pool=kmalloc(sizeof(rxmem)+4095);
-    u64 base=((u64)pool+4095)&~4095ull;
-    bool safe=pool && base<=0x100000000ull-sizeof(rxmem);
+    if (!r->reg) return "RX mapping failed";
+    if (__sync_lock_test_and_set(&pinned,1)) return "RXQ busy or quarantined";
+    if (!idle(r)) {
+        __sync_lock_release(&pinned);
+        return "RXQ unavailable or DMA not isolated";
+    }
+    void *pool=reserved ? 0:kmalloc(sizeof(rxmem)+4095);
+    u64 base=reserved ? (u64)reserved:((u64)pool+4095)&~4095ull;
+    bool safe=base && base<=0x100000000ull-sizeof(rxmem);
     for (u64 p=base;safe && p<base+sizeof(rxmem);p+=4096)
         safe=virt_to_phys(p)==p;
     if (!safe || pci_read16(b,s,f,4)!=cmd || !idle(r)) {
@@ -241,10 +271,11 @@ static const char *listen_rx(receiver *r,bool survey) {
         __sync_lock_release(&pinned);
         return "RX mapping or ownership failed";
     }
-    r->mem=(rxmem *)base;
+    reserved=r->mem=(rxmem *)base;
     memset(r->mem,0,sizeof(rxmem));
     volatile u32 *m=r->reg;
     u32 config=m[CONFIG],stop=m[STOP];
+    u16 old_count=m[COUNT];
     /* Never free memory once a DMA address has been published. */
     if (!prepare(r) || m[STOP]!=stop || pci_read16(b,s,f,4)!=cmd)
         return "RXQ preparation failed";
@@ -252,7 +283,10 @@ static const char *listen_rx(receiver *r,bool survey) {
     if (survey && !enable_beacons(m,&saved)) {
         bool restored=restore_route(m,&saved);
         m[CONFIG]=config;
-        return restored ? "beacon route unavailable":"restore failed, power cycle required";
+        if (!restored || m[CONFIG]!=config || pci_read16(b,s,f,4)!=cmd ||
+            !detach_rx(r,old_count,false)) return "restore failed, power cycle required";
+        __sync_lock_release(&pinned);
+        return "beacon route unavailable";
     }
     u32 active=(config&~RX_PACKET_SEPARATE)|RX_TRUNC|RX_ENABLE;
     m[CONFIG]=active;
@@ -295,8 +329,10 @@ static const char *listen_rx(receiver *r,bool survey) {
         return "RX shutdown unconfirmed, power cycle required";
     if (!restore_route(m,&saved)) ok=false;
     m[CONFIG]=config;
-    memset(r->mem->page,0,sizeof r->mem->page);
-    return ok && m[CONFIG]==config ? 0:"RX session failed";
+    if (!ok || m[CONFIG]!=config || !detach_rx(r,old_count,false))
+        return "RX session failed, power cycle required";
+    __sync_lock_release(&pinned);
+    return 0;
 }
 void wifi_rx_probe(bool survey) {
     receiver r={0};
@@ -387,6 +423,13 @@ bool wifi_ring_test(void) {
     ok=ok && !consume(&r);
     regs[INDEX]=2;
     ok=ok && !consume(&r);
+    ok=ok && !detach_rx(&r,0,true);
+    regs[INDEX]=0x20001;
+    regs[BUSY]=1;
+    ok=ok && !detach_rx(&r,0,true) && !regs[CLEAR];
+    regs[BUSY]=0;
+    ok=ok && detach_rx(&r,12,true) && regs[CLEAR]==1 && !regs[BASE] &&
+        regs[COUNT]==0x8765000c && !r.next && prepare(&r) && consume(&r);
     kfree(r.mem);
     return ok;
 }
