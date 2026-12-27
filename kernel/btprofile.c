@@ -22,9 +22,13 @@ typedef struct {
     channel ch[2];
     u8 serial, label, sink;
     u64 candidates;
-    u8 pending_signal;
+    u8 pending_signal, boot_retries;
+    u64 retry_at;
     struct { u16 size; u8 data[96]; } tx[QUEUE];
     unsigned in,out;
+    /* One outbound L2CAP frame may span several HCI credits. */
+    u8 frame[LIMIT+8];
+    unsigned total,sent;
     u8 packet[LIMIT+4];
     unsigned used;
     u8 usb[LIMIT+8];
@@ -97,7 +101,7 @@ void profile_attach(u8 id,const u8 *cfg,u32 len) {
 }
 
 static void queue(session *s,u16 cid,const u8 *p,unsigned n) {
-    if (!cid || n>88 || n+4>s->mtu || s->in-s->out>=QUEUE) { abort_link(s); return; }
+    if (!cid || n>88 || s->in-s->out>=QUEUE) { abort_link(s); return; }
     unsigned at=s->in++%QUEUE;
     u8 *b=s->tx[at].data;
     put(b,s->handle|0x2000); put(b+2,n+4);
@@ -256,7 +260,7 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
     } else if (s->state==SET && p[1]==3) command(s,OPEN,6);
     else if (s->state==OPEN && p[1]==6) connect(s,1);
     else if (s->state==START && p[1]==7) {
-        if (s->ch[1].mtu<85 || s->mtu<89) { abort_link(s); return; }
+        if (s->ch[1].mtu<85) { abort_link(s); return; }
         transition(s,PLAY); s->epoch=timer_ticks();
         if (!s->test) sound_bt_route(true);
     }
@@ -274,6 +278,11 @@ static void data(session *s,u16 cid,const u8 *p,unsigned n) {
         if (s->role==AUDIO) avdtp(s,p,n);
         else if (s->state==BOOT && n==1) {
             if (!p[0]) transition(s,KEYS_READY);
+            else if (p[0]==1 && s->boot_retries<3) {
+                /* HID NOT_READY while the keyboard is waking up. */
+                s->boot_retries++;
+                s->retry_at=timer_ticks()+1+timer_hz()/5;
+            }
             else abort_link(s);
         }
     } else if (cid==LOCAL+1 && s->state==KEYS_READY && s->role==KEYS &&
@@ -327,10 +336,28 @@ static void usb_bytes(session *s,const u8 *p,unsigned n) {
     }
 }
 
-static bool send_packet(session *s,const u8 *p,u32 len) {
-    memcpy(tx,p,len);
-    if (xhci_bulk(slot,output,tx,len,false)!=(int)len) { abort_link(s); return false; }
+/* Keep the original frame immutable while transmitting continuations.
+   Never interleave signalling or another RTP frame on the same handle. */
+static unsigned fragment(session *s,u8 *dst) {
+    if (!s->credits || s->sent>=s->total || !s->mtu) return 0;
+    unsigned n=s->total-s->sent;
+    if (n>s->mtu) n=s->mtu;
+    put(dst,s->handle|(s->sent ? 0x1000 : 0x2000));
+    put(dst+2,n);
+    memcpy(dst+4,s->frame+4+s->sent,n);
+    s->sent+=n;
     s->credits--;
+    return n+4;
+}
+static bool flush_frame(session *s) {
+    while (s->sent<s->total) {
+        unsigned n=fragment(s,tx);
+        if (!n) return false;
+        if (xhci_bulk(slot,output,tx,n,false)!=(int)n) {
+            abort_link(s);
+            return false;
+        }
+    }
     return true;
 }
 static void media_packet(session *s,u8 *dst,unsigned count) {
@@ -351,20 +378,22 @@ static void media_packet(session *s,u8 *dst,unsigned count) {
 }
 
 static void stream(session *s) {
-    u32 cap=s->mtu-4;
+    /* Prefer one packet, but allow a small controller to split a frame. */
+    u32 cap=s->mtu<89 ? 85 : s->mtu-4;
     if (cap>s->ch[1].mtu) cap=s->ch[1].mtu;
     if (cap>LIMIT) cap=LIMIT;
     u32 per=(cap-13)/72;
     u64 elapsed=timer_ticks()-s->epoch;
     u32 due=(u32)(elapsed*48000/timer_hz())-(s->timestamp-s->epoch_sample);
     if (due>48000) { s->epoch=timer_ticks(); s->epoch_sample=s->timestamp; return; }
-    for (int j=0;j<6 && due>=64 && s->credits;j++) {
+    for (int j=0;j<16 && due>=64 && s->credits;j++) {
         unsigned count=due/64;
         if (count>per) count=per;
-        unsigned n=13+count*72;
-        media_packet(s,tx,count);
-        if (xhci_bulk(slot,output,tx,n+8,false)!=(int)n+8) { abort_link(s); return; }
-        s->credits--; s->timestamp+=count*64; due-=count*64;
+        media_packet(s,s->frame,count);
+        s->sent=0;
+        s->total=17+count*72;
+        s->timestamp+=count*64; due-=count*64;
+        if (!flush_frame(s)) return;
     }
 }
 void profile_credit(u16 handle,u16 count) {
@@ -398,12 +427,24 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
         reading=xhci_bulk_queue(slot,input,rx,max_packet,&mark);
         if (!reading) { abort_link(s); return; }
     }
+    if (s->state==ERROR) return;
+    if (s->state!=PLAY && s->state!=PAUSED && s->state!=KEYS_READY &&
+        timer_ticks()>=s->deadline) { abort_link(s); return; }
+    if (s->state==BOOT && s->retry_at && timer_ticks()>=s->retry_at) {
+        const u8 boot=0x70;
+        s->retry_at=0;
+        queue(s,s->ch[0].remote,&boot,1);
+        if (s->state==ERROR) return;
+    }
+    if (!flush_frame(s)) return;
     while (s->out!=s->in && s->credits) {
         unsigned i=s->out++%QUEUE;
-        if (!send_packet(s,s->tx[i].data,s->tx[i].size)) return;
+        s->sent=0;
+        s->total=s->tx[i].size-4;
+        memcpy(s->frame,s->tx[i].data,s->tx[i].size);
+        if (!flush_frame(s)) return;
     }
     if (s->state==PLAY) stream(s);
-    else if (s->state!=PAUSED && s->state!=KEYS_READY && timer_ticks()>=s->deadline) abort_link(s);
 }
 const char *profile_status(void) {
     switch (link.state) {
@@ -430,7 +471,9 @@ bool profile_test(void) {
     if (s.state!=OPENING || !s.ch[1].req) return false;
     test_open(&s,1);
     if (s.state!=BOOT) return false;
-    const u8 ok=0;
+    const u8 ok=0,not_ready=1;
+    data(&s,LOCAL,&not_ready,1);
+    if (!s.retry_at || s.state!=BOOT || s.boot_retries!=1) return false;
     data(&s,LOCAL,&ok,1);
     if (s.state!=KEYS_READY) return false;
     u8 first[]={1,32,6,0,10,0,65,0,0xa1,1};
@@ -487,6 +530,18 @@ bool profile_test(void) {
     if (s.state!=PLAY || s.epoch_sample!=128 || s.timestamp!=128) return false;
     u8 payload[166]={0};
     media_packet(&s,payload,2);
+    /* Reassemble one fragment per credit, including the short final one. */
+    memcpy(s.frame,payload,165);
+    s.total=161; s.mtu=48; s.sent=0;
+    for (unsigned off=0;off<161;off+=48) {
+        u8 part[52];
+        if (fragment(&s,part)) return false;
+        s.credits=1;
+        unsigned n=fragment(&s,part);
+        if (n!=(off==144 ? 21u:52u) || get(part)!=(off ? 0x1001:0x2001) ||
+            get(part+2)!=n-4 || memcmp(part+4,payload+4+off,n-4)) return false;
+    }
+    if (s.sent!=161 || s.credits) return false;
     /* Two silent frames, stereo, sequence zero, no write past end. */
     return get(payload)==0x2001 && get(payload+2)==161 && get(payload+4)==157 &&
            get(payload+6)==81 && payload[8]==0x80 && payload[20]==2 &&

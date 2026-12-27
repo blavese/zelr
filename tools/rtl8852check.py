@@ -20,9 +20,11 @@ def fixture():
         buf.extend(bytes(144 + 16 + 3072))
         struct.pack_into('<4I', buf, start, 0x88520102 + j//4, 1, 0, 0x901020)
         buf[start+25] = 3
+        buf[start+26] = 0x50
         buf[start+80] = 64
+        destinations = [0xb8970000, 0xb8e12400, 0xb8e11928 if j<4 else 0xb8e11920]
         for k, desc in enumerate([0x42000008, 0x41000008, 0x09000800]):
-            struct.pack_into('<III', buf, start+32+16*k, 0xb8000000, desc, 2 if k==2 else 0)
+            struct.pack_into('<III', buf, start+32+16*k, destinations[k], desc, 2 if k==2 else 0)
         struct.pack_into('<I', buf, fields[j], len(buf)-start)
         if j in (1, 2):
             fields.extend([len(buf), len(buf)+4])
@@ -46,7 +48,7 @@ def main(exe):
         for end in (63, 87, 127, 256, len(buf)-1):
             run(buf[:end])
         for offset in [0, 60, 64, 68, 88, 104, 108] + fields + starts + [
-                starts[0]+i for i in (1, 4, 14, 25, 36, 72, 80)]:
+                starts[0]+i for i in (1, 4, 14, 25, 26, 32, 36, 48, 64, 72, 80)]:
             buf[offset] ^= 0xff
             run(buf)
             buf[offset] ^= 0xff

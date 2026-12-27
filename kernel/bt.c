@@ -344,7 +344,10 @@ bool bt_busy(void) {
     return slot && radio.state!=IDLE && radio.state!=FAILED && radio.state!=READY;
 }
 
-void bt_service(void) {
+/* Only one task may consume HCI completions or advance the same profile.
+   USB interrupts still enqueue events while a command is in flight. */
+static unsigned servicing;
+static void service_events(void) {
     if (!slot) return;
     if (overflow) {
         profile_stop();
@@ -371,6 +374,12 @@ void bt_service(void) {
     }
 }
 
+void bt_service(void) {
+    if (__sync_lock_test_and_set(&servicing,1)) return;
+    service_events();
+    __sync_lock_release(&servicing);
+}
+
 const char *bt_status(void) {
     static const char *names[]={
         "No compatible USB radio","Classic radio ready, use bt scan","Resetting","Configuring",
@@ -382,9 +391,9 @@ const char *bt_status(void) {
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
     return radio.state==FAILED && radio.error ? radio.error : names[radio.state];
 }
-void bt_command(u32 argc,char **argv) {
+static void run_command(u32 argc,char **argv) {
     client *c=&radio;
-    bt_service();
+    service_events();
     if (slot && argc>=2) {
         if (!strcmp(argv[1],"scan") && !overflow &&
             (c->state==IDLE || c->state==READY || c->state==FAILED)) scan(c);
@@ -427,6 +436,15 @@ void bt_command(u32 argc,char **argv) {
             kprintf("Compare %06u on BOTH screens. Only if identical enter bt confirm %06u, otherwise bt cancel.\n",c->number,c->number);
         else kprintf("Use bt name N, bt keyboard N, bt audio N or bt pair N, then bt list.\n");
     }
+}
+
+void bt_command(u32 argc,char **argv) {
+    if (__sync_lock_test_and_set(&servicing,1)) {
+        kprintf("Bluetooth busy, retry command\n");
+        return;
+    }
+    run_command(argc,argv);
+    __sync_lock_release(&servicing);
 }
 
 static u16 last_op;

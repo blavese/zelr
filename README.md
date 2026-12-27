@@ -537,6 +537,7 @@ is supported. Examples below assume the first result.
   prompted, type all six digits on the new keyboard and press Enter.
   Input is accepted only after authenticated pairing and encryption.
   The driver opens both HID channels before requesting boot mode.
+  A keyboard that reports it is still waking up gets up to three retries.
   Boot keyboards with and without a keyboard report ID are supported.
 - For stereo headphones use `bt audio 1`, then `bt list`. On devices
   with no display, `bt confirm audio-only` explicitly allows an encrypted
@@ -545,7 +546,9 @@ is supported. Examples below assume the first result.
   It never permits keyboard input. Playback uses 48 kHz stereo SBC.
   The driver checks other advertised sinks if one rejects the format.
   A connected sink can suspend and restart the stream over AVDTP.
-  The Bluetooth route stays reserved while suspended.
+  The Bluetooth route stays reserved while suspended. Zelr can split
+  outgoing frames across smaller controller packets and continue a
+  partial frame when the controller returns buffer credits.
 - After `bt scan`, use `bt info` for the controller version, manufacturer
   number, LMP subversion and buffer capacity. This command omits addresses.
 - `bt pair 1` opens a link only. When two devices show comparison codes,
@@ -579,7 +582,12 @@ This reads up to 16 MiB as data. The supported layout contains four
 candidates each for cuts 2 and 3. Zelr compares section lengths with the
 package tables and filters by chip cut when available. These checks do
 not authenticate firmware or distinguish the correct operating mode.
+For the observed 601 layout, the guest checks section order, destination
+addresses and lengths before staging the payload one block at a time
+in RAM. Blocks stop at destination page boundaries. The staging counters
+exclude the header and trailing data. All candidates remain untrusted.
 No Windows driver is executed and nothing is transferred to the radio.
+This build lacks the device-side transfer protocol and radio bring-up.
 
 The optional host checker uses the same parser. Build it with
 `zig cc -O2 tools/rtl8852inspect.c -o build/rtl8852inspect.exe` and pass

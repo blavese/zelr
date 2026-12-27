@@ -6,7 +6,7 @@
 #include "printf.h"
 #include "heap.h"
 #include "string.h"
-#include "rtl8852fw.h"
+#include "rtl8852stage.h"
 
 #define VENDOR_ATHEROS 0x168C
 
@@ -52,17 +52,33 @@ static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
     return match;
 }
 
-bool wifi_directory_test(void) {
-    u8 raw[144]={2,1,0x52,0x88,[12]=32,16,144,0,[25]=3,
-        [35]=0xb8,1,0,0,0x42,[51]=0xb8,1,0,0,0x41,
-        [67]=0xb8,0,8,0,9,2,[80]=64};
-    /* The parser only touches the header. */
-    static u8 sample[144+2+3072];
-    memcpy(sample,raw,sizeof raw);
-    if (rtl8852_raw_size(sample,sizeof sample)!=sizeof sample ||
+static bool sample_block(void *ctx,unsigned index,u32 dest,const u8 *src,u32 len) {
+    unsigned *calls=ctx;
+    if (index!=*calls || !src || len!=(index==2 ? 2048u:8u)) return false;
+    (*calls)++;
+    return index!=1;
+}
+bool wifi_stage_test(void) {
+    static u8 sample[144+16+3072]={2,1,0x52,0x88,[12]=32,16,144,0,[25]=3,0x50,
+        [32]=0,0,0x97,0xb8,8,0,0,0x42,[48]=0,0x24,0xe1,0xb8,8,0,0,0x41,
+        [64]=0x28,0x19,0xe1,0xb8,0,8,0,9,2,[80]=64};
+    rtl_layout plan;
+    unsigned calls=0;
+    if (!rtl_layout_for(sample,sizeof sample,2,&plan) || plan.payload!=2064 ||
+        rtl_stage(sample,sizeof sample,3,sample_block,&calls) || calls ||
+        rtl_stage(sample,sizeof sample,2,sample_block,&calls) || calls!=2 ||
         rtl8852_raw_size(sample,sizeof sample-1) || rtl8852_raw_size(sample,143)) return false;
+    calls=0;
+    sample[64]++;
+    bool rejected=!rtl_stage(sample,sizeof sample,2,sample_block,&calls) && !calls;
+    sample[64]--;
     sample[72]=255;
-    if (rtl8852_raw_size(sample,sizeof sample)) return false;
+    bool malformed=!rtl8852_raw_size(sample,sizeof sample);
+    sample[72]=2;
+    return rejected && malformed;
+}
+
+bool wifi_directory_test(void) {
     u8 dir[32]={255,1,[16]=2,[20]=32,[24]=64};
     if (directory(dir,32,96,2)!=1 || directory(dir,32,96,1)!=0 ||
         directory(dir,31,96,2)>=0 || directory(dir,32,95,2)>=0) return false;
@@ -77,6 +93,21 @@ bool wifi_directory_test(void) {
 }
 
 static int silicon=-1;
+
+typedef struct {
+    u8 *buffer;
+    u32 blocks, bytes;
+} stage_check;
+
+static bool stage_block(void *ctx,unsigned index,u32 dest,const u8 *src,u32 len) {
+    stage_check *c=ctx;
+    if (!len || len>4096-(dest&4095) || index>=4) return false;
+    memcpy(c->buffer,src,len);
+    if (memcmp(c->buffer,src,len)) return false;
+    c->blocks++;
+    c->bytes+=len;
+    return true;
+}
 
 /* Explicit diagnostic only. No PE loader or DMA and no retained blob. */
 void wifi_inspect(const char *path) {
@@ -93,18 +124,27 @@ void wifi_inspect(const char *path) {
         return;
     }
     rtl_set_t set;
-    if (rtl8852_package(data,bytes,&set)) {
+    u8 *page=kmalloc(4096);
+    if (!page) kprintf("No memory for firmware staging\n");
+    else if (rtl8852_package(data,bytes,&set)) {
         int matches=0;
         for (unsigned i=0;i<8;i++) {
             const u8 *p=data+set.at[i];
             if (silicon>=0 && p[0]!=silicon) continue;
+            stage_check check={.buffer=page};
+            if (!rtl_stage(p,set.size[i],p[0],stage_block,&check)) {
+                kprintf("Image %u failed staging checks\n",i);
+                continue;
+            }
             matches++;
             kprintf("cut %u v%u.%u.%u.%u flags %x sections %u offset %x bytes %u\n",
                     p[0],p[4],p[5],p[6],p[7],p[26],p[25],set.at[i],set.size[i]);
+            kprintf("  RAM staging %u bytes in %u blocks\n",check.bytes,check.blocks);
         }
         if (silicon<0) kprintf("Chip revision unavailable, showing all candidates\n");
         else kprintf("%d candidates for chip revision %d\n",matches,silicon);
     } else kprintf("No complete supported RTL8852B package\n");
+    if (page) { memset(page,0,4096); kfree(page); }
     kfree(data);
     kprintf("Inspection only. No firmware loaded.\n");
 }

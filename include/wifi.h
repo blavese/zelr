@@ -44,3 +44,4 @@ const char *wifi_describe(void);
 
 void wifi_check_media(void);
 void wifi_inspect(const char *path);
+bool wifi_stage_test(void);
