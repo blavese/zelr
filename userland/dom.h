@@ -895,6 +895,32 @@ static inline const char *dom_tag_name(const ddoc *d, int el) {
     return d->nodes[el].text >= 0 ? d->arena + d->nodes[el].text : "";
 }
 
+static inline int dom_other_is(const ddoc *d, int el, const char *name) {
+    return el >= 0 && d->nodes[el].tag == T_OTHER && w_same_fold(dom_tag_name(d, el), name);
+}
+
+static inline int dom_first_summary(const ddoc *d, int el) {
+    for (int i = d->nodes[el].first; i >= 0; i = d->nodes[i].next)
+        if (dom_other_is(d, i, "summary")) return i;
+    return -1;
+}
+
+/* Nested links and controls have their own default action. */
+static inline int dom_details_target(const ddoc *d, int node) {
+    for (int i = node; i >= 0; i = d->nodes[i].parent) {
+        int t = d->nodes[i].tag;
+        if ((t == T_A && dom_attr(d, i, "href")) || t == T_BUTTON || t == T_INPUT ||
+            t == T_TEXTAREA || t == T_SELECT) return -1;
+        if (dom_other_is(d, i, "summary")) {
+            int p = d->nodes[i].parent;
+            return dom_other_is(d, p, "details") && dom_first_summary(d, p) == i ? p : -1;
+        }
+        if (dom_other_is(d, i, "details"))
+            return node == i && dom_first_summary(d, i) < 0 ? i : -1;
+    }
+    return -1;
+}
+
 /* --- shadow trees written into the page ------------------------------------
  *
  * <template shadowrootmode="open"> as an element's child is, in a browser

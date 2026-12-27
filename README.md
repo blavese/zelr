@@ -45,6 +45,7 @@ These are captures from a 1280 × 800 QEMU guest using [the desktop test](tools/
 ## Compatibility
 
 - **Web** — Zelr has its own HTML, CSS and JavaScript engines. Responsive rules can change when a window rotates or resizes. Pages can read files and blobs already in memory with FileReader, clone requests, combine cancellation signals, measure fetch and XMLHttpRequest durations, schedule idle work and check which H.264 and AAC formats Zelr can decode. The browser estimates smoothness for software decoding. HTTPS pages get a small in-memory response cache that clears on navigation. Complex web apps may still render differently or fail to run.
+- **Page controls** — Click the heading of an expandable section to open or close it. Sites can group these sections so only one stays open. Focused search fields and their containers can change style as you type. Pages can use `:scope` for local searches and `:has()` with a simple child, descendant or sibling selector. More complex relative selectors are still limited. Scripts can refer to connected elements by ID through `window`. Pages see links as unvisited regardless of browser history.
 - **Reading** — Press **F9** on an article or blog for a centered column with larger type. Press it again to return to the original layout and scroll position. The browser uses the loaded document and opens ordinary links directly. Switch back for forms and other interactive controls. It looks for an article or main section and falls back to the page body, so unrelated content may remain on some sites.
 - **Pictures** — Pages can wait for image decoding and handle load failures. The browser prioritizes visible images, shares repeated raster images on a page and displays background images on inline elements. Large galleries still have memory and image count limits.
 - **Tabs** — Up to eight open tabs keep their documents, form entries, scroll positions and scripts in memory. Background tabs pause playback and script execution. A link opened in the background loads on first selection. Reopening a closed tab restores its navigation history without recovering its form entries. Links within a page and Back/Forward between states of the same document work without fetching it again.
@@ -67,6 +68,7 @@ For targeted checks, run the scripts from the repository root. The media tests u
 ```sh
 python tools/livetabs.py --stress
 python tools/webimages.py
+python tools/webcontrols.py
 python tools/reflowcheck.py
 python tools/glasscheck.py --uhd
 python tools/glasscheck.py --portrait

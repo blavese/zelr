@@ -803,6 +803,10 @@ static jval js_getv(jctx *J, jval target, jstr *key, jval receiver) {
             if (pr) return js_from_obj(pr);
         }
     }
+    if (!sym && J->named_global && js_is_obj(target) && target.obj == J->global_obj) {
+        jval named;
+        if (J->named_global(J, key, &named)) return named;
+    }
     return js_undef();
 }
 
@@ -824,6 +828,7 @@ static jval js_get_index(jctx *J, jval target, u32 i) {
 
 /* Whether a property is there, own or inherited, as `in` asks. */
 static int js_has(jctx *J, jobj *o, jstr *key) {
+    int global = o && o == J->global_obj;
     int sym = js_is_sym_key(key);
     for (int depth = 0; o && depth < 10000; o = o->proto, depth++) {
         if (o->flags & JOF_PROXY) return js_proxy_has(J, o, key);
@@ -838,7 +843,7 @@ static int js_has(jctx *J, jobj *o, jstr *key) {
             if (J->host_get(J, o, buf, &out)) return 1;
         }
     }
-    return 0;
+    return global && !sym && J->named_global && J->named_global(J, key, 0);
 }
 
 /* An array's length, set: shorter drops the end, longer fills with nothing,
@@ -1987,6 +1992,8 @@ static jval js_ident_in(jctx *J, jstr *name, jscope *sc, int *found, jobj **with
         jprop *q = js_find(o, name);
         if (q) return js_prop_read(J, q, js_from_obj(J->global_obj));
     }
+    jval named;
+    if (J->named_global && J->named_global(J, name, &named)) return named;
     *found = 0;
     return js_undef();
 }

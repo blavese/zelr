@@ -531,6 +531,7 @@ typedef struct jctx {
     /* the host's hook: how a property on a host object is read and written,
        and what happens when one is called. Null in a program that has no
        host objects, which is how this file is testable on its own. */
+    int  (*named_global)(struct jctx *J, jstr *key, jval *out);
     int  (*host_get)(struct jctx *J, jobj *o, const char *name, jval *out);
     int  (*host_set)(struct jctx *J, jobj *o, const char *name, jval v);
     /* Host entries whose values live only as long as their keys. */

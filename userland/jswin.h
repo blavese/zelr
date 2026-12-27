@@ -1436,7 +1436,7 @@ static jval nat_css_supports(jctx *J, jval t, jval *a, int n) {
         jstr *c = jd_arg_str(J, a, n, 0);
         jt_put(J, &tx, c->s, c->len);
     }
-    int yes = css_supports(tx.b ? tx.b : "", (int)tx.n);
+    int yes = css_supports(jd_sheet, tx.b ? tx.b : "", (int)tx.n);
     free(tx.b);
     return js_bool(yes);
 }

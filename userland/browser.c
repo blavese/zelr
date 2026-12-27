@@ -3329,7 +3329,8 @@ static void relayout(int width) {
     title_take();
     drawings_drop();                 /* made for the sizes of the last one */
     match.hover = hover_node;
-    match.visited_links = 0;
+    match.scope = 0;
+    match.focus = jsdom_active() + 1;
     lay_show_hidden = 0;
     const ddoc *d = page_drawn(1);
     laid = d;
@@ -3341,7 +3342,7 @@ static void relayout(int width) {
     unsigned hp = 2166136261u;
     unsigned parts[] = { page_loads, jsdom_live() ? jsdom_dom_version() : 0, jsdom_live() ? jsdom_css_version() : 0,
                          styles_made, (unsigned)sheet.nrules, (unsigned)sheet.ndecls, (unsigned)d->count,
-                         (unsigned)(u64)d, (unsigned)width, (unsigned)css_view_h, (unsigned)match.hover, (unsigned)match.visited_links };
+                         (unsigned)(u64)d, (unsigned)width, (unsigned)css_view_h, (unsigned)match.hover, (unsigned)match.focus };
     for (unsigned k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) hp = (hp ^ parts[k]) * 16777619u;
     lay_hits_keep = hp == hit_print;
     hit_print = hp;
@@ -6619,12 +6620,12 @@ static void pick_open(int el) {
     pick_top = pick_at;
 }
 
-static void option_unselect(int i) {
-    if (jsdom_live()) { jd_attr_remove(i, "selected"); return; }
+static void remove_page_attr(int i, const char *name) {
+    if (jsdom_live()) { jd_attr_remove(i, name); return; }
     dnode *n = &doc.nodes[i];
     dattr *attrs = &doc.attrs[n->attr_at];
     for (int j = 0; j < n->attr_n; j++) {
-        if (!w_same(doc.arena+attrs[j].name, "selected")) continue;
+        if (!w_same_fold(doc.arena+attrs[j].name, name)) continue;
         for (; j+1 < n->attr_n; j++) attrs[j] = attrs[j+1];
         n->attr_n--;
         break;
@@ -6639,14 +6640,14 @@ static void pick_commit(int option, int width) {
         picker = -1;
         if (option == selected_option(el)) return;
     }
-    if (multiple && dom_attr(&doc, option, "selected")) option_unselect(option);
+    if (multiple && dom_attr(&doc, option, "selected")) remove_page_attr(option, "selected");
     else {
         if (jsdom_live()) jd_attr_set(option, "selected", "");
         else dom_attr_set(&doc, option, "selected", "");
         if (!dom_attr(&doc, option, "selected")) return;
         if (!multiple)
             for (int i = el; (i = next_option(el, i)) >= 0;)
-                if (i != option && dom_attr(&doc, i, "selected")) option_unselect(i);
+                if (i != option && dom_attr(&doc, i, "selected")) remove_page_attr(i, "selected");
     }
     lay_hits_forget();
     jsdom_toggled(el);
@@ -9447,6 +9448,12 @@ int main(int argc, char **argv) {
                 scrolled = 0;
             }
         }
+        /* Focusing or blurring a control can reveal a menu entirely in
+           CSS, without a DOM mutation. Use the same state as matches(). */
+        if (!want_load && match.focus != jsdom_active() + 1) {
+            relayout(view_w - UI_PAD * 2);
+            dirty = 1;
+        }
         scroll -= scrolled * 48;
 
         if (find_field.focused && find_reflow) find_word(0, 0);
@@ -9849,6 +9856,19 @@ int main(int argc, char **argv) {
                 say("a script stopped: ", jsdom_error());
             }
             if (stop) in.released = 0;
+        }
+        /* Native disclosure also works on pages with scripts disabled. */
+        if (in.released && !reading && node_under >= 0) {
+            int details = dom_details_target(&doc, node_under);
+            if (details >= 0) {
+                if (jsdom_live()) jd_toggle_details(details);
+                else if (dom_attr(&doc, details, "open")) remove_page_attr(details, "open");
+                else dom_attr_set(&doc, details, "open", "");
+                lay_hits_forget();
+                relayout(view_w - UI_PAD * 2);
+                dirty = 1;
+                in.released = 0;
+            }
         }
         /* And after the second click in a place, dblclick. */
         if (dbl_node >= 0 && jsdom_live()) {

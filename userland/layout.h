@@ -5744,6 +5744,30 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
         if (n > 1 && colw >= 16) { ncol = n; cw = colw; }
     }
 
+    int details = !lay_reading && dom_other_is(d, node, "details");
+    int summary = details ? dom_first_summary(d, node) : -1;
+    int disclosure = !lay_reading && dom_other_is(d, node, "summary")
+                     ? dom_details_target(d, node) : -1;
+    if (!st.cv_hidden && (disclosure >= 0 || (details && summary < 0))) {
+        int fallback = disclosure < 0;
+        int open = dom_attr(d, fallback ? node : disclosure, "open") != 0;
+        litem *b = lay_item(L);
+        if (b) {
+            b->kind = LK_BULLET;
+            b->node = node;
+            b->color = css_ink(&st);
+            b->face = (short)face_pick(st.font_px, 0, 0);
+            b->x = cx;
+            b->y = *y;
+            b->w = fallback ? tface_w("v Details", b->face) : 16;
+            b->h = tface_h(b->face);
+            b->at = fallback ? lay_put(L, open ? "v Details" : "> Details", 9)
+                             : lay_put(L, open ? "v" : ">", 1);
+            if (fallback) *y += b->h;
+        }
+        if (!fallback && cw > 18) { cx += 18; cw -= 18; }
+    }
+
     /* A list item's marker sits in the padding its list reserved. */
     if (st.display == D_LIST_ITEM && st.list != LS_NONE) {
         litem *b = lay_item(L);
@@ -5804,6 +5828,8 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
        the page, so it does not use the walk below at all. A box whose
        contents are hidden (content-visibility: hidden) has none to lay. */
     if (st.cv_hidden) {
+    } else if (details && !dom_attr(d, node, "open")) {
+        if (summary >= 0) lay_block(L, summary, &st, cx, cw, y);
     } else if (st.display == D_FLEX || st.display == D_INLINE_FLEX) {
         lay_flex(L, node, &st, cx, cw, y);
     } else if (st.display == D_GRID) {
@@ -6266,7 +6292,9 @@ static int lay_content_text(const ddoc *d, int host, const char *v, char *out, i
     const char *p = v;
     while (*p && w < cap - 8) {
         if (*p == ' ' || *p == '\t' || *p == '\n') { p++; continue; }
-        if (*p == '!') break;                              /* !important */
+        /* A top-level slash starts alternative text for accessibility.
+           A slash in a string or function belongs to that value. */
+        if (*p == '!' || *p == '/') break;
         if (*p == '"' || *p == '\'') {
             char q = *p++;
             while (*p && *p != q) {
@@ -6306,7 +6334,7 @@ static int lay_content_text(const ddoc *d, int host, const char *v, char *out, i
         }
         /* A word or a function this does not make anything of. */
         int depth = 0;
-        while (*p && (depth || (*p != ' ' && *p != '"' && *p != '\''))) {
+        while (*p && (depth || (*p != ' ' && *p != '/' && *p != '"' && *p != '\''))) {
             if (*p == '(') depth++;
             else if (*p == ')') depth--;
             p++;

@@ -92,7 +92,7 @@ static void lay_again(int width) {
     for (int i = 0; i < doc.count; i++) { inl[i].at = 0; inl[i].n = 0; }
     css_index(&sheet, &index_);
     match.hover = hover_id ? dom_by_id(&doc, hover_id) : -1;
-    match.visited_links = 0;
+    match.focus = match.scope = 0;
     /* What ::before and ::after put in, as the browser makes them in the copy
        it lays out (here the page itself, which no script sees). */
     lay_generated(&doc, &sheet, &index_, &match, inl);
@@ -1948,6 +1948,29 @@ int main(void) {
             vc && vd && vc->w == 40 && vd->w == 40, vd ? vd->w : -1);
         okn("and one set to initial is none, so var() takes its fallback", vf && vf->w == 70, vf ? vf->w : -1);
     }
+
+    lay("<style>@supports selector(:has(*)){section:has(> img, > b) span{color:#531756}}</style>"
+        "<section><b>item</b><span>inside</span></section><section><span>outside</span></section>",600);
+    ok("a card can select itself by its children", word("inside") && word("inside")->color == 0x531756 &&
+        word("outside") && word("outside")->color != 0x531756);
+    lay("<style>a:link{color:#123456}a:visited{color:#345678}</style>"
+        "<a href='/article'>article</a><dialog>closedbox</dialog><dialog open>openbox</dialog>"
+        "<details>before<summary>heading</summary><div>hiddenpart</div>after</details>"
+        "<details open><summary>shown</summary><p>visiblepart</p></details>", 600);
+    ok("ordinary links are not painted as visited", word("article") && word("article")->color == 0x123456);
+    ok("closed dialogs are hidden", !word("closedbox") && word("openbox"));
+    ok("closed details show only the first summary", word("heading") && !word("before") &&
+        !word("hiddenpart") && !word("after") && word("shown") && word("visiblepart"));
+    lay("<style>p{font-size:16px;line-height:1.5;line-height:calc(.95 + .62rem)}</style>"
+        "<p>alpha<br>beta</p>", 600);
+    ok("incompatible calc units leave the fallback line height in place",
+       word("alpha") && word("beta") && word("beta")->y - word("alpha")->y == 24);
+    ok("min and max compare every argument, including fractional font units",
+       css_len_at("min(42px, 30px, 21px, .62rem)",16,16,100).v == 992 &&
+       css_len_at("max(1px, 2px, 3px, 9px)",16,16,100).v == 900);
+    ok("malformed calculations are rejected",
+       css_len_at("clamp(1px, 2px)",16,16,100).unit == U_AUTO &&
+       css_len_at("min(2, 3px)",16,16,100).unit == U_AUTO);
 
     /* --- line-height with calc() ------------------------------------------------ */
     {
@@ -3891,6 +3914,11 @@ int main(void) {
         const litem *f5 = image_of(by_id("f5"));
         okn("the page's rules size it", f5 && f5->w == 400 && f5->h == 225, f5 ? f5->w : -1);
     }
+
+    lay("<style>.alt::before{content:'a/b'/'spoken'}"
+        ".alt::after{content:'\\200b' / 'external'}</style><p class=alt>link</p>",600);
+    ok("generated text keeps literal slashes and omits spoken descriptions",
+       word("a/b") && word("link") && !word("spoken") && !word("external"));
 
     /* --- ::before and ::after --------------------------------------------------------
      *

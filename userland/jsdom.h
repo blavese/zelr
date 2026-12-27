@@ -565,6 +565,7 @@ static const char *jd_attr(int el, const char *name) {
 }
 
 static int jd_is_upgraded(int n);
+static void jd_details_changed(int el, int opening);
 
 static void jd_attr_set(int el, const char *name, const char *value) {
     const char *old = jd_attr(el, name);
@@ -585,6 +586,7 @@ static void jd_attr_set(int el, const char *name, const char *value) {
     if (jd_ncustom && jd_is_upgraded(el)) jd_custom_attr(el, name, had ? (was ? was : "") : 0, value);
     if (was) free(was);
     jd_media_src_set(el, name);
+    if (!had && w_same_fold(name, "open")) jd_details_changed(el, 1);
 }
 
 /* Out of the element's run of attributes. The runs sit end to end (dom.h),
@@ -604,6 +606,7 @@ static int jd_attr_remove(int el, const char *name) {
         if (w_same_fold(name, "style")) jd_mark_restyle(el);
         /* The value's bytes are still in the arena where they were. */
         if (jd_ncustom && jd_is_upgraded(el)) jd_custom_attr(el, name, old, 0);
+        if (w_same_fold(name, "open")) jd_details_changed(el, 0);
         return 1;
     }
     return 0;
@@ -1067,11 +1070,14 @@ static void jd_sel_open(jd_selq *q, const jstr *sel) {
     }
 }
 
-static int jd_sel_test(const jd_selq *q, int el) {
+static int jd_active = -1;          /* the element with the keyboard, or -1 */
+
+static int jd_sel_test(const jd_selq *q, int el, int scope) {
     if (jd_kind(el) != JN_ELEMENT) return 0;
     cmatch m;
     m.hover = -1;
-    m.visited_links = 0;
+    m.focus = jd_active + 1;
+    m.scope = scope + 1;
     /* :root is the document element to a script (jd_top). The matcher is
        the style sheets' own (css.h), which knows the root by the document's
        record, so the record names the document element while a script asks
@@ -1096,7 +1102,7 @@ static void jd_sel_close(jd_selq *q) {
 static int jd_sel_matches(int el, const jstr *sel) {
     jd_selq q;
     jd_sel_open(&q, sel);
-    int ok = jd_sel_test(&q, el);
+    int ok = jd_sel_test(&q, el, el);
     jd_sel_close(&q);
     return ok;
 }
@@ -3181,7 +3187,7 @@ static jval nat_query(jctx *J, jval t, jval *a, int n) {
     jd_sel_open(&q, sel);
     int found = -1;
     for (int i = jd_walk_first(root); i >= 0 && found < 0; i = jd_walk_next(i, root))
-        if (jd_sel_test(&q, i)) found = i;
+        if (jd_sel_test(&q, i, root)) found = i;
     jd_sel_close(&q);
     return found >= 0 ? jd_el_value(J, found) : js_null();
 }
@@ -3196,7 +3202,7 @@ static jval nat_query_all(jctx *J, jval t, jval *a, int n) {
     jd_selq q;
     jd_sel_open(&q, sel);
     for (int i = jd_walk_first(root); i >= 0; i = jd_walk_next(i, root))
-        if (jd_sel_test(&q, i)) jd_list_add(list, i);
+        if (jd_sel_test(&q, i, root)) jd_list_add(list, i);
     jd_sel_close(&q);
     return out;
 }
@@ -3214,7 +3220,7 @@ static jval nat_closest(jctx *J, jval t, jval *a, int n) {
     jd_sel_open(&q, jd_arg_str(J, a, n, 0));
     int found = -1;
     for (int at = x; at >= 0 && found < 0; at = jd_doc->nodes[at].parent)
-        if (jd_is_element(at) && jd_sel_test(&q, at)) found = at;
+        if (jd_is_element(at) && jd_sel_test(&q, at, x)) found = at;
     jd_sel_close(&q);
     return found >= 0 ? jd_el_value(J, found) : js_null();
 }
@@ -3441,7 +3447,7 @@ static jval nat_inner_text(jctx *J, jval t, jval *a, int n) {
 
 static int jd_fire_simple(int node, const char *type, int bubbles, int cancelable);
 static int jd_fire_click(int node, int trusted, int x, int y);
-static int jd_active = -1;          /* the element with the keyboard, or -1 */
+
 
 /* click(): a click the page asks for, which runs what a click would --
    handlers, then a link followed or a box ticked (jd_fire_click). */
@@ -5111,6 +5117,35 @@ static jobj *jd_mouse_event(const char *type, int node, int trusted, int x, int 
     return ev;
 }
 
+static u8 jd_toggle_pending[(DOM_NODES + 7) / 8];
+
+static void jd_toggle_due(jval arg) {
+    int el = (int)arg.num;
+    if (el < 0 || el >= DOM_NODES) return;
+    jd_toggle_pending[el >> 3] &= (u8)~(1 << (el & 7));
+    if (el < jd_doc->count) jd_fire_simple(el, "toggle", 0, 0);
+}
+
+static void jd_details_changed(int el, int opening) {
+    if (!dom_other_is(jd_doc, el, "details")) return;
+    const char *group = jd_attr(el, "name");
+    if (opening && group && *group && jd_connected(el)) {
+        for (int i = jd_walk_first(-1); i >= 0; i = jd_walk_next(i, -1)) {
+            if (i == el || !dom_other_is(jd_doc, i, "details") || !jd_attr(i, "open")) continue;
+            const char *other = jd_attr(i, "name");
+            if (other && w_same(other, group)) jd_attr_remove(i, "open");
+        }
+    }
+    if (!(jd_toggle_pending[el >> 3] & (1 << (el & 7))) &&
+        jd_later_native(jd_toggle_due, js_num(el), 0))
+        jd_toggle_pending[el >> 3] |= (u8)(1 << (el & 7));
+}
+
+static void jd_toggle_details(int el) {
+    if (jd_attr(el, "open")) jd_attr_remove(el, "open");
+    else jd_attr_set(el, "open", "");
+}
+
 static int jd_fire_click(int node, int trusted, int x, int y) {
     if (!jd_open || node < 0 || jd_spent()) return 0;
     jobj *ev = jd_mouse_event("click", node, trusted, x, y, 0);
@@ -5123,6 +5158,8 @@ static int jd_fire_click(int node, int trusted, int x, int y) {
     if (trusted || prevented) return prevented;
 
     /* What a click does, for one a script asked for. */
+    int details = dom_details_target(jd_doc, node);
+    if (details >= 0) { jd_toggle_details(details); return 0; }
     for (int at = node; at >= 0; at = jd_doc->nodes[at].parent) {
         if (!jd_is_element(at)) continue;
         int tag = jd_doc->nodes[at].tag;
@@ -5398,13 +5435,53 @@ static int jsdom_timers(void) {
 
 /* --- document ----------------------------------------------------------------------------------- */
 
+/* Document IDs can also be read as properties of window. Keep node
+   numbers only. A collision takes the document-order walk, so a missing
+   global normally costs just one probe even on a very large page. */
+static int jd_ids[4096];
+static u32 jd_ids_version;
+
+static u32 jd_id_slot(const char *id) {
+    u32 h = 2166136261u;
+    while (*id) h = (h ^ (u8)*id++) * 16777619u;
+    return h & 4095;
+}
+
 static int jd_by_id(const char *id) {
+    if (!id || !*id) return -1;
+    if (jd_ids_version != jd_version) {
+        for (int i = 0; i < 4096; i++) jd_ids[i] = 0;
+        for (int i = jd_walk_first(-1); i >= 0; i = jd_walk_next(i, -1)) {
+            const char *v = jd_is_element(i) ? dom_attr(jd_doc, i, "id") : 0;
+            if (!v || !*v) continue;
+            int *slot = &jd_ids[jd_id_slot(v)];
+            *slot = *slot ? -1 : i + 1;
+        }
+        jd_ids_version = jd_version;
+    }
+    int slot = jd_ids[jd_id_slot(id)];
+    if (!slot) return -1;
+    if (slot > 0) {
+        const char *v = dom_attr(jd_doc, slot - 1, "id");
+        return v && w_same(v, id) ? slot - 1 : -1;
+    }
     for (int i = jd_walk_first(-1); i >= 0; i = jd_walk_next(i, -1)) {
         if (jd_doc->nodes[i].kind != DN_ELEMENT) continue;
         const char *v = dom_attr(jd_doc, i, "id");
         if (v && w_same(v, id)) return i;
     }
     return -1;
+}
+
+/* Called only after normal bindings and inherited properties miss.
+   Renaming or removing the element must never leave a stale global. */
+static int jd_named_global(jctx *J, jstr *key, jval *out) {
+    if (!jd_open || !jd_doc || !jd_wrap || !key || !key->len || js_is_sym_key(key)
+        || (u32)w_len(key->s) != key->len) return 0;
+    int el = jd_by_id(key->s);
+    if (el < 0) return 0;
+    if (out) *out = jd_el_value(J, el);
+    return 1;
 }
 
 static jval nat_doc_by_id(jctx *J, jval t, jval *a, int n) {
@@ -7103,7 +7180,10 @@ static void jd_setup_html(jctx *J) {
         jd_method(J, p, "setCustomValidity", nat_nothing_js, 1);
     }
     if ((p = jd_iface("HTMLDataElement"))) jd_reflect_strs(J, p, "value");
-    if ((p = jd_iface("HTMLDetailsElement"))) jd_reflect_bools(J, p, "open");
+    if ((p = jd_iface("HTMLDetailsElement"))) {
+        jd_reflect_bools(J, p, "open");
+        jd_reflect_strs(J, p, "name");
+    }
     if ((p = jd_iface("HTMLDialogElement"))) {
         jd_reflect_bools(J, p, "open");
         jd_method(J, p, "show", nat_dialog_show, 0);
@@ -7609,6 +7689,7 @@ static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
     js_init(&jd_J);
     jd_J.mem_cap = jd_mem_cap();
     jd_J.host_weak = jd_trace_listeners;
+    jd_J.named_global = jd_named_global;
     jd_J.host_get = jd_host_get;
     jd_J.host_set = jd_host_set;
     jd_J.import_hook = jd_import;
@@ -7617,6 +7698,7 @@ static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
     jd_doc = d;
     jd_dirty = 0;
     jd_version = 1;
+    jd_ids_version = 0;
     jd_parsed = d->count;
     jd_err[0] = 0;
     jd_nlisten = 0;
@@ -7639,6 +7721,7 @@ static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
     jd_zero(jd_inert_mark, (int)sizeof(jd_inert_mark));
     jd_nshadow = 0;
     jd_zero(jd_slot_pending, (int)sizeof(jd_slot_pending));
+    jd_zero(jd_toggle_pending, (int)sizeof(jd_toggle_pending));
     jd_open = 1;
 
     /* Sized for the whole document rather than for the part of it that

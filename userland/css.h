@@ -375,7 +375,7 @@ typedef struct {
     short ncls;
     short combinator;         /* how it joins the part to its left */
     short pseudo;
-    short nth_a, nth_b;       /* :nth-child(An+B) and its kin */
+    short nth_a, nth_b;       /* An+B for :nth-*, or first and count for :has */
     int   neg;                /* a compound it must not match (:not), or -1 */
     short nneg;               /* and how many in a row there, :not(a, b, c) */
 } csel;
@@ -384,6 +384,7 @@ enum { CB_FIRST = 0, CB_DESC, CB_CHILD, CB_NEXT, CB_LATER };
 enum { PS_NONE = 0, PS_HOVER, PS_LINK, PS_VISITED, PS_FIRST_CHILD, PS_ROOT,
        PS_LAST_CHILD, PS_ONLY_CHILD, PS_FIRST_OF_TYPE, PS_LAST_OF_TYPE, PS_ONLY_OF_TYPE,
        PS_EMPTY, PS_CHECKED, PS_DISABLED, PS_ENABLED, PS_NEVER,
+       PS_SCOPE, PS_FOCUS, PS_FOCUS_WITHIN, PS_OPEN, PS_REQUIRED, PS_OPTIONAL, PS_HAS,
        PS_NTH_CHILD, PS_NTH_OF_TYPE, PS_NTH_LAST_CHILD };
 
 typedef struct {
@@ -414,7 +415,7 @@ typedef struct {
     int   nsels;
     cdecl decls[CSS_DECLS];
     int   ndecls;
-    csel  negs[CSS_NEGS];     /* the insides of :not(...) */
+    csel  negs[CSS_NEGS];     /* compounds inside :not(...) and :has(...) */
     int   nnegs;
     char  text[CSS_TEXT];
     int   used;
@@ -1374,6 +1375,33 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
                     if (!css_nth(p, close + 1, open, &c->nth_a, &c->nth_b)) return -1;
                     c->pseudo = css_named(nm, l, "nth-child") ? PS_NTH_CHILD
                               : css_named(nm, l, "nth-of-type") ? PS_NTH_OF_TYPE : PS_NTH_LAST_CHILD;
+                } else if (css_named(nm, l, "has") && !inner) {
+                    /* One relative compound per branch. Share the reserved
+                       table with :not(), including for script queries. */
+                    if (c->pseudo != PS_NONE || close < open || p[close] != ')') return -1;
+                    int first = s->nnegs, best = 0, q = open;
+                    for (;;) {
+                        if (s->nnegs >= CSS_NEGS - (s->query ? 0 : CSS_QUERY_NEGS)) return -1;
+                        while (q < close && css_space(p[q])) q++;
+                        int join = p[q] == '>' ? CB_CHILD : p[q] == '+' ? CB_NEXT :
+                                   p[q] == '~' ? CB_LATER : CB_DESC;
+                        if (join != CB_DESC) q++;
+                        while (q < close && css_space(p[q])) q++;
+                        csel *part = &s->negs[s->nnegs];
+                        int sp = 0, pe = css_parsed_pe;
+                        int got = css_parse_compound(s, p, close, &q, part, &sp, 1);
+                        if (got <= 0 || css_parsed_pe != pe) return -1;
+                        part->combinator = (short)join;
+                        s->nnegs++;
+                        if (sp > best) best = sp;
+                        while (q < close && css_space(p[q])) q++;
+                        if (q == close) break;
+                        if (p[q++] != ',') return -1;
+                    }
+                    c->pseudo = PS_HAS;
+                    c->nth_a = (short)first;
+                    c->nth_b = (short)(s->nnegs - first);
+                    *spec += best;
                 } else if (css_named(nm, l, "not") && !inner
                            && (c->neg < 0 || c->neg + c->nneg == s->nnegs)) {
                     /* Simple compounds inside, one or a list of them:
@@ -1444,10 +1472,16 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
             else if (css_named(nm, l, "checked")) ps = PS_CHECKED;
             else if (css_named(nm, l, "disabled")) ps = PS_DISABLED;
             else if (css_named(nm, l, "enabled")) ps = PS_ENABLED;
-            else if (css_named(nm, l, "defined") || css_named(nm, l, "scope")) ps = PS_NONE;
+            else if (css_named(nm, l, "scope")) ps = PS_SCOPE;
+            else if (css_named(nm, l, "focus")) ps = PS_FOCUS;
+            else if (css_named(nm, l, "focus-within")) ps = PS_FOCUS_WITHIN;
+            else if (css_named(nm, l, "open")) ps = PS_OPEN;
+            else if (css_named(nm, l, "required")) ps = PS_REQUIRED;
+            else if (css_named(nm, l, "optional")) ps = PS_OPTIONAL;
+            else if (css_named(nm, l, "defined")) ps = PS_NONE;
             /* Everything else is a state nothing is in when a page is first
-               drawn -- focused, pressed, the target of the address, invalid,
-               open, full screen -- or one this cannot know. They were read
+               drawn -- pressed, the target of the address, invalid,
+               full screen -- or one this cannot know. They were read
                past as if they were not there, so `:focus` outlines and
                `:checked ~ .menu {display:block}` applied all the time. */
             else ps = PS_NEVER;
@@ -2384,9 +2418,29 @@ static inline int css_mq(const char *p, int n, int *lo, int *hi) {
     return 1;
 }
 
+/* Probe a selector with the same parser used by rules and queries.
+   The temporary entries must not consume space in the page's sheet. */
+static inline int css_selector_supported(csheet *s, const char *p, int n) {
+    if (!s || !n) return 0;
+    int sels = s->nsels, used = s->used, negs = s->nnegs, over = s->overflowed;
+    int query = s->query, pe = css_parsed_pe, at = 0, spec = 0;
+    s->query = 1;
+    s->overflowed = 0;
+    int ok = css_parse_selector(s, p, n, &at, &spec) > 0 && at == n && !s->overflowed;
+    for (int i = sels; i < s->nsels; i++) if (s->sels[i].pseudo == PS_NEVER) ok = 0;
+    for (int i = negs; i < s->nnegs; i++) if (s->negs[i].pseudo == PS_NEVER) ok = 0;
+    s->nsels = sels;
+    s->used = used;
+    s->nnegs = negs;
+    s->overflowed = over;
+    s->query = query;
+    css_parsed_pe = pe;
+    return ok;
+}
+
 /* Grid tracks and auto-placement are implemented. Subgrid and container
    queries still need the page's fallback layout. */
-static inline int css_supports(const char *p, int n) {
+static inline int css_supports(csheet *s, const char *p, int n) {
     int i = 0;
     while (i < n && css_space(p[i])) i++;
     int negate = i + 3 < n && css_named(p + i, 3, "not") && (css_space(p[i + 3]) || p[i + 3] == '(');
@@ -2411,7 +2465,20 @@ static inline int css_supports(const char *p, int n) {
         if (k + 12 <= n && css_named(p + k, 8, "gradient") && p[k + 8] == '(' && css_named(p + k + 9, 2, "in")
             && p[k + 11] == ' ') no = 1;
         if (css_named(p + k, (k + 9 <= n ? 9 : n - k), "container")) no = 1;
-        if (k + 4 <= n && p[k] == ':' && css_named(p + k + 1, 3, "has")) no = 1;
+        if (k + 9 <= n && css_named(p + k, 8, "selector") && p[k + 8] == '(') {
+            int start = k + 9, end = start, depth = 1;
+            char quote = 0;
+            for (; end < n; end++) {
+                char ch = p[end];
+                if (ch == '\\') { end++; continue; }
+                if (quote) { if (ch == quote) quote = 0; continue; }
+                if (ch == '\'' || ch == '"') quote = ch;
+                else if (ch == '(') depth++;
+                else if (ch == ')' && !--depth) break;
+            }
+            if (end >= n || !css_selector_supported(s, p + start, end - start)) no = 1;
+            k = end;
+        }
     }
     return negate ? no : !no;
 }
@@ -2419,7 +2486,7 @@ static inline int css_supports(const char *p, int n) {
 /* Skips an at-rule. Media queries are opened rather than skipped when they
    can apply to this screen, and the widths they are for are handed back
    (css_mq); @supports is opened when it would say yes (css_supports). */
-static inline int css_at_rule(const char *p, int len, int i, int *open_body,
+static inline int css_at_rule(csheet *s, const char *p, int len, int i, int *open_body,
                               int *lo, int *hi,css_view_filter *view) {
     int start = i;
     i++;
@@ -2434,7 +2501,7 @@ static inline int css_at_rule(const char *p, int len, int i, int *open_body,
     if (i < len && p[i] == ';') { *open_body = 0; return i + 1; }
 
     *lo = *hi = -1;
-    if (supports && css_supports(p + qstart, i - qstart)) { *open_body = 1; return i + 1; }
+    if (supports && css_supports(s, p + qstart, i - qstart)) { *open_body = 1; return i + 1; }
     if (media) {
         /* Retain simple height and orientation conditions with the rule,
            so a resize can switch layouts without fetching CSS again. */
@@ -2940,7 +3007,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
         if (p[i] == '@') {
             int open_body = 0, lo = -1, hi = -1;
             css_view_filter view=views[nested<16 ? nested : 16];
-            i = css_at_rule(p, len, i, &open_body, &lo, &hi,&view);
+            i = css_at_rule(s, p, len, i, &open_body, &lo, &hi,&view);
             if (open_body) {
                 int up = nested < 16 ? nested : 16;
                 nested++;
@@ -3087,7 +3154,8 @@ static inline int css_next_import(const char *css, int len, int *at, char *href,
 
 typedef struct {
     int hover;                /* the element the pointer is over, or -1 */
-    int visited_links;        /* whether :visited should match at all */
+    int focus;                /* focused element plus one, zero for none */
+    int scope;                /* query root plus one, zero for the document */
 } cmatch;
 
 /* How many element siblings come before this one (or after it), of its
@@ -3177,8 +3245,61 @@ static inline int css_part_matches(const csheet *s, const ddoc *d, int el,
             break;
         }
         case PS_LINK:
-        case PS_VISITED: if (n->tag != T_A || !dom_attr(d, el, "href")) return 0;
-                         break;
+            if (n->tag != T_A || !dom_attr(d, el, "href")) return 0;
+            break;
+        /* Keep browsing history private in both matching and script queries.
+           Falling through from :link used to style every link as visited. */
+        case PS_VISITED: return 0;
+        case PS_SCOPE: if (el != (m && m->scope ? m->scope - 1 : d->root)) return 0; break;
+        case PS_FOCUS: if (!m || m->focus != el + 1) return 0; break;
+        case PS_FOCUS_WITHIN: {
+            int f = m ? m->focus - 1 : -1;
+            if (f < 0 || f >= d->count) return 0;
+            while (f >= 0 && f != el) f = d->nodes[f].parent;
+            if (f != el) return 0;
+            break;
+        }
+        case PS_OPEN:
+            if (!dom_attr(d, el, "open") || (!w_same_fold(dom_tag_name(d, el), "details")
+                && !w_same_fold(dom_tag_name(d, el), "dialog"))) return 0;
+            break;
+        case PS_HAS: {
+            int matched = 0, remaining = DOM_NODES;
+            for (int k = 0; k < c->nth_b && !matched; k++) {
+                const csel *part = &s->negs[c->nth_a + k];
+                int join = part->combinator;
+                int at = join == CB_NEXT || join == CB_LATER ? n->next : n->first;
+                while (at >= 0) {
+                    if (--remaining < 0) return 0;
+                    const dnode *child = &d->nodes[at];
+                    if (child->kind == DN_ELEMENT) {
+                        if (css_part_matches(s, d, at, part, m)) { matched = 1; break; }
+                        if (join == CB_NEXT) break;
+                    }
+                    if (join == CB_DESC) {
+                        if (child->first >= 0 && !dom_other_is(d, at, "template")) {
+                            at = child->first;
+                            continue;
+                        }
+                        while (at != el && at >= 0 && d->nodes[at].next < 0) at = d->nodes[at].parent;
+                        if (at == el || at < 0) break;
+                    }
+                    at = d->nodes[at].next;
+                }
+            }
+            if (!matched) return 0;
+            break;
+        }
+        case PS_REQUIRED: case PS_OPTIONAL:
+            if (n->tag != T_INPUT && n->tag != T_TEXTAREA && n->tag != T_SELECT) return 0;
+            if (n->tag == T_INPUT) {
+                const char *t = dom_attr(d, el, "type");
+                if (t && (w_same_fold(t, "button") || w_same_fold(t, "hidden") ||
+                    w_same_fold(t, "image") || w_same_fold(t, "submit") || w_same_fold(t, "reset") ||
+                    w_same_fold(t, "range") || w_same_fold(t, "color"))) return 0;
+            }
+            if (!!dom_attr(d, el, "required") != (c->pseudo == PS_REQUIRED)) return 0;
+            break;
         case PS_FIRST_CHILD: {
             int p = n->parent;
             if (p < 0) return 0;
@@ -3246,7 +3367,7 @@ static inline int css_hover_reach(const csheet *s, const ddoc *d, int el, int *o
         if (d->nodes[e].kind != DN_ELEMENT) continue;
         cmatch m;
         m.hover = e;
-        m.visited_links = 0;
+        m.focus = m.scope = 0;
         for (int k = 0; k < s->nsels; k++) {
             if (s->sels[k].pseudo != PS_HOVER) continue;
             if (css_part_matches(s, d, e, &s->sels[k], &m)) { out[n++] = e; break; }
@@ -3698,9 +3819,14 @@ static inline void css_translate(const char *v, cstyle *st, int root_px) {
  * how a modern page says "as wide as the window but no wider than 1200px"
  * and "this big, growing with the window between these two". Each read as
  * nothing at all before, so the box took its default. */
-typedef struct { const char *p; int font_px, root_px, pct_of, bad; } ccalc;
+typedef struct { const char *p; int font_px, root_px, pct_of, bad, depth; } ccalc;
 
 static inline int css_calc_sum(ccalc *c, int *is_num);
+
+static inline int css_calc_checked(ccalc *c, long long v) {
+    if (v > 2147483647 || v < -2147483647) { c->bad = 1; return 0; }
+    return (int)v;
+}
 
 static inline void css_calc_space(ccalc *c) { while (*c->p == ' ') c->p++; }
 
@@ -3714,19 +3840,25 @@ static inline int css_calc_atom(ccalc *c, int *is_num) {
     if (fn || *c->p == '(') {
         int kind = fn == 5 || !fn ? 0 : w_lower(c->p[1]) == 'i' ? 1 : w_lower(c->p[1]) == 'a' ? 2 : 3;
         c->p += fn ? fn : 1;
-        int n = 0, vals[3] = { 0, 0, 0 }, nums = 1;
+        if (c->depth >= 48) { c->bad = 1; return 0; }
+        c->depth++;
+        int n = 0, vals[3] = { 0, 0, 0 }, best = 0;
         for (;;) {
             int in;
             int v = css_calc_sum(c, &in);
             if (n < 3) vals[n] = v;
+            if (n && in != *is_num) c->bad = 1;
+            if (!n || (kind == 1 ? v < best : v > best)) best = v;
+            *is_num = in;
             n++;
-            if (!in) nums = 0;
+            if (c->bad) break;
             css_calc_space(c);
             if (*c->p == ',') { c->p++; continue; }
             break;
         }
         if (*c->p == ')') c->p++; else c->bad = 1;
-        *is_num = nums;
+        c->depth--;
+        if ((!kind && n != 1) || (kind == 3 && n != 3)) c->bad = 1;
         if (kind == 0) return vals[0];
         if (kind == 3) {                           /* clamp(lo, want, hi) */
             int v = vals[1];
@@ -3734,9 +3866,7 @@ static inline int css_calc_atom(ccalc *c, int *is_num) {
             if (v < vals[0]) v = vals[0];
             return v;
         }
-        int m = vals[0];
-        for (int i = 1; i < n && i < 3; i++) m = kind == 1 ? (vals[i] < m ? vals[i] : m) : (vals[i] > m ? vals[i] : m);
-        return m;
+        return best;
     }
     char tok[32];
     int k = 0;
@@ -3750,9 +3880,11 @@ static inline int css_calc_atom(ccalc *c, int *is_num) {
     clen L = css_len(tok);
     int unitless = 1;
     for (int i = 0; tok[i]; i++) if ((tok[i] >= 'a' && tok[i] <= 'z') || (tok[i] >= 'A' && tok[i] <= 'Z') || tok[i] == '%') unitless = 0;
-    if (unitless) { *is_num = 1; return L.v; }
-    if (L.unit == U_PCT) return c->pct_of >= 0 ? (int)((long long)L.v * c->pct_of / 100) : 0;
     if (L.unit == U_AUTO) { c->bad = 1; return 0; }
+    if (unitless) { *is_num = 1; return L.v; }
+    if (L.unit == U_PCT) return c->pct_of >= 0 ? css_calc_checked(c, (long long)L.v * c->pct_of / 100) : 0;
+    if (L.unit == U_EM || L.unit == U_REM)
+        return css_calc_checked(c, (long long)L.v * (L.unit == U_EM ? c->font_px : c->root_px));
     if (L.unit == U_PX) return L.v;
     return css_px(L, c->font_px, c->root_px, c->pct_of) * 100;
 }
@@ -3767,11 +3899,11 @@ static inline int css_calc_product(ccalc *c, int *is_num) {
         int n2;
         int w = css_calc_atom(c, &n2);
         if (op == '*') {
-            if (n2) v = (int)((long long)v * w / 100);
-            else if (*is_num) { v = (int)((long long)w * v / 100); *is_num = 0; }
+            if (n2) v = css_calc_checked(c, (long long)v * w / 100);
+            else if (*is_num) { v = css_calc_checked(c, (long long)w * v / 100); *is_num = 0; }
             else c->bad = 1;
         } else {
-            if (n2 && w) v = (int)((long long)v * 100 / w);
+            if (n2 && w) v = css_calc_checked(c, (long long)v * 100 / w);
             else c->bad = 1;
         }
     }
@@ -3786,7 +3918,8 @@ static inline int css_calc_sum(ccalc *c, int *is_num) {
         c->p++;
         int n2;
         int w = css_calc_product(c, &n2);
-        v = op == '+' ? v + w : v - w;
+        if (*is_num != n2) c->bad = 1;
+        v = css_calc_checked(c, (long long)v + (op == '+' ? w : -(long long)w));
     }
 }
 
@@ -3796,7 +3929,7 @@ static inline clen css_len_at(const char *v, int font_px, int root_px, int pct_o
     while (*v == ' ') v++;
     if (w_starts_fold(v, "calc(") || w_starts_fold(v, "min(") || w_starts_fold(v, "max(")
         || w_starts_fold(v, "clamp(")) {
-        ccalc c = { v, font_px, root_px, pct_of, 0 };
+        ccalc c = { v, font_px, root_px, pct_of, 0, 0 };
         int is_num;
         int px = css_calc_atom(&c, &is_num);
         clen L;
@@ -4558,10 +4691,11 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             while (*t == ' ') t++;
             if (w_starts_fold(t, "calc(") || w_starts_fold(t, "min(") || w_starts_fold(t, "max(")
                 || w_starts_fold(t, "clamp(")) {
-                ccalc c = { t, st->font_px, root_px, st->font_px, 0 };
+                ccalc c = { t, st->font_px, root_px, st->font_px, 0, 0 };
                 int is_num;
                 int r = css_calc_atom(&c, &is_num);
-                if (c.bad) break;
+                css_calc_space(&c);
+                if (c.bad || *c.p || r < 0) break;
                 if (is_num) st->line_h = (short)(r < 300 ? r : 300);
                 else if (st->font_px > 0) {
                     int lh = r / st->font_px;
@@ -5032,7 +5166,8 @@ static const char CSS_UA[] =
     "s,del,strike{text-decoration:line-through}"
     "cite,dfn,var,address{font-style:italic}"
     "mark{background:#fff2a8}"
-    "details,summary{display:block}"
+    "details,summary,dialog[open]{display:block}"
+    "dialog:not([open]){display:none}"
     "head,script,style,title,meta,link,noscript,template{display:none}"
     "slot{display:contents}"
     "button{display:inline-block;padding:5px 12px;background:#f2f3f5;"

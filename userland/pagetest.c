@@ -2829,6 +2829,44 @@ int main(void) {
                "document.title = [a[1], a[3], b[3], p[0], p[3], p[5], p[7], made.width, made.data.length, bad].join(' ');"
                "</script>"),
         "255 255 0 9 200 7 100 3 24 TypeError");
+    oks("named elements follow the connected tree and leave existing globals alone",
+        titled("<body><canvas id=field></canvas><b id=location></b><p id=toString></p><script>"
+               "var cv=document.getElementById('field');var a=[field===cv,window.field===cv,'field' in window,"
+               "typeof field.getContext,typeof toString,location===document.getElementById('location'),"
+               "(function(field){return field})(12)];"
+               "cv.id='board';a.push(typeof field,window.board===cv);cv.remove();a.push('board' in window);"
+               "document.body.appendChild(cv);a.push(board===cv);document.title=a.join(' ');</script>"),
+        "true true true function function false 12 undefined true false true");
+    oks("relative queries follow siblings and children without escaping the subtree",
+        titled("<body><main id=story><div><span class=caption>x</span></div></main> "
+               "<aside></aside><hr><input required><script>"
+               "var item=document.getElementById('story');"
+               "document.title=[item.matches(':has(.caption)'),item.matches(':has(> .caption)'),"
+               "item.matches(':has(> div, img)'),item.matches(':has(+ aside)'),item.matches(':has(+ hr)'),"
+               "item.matches(':has(~ input:required)'),item.matches(':has(input)'),"
+               "document.querySelectorAll('main:has(> div) span').length].join(' ');</script>"),
+        "true false true true false true false 1");
+    oks("scope stays on the query root and focus follows controls",
+        titled("<body><div id=area><input id=entry required><div><input></div></div><input type=hidden>"
+               "<script>var box=document.getElementById('area'),e=document.getElementById('entry');e.focus();"
+               "document.title=[box.querySelectorAll(':scope > input').length,e.matches(':scope'),"
+               "box.matches(':focus-within'),document.querySelector(':focus')===e,e.matches(':required'),"
+               "document.querySelectorAll(':optional').length].join(' ');</script>"),
+        "1 true true true true 1");
+    oks("summary activation respects groups, nested targets and cancellation",
+        titled("<body><details id=one name=g open><summary>First</summary></details>"
+               "<details id=two name=g><summary id=toggleme><b id=child>Next</b></summary>"
+               "<summary id=second>Other</summary></details><script>"
+               "var d1=document.getElementById('one'),d2=document.getElementById('two');"
+               "document.getElementById('child').click();var a=[d1.open,d2.matches(':open'),d2.name];"
+               "document.getElementById('second').click();a.push(d2.open);"
+               "toggleme.addEventListener('click',e=>e.preventDefault());toggleme.click();a.push(d2.open);"
+               "document.title=a.join(' ');</script>"), "false true g true true");
+    titled("<body><details id=fold><summary>Title</summary>body</details><script>"
+           "var count=0;fold.addEventListener('toggle',function(){document.title=String(++count)});"
+           "fold.open=true;fold.open=false;fold.open=true;</script>");
+    pump_until(1, 300);
+    oks("rapid open changes queue a single toggle", page.title >= 0 ? page.arena + page.title : "", "1");
     jd_image_state = test_image_state;
     img_choice = 0xfedcba98u;
     img_status = 0;
@@ -2967,6 +3005,10 @@ int main(void) {
                " CSS.supports('color','color-mix(in lab,red,blue)'),"
                " CSS.supports('color','color-mix(in srgb,red 110%,blue)')].join(' ');</script>"),
         "true true false false");
+    oks("CSS.supports probes actual relative selector syntax without adding rules",
+        titled("<script>document.title = [CSS.supports('selector(section:has(> b))'),"
+               " CSS.supports('selector(:has(> div > b))'),CSS.supports('selector(:unsupported)')].join(' ');</script>"),
+        "true false false");
     oks("CSS.supports says what @supports would, and CSS.escape writes an identifier",
         titled("<script>document.title = [CSS.supports('display', 'flex'), CSS.supports('display: grid'),"
                " CSS.escape('1a b')].join(' ');</script>"),
