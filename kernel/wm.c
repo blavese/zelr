@@ -1515,24 +1515,60 @@ static u64 wall_now;
 extern const u32 lake_palette[256];
 extern const u8 lake_pixels[720][1152];
 
+/* Filter in RGB, never in palette indices. A 1:6:1 low-pass followed
+   by linear interpolation gives four taps. Widen to 1:2:1 for smaller
+   desktops. The three 20-bit lanes hold 255*2048 plus rounding each. */
+#define LAKE_ONE ((1ull << 40) | (1ull << 20) | 1ull)
+
+static inline u64 lake_rgb(u8 index) {
+    u64 v = lake_palette[index];
+    return ((v & 0xff0000) << 24) | ((v & 0xff00) << 12) | (v & 255);
+}
+
+static inline u64 lake_filter(u64 a, u64 b, u64 c, u64 d, int f, int side) {
+    int centre = 8 - 2*side;
+    u64 p = (a+c)*side + b*centre;
+    u64 q = (b+d)*side + c*centre;
+    return ((p*(256-f) + q*f + LAKE_ONE*1024) >> 11) & (LAKE_ONE*255);
+}
+
+static int lake_clamp(int at, int last) {
+    return at < 0 ? 0 : at > last ? last : at;
+}
+
 static void paint_lake(int w, int h) {
     int left, top, right, bottom;
     fb_clip_get(&left, &top, &right, &bottom);
     int step = 1152 * 65536 / w;
     if (720 * 65536 / h < step) step = 720 * 65536 / h;
-    int ox = (1152*65536 - w*step) / 2, oy = (720*65536 - h*step) / 2;
+    /* Align pixel centres and replicate the edge samples. Use absolute
+       coordinates so repainting a small rectangle leaves no seam. */
+    int ox = (1152*65536 - (w-1)*step) / 2 - 32768;
+    int oy = (720*65536 - (h-1)*step) / 2 - 32768;
+    int side = step > 73728 ? 2 : 1;
     for (int y = top; y < bottom; y++) {
         u32 *row = fb_row(y);
-        int v = oy + y*step, j = v >> 16;
-        const u8 *a = lake_pixels[j], *b = lake_pixels[j < 719 ? j+1 : j];
-        for (int x = left, u = ox+left*step; x < right; x++, u += step) {
-            int i = u >> 16, next = i < 1151 ? i+1 : i, blend = (u >> 8) & 255;
-            u32 hi = gfx_mix(lake_palette[a[i]], lake_palette[a[next]], blend);
-            u32 lo = gfx_mix(lake_palette[b[i]], lake_palette[b[next]], blend);
-            row[x] = gfx_mix(hi, lo, (v >> 8) & 255);
+        int v = oy + y*step, j = v >> 16, fy = (v >> 8) & 255;
+        const u8 *a = lake_pixels[lake_clamp(j-1,719)], *b = lake_pixels[lake_clamp(j,719)];
+        const u8 *c = lake_pixels[lake_clamp(j+1,719)], *d = lake_pixels[lake_clamp(j+2,719)];
+        /* Slide across source columns. Upscaling reuses vertical samples
+           without a second image buffer or even a scanline allocation. */
+        u64 p = 0, q = 0, r = 0, t = 0;
+        int u = ox + left*step, column = (u >> 16) - 1;
+        for (int x = left; x < right; x++, u += step) {
+            while (column <= (u >> 16) + 2) {
+                int k = lake_clamp(column++,1151);
+                p = q; q = r; r = t;
+                t = lake_filter(lake_rgb(a[k]), lake_rgb(b[k]), lake_rgb(c[k]),
+                                lake_rgb(d[k]), fy, side);
+            }
+            u64 rgb = lake_filter(p, q, r, t, (u >> 8) & 255, side);
+            row[x] = (u32)((rgb >> 24 & 0xff0000) | (rgb >> 12 & 0xff00) | (rgb & 255));
         }
     }
 }
+
+#undef LAKE_ONE
 
 static void paint_wallpaper(void) {
     const theme_t *t = theme();

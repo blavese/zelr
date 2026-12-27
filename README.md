@@ -458,13 +458,12 @@ isohybrid, and the image is written by `tools/mkiso.py` rather than by
 xorriso. The EFI system partition inside it is a FAT16 filesystem built by
 `tools/mkfat.py`, not by mtools.
 
-It runs entirely from the disc and writes nothing unless there is a hard disk
-attached, in which case it will use it. **Be careful with that on a machine
-whose disk you care about.** A blank disk -- nothing at all in its first 128
-KiB or its last sector -- is formatted on first boot. A disk with anything on
-it is left alone, including one whose partition table zelr could not read;
-it used to treat that one as blank, and on a laptop started from a stick that
-disk is the internal drive. The boot log says which it decided and why.
+**Testing on a PC.** Use a spare machine with valuable drives disconnected.
+Zelr can mount existing FAT volumes for writing. Booting the ISO does
+not guarantee a read-only session. For automatic setup, Zelr only formats
+an unpartitioned disk of up to 64 MiB after reading every sector and
+finding all zeros. A larger blank disk is left alone at startup, and
+files stay in memory if no usable volume is mounted.
 
 ### what to expect on a laptop made this decade
 
@@ -878,8 +877,7 @@ a sector rather than twice a cluster, and the last few directory sectors are
 kept, so listing a folder reads it once. `/sys/devices` counts the reads,
 writes and flushes. A name too long for eight and three is
 found by its long name only, never by the short name it truncates to, so
-`chapter10.txt` cannot open `chapter1.txt`. A blank disk is formatted
-automatically on first boot, and only a blank one. `tools/readfat.py` parses the image straight from the
+`chapter10.txt` cannot open `chapter1.txt`. Automatic formatting is limited to fully checked blank disks up to 64 MiB. `tools/readfat.py` parses the image straight from the
 specification, sharing no code with the kernel, and can copy a file in from the
 host.
 

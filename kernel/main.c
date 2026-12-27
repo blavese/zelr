@@ -455,7 +455,7 @@ void kmain(handoff_t *h) {
         else if (n == -2) {
             /* A brand new disk should just work rather than telling
                someone to run a command they have never heard of. */
-            if (diskfs_format()) { kprintf("  fs      new disk prepared\n");
+            if (diskfs_prepare()) { kprintf("  fs      new disk prepared\n");
                                    bb_log("fs new disk prepared"); }
             else                 { kprintf("  fs      disk left as it is, files will not persist\n");
                                    bb_log("fs disk left as it is, memory only"); }

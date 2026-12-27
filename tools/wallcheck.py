@@ -56,7 +56,8 @@ def main():
         print(r.stdout[-800:], r.stderr[-800:])
         return c.report(keep=keep)
 
-    vm = Guest(IMAGE, memory=256, reuse=True, keep=True)
+    vm = Guest(IMAGE, memory=256, reuse=True, keep=True,
+               extra=["-nic", "none", "-audio", "none"])
     try:
         vm.wait_boot()
         vm.type("desktop\n")

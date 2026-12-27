@@ -13,6 +13,7 @@ bool diskfs_mount_removable(u32 dev);
 void diskfs_unmount_removable(void);
 bool diskfs_removable_mounted(void);
 bool diskfs_mounted(void);
+bool diskfs_prepare(void);
 bool diskfs_format(void);
 
 /* Mounts the volume and recovers anything a crash left stranded. Returns the

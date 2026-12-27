@@ -30,6 +30,7 @@
 #include "blockdev.h"
 #include "printf.h"
 #include "string.h"
+#include "heap.h"
 
 /* A removable disk, mounted at /usb.
  *
@@ -98,37 +99,39 @@ bool diskfs_flush(void) {
     return ok;
 }
 
-/* Whether anything has ever been written at the front or the back of the disk.
- *
- * "No partitions" was taken to mean a blank disk, and it does not. It is also
- * what a disk looks like when its table was there and was refused: a GPT
- * whose checksum does not add up, a header that could not be read, a
- * protective MBR with nothing this kernel trusts behind it. On a laptop
- * started from a stick, the disk being asked about is the internal drive, so
- * the first boot formatted somebody's drive because this kernel could not
- * read its table.
- *
- * So a disk is blank only when it looks blank. The first 128 KiB holds every
- * mark anything puts at the front -- an MBR or a boot sector, a GPT header
- * and its entries, the superblocks of the usual Linux filesystems, a volume
- * descriptor on a disc image -- and the last sector is where a GPT keeps its
- * spare header. All of it zero is a disk nobody has used. Anything else is
- * somebody's, whether or not this kernel can say whose. */
-#define BLANK_SCAN_SECTORS 256
-
+/* Missing signatures do not imply an empty disk. A damaged table, a
+   backup or a raw data file can leave both ends entirely zero. Inspect
+   every sector and refuse on any read or allocation failure. */
 static bool disk_is_blank(void) {
-    u8 sec[SECTOR_SIZE];
+    const u32 run = 64;
     u32 total = blk_sectors();
-    u32 scan = total < BLANK_SCAN_SECTORS ? total : BLANK_SCAN_SECTORS;
-    for (u32 s = 0; s < scan; s++) {
-        if (!blk_read(s, 1, sec)) return false;
-        for (u32 i = 0; i < SECTOR_SIZE; i++) if (sec[i]) return false;
+    if (!total || total == 0xffffffffu) return false;
+    u64 *buf = kmalloc(run * SECTOR_SIZE);
+    if (!buf) return false;
+    bool blank = true;
+    for (u32 at = 0; at < total && blank; ) {
+        u32 count = total - at < run ? total - at : run;
+        if (!blk_read(at, count, buf)) { blank = false; break; }
+        for (u32 i = 0; i < count * SECTOR_SIZE / sizeof(*buf); i++)
+            if (buf[i]) { blank = false; break; }
+        at += count;
     }
-    if (total > scan) {
-        if (!blk_read(total - 1, 1, sec)) return false;
-        for (u32 i = 0; i < SECTOR_SIZE; i++) if (sec[i]) return false;
+    kfree(buf);
+    return blank;
+}
+
+/* Limit unattended setup to small, completely empty images. The bundled
+   launcher creates a 32 MiB disk. Do not spend a boot scanning an entire
+   SSD, or let a failed mount enter the shell's reformat path. */
+bool diskfs_prepare(void) {
+    if (!blk_present() || fat_mounted_on(FAT_VOL_DISK)) return false;
+    if (parts_count() || parts_gpt_error()[0] ||
+        blk_sectors() > (64u * 1024 * 1024 / SECTOR_SIZE)) {
+        kprintf("  fs      refusing to format: automatic setup requires a blank unpartitioned disk up to 64 MiB\n");
+        bb_log("fs automatic setup skipped");
+        return false;
     }
-    return true;
+    return diskfs_format();
 }
 
 /* Formats the disk the machine booted from, when that cannot cost anybody
@@ -154,8 +157,8 @@ bool diskfs_format(void) {
     if (!ours && !disk_is_blank()) {
         const char *why = parts_gpt_error()[0]
             ? "it has a partition table this kernel could not trust"
-            : "something is written on it that this kernel cannot read";
-        kprintf("  fs      refusing to format: the disk is not blank, %s\n", why);
+            : "could not verify every sector as empty";
+        kprintf("  fs      refusing to format: %s\n", why);
         bb_log("fs refused to format a disk that is not blank: %s", why);
         return false;
     }
