@@ -34,8 +34,12 @@ static u32 le32(const u8 *p) {
     return p[0] | (u32)p[1]<<8 | (u32)p[2]<<16 | (u32)p[3]<<24;
 }
 
-/* Multi-image directory only. This is a bounds and cut check, not a
-   signature check or permission to execute the image. */
+/* The chip cut, image role (NIC = 0) and manufacturing bit must
+   all agree. Never treat a wake-only image as station firmware. */
+static bool station_entry(const u8 *entry,unsigned cut) {
+    return entry[0]==cut && !entry[1] && !entry[2];
+}
+
 static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
     if (n<16 || p[0]!=255 || !p[1] || bytes>16u*1024*1024) return -1;
     u32 end=16u+16u*p[1];
@@ -48,9 +52,27 @@ static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
             u32 start=le32(p+j+4), stop=start+le32(p+j+8);
             if (start<at+size && at<stop) return -1;
         }
-        if (p[i]==cut && !p[i+2]) match++;
+        if (station_entry(p+i,cut)) match++;
     }
     return match;
+}
+
+/* Resolve against the same snapshot used for the payload. Only accept
+   an exact-length raw image or one unique NIC entry with matching cut. */
+static const u8 *station_image(const u8 *p,u32 bytes,unsigned cut,u32 *length) {
+    if (!bytes) return 0;
+    if (p[0]==255) {
+        if (directory(p,bytes,bytes,cut)!=1) return 0;
+        const u8 *entry=p+16, *end=entry+16u*p[1];
+        while (entry<end && !station_entry(entry,cut)) entry+=16;
+        if (entry==end) return 0;
+        p+=le32(entry+4);
+        bytes=le32(entry+8);
+    }
+    rtl_layout plan;
+    if (!rtl_layout_for(p,bytes,cut,&plan)) return 0;
+    *length=bytes;
+    return p;
 }
 
 static bool sample_block(void *ctx,unsigned index,u32 dest,const u8 *src,u32 len) {
@@ -76,7 +98,18 @@ bool wifi_stage_test(void) {
     sample[72]=255;
     bool malformed=!rtl8852_raw_size(sample,sizeof sample);
     sample[72]=2;
-    return rejected && malformed;
+    u32 len=0;
+    if (station_image(sample,sizeof sample,2,&len)!=sample || len!=sizeof sample ||
+        station_image(sample,sizeof sample,3,&len)) return false;
+    static u8 package[32+sizeof sample]={255,1,[16]=2,[20]=32,
+        [24]=sizeof sample&255,[25]=sizeof sample>>8};
+    memcpy(package+32,sample,sizeof sample);
+    if (station_image(package,sizeof package,2,&len)!=package+32) return false;
+    package[17]=1;
+    bool wake_only=!station_image(package,sizeof package,2,&len);
+    package[17]=0;
+    package[32]=3;
+    return rejected && malformed && wake_only && !station_image(package,sizeof package,2,&len);
 }
 
 bool wifi_directory_test(void) {
@@ -108,6 +141,22 @@ static bool stage_block(void *ctx,unsigned index,u32 dest,const u8 *src,u32 len)
     c->blocks++;
     c->bytes+=len;
     return true;
+}
+
+static const char staged_ok[]="NIC image staged in RAM, radio offline";
+static const char *stage_station(const u8 *data,u32 bytes,unsigned cut,u8 *page) {
+    if (data[0]==255) {
+        int hits=directory(data,bytes,bytes,cut);
+        if (hits<0) return "bad firmware table";
+        if (!hits) return "no matching NIC image";
+        if (hits>1) return "ambiguous NIC images";
+    }
+    u32 len;
+    const u8 *p=station_image(data,bytes,cut,&len);
+    if (!p) return "unsupported NIC image or revision";
+    stage_check check={.buffer=page};
+    if (!rtl_stage(p,len,cut,stage_block,&check)) return "NIC staging failed";
+    return staged_ok;
 }
 
 /* Explicit diagnostic only. No PE loader or DMA and no retained blob. */
@@ -144,6 +193,10 @@ void wifi_inspect(const char *path) {
         }
         if (silicon<0) kprintf("Chip revision unavailable, showing all candidates\n");
         else kprintf("%d candidates for chip revision %d\n",matches,silicon);
+    } else if (data[0]==255 || rtl8852_raw_size(data,bytes)==bytes) {
+        if (silicon>=0) kprintf("cut %d %s\n",silicon,stage_station(data,bytes,silicon,page));
+        else for (unsigned cut=2;cut<=3;cut++)
+            kprintf("cut %u %s\n",cut,stage_station(data,bytes,cut,page));
     } else kprintf("No complete supported RTL8852B package\n");
     if (page) { memset(page,0,4096); kfree(page); }
     kfree(data);
@@ -155,19 +208,23 @@ static const char *local_image(unsigned cut) {
         "/firmware/rtw8852b_fw-1.bin", "/firmware/rtw8852b_fw.bin",
         "/usb/firmware/rtw8852b_fw-1.bin", "/usb/firmware/rtw8852b_fw.bin"
     };
-    static u8 data[4096];
     const char *result="firmware missing";
     for (unsigned i=0;i<sizeof(paths)/sizeof(paths[0]);i++) {
         u32 bytes;
         bool dir;
         if (!vfs_stat(paths[i],&bytes,&dir)) continue;
-        if (dir || bytes>16u*1024*1024) { result="bad image size"; continue; }
-        int n=vfs_read(paths[i],data,sizeof data);
-        if (n<0) { result="image read failed"; continue; }
-        int hits=directory(data,n,bytes,cut);
-        if (hits<0) { result="bad firmware table"; continue; }
-        if (hits) return i<2 ? "disk image, radio offline" : "USB image, radio offline";
-        result="no matching image";
+        if (dir || !bytes || bytes>16u*1024*1024) { result="bad image size"; continue; }
+        u8 *data=kmalloc(bytes),*page=kmalloc(4096);
+        bool staged=false;
+        if (!data || !page) result="no staging memory";
+        else if (vfs_read(paths[i],data,bytes)!=(int)bytes) result="image read failed";
+        else {
+            result=stage_station(data,bytes,cut,page);
+            staged=result==staged_ok;
+        }
+        if (page) { memset(page,0,4096); kfree(page); }
+        if (data) kfree(data);
+        if (staged) break;
     }
     return result;
 }
@@ -206,7 +263,8 @@ static void probe_8852(const pci_dev_t *d) {
                 if (readable) why="no register response";
                 if (id!=0xffffffffu && id) {
                     silicon=(id>>12)&15;
-                    wifi_check_media();
+                    /* Media is checked once after USB enumeration or wake. */
+                    kformat(report,sizeof report,"RTL8852BE cut %d, radio offline",silicon);
                     return;
                 }
             }
@@ -266,6 +324,7 @@ void wifi_wake(void) {
         }
     }
     probe_8852(&d);
+    wifi_check_media();
     kprintf("%s\n",report);
 }
 

@@ -538,7 +538,8 @@ is supported. Examples below assume the first result.
 - For a Classic boot keyboard use `bt keyboard 1`, then `bt list`. If
   prompted, type all six digits on the new keyboard and press Enter.
   Input is accepted only after authenticated pairing and encryption.
-  The driver opens both HID channels before requesting boot mode.
+  The driver opens both HID channels, then requests boot mode on the
+  control channel and receives key reports on the interrupt channel.
   A keyboard that reports it is still waking up gets up to three retries.
   Boot keyboards with and without a keyboard report ID are supported.
 - For stereo headphones use `bt audio 1`, then `bt list`. On devices
@@ -546,6 +547,8 @@ is supported. Examples below assume the first result.
   audio link without identity verification. This can send your audio to
   an impostor. Use it only if you trust the device and surroundings.
   It never permits keyboard input. Playback uses 48 kHz stereo SBC.
+  Zelr negotiates SNR or loudness allocation with a bitpool of 12 to 32.
+  It skips lower maxima to preserve stereo channel separation.
   The driver checks other advertised sinks if one rejects the format.
   It reassembles split capability responses from headsets. Both profiles
   can retry channel configuration once if the peer requests a smaller MTU.
@@ -563,7 +566,10 @@ is supported. Examples below assume the first result.
   private audio through speakers. Unmute in Settings when ready.
 
 Synthetic tests cover HCI events, channel setup, keyboard reports,
-stereo packet framing and encoder arithmetic. Real devices remain
+stereo packet framing and encoder arithmetic. The optional host test
+`python tools/sbcinterop.py /path/to/ffmpeg` checks decoded channel
+separation across all 42 configurations using an existing local decoder.
+The decoder is not part of Zelr. Real devices remain
 unverified. No persistent bonds, LE, headset microphones, volume remote
 control or vendor-specific Bluetooth firmware loading are provided.
 
@@ -573,7 +579,12 @@ it temporarily enables memory decoding for the register read, then
 restores the original command word. The `wifi` console command rechecks
 existing firmware directories under `/firmware` and `/usb/firmware` for
 `rtw8852b_fw-1.bin` or `rtw8852b_fw.bin`. It checks table bounds, overlapping
-images and matching chip revisions. No vendor image is included or executed.
+images and matching chip revisions. For the supported RTL8852B layout,
+Zelr validates a raw file or selects a single non-manufacturing NIC entry
+from a multi-image file. It rejects ambiguous entries, mismatched inner
+revisions and wake-only images. The payload passes through RAM only.
+No vendor image is included or executed. Run `python tools/rtl8852guest.py`
+to test selection in a guest with synthetic firmware and no radio.
 Physical Wi-Fi requires additional radio initialization, firmware transfer,
 calibration and a packet transport. The common wireless station accepts a
 driver-provided channel list for active and passive scanning, with separate

@@ -126,6 +126,8 @@ static void connect(session *s,int i) {
 }
 static void command(session *s,int state,u8 code) {
     u8 b[]={0,code,s->sink,4,1,0,7,6,0,0,0x12,0x1a,32,32};
+    b[11]=s->encoder.loudness ? 0x19:0x1a;
+    b[12]=b[13]=sbc_pool(&s->encoder);
     s->label=(s->label+1)&15;
     b[0]=s->label<<4;
     s->remaining=0;
@@ -142,7 +144,7 @@ static void opened(session *s,int i) {
         if (!i) connect(s,1);
         else {
             const u8 boot=0x70;
-            transition(s,BOOT); queue(s,ch->remote,&boot,1);
+            transition(s,BOOT); queue(s,s->ch[0].remote,&boot,1);
         }
     } else if (!i) command(s,DISCOVER,1);
     else command(s,START,7);
@@ -221,7 +223,7 @@ static void next_sink(session *s) {
 /* Single-packet requests from the sink have their own transaction labels.
    Keep the audio route reserved during suspend. */
 static void sink_request(session *s,const u8 *p,unsigned n) {
-    u8 reply[12]={p[0]|2,p[1],1,0,7,6,0,0,0x12,0x1a,32,32};
+    u8 reply[12]={p[0]|2,p[1],1,0,7,6,0,0,0x12,0x1b,12,32};
     unsigned bytes=2;
     bool active=s->state==PLAY || s->state==PAUSED;
     if (p[1]==1 && n==2) {
@@ -293,15 +295,20 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
         for (unsigned j=2;j+2<=n;) {
             if (p[j+1]>n-j-2) break;
             if (p[j]==7 && p[j+1]>=6 && p[j+2]==0 && p[j+3]==0 &&
-                (p[j+4]&0x12)==0x12 && (p[j+5]&0x1a)==0x1a &&
-                p[j+6]<=32 && p[j+7]>=32) { command(s,SET,3); return; }
+                (p[j+4]&0x12)==0x12 && (p[j+5]&0x18)==0x18 && (p[j+5]&3) &&
+                p[j+6]>=2 && p[j+6]<=32 && p[j+7]>=12 && p[j+7]>=p[j+6]) {
+                s->encoder.pool=p[j+7]<32 ? p[j+7]:32;
+                s->encoder.loudness=!(p[j+5]&2);
+                command(s,SET,3);
+                return;
+            }
             j+=2+p[j+1];
         }
         next_sink(s);
     } else if (s->state==SET && p[1]==3) command(s,OPEN,6);
     else if (s->state==OPEN && p[1]==6) connect(s,1);
     else if (s->state==START && p[1]==7) {
-        if (s->ch[1].mtu<85) { abort_link(s); return; }
+        if (s->ch[1].mtu<13+sbc_bytes(&s->encoder)) { abort_link(s); return; }
         transition(s,PLAY); s->epoch=timer_ticks();
         if (!s->test) sound_bt_route(true);
     }
@@ -402,7 +409,7 @@ static bool flush_frame(session *s) {
     return true;
 }
 static void media_packet(session *s,u8 *dst,unsigned count) {
-    unsigned n=13+count*72;
+    unsigned bytes=sbc_bytes(&s->encoder),n=13+count*bytes;
     put(dst,s->handle|0x2000); put(dst+2,n+4);
     put(dst+4,n); put(dst+6,s->ch[1].remote);
     u8 *rtp=dst+8;
@@ -414,16 +421,19 @@ static void media_packet(session *s,u8 *dst,unsigned count) {
         i16 pcm[128];
         if (s->test) memset(pcm,0,sizeof pcm);
         else sound_bt_pull(pcm);
-        sbc_frame(&s->encoder,pcm,rtp+13+k*72);
+        sbc_frame(&s->encoder,pcm,rtp+13+k*bytes);
     }
 }
 
 static void stream(session *s) {
     /* Prefer one packet, but allow a small controller to split a frame. */
-    u32 cap=s->mtu<89 ? 85 : s->mtu-4;
+    u32 bytes=sbc_bytes(&s->encoder);
+    u32 cap=s->mtu<17+bytes ? 13+bytes : s->mtu-4;
     if (cap>s->ch[1].mtu) cap=s->ch[1].mtu;
     if (cap>LIMIT) cap=LIMIT;
-    u32 per=(cap-13)/72;
+    u32 per=(cap-13)/bytes;
+    if (!per) { abort_link(s); return; }
+    if (per>15) per=15; /* RTP frame count is a four-bit field. */
     u64 elapsed=timer_ticks()-s->epoch;
     u32 due=(u32)(elapsed*48000/timer_hz())-(s->timestamp-s->epoch_sample);
     if (due>48000) { s->epoch=timer_ticks(); s->epoch_sample=s->timestamp; return; }
@@ -432,7 +442,7 @@ static void stream(session *s) {
         if (count>per) count=per;
         media_packet(s,s->frame,count);
         s->sent=0;
-        s->total=17+count*72;
+        s->total=17+count*bytes;
         s->timestamp+=count*64; due-=count*64;
         if (!flush_frame(s)) return;
     }
@@ -524,7 +534,8 @@ bool profile_test(void) {
     connect(&s,0); test_open(&s,0);
     if (s.state!=OPENING || !s.ch[1].req) return false;
     test_open(&s,1);
-    if (s.state!=BOOT) return false;
+    const u8 *request=s.tx[(s.in-1)%QUEUE].data;
+    if (s.state!=BOOT || get(request+6)!=80 || request[8]!=0x70) return false;
     const u8 ok=0,not_ready=1;
     data(&s,LOCAL,&not_ready,1);
     if (!s.retry_at || s.state!=BOOT || s.boot_retries!=1) return false;
@@ -562,6 +573,15 @@ bool profile_test(void) {
     if (s.sink!=8 || s.label!=0) return false;
     avdtp(&s,reject,sizeof reject);
     if (s.sink!=12 || s.state!=CAPS) return false;
+    const u8 low[]={0x12,2,1,0,7,6,0,0,0x12,0x19,2,21};
+    avdtp(&s,low,sizeof low);
+    if (s.state!=SET || !s.encoder.loudness || sbc_bytes(&s.encoder)!=50) return false;
+    const u8 *config=s.tx[(s.in-1)%QUEUE].data;
+    if (config[19]!=0x19 || config[20]!=21 || config[21]!=21) return false;
+    u8 short_packet[122]={0};
+    media_packet(&s,short_packet,2);
+    if (get(short_packet+4)!=113 || short_packet[22]!=0xf8 || short_packet[23]!=21 ||
+        short_packet[71]!=0x9c || short_packet[121]) return false;
     s=(session){.test=true,.role=AUDIO,.mtu=1024,.handle=1};
     connect(&s,0); test_open(&s,0);
     const u8 sinks[]={0x12,1,4,8};

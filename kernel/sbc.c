@@ -1,5 +1,5 @@
-/* A2DP 1.4.1 Annex B. 48 kHz stereo, four bands, SNR, 16 blocks,
-   32 bits per block. 64 stereo frames become exactly 72 bytes. */
+/* A2DP 1.4.1 Annex B. 48 kHz stereo, four bands, 16 blocks.
+   Each frame holds 64 stereo samples and uses 8 + 2 * bitpool bytes. */
 #include "sbc.h"
 #include "string.h"
 
@@ -29,27 +29,33 @@ static const i32 taps[4][40]={
 
 /* Assign every complete quantizer layer, then share the remaining bits
    in alternating channel order. One-bit quantizers are not allowed. */
-static void distribute(const int *scale,int *bits) {
+static void distribute(const int *scale,int *bits,int pool,bool loudness) {
+    static const int offset[]={-2,0,0,1};
+    int need[8];
+    for (int i=0;i<8;i++) {
+        int v=scale[i]-offset[i%4];
+        need[i]=!loudness ? scale[i] : !scale[i] ? -5 : v>0 ? v/2 : v;
+    }
     int used=0, threshold=16;
     while (threshold>-16) {
         int total=0;
         for (int i=0;i<8;i++) {
-            int d=scale[i]-threshold+1;
+            int d=need[i]-threshold+1;
             total+=d<2 ? 0 : d>16 ? 16 : d;
         }
-        if (total>32) break;
+        if (total>pool) break;
         threshold--;
         used=total;
     }
     for (int i=0;i<8;i++) {
-        int d=scale[i]-threshold;
+        int d=need[i]-threshold;
         bits[i]=d<2 ? 0 : d>16 ? 16 : d;
     }
-    for (int j=0;j<16 && used<32;j++) {
+    for (int j=0;j<16 && used<pool;j++) {
         int i=((j&1)<<2)+((j>>1)&3);
         if (bits[i]==16) continue;
         if (j>=8 || bits[i]) { bits[i]++; used++; }
-        else if (scale[i]==threshold+1 && used<=30) { bits[i]=2; used+=2; }
+        else if (need[i]==threshold+1 && used+2<=pool) { bits[i]=2; used+=2; }
     }
 }
 
@@ -69,9 +75,9 @@ void sbc_frame(sbc_state *s,const i16 *stereo,u8 *out) {
             while ((v<0 ? -v:v)>=(2<<scale[i])) scale[i]++;
         }
     }
-    distribute(scale,bits);
-    memset(out,0,72);
-    out[0]=0x9c; out[1]=0xfa; out[2]=32;
+    distribute(scale,bits,sbc_pool(s),s->loudness);
+    memset(out,0,sbc_bytes(s));
+    out[0]=0x9c; out[1]=s->loudness ? 0xf8:0xfa; out[2]=sbc_pool(s);
     for (int i=0;i<8;i++) out[4+i/2]|=scale[i]<<(i%2 ? 0:4);
     u8 crc=15;
     for (int i=1;i<8;i++) if (i!=3) {
@@ -101,9 +107,12 @@ bool sbc_test(void) {
     for (int k=0;k<512;k++) {
         int scales[8],bits[8],sum=0;
         for (int i=0;i<8;i++) scales[i]=(k*(i+7)>>(i%4))&15;
-        distribute(scales,bits);
-        for (int i=0;i<8;i++) sum+=bits[i];
-        if (sum!=32) return false;
+        for (int mode=0;mode<2;mode++) for (int pool=2;pool<=32;pool++) {
+            sum=0;
+            distribute(scales,bits,pool,mode);
+            for (int i=0;i<8;i++) sum+=bits[i];
+            if (sum!=pool) return false;
+        }
     }
     return true;
 }
