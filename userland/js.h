@@ -425,6 +425,8 @@ typedef struct jctx {
     jchunk **gc_map;
     u32     gc_nmap, gc_capmap;
     u32     gc_next, gc_ticks, gc_runs, gc_freed;
+    /* A hint only. The map can move or shrink between any two lookups. */
+    unsigned short gc_hint[1024];
     /* The WeakMaps and WeakSets made here, in a list from malloc so that it
        holds none of them: the collector looks at each, and lets go of what
        only they hold (jsgc.h, js_gc_weak_settle). */
@@ -437,6 +439,8 @@ typedef struct jctx {
        and inside it the scope every script's top level let, const and class
        go in: shared by all the page's scripts, as the standard has it, and
        not properties of the window. */
+    jstr *append_string;      /* unpublished local string, see js_eval_statement */
+    u32 append_capacity, eval_depth;
     jscope *global;
     jscope *global_lex;
     jobj   *global_obj;
@@ -639,6 +643,14 @@ static void js_gc(jctx *J);
 
 /* The chunk a byte is in, or 0: the chunks by address (gc_map), halved. */
 static jchunk *js_chunk_of(jctx *J, const void *p) {
+    /* Adjacent objects usually share a chunk. Cache an index, never a
+       pointer to freed storage, and validate it against the current map. */
+    u32 slot = ((u64)p >> 18) & 1023u;
+    u32 guess = J->gc_hint[slot];
+    if (guess < J->gc_nmap) {
+        jchunk *c = J->gc_map[guess];
+        if ((u64)p - (u64)c->data < c->size) return c;
+    }
     u32 lo = 0, hi = J->gc_nmap;
     while (lo < hi) {
         u32 mid = (lo + hi) / 2;
@@ -647,7 +659,9 @@ static jchunk *js_chunk_of(jctx *J, const void *p) {
     }
     if (!lo) return 0;
     jchunk *c = J->gc_map[lo - 1];
-    return (const u8 *)p < c->data + c->size ? c : 0;
+    if ((u64)p - (u64)c->data >= c->size) return 0;
+    J->gc_hint[slot] = (unsigned short)(lo - 1);
+    return c;
 }
 
 static int js_map_add(jctx *J, jchunk *c) {

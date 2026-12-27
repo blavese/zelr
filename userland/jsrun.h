@@ -1979,6 +1979,7 @@ static jval js_ident_in(jctx *J, jstr *name, jscope *sc, int *found, jobj **with
         if (p->v.t == JS_HOLE)
             return js_throw_named(J, JS_ERR_REFERENCE, "", name, " cannot be used before its declaration");
         if (p->v.t == JS_ACC) return js_prop_read(J, p, js_from_obj(J->global_obj));
+        if (p->v.t == JS_STR && p->v.str == J->append_string) J->append_string = 0;
         return p->v;
     }
     /* The global object's own prototype: a bare toString is the window's. */
@@ -2883,6 +2884,84 @@ static JS_NOINLINE jval js_eval_private_in(jctx *J, int node, jscope *sc, jval t
     return js_bool(js_has(J, r.obj, key));
 }
 
+/* A local string built one small piece at a time must not allocate and
+   hash the entire prefix for every piece. Only a standalone assignment
+   can own spare room. Ordinary reads publish the immutable string, as do
+   eval and closure capture. Globals, properties and observed assignment
+   results always use the regular evaluator. */
+static jprop *js_append_local(jctx *J, jscope *sc, jstr *name) {
+    for (; sc && !sc->escaped && !sc->with && sc != J->global && sc != J->global_lex; sc = sc->parent) {
+        jprop *p = js_find(sc->vars, name);
+        if (p) return p->v.t == JS_STR && (p->flags & JP_WRITE) ? p : 0;
+    }
+    return 0;
+}
+
+static jstr *js_append_private(jctx *J, jstr *a, jstr *b) {
+    /* Keep the general Unicode join for a split surrogate pair. */
+    if (a == b || a->len < 32 || a->len > 1024 * 1024 || b->len > 1024 ||
+        (a->len >= 3 && b->len >= 3 && (u8)a->s[a->len-3] == 0xed && (u8)b->s[0] == 0xed))
+        return js_concat(J, a, b);
+    u32 len = a->len + b->len;
+    jstr *out = a;
+    if (a != J->append_string || len > J->append_capacity) {
+        u32 cap = 128;
+        while (cap < len) cap *= 2;
+        out = (jstr *)js_alloc(J, (u32)sizeof(jstr) + cap + 1);
+        if (!out) return a;
+        memcpy(out->s, a->s, a->len);
+        J->append_string = out;
+        J->append_capacity = cap;
+    }
+    u32 units = js_units(a) + js_units(b);
+    int wide = !js_ubytes(a) || !js_ubytes(b);
+    u32 hash = a->hash;
+    /* The symbol bit discarded by js_hash cannot affect lower bits. */
+    for (u32 i = 0; i < b->len; i++) {
+        out->s[a->len + i] = b->s[i];
+        hash = (hash ^ (u8)b->s[i]) * 16777619u;
+    }
+    out->s[len] = 0;
+    out->len = len;
+    out->hash = hash & ~JS_SYM_BIT;
+    out->units = (units + 1) | (wide ? JS_UWIDE : 0);
+    return out;
+}
+
+static jval js_eval_statement(jctx *J, int node, jscope *sc, jval this_val) {
+    if (node < 0 || J->nodes[node].kind != N_ASSIGN || !J->depth || J->eval_depth)
+        return js_eval(J, node, sc, this_val);
+    int target = J->nodes[node].a, value = J->nodes[node].b;
+    int op = J->nodes[node].op, line = J->nodes[node].line;
+    if (target < 0 || value < 0 || J->nodes[target].kind != N_IDENT)
+        return js_eval(J, node, sc, this_val);
+    jstr *name = J->nodes[target].str;
+    if (op == OP_ASSIGN && J->nodes[value].kind == N_BINARY && J->nodes[value].op == OP_ADD) {
+        int left = J->nodes[value].a;
+        if (left < 0 || J->nodes[left].kind != N_IDENT || !js_str_eq(J->nodes[left].str, name))
+            return js_eval(J, node, sc, this_val);
+        value = J->nodes[value].b;
+    } else if (op != OP_ADDEQ) return js_eval(J, node, sc, this_val);
+    jprop *p = js_append_local(J, sc, name);
+    if (!p) return js_eval(J, node, sc, this_val);
+    if (!js_tick(J) || (op == OP_ASSIGN && (!js_tick(J) || !js_tick(J)))) return js_undef();
+    if ((char *)&node < J->stack_limit)
+        return js_throw(J, JS_ERR_RANGE, "too many nested calls", line);
+    jval old = p->v;
+    jval v = js_eval(J, value, sc, this_val);
+    if (J->sig != JS_OK) return js_undef();
+    /* The right-hand side can read the value, change its binding or
+       create a closure. Check ownership again after running it. */
+    if (v.t == JS_STR && js_append_local(J, sc, name) == p && p->v.str == old.str) {
+        jstr *out = js_append_private(J, old.str, v.str);
+        if (J->sig == JS_OK) p->v = js_from_str(out);
+        return p->v;
+    }
+    v = js_binary(J, OP_ADD, old, v, line);
+    if (J->sig == JS_OK) js_assign_name(J, sc, name, v);
+    return v;
+}
+
 static jval js_eval(jctx *J, int node, jscope *sc, jval this_val) {
     if (node < 0) return js_undef();
     if (!js_tick(J)) return js_undef();
@@ -3159,7 +3238,7 @@ static JS_NOINLINE jsignal js_exec_for(jctx *J, int node, jscope *sc, jval this_
            turn gets copies. */
         if (scoped && ls->escaped) ls = js_scope_copy(J, ls);
         if (step >= 0) {
-            js_eval(J, step, ls, this_val);
+            js_eval_statement(J, step, ls, this_val);
             if (J->sig != JS_OK) return J->sig;
         }
         if (!js_tick(J)) return J->sig;
@@ -3459,7 +3538,7 @@ static jsignal js_exec(jctx *J, int node, jscope *sc, jval this_val) {
         case N_EMPTY: return JS_OK;
 
         case N_EXPRSTMT: {
-            jval v = js_eval(J, J->nodes[node].a, sc, this_val);
+            jval v = js_eval_statement(J, J->nodes[node].a, sc, this_val);
             if (J->sig == JS_OK) J->ret = v;       /* what eval() hands back */
             return J->sig;
         }
@@ -3530,7 +3609,10 @@ static jval js_eval_source(jctx *J, jstr *src, jscope *var_sc, jscope *sc, jval 
     jscope *esc = js_scope(J, sc);
     js_hoist_body(J, prog, var_sc, esc);
     J->ret = js_undef();
+    J->append_string = 0;
+    J->eval_depth++;
     jsignal s = js_exec(J, prog, esc, this_val);
+    J->eval_depth--;
     jval r = J->ret;
     if (s == JS_OK || s == JS_RETURN) {
         J->sig = JS_OK;

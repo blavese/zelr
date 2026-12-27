@@ -2626,11 +2626,11 @@ static int defer_watch_shell(const char *src) {
         !w_starts_fold(u.path, "/s/_/ytmainappweb/_/js/")) return 0;
     /* Verification and sign-in may depend on the page shell even while
        a video is visible. Never starve it for the length of a lecture. */
-    if (theater_started && shell_since) return ticks() - shell_since < 800;
+    if (theater_started && shell_since) return ticks() - shell_since < 150;
     /* The shell can be queued before the first MediaSource exists. Give
        the player a head start even in that ordering. */
     if (!shell_since) shell_since = ticks();
-    return ticks() - shell_since < 2000;
+    return ticks() - shell_since < 500;
 }
 
 /* A script element's file, which a page's script put in (jsnet.h,
@@ -2668,7 +2668,7 @@ static int script_ask_poll(int id, const char **text) {
         !jd_media[slot].paused && !jd_media[slot].seeking) {
         int now=ticks();
         if (!a->bundle_since) a->bundle_since=now;
-        if (now-a->bundle_since<600) {
+        if (now-a->bundle_since<250) {
             double ranges[64], at=jd_media[slot].m.position;
             int count=jd_media_buffered(slot,ranges,32);
             for (int i=0;i<count;i++)
@@ -6868,6 +6868,8 @@ static void movie_poll(void *context) {
             break;
         }
     }
+    /* A slow frame should never delay a refill until another frame is due. */
+    movie_sound_poll(context);
     if (movie_slot < 0 || movie_slot!=player || player!=jd_media_sound_owner ||
         now<movie_due || !watch_picture()) return;
     movie_due = now + 2;
@@ -6875,7 +6877,6 @@ static void movie_poll(void *context) {
     media_t *m = &d->m;
     if (!m->playing || d->paused || d->seeking || m->seek_picture || !m->a_open ||
         m->on_picture || m->no_sound || m->ended || media_clock(m) >= movie_limit) return;
-    media_sound_step(m);
     double at = media_clock(m);
     if (at > m->position && at < movie_limit) m->position = at;
     int frame = media_video_step(m);
@@ -6895,6 +6896,10 @@ static void movie_poll(void *context) {
     /* Charge neither the decoder nor the display copy to the running
        script. The credit is bounded and never applies to parser time. */
     int elapsed=ticks()-now;
+    /* If decoding alone used the frame interval, the next interpreter
+       poll used to immediately start another decode. Leave the page time
+       to finish requests and supply the next fragments. */
+    if (elapsed >= 2) movie_due = now + elapsed + 1;
     if (elapsed>movie_credit) elapsed=movie_credit;
     if (elapsed>0 && jd_J.steps) {
         jd_J.run_since+=elapsed;

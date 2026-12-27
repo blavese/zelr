@@ -2084,6 +2084,30 @@ int main(void) {
               " result = [keep.map(function (k) { return k === a ? (wm.get(a).next === b && wm.get(b).length)"
               "  : wm.get(k).slice(-2) + ws.has(k); }).join(), wm.has({}), ws.has(a)].join(' ');",
               "v0true,10true,20true,30true,100000 false false", 2, 3u * 1024 * 1024);
+    thrift("a growing local string uses bounded space and retains a working property hash",
+           "function spell(){var s=''; for(var i=0;i<32768;i++)s+='a';"
+           " var o={};o[s]=s.length;return o['a'.repeat(32768)]} var result;",
+           "result=spell()", "32768", 512u*1024);
+    script("a saved prefix and a published assignment keep their original contents",
+           "function f(){var s='a'.repeat(40);s+='b';var prefix=s;s+='c';"
+           " var q=(s+='d');s=s+'e';s=s+'f';"
+           " return [prefix.slice(-2),q.slice(-2),s.slice(-2)].join(':')}var result=f()",
+           "ab:cd:ef");
+    script("appending after a read on the right preserves that alias",
+           "function f(){var s='a'.repeat(40),old;s+='b';s+=(old=s,'c');"
+           " return old.slice(-2)+s.slice(-2)}var result=f()", "abbc");
+    script("closure and eval can publish the old string mid-append",
+           "function f(){var s='x'.repeat(40);s+='a'; var a=eval('s');s+='b';"
+           " var get=function(){return s},b=get();s+='c';"
+           " return a.slice(-1)+b.slice(-1)+s.slice(-1)}var result=f()", "abc");
+    script("a joined surrogate pair and a property lookup survive repeated appends",
+           "function f(){var s='x'.repeat(32);s+='\\ud83d';s+='\\ude42';s+='z';"
+           " var o={};o[s]=s.length;return o['x'.repeat(32)+'\\ud83d\\ude42z']}"
+           "var result=f()", "35");
+    script("a setter observes every assignment and a constant still throws",
+           "function f(){var hits=0,obj={get s(){return 'p'.repeat(40)},set s(v){hits++}};"
+           "obj.s+='x';obj.s+='y';const c='c'.repeat(40);try{c+='x'}catch(e){return hits+e.name}}"
+           "var result=f()", "2TypeError");
     where_memory_is();
     lazy_reading();
     collector_inside();

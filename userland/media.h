@@ -949,6 +949,37 @@ static inline void media_set_speed(media_t *m, double speed) {
     if (resume) media_play(m);
 }
 
+/* Rendering a block does not commit it. A device can accept less than
+   it advertised, including no frames during an output change. Keep the
+   unwritten part and the exact fractional sample for the next refill. */
+static int media_write_frames(media_t *m, int want, int gain, int (*send)(const short *, int)) {
+    static short out[4096 * 2];
+    if (want > 4096) want = 4096;
+    int made = 0;
+    u64 phase = m->frac;
+    while (made < want && (int)(phase >> 16) + 2 < m->qlen) {
+        int i0 = (m->qhead + (int)(phase >> 16)) % MEDIA_QUEUE;
+        int i1 = (i0 + 1) % MEDIA_QUEUE, f = (int)(phase & 65535);
+        for (int c = 0; c < media_dev_chans; c++) {
+            int a = m->queue[i0 * 2 + c], b = m->queue[i1 * 2 + c];
+            int sample = a + (int)(((long long)(b - a) * f) >> 16);
+            out[made * media_dev_chans + c] = (short)((sample * gain) >> 16);
+        }
+        made++;
+        phase += m->step;
+    }
+    if (!made) return 0;
+    int sent = send(out, made);
+    if (sent <= 0 || sent > made) return 0;
+    phase = m->frac + (u64)sent * m->step;
+    int used = (int)(phase >> 16);
+    if (used > m->qlen) used = m->qlen;
+    m->qhead = (m->qhead + used) % MEDIA_QUEUE;
+    m->qlen -= used;
+    m->frac = (u32)phase & 65535;
+    return sent;
+}
+
 /* Sound up to a little ahead of the clock, from every audio source. */
 static void media_sound_step(media_t *m) {
     if (!media_have_sound || m->test_clock >= 0 || m->no_sound) return;
@@ -1019,27 +1050,11 @@ static void media_sound_step(media_t *m) {
     int ahead = media_dev_rate * quarters / 4 - (int)snd.queued;
     if (room > ahead) room = ahead;
     int gain = m->muted ? 0 : (int)(m->volume * 65536 + 0.5);
-    static short out[4096 * 2];
     while (room > 64 && m->qlen > 2) {
-        int made = 0, want = room < 4096 ? room : 4096;
-        while (made < want && m->qlen > 2) {
-            int i0 = m->qhead, i1 = (m->qhead + 1) % MEDIA_QUEUE, f = (int)(m->frac & 0xFFFF);
-            for (int c = 0; c < media_dev_chans; c++) {
-                int cc = c < 2 ? c : 1, a = m->queue[i0 * 2 + cc], b = m->queue[i1 * 2 + cc];
-                int sample = a + (int)(((long long)(b - a) * f) >> 16);
-                out[made * media_dev_chans + c] = (short)((sample * gain) >> 16);
-            }
-            made++;
-            m->frac += m->step;
-            int consumed = (int)(m->frac >> 16);
-            m->frac &= 0xffff;
-            if (consumed > m->qlen) consumed = m->qlen;
-            m->qhead = (m->qhead + consumed) % MEDIA_QUEUE;
-            m->qlen -= consumed;
-        }
-        if (!made) break;
-        sound_write(out, made);
-        room -= made;
+        int want = room < 4096 ? room : 4096;
+        int sent = media_write_frames(m, want, gain, sound_write);
+        if (sent < want) break;
+        room -= sent;
     }
 }
 
@@ -1118,6 +1133,25 @@ static void media_configure_video(media_t *m, const media_sample *x, int first) 
     for (int i = 0; i < x->params_n; i++) m->video_config[i] = params[i];
     int at = 0, st, len;
     while (h264_next_nal(params, x->params_n, &at, &st, &len)) h264_nal(m->vdec, params + st, len);
+}
+
+/* A late non-reference picture can be left compressed. Inspect the
+   whole sample before skipping it. Even one reference slice or a new
+   parameter set means the decoder must receive the access unit. */
+static int media_disposable(const media_sample *x) {
+    if (x->key || x->kind != MP4_VIDEO || x->nal_len < 1 || x->nal_len > 4) return 0;
+    int at = 0, slices = 0;
+    while (at < x->len) {
+        if (x->len - at < x->nal_len) return 0;
+        u32 n = 0;
+        for (int i = 0; i < x->nal_len; i++) n = (n << 8) | x->data[at++];
+        if (n < 2 || n > (u32)(x->len - at)) return 0;
+        u8 h = x->data[at];
+        if (h == 1) slices++;
+        else if (h != 9 && h != 6 && h != 12) return 0;
+        at += (int)n;
+    }
+    return slices != 0;
 }
 
 static int media_video_step(media_t *m) {
@@ -1208,6 +1242,16 @@ static int media_video_step(media_t *m) {
                    decoder still holds for reordering comes out. */
                 if (m->eos && !m->flushed) { h264_flush(m->vdec); m->flushed = 1; continue; }
                 return 0;
+            }
+            /* Protect seeks, the final picture and frame inspection.
+               A dropped picture must not take a later reference with it. */
+            if (m->playing && !m->seek_picture && !m->need_key && !m->on_picture &&
+                x->pts < now - 0.12 && x->next && x->next->kind == MP4_VIDEO &&
+                x->next->dts <= now && media_disposable(x)) {
+                m->frames_dropped++;
+                s->video_hint = x;
+                m->vnext = x->dts + 0.0005;
+                continue;
             }
             media_configure_video(m, x, m->need_key);
             m->need_key = 0;

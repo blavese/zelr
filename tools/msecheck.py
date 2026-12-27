@@ -33,7 +33,7 @@ What going wrong would look or sound like:
 
   python tools/msecheck.py [--keep]
   python tools/msecheck.py --late-seek   seek into a gap, feed sound first, then video
-  python tools/msecheck.py --jump --percent   seek by percentage and relative time
+  python tools/msecheck.py --jump --percent [--script-load]   seek by percentage and relative time
   python tools/msecheck.py --jump [--speed]   seek with Ctrl+J and check resumed stereo output
   python tools/msecheck.py --long [--speed | --slow]   90 seconds of pictures and stereo tone
   python tools/msecheck.py --sequence [--jump]   join 45 timestamp resets in separate MSE tracks
@@ -367,7 +367,7 @@ def serve(port=0):
     return httpd, frames, w, h, seconds
 
 
-def long_playback(jump=False, speed=False, slow=False, sequence=False, percent=False, late=False):
+def long_playback(jump=False, speed=False, slow=False, sequence=False, percent=False, late=False, script_load=False):
     """Separate sustained playback from external service availability."""
     build_once()
     film, frames, samples, rate, _ = muxed_file("H264D_COLOURS", 10, 90, repeats=45)
@@ -466,6 +466,20 @@ v.addEventListener('timeupdate', function () {
         # tracks end at slightly different times.
         events = events.replace(b"72.5", b"(v.duration * .8 + .5)").replace(
             b"r.start(1)-72", b"r.start(1)-v.duration*.8")
+    if script_load:
+        # Exercise the same long sequence of small string appends on each
+        # seek. Also keep a copy midway to verify that it stays immutable.
+        events += b"""
+v.addEventListener('seeked', function () {
+  var text = '', kept;
+  for (var i = 0; i < 32768; ++i) {
+    text += 'x';
+    if (i === 16383) kept = text;
+  }
+  var ok = text === 'x'.repeat(32768) && kept === 'x'.repeat(16384);
+  fetch('/mse-note?' + (ok ? 'script-ok' : 'script-error'));
+});
+"""
     playback_rate = 0.75 if slow else 1.5 if speed else 1
     if playback_rate != 1:
         events += ("v.playbackRate = %s;\n" % playback_rate).encode("ascii")
@@ -559,6 +573,8 @@ v.addEventListener('ended', function () {
                         else:
                             raise SystemExit("FAIL relative seek %s %r" % (delta, NOTES))
                 time.sleep(4)
+                if script_load and ("script-error" in NOTES or NOTES.count("script-ok") < (3 if percent else 1)):
+                    raise SystemExit("FAIL missing or corrupt script result after seek " + repr(NOTES))
         finally:
             vm.stop()
         if jump:
@@ -591,6 +607,8 @@ v.addEventListener('ended', function () {
 
 
 def main():
+    if "--script-load" in sys.argv and ("--jump" not in sys.argv or "--late-seek" in sys.argv):
+        raise SystemExit("--script-load requires --jump and cannot be used with --late-seek")
     if "--late-seek" in sys.argv:
         return long_playback(jump=True, late=True)
     if "--long" in sys.argv or "--jump" in sys.argv or "--sequence" in sys.argv:
@@ -598,7 +616,8 @@ def main():
             raise SystemExit("--slow is for the long test alone")
         return long_playback(jump="--jump" in sys.argv, speed="--speed" in sys.argv,
                              slow="--slow" in sys.argv, sequence="--sequence" in sys.argv,
-                             percent="--percent" in sys.argv and "--jump" in sys.argv)
+                             percent="--percent" in sys.argv and "--jump" in sys.argv,
+                             script_load="--script-load" in sys.argv)
     if "--serve" in sys.argv:
         httpd, frames, w, h, seconds = serve(int(sys.argv[sys.argv.index("--serve") + 1]))
         print("http://127.0.0.1:%d/mse.html (%d pictures %dx%d, %.2fs of sound)"

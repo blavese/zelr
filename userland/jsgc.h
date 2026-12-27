@@ -237,9 +237,24 @@ __attribute__((noinline)) static void js_gc_roots(jctx *J) {
     }
     for (jco *co = J->co_all; co; co = co->all_next)
         if (co != run && co->stack && co->sp) js_gc_range(J, co->sp, co->stack + JS_CO_STACK);
-    js_gc_range(J, zelr_data_lo(), zelr_data_hi());
+    /* The browser can have tens of MiB of globals and millions of parsed
+       nodes. A full roots pass alone may outlast the sound buffer. */
+    u64 start = ((u64)zelr_data_lo() + 7) & ~7ull, stop = (u64)zelr_data_hi();
+    while (start < stop) {
+        u64 end = stop - start > 1024 * 1024 ? start + 1024 * 1024 : stop;
+        js_gc_range(J, (const void *)start, (const void *)end);
+#ifdef JS_AUDIO_POLL
+        JS_AUDIO_POLL(J);
+#endif
+        start = end;
+    }
     js_gc_range(J, J, J + 1);
-    for (int i = 0; i < J->nnodes; i++) js_gc_try(J, (u64)J->nodes[i].str);
+    for (int i = 0; i < J->nnodes; i++) {
+#ifdef JS_AUDIO_POLL
+        if (!(i & 32767)) JS_AUDIO_POLL(J);
+#endif
+        if (J->nodes[i].str) js_gc_try(J, (u64)J->nodes[i].str);
+    }
 }
 
 /* What was not found goes back, runs of free blocks made one; a chunk with

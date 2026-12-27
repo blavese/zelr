@@ -131,7 +131,61 @@ static void on_pes(void *ctx, int type, long long pts, const u8 *p, int n) {
     }
 }
 
+static int write_limit;
+static short first_left, first_right;
+static int short_write(const short *samples, int n) {
+    first_left = samples[0];
+    first_right = samples[1];
+    return write_limit < n ? write_limit : n;
+}
+
+static void check_short_write(void) {
+    int channels = media_dev_chans;
+    media_dev_chans = 2;
+    med.queue = malloc((u64)MEDIA_QUEUE * 4);
+    if (!med.queue) { ok("audio queue allocation", 0); media_dev_chans = channels; return; }
+    med.qhead = MEDIA_QUEUE - 1;
+    med.qlen = 12;
+    med.step = 98304;  /* 1.5 source frames per output frame */
+    for (int i = 0; i < 12; i++) {
+        int k = (med.qhead + i) % MEDIA_QUEUE;
+        med.queue[2*k] = 100*i;
+        med.queue[2*k+1] = -100*i;
+    }
+    write_limit = 1;
+    ok("short audio write keeps the queue and fractional position across wrap",
+       media_write_frames(&med, 5, 65536, short_write) == 1 &&
+       med.qhead == 0 && med.qlen == 11 && med.frac == 32768);
+    write_limit = -1;
+    ok("a failed write leaves both channels ready to retry",
+       media_write_frames(&med, 4, 65536, short_write) == 0 &&
+       med.qhead == 0 && med.qlen == 11 && med.frac == 32768);
+    write_limit = 4;
+    ok("refill continues with the first unplayed stereo frame",
+       media_write_frames(&med, 4, 65536, short_write) == 4 &&
+       first_left == 150 && first_right == -150 && med.qlen == 5);
+    free(med.queue);
+    med.queue = 0;
+    media_dev_chans = channels;
+}
+
 int main(void) {
+    check_short_write();
+    media_sample *unit = malloc(sizeof(media_sample) + 8);
+    if (unit) {
+        *unit = (media_sample){ .kind=MP4_VIDEO, .len=8, .nal_len=2 };
+        const u8 pair[] = {0,2,1,0x80,0,2,1,0x80};
+        memcpy(unit->data, pair, sizeof(pair));
+        ok("late non-reference pictures may be skipped before decoding", media_disposable(unit));
+        unit->data[6] = 0x41;
+        ok("a reference in the second slice keeps the entire picture", !media_disposable(unit));
+        unit->data[6] = 0x67;
+        ok("a sequence header in a late sample still reaches the decoder", !media_disposable(unit));
+        unit->data[6] = 1;
+        unit->len--;
+        ok("a truncated sample is never treated as disposable", !media_disposable(unit));
+        free(unit);
+    } else ok("sample allocation", 0);
     media_open(&med);
     med.test_clock = 10;
     media_play(&med);
