@@ -1955,7 +1955,10 @@ switch between the site and the window-sized picture.
 The bottom bar shows Zelr's own playback controls. Click or drag the
 timeline to jump, or use Ctrl+Left and Ctrl+Right for ten-second steps.
 Ctrl+J accepts seconds, minutes and seconds (1:12) or hours, minutes
-and seconds (1:02:03). YouTube may request browser verification after
+and seconds (1:02:03). Type 80% to jump four fifths of the way through
+the video. Use +30, -1:00 or +10% for jumps relative to the playhead.
+Hover over the timeline to preview the target time in wider windows.
+YouTube may request browser verification after
 about a minute, which can interrupt playback and prevent further seeks.
 Recent pictures can be replayed without decoding again. Video view keeps
 up to 64 MiB of pictures in memory, reducing the limit to 16 MiB or turning

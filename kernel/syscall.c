@@ -456,6 +456,11 @@ static i64 sys_win_resizable(registers_t *r) {
     return winsrv_allow_resize(t ? t->pid : 0, (int)r->rbx) ? 0 : -1;
 }
 
+static i64 sys_win_hover(registers_t *r) {
+    task_t *t = task_current();
+    return t && winsrv_want_hover(t->pid, (int)r->rbx) ? 0 : -1;
+}
+
 static i64 sys_win_escape(registers_t *r) {
     task_t *t = task_current();
     return winsrv_want_escape(t ? t->pid : 0, (int)r->rbx) ? 0 : -1;
@@ -1390,6 +1395,7 @@ static const syscall_fn TABLE[] = {
     [SYS_NOTICE]      = sys_notice,
     [SYS_DHCP_START]  = sys_dhcp_start,
     [SYS_DISPLAY_TRIAL] = sys_display_trial,
+    [SYS_WIN_HOVER] = sys_win_hover,
 };
 
 #define N_SYSCALLS (sizeof(TABLE) / sizeof(TABLE[0]))

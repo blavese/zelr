@@ -718,9 +718,9 @@ void wm_push_event(window_t *w, const wm_event_t *ev) {
 
     /* When a resize is superseded before the owner polls, only the
        latest size can match the surface the owner will receive. */
-    if (ev->type == WM_EV_RESIZE && w->q_head != w->q_tail) {
+    if ((ev->type == WM_EV_RESIZE || ev->type == WM_EV_HOVER) && w->q_head != w->q_tail) {
         u32 last = (w->q_head + WM_EVENT_QUEUE - 1) % WM_EVENT_QUEUE;
-        if (w->queue[last].type == WM_EV_RESIZE) {
+        if (w->queue[last].type == ev->type) {
             w->queue[last] = *ev;
             wake_all(w);
             return;
@@ -5320,7 +5320,24 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         return;
     }
 
-    if (!pressed_now && !right_now) return;
+    /* Passive motion has its own event. It cannot move a queued release,
+       raise a window, or expose coordinates over other applications. */
+    if (!pressed_now && !right_now) {
+        window_t *top = focused_window();
+        if (!buttons && !menu_open && !ctx_open && top && top->wants_hover && top->owned_by_user) {
+            int lx = mx - top->x - WM_BORDER, ly = my - top->y - WM_TOP;
+            bool title;
+            button_t b;
+            bool inside = lx >= 0 && ly >= 0 && lx < top->cw && ly < top->ch &&
+                          window_at(mx, my, &title, &b) == top && !on_grip(top, mx, my);
+            if (inside || top->hover_inside) {
+                wm_event_t ev = { WM_EV_HOVER, inside ? lx : -1, inside ? ly : -1, 0, 0 };
+                wm_push_event(top, &ev);
+            }
+            top->hover_inside = inside;
+        }
+        return;
+    }
 
     bool on_title = false;
     button_t button = BTN_NONE;

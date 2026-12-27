@@ -230,6 +230,7 @@ typedef long long          zelr_word;
    -1 if already busy, disconnected or out of task slots. */
 #define SYS_DHCP_START    74
 #define SYS_DISPLAY_TRIAL 75
+#define SYS_WIN_HOVER     76
 
 typedef struct {
     u16 year, made_year;
@@ -965,6 +966,7 @@ static inline int power_reboot(void) {
    an event, so ask for it with win_find_query; ev.y is which match to go
    to, counting from nought, so pressing return again walks through them. */
 #define WIN_EV_FIND   6
+#define WIN_EV_HOVER  7
 
 /* Bit 7 of buttons is set on the event that started a press, so a program
    can tell a new stroke from the middle of one. That event also says
@@ -1022,6 +1024,12 @@ static inline int key_ctrl_letter(u32 k) {
     if (c >= 'a' && c <= 'z') return (int)c;
     if (c >= 'A' && c <= 'Z') return (int)c - 'A' + 'a';
     return 0;
+}
+
+/* Opt into passive pointer motion over focused content. A leave
+   reports (-1,-1). Hover never changes the state of a button. */
+static inline int win_want_hover(int handle) {
+    return syscall(SYS_WIN_HOVER, handle, 0, 0);
 }
 
 static inline int win_create(const char *title, int w, int h) {

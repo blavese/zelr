@@ -444,6 +444,13 @@ bool winsrv_allow_resize(u32 pid, int handle) {
     return true;
 }
 
+bool winsrv_want_hover(u32 pid, int handle) {
+    slot_t *s = lookup(pid, handle);
+    if (!s || !s->win) return false;
+    s->win->wants_hover = true;
+    return true;
+}
+
 bool winsrv_want_escape(u32 pid, int handle) {
     slot_t *s = lookup(pid, handle);
     if (!s || !s->win) return false;

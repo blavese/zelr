@@ -36,6 +36,7 @@ int  winsrv_create(u32 pid, const char *title, int cw, int ch);
    a program that does not expect it would carry on writing to the size it
    last saw. */
 bool winsrv_resize(u32 pid, int handle, int cw, int ch);
+bool winsrv_want_hover(u32 pid, int handle);
 bool winsrv_allow_resize(u32 pid, int handle);
 int winsrv_display_trial(u32 pid, int handle, int width, int height);
 

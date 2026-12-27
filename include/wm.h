@@ -56,6 +56,7 @@ typedef enum {
    match to go to, counting from nought, so pressing return again walks
    through them. */
 #define WM_EV_FIND   6
+#define WM_EV_HOVER  7
 
 typedef struct {
     u32 type;
@@ -131,6 +132,7 @@ struct window {
        an edit, clearing a field), so a plain Escape goes to it rather than
        out of the desktop. alt+Escape leaves either way. */
     bool wants_escape;
+    bool wants_hover, hover_inside;
 
     /* A size the desktop has asked for but the program has not taken up.
        The swap cannot happen when the desktop decides it, because the

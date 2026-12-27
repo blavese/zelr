@@ -7622,6 +7622,31 @@ static int jump_seconds(const char *p) {
     }
 }
 
+/* Resolve relative jumps at confirmation, so typing time and a moving
+   live window cannot leave the target tied to stale timestamps. */
+static double jump_target(const char *p, double start, double end, double now) {
+    int relative = *p == '+' ? 1 : *p == '-' ? -1 : 0;
+    if (relative) p++;
+    if (!(end > start && end - start < 3600000)) return -1;
+    int n = strlen(p);
+    double delta;
+    if (n > 1 && p[n-1] == '%') {
+        int percent = 0;
+        for (int i = 0; i < n-1; i++) {
+            if (p[i] < '0' || p[i] > '9') return -1;
+            percent = percent*10 + p[i]-'0';
+            if (percent > 100) return -1;
+        }
+        delta = (end - start) * (percent / 100.0);
+    } else {
+        delta = jump_seconds(p);
+        if (delta < 0) return -1;
+    }
+    double target = relative ? now + relative*delta : start + delta;
+    if (relative && target < start) target = start;
+    return target >= start && target <= end ? target : -1;
+}
+
 static void jump_open(void) {
     jump_slot = player;
     jump_text[0] = jump_len = jump_error = 0;
@@ -7630,14 +7655,14 @@ static void jump_open(void) {
 static void jump_key(u32 k) {
     if (k == 27) { jump_slot = -1; return; }
     if (k == '\n' || k == '\r') {
-        int at = jump_seconds(jump_text);
         jdmedia *d = &jd_media[player];
         double bounds[2];
-        if (at < 0 || !jd_seek_bounds(player, bounds) || !(at < bounds[1]-bounds[0])) {
+        double time = jd_seek_bounds(player, bounds) ?
+            jump_target(jump_text, bounds[0], bounds[1], jd_media_now(player)) : -1;
+        if (time < 0) {
             jump_error = 1;
             return;
         }
-        double time = bounds[0]+at;
         if (watch_hold_jump(time)) { jump_error = 2; return; }
         jval target = js_num(time);
         nat_media_set_time(&jd_J, js_from_obj(d->el), &target, 1);
@@ -7645,7 +7670,8 @@ static void jump_key(u32 k) {
         return;
     }
     if (k == 8 && jump_len) jump_len--;
-    else if (((k >= '0' && k <= '9') || k == ':') && jump_len < (int)sizeof(jump_text)-1)
+    else if (((k >= '0' && k <= '9') || k == ':' || k == '%' ||
+              (!jump_len && (k == '+' || k == '-'))) && jump_len < (int)sizeof(jump_text)-1)
         jump_text[jump_len++] = (char)k;
     jump_text[jump_len] = jump_error = 0;
 }
@@ -7701,7 +7727,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
     if (player >= 0 && jump_slot == player) {
         ui_label(s, t, 8, y + 4, d->m.duration == 1.0/0.0 ? "From start" : "Jump to");
         rect(s, 82, y + 2, 134, UI_ROW - 4, t->well);
-        ui_label(s, t, 88, y + 4, jump_len ? jump_text : "hh:mm:ss");
+        ui_label(s, t, 88, y + 4, jump_len ? jump_text : "1:12   +30   50%");
         ui_label(s, t, 224, y + 4, jump_error == 1 ? "Time outside video or invalid format" :
                  jump_error == 2 ? "Unbuffered. Enter to retry" : "Enter to seek   Esc to cancel");
         return 0;
@@ -7756,10 +7782,14 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             return 1;
         }
         int hit = ui_hit(in, left - 4, y, span + 9, UI_ROW);
+        int offset = in->mx - left;
+        if (offset < 0) offset = 0;
+        if (offset > span) offset = span;
+        int preview = seekable && hit && scrub < 0 && !in->down && !in->released;
+        double pointed = seekable ? duration * ((double)offset / span) : 0;
         if (seekable && hit && in->pressed) scrub = player;
         if (seekable && (scrub == player || (hit && in->released))) {
-            int offset = in->mx - left;
-            at = origin + duration * (offset <= 0 ? 0 : offset >= span ? 1 : (double)offset / span);
+            at = origin + pointed;
             if (in->released) {
                 scrub = -1;
                 in->released = 0;
@@ -7776,12 +7806,17 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
         at = at > origin ? at-origin : 0;
         char info[80], value[16];
         int n = 0;
-        if (live) for (const char *p = "Live "; *p; p++) info[n++] = *p;
-        number_into(value, (int)(100 * d->m.volume + 0.5));
-        for (char *p = value; *p; p++) info[n++] = *p;
-        info[n++] = '%';
+        if (preview) {
+            strcpy(info, "Seek");
+            n = 4;
+        } else {
+            if (live) for (const char *p = "Live "; *p; p++) info[n++] = *p;
+            number_into(value, (int)(100 * d->m.volume + 0.5));
+            for (char *p = value; *p; p++) info[n++] = *p;
+            info[n++] = '%';
+        }
         for (int i = 0; i < 2; i++) {
-            double seconds = i ? duration : at;
+            double seconds = i ? duration : preview ? pointed : at;
             if (!(seconds >= 0 && seconds < 3600000)) break;
             int sec = (int)seconds;
             info[n++] = ' ';
@@ -7831,6 +7866,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
                 int b = hi <= 0 ? 0 : hi >= duration ? span : (int)(span * (hi / duration));
                 if (b > a) rect(s, left + a, cy + 4, b - a, 2, t->accent);
             }
+            if (preview) rect(s, left + offset - 1, cy - 9, 2, 18, t->fg);
             rect(s, left + fill - 2, cy - 6, 5, 12, t->fg);
         }
     }
@@ -7856,6 +7892,7 @@ int main(int argc, char **argv) {
     browser_win = win;
     prefs_load();
     win_allow_resize(win);
+    win_want_hover(win);
     win_want_escape(win);                   /* it has a use for Escape */
 
     ui_input in;
@@ -7919,6 +7956,13 @@ int main(int argc, char **argv) {
             if (ev.type == WIN_EV_FIND) {
                 find_show(ev.y, view_h);
                 dirty = 1;
+                continue;
+            }
+            if (ev.type == WIN_EV_HOVER) {
+                if (!in.released && !in.middle_released && !in.right_pressed) {
+                    in.mx = ev.x;
+                    in.my = ev.y;
+                }
                 continue;
             }
             if (ev.type == WIN_EV_SCROLL) scrolled += ev.y;

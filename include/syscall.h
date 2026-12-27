@@ -262,6 +262,7 @@
    -1 if already busy, disconnected or out of task slots. */
 #define SYS_DHCP_START    74
 #define SYS_DISPLAY_TRIAL 75
+#define SYS_WIN_HOVER     76
 
 typedef struct {
     u16 year, made_year;

@@ -32,6 +32,7 @@ What going wrong would look or sound like:
   no sound, or the wrong rate           silence, or the wrong pitch
 
   python tools/msecheck.py [--keep]
+  python tools/msecheck.py --jump --percent   seek by percentage and relative time
   python tools/msecheck.py --jump [--speed]   seek with Ctrl+J and check resumed stereo output
   python tools/msecheck.py --long [--speed | --slow]   90 seconds of pictures and stereo tone
   python tools/msecheck.py --sequence [--jump]   join 45 timestamp resets in separate MSE tracks
@@ -365,7 +366,7 @@ def serve(port=0):
     return httpd, frames, w, h, seconds
 
 
-def long_playback(jump=False, speed=False, slow=False, sequence=False):
+def long_playback(jump=False, speed=False, slow=False, sequence=False, percent=False):
     """Separate sustained playback from external service availability."""
     build_once()
     film, frames, samples, rate, _ = muxed_file("H264D_COLOURS", 10, 90, repeats=45)
@@ -423,6 +424,11 @@ v.addEventListener('timeupdate', function () {
   fetch('/mse-note?' + (valid ? 'ranges-ok' : 'ranges-failed-' + r.length));
 });
 """ if jump else b""
+    if percent:
+        # Use the duration reported by the guest. The video and audio
+        # tracks end at slightly different times.
+        events = events.replace(b"72.5", b"(v.duration * .8 + .5)").replace(
+            b"r.start(1)-72", b"r.start(1)-v.duration*.8")
     playback_rate = 0.75 if slow else 1.5 if speed else 1
     if playback_rate != 1:
         events += ("v.playbackRate = %s;\n" % playback_rate).encode("ascii")
@@ -469,16 +475,51 @@ v.addEventListener('ended', function () {
                         time.sleep(0.2)
                     if "speed-1.75" not in NOTES:
                         raise SystemExit("FAIL speed shortcut " + repr(NOTES))
+                if percent:
+                    from browsercheck import INNER_X, INNER_Y, WIN_CW, WIN_CH, UI_ROW
+                    mon = vm.monitor()
+                    x = INNER_X + WIN_CW - 60
+                    y = INNER_Y + WIN_CH - UI_ROW // 2
+                    mon.move_to(x, y)
+                    time.sleep(0.8)
+                    w, _, pixels, _ = mon.screen("media-hover")
+                    # The top of the preview tick is above the pointer
+                    # and the playhead, inside the light toolbar.
+                    def dark(col, row):
+                        at = (row * w + col) * 3
+                        return max(pixels[at:at+3]) < 120
+                    if not any(all(dark(col, row) for row in range(y-8, y-4))
+                               for col in range(x-4, x+5)):
+                        raise SystemExit("FAIL no timeline hover marker")
+                    mon.move_to(450, 350)
                 vm.monitor().send("sendkey ctrl-j", settle=0.4)
-                vm.type("1:12\n")
+                if percent:
+                    vm.type("101%\n")
+                    time.sleep(0.55)
+                    if any(note.startswith("at-") for note in NOTES):
+                        raise SystemExit("FAIL invalid percentage caused a seek")
+                    vm.type("\b\b\b\b80%\n", gap=0.14)
+                else:
+                    vm.type("1:12\n")
                 deadline = time.monotonic() + 15
-                while "at-72" not in NOTES and time.monotonic() < deadline:
+                while "ranges-ok" not in NOTES and time.monotonic() < deadline:
                     time.sleep(0.2)
-                if "at-72" not in NOTES:
-                    raise SystemExit("FAIL expected a seek to 72 seconds, got %r" % NOTES)
+                if "ranges-ok" not in NOTES or (not percent and "at-72" not in NOTES):
+                    raise SystemExit("FAIL seek or played ranges %r" % NOTES)
+                if percent:
+                    for delta, low, high in [("-1:00", 10, 28), ("+45", 55, 78)]:
+                        mark = len(NOTES)
+                        vm.monitor().send("sendkey ctrl-j", settle=0.4)
+                        vm.type(delta + "\n")
+                        deadline = time.monotonic() + 12
+                        while time.monotonic() < deadline:
+                            if any(note.startswith("at-") and low <= int(note[3:]) <= high
+                                   for note in NOTES[mark:]):
+                                break
+                            time.sleep(0.2)
+                        else:
+                            raise SystemExit("FAIL relative seek %s %r" % (delta, NOTES))
                 time.sleep(4)
-                if "ranges-ok" not in NOTES:
-                    raise SystemExit("FAIL expected separate played ranges, got %r" % NOTES)
         finally:
             vm.stop()
         if jump:
@@ -488,7 +529,7 @@ v.addEventListener('ended', function () {
                     raise SystemExit("FAIL stereo pitch after rate change and seek")
                 if not any(b - a >= 2 * hz for a, b in runs(channel[-3*hz:], hz, floor=500, quiet=0.1)):
                     raise SystemExit("FAIL missing stereo audio after seek")
-            print("PASS Ctrl+J sought to 1:12 with distinct played ranges and both audio channels")
+            print("PASS Ctrl+J with distinct played ranges and both audio channels", NOTES)
             return
         if NOTES != ["%d_0_0_%d_0" % (frames, frames)]:
             raise SystemExit("FAIL expected %d frames and callbacks, zero drops, waits and metadata errors, got %r"
@@ -515,7 +556,8 @@ def main():
         if "--slow" in sys.argv and ("--jump" in sys.argv or "--speed" in sys.argv):
             raise SystemExit("--slow is for the long test alone")
         return long_playback(jump="--jump" in sys.argv, speed="--speed" in sys.argv,
-                             slow="--slow" in sys.argv, sequence="--sequence" in sys.argv)
+                             slow="--slow" in sys.argv, sequence="--sequence" in sys.argv,
+                             percent="--percent" in sys.argv and "--jump" in sys.argv)
     if "--serve" in sys.argv:
         httpd, frames, w, h, seconds = serve(int(sys.argv[sys.argv.index("--serve") + 1]))
         print("http://127.0.0.1:%d/mse.html (%d pictures %dx%d, %.2fs of sound)"
