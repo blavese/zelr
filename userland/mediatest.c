@@ -282,6 +282,23 @@ int main(void) {
         nr = media_buffered(&med, 2, r, 4);
         okn("pictures decoded out of the order they are shown still make one range (ranges)", nr == 1 && r[0] < 0.001 &&
             r[1] > 0.95, nr);
+        media_take(&cx, &ft, 20, 20, 1, 1, one, 1);
+        nr = media_buffered(&med, 2, r, 1);
+        ok("appending after a gap refreshes the ranges for small and large queries",
+           nr == 1 && media_buffered(&med, 2, r, 4) == 2 && r[2] == 2.0);
+        cx.s->video_hint = cx.s->tail;
+        media_take(&cx, &ft, 20, 20, 4, 1, one, 1);
+        ok("replacing a sample forgets its pointer and changes the reported end",
+           !cx.s->video_hint && media_buffered(&med, 2, r, 4) == 2 && r[3] > 2.39 && r[3] < 2.41);
+        cx.s->video_hint = cx.s->head;
+        med.test_clock = 0;
+        med.position = MEDIA_KEEP + 1.5;
+        media_play(&med);
+        media_step(&med);
+        ok("eviction retains the later range and releases a retired decode hint",
+           !cx.s->video_hint && media_buffered(&med, 2, r, 4) == 1 && r[0] == 2.0);
+        media_free_samples(cx.s);
+        ok("freeing a source forgets every cached range", !media_buffered(&med, 2, r, 4));
     }
     media_close(&med);
 

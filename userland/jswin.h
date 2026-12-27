@@ -783,10 +783,9 @@ static void jd_setup_storage(jctx *J) {
  *
  * The page's own timing is the navigation entry and its older form,
  * performance.timing: WordPress and Bing read them as they start and stopped
- * on an undefined. The page began, for its scripts, when the browser opened
- * its world, after the answer had come: so every step of the fetch is that
- * moment, as the standard has them for an answer that needed no new
- * connection, and what the page does after -- interactive, DOMContentLoaded,
+ * on an undefined. The browser times the whole document fetch. Individual
+ * DNS, connection and first byte times are unavailable and share the
+ * origin. What the page does after -- interactive, DOMContentLoaded,
  * complete, load -- is recorded when it happens (jd_nav_mark), and is 0 until
  * then. The browser does not tell the page how it came (reload, back) or
  * whether it was redirected, so it is a navigation with none. */
@@ -972,7 +971,7 @@ static const struct { const char *name; int what; } JD_NAV_FIELDS[] = {
     { "redirectStart", NT_ZERO }, { "redirectEnd", NT_ZERO }, { "fetchStart", NT_ORIGIN },
     { "domainLookupStart", NT_ORIGIN }, { "domainLookupEnd", NT_ORIGIN }, { "connectStart", NT_ORIGIN },
     { "connectEnd", NT_ORIGIN }, { "secureConnectionStart", NT_SECURE }, { "requestStart", NT_ORIGIN },
-    { "responseStart", NT_ORIGIN }, { "responseEnd", NT_ORIGIN }, { "domLoading", NT_ORIGIN },
+    { "responseStart", NT_ORIGIN }, { "responseEnd", NV_RESPONSE_END }, { "domLoading", NV_RESPONSE_END },
     { "domInteractive", NV_INTERACTIVE }, { "domContentLoadedEventStart", NV_DCL_START },
     { "domContentLoadedEventEnd", NV_DCL_END }, { "domComplete", NV_COMPLETE },
     { "loadEventStart", NV_LOAD_START }, { "loadEventEnd", NV_LOAD_END },

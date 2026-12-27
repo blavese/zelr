@@ -32,6 +32,7 @@ What going wrong would look or sound like:
   no sound, or the wrong rate           silence, or the wrong pitch
 
   python tools/msecheck.py [--keep]
+  python tools/msecheck.py --late-seek   seek into a gap, feed sound first, then video
   python tools/msecheck.py --jump --percent   seek by percentage and relative time
   python tools/msecheck.py --jump [--speed]   seek with Ctrl+J and check resumed stereo output
   python tools/msecheck.py --long [--speed | --slow]   90 seconds of pictures and stereo tone
@@ -366,13 +367,13 @@ def serve(port=0):
     return httpd, frames, w, h, seconds
 
 
-def long_playback(jump=False, speed=False, slow=False, sequence=False, percent=False):
+def long_playback(jump=False, speed=False, slow=False, sequence=False, percent=False, late=False):
     """Separate sustained playback from external service availability."""
     build_once()
     film, frames, samples, rate, _ = muxed_file("H264D_COLOURS", 10, 90, repeats=45)
     httpd, *_ = serve()
     source = b"v.src = '/film/long.mp4'; v.play();"
-    if sequence:
+    if sequence or late:
         # Each two-second group starts its decode clock at zero again. Cut
         # both streams inside boxes, independently of the group boundaries.
         for track, parts, mime in [("v", colour_film()[1], "video/mp4"),
@@ -391,6 +392,42 @@ function feed(sb, url) {
     });
   });
 }
+"""
+        if late:
+            # The requested time is outside both tracks. Deliver one track
+            # while the other is still empty, as on a slow connection.
+            source += b"""
+ms.onsourceopen=function(){
+  var vb=ms.addSourceBuffer('video/mp4'), ab=ms.addSourceBuffer('audio/mp4');
+  vb.mode=ab.mode='sequence';
+  ms.duration=96;
+  var filling=false, audioReady=false, videoSent=false;
+  v.onseeked=function(){
+    if (!audioReady || !videoSent) fetch('/mse-note?premature');
+  };
+  v.onseeking=function(){
+    if(filling) return;
+    filling=true;
+    vb.timestampOffset=ab.timestampOffset=72;
+    feed(ab,'/seq-a4').then(function(){
+      audioReady=true;
+      setTimeout(function(){
+        if (!v.seeking || v.currentTime!==72) fetch('/mse-note?premature');
+        else fetch('/mse-note?waiting-for-video');
+        videoSent=true;
+        feed(vb,'/seq-v4');
+      },600);
+    });
+  };
+  feed(vb,'/film/v-init').then(function(){return feed(ab,'/film/a-init')})
+    .then(function(){return feed(vb,'/seq-v0')})
+    .then(function(){return feed(ab,'/seq-a0')})
+    .then(function(){v.play()});
+};
+v.src=URL.createObjectURL(ms);
+"""
+        else:
+            source += b"""
 ms.onsourceopen=function(){
   var vb=ms.addSourceBuffer('video/mp4'), ab=ms.addSourceBuffer('audio/mp4');
   vb.mode=ab.mode='sequence';
@@ -506,6 +543,8 @@ v.addEventListener('ended', function () {
                     time.sleep(0.2)
                 if "ranges-ok" not in NOTES or (not percent and "at-72" not in NOTES):
                     raise SystemExit("FAIL seek or played ranges %r" % NOTES)
+                if late and ("premature" in NOTES or "waiting-for-video" not in NOTES):
+                    raise SystemExit("FAIL seek did not wait for both tracks %r" % NOTES)
                 if percent:
                     for delta, low, high in [("-1:00", 10, 28), ("+45", 55, 78)]:
                         mark = len(NOTES)
@@ -552,6 +591,8 @@ v.addEventListener('ended', function () {
 
 
 def main():
+    if "--late-seek" in sys.argv:
+        return long_playback(jump=True, late=True)
     if "--long" in sys.argv or "--jump" in sys.argv or "--sequence" in sys.argv:
         if "--slow" in sys.argv and ("--jump" in sys.argv or "--speed" in sys.argv):
             raise SystemExit("--slow is for the long test alone")

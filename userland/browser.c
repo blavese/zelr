@@ -3847,8 +3847,8 @@ static void base_take(void) {
     }
 }
 
-static void build(const char *html, int len, int width, int want_sheets,
-                  int *fetched, int *skipped) {
+static void build_document(const char *html, int len, int width, int want_sheets,
+                           int *fetched, int *skipped, int started, int received) {
     /* Before the tree it is bound to is taken apart under it. */
     jsdom_close();
     css_view_w = width;  /* picture media queries run before the first layout */
@@ -3923,7 +3923,7 @@ static void build(const char *html, int len, int width, int want_sheets,
     jsdom_at(at);
     jsdom_referrer(page_referrer);
     jsdom_view(width, css_view_h, 0);
-    if (jsdom_open(&doc, &sheet)) {
+    if (jsdom_open_timed(&doc, &sheet, started, received)) {
         jsdom_fetch_with(fetch_script);
         jsdom_want_with(script_want);
         jsdom_request_with(do_request);
@@ -3965,6 +3965,11 @@ static void build(const char *html, int len, int width, int want_sheets,
     publish_text();
 
     title_take();
+}
+
+static void build(const char *html, int len, int width, int want_sheets,
+                  int *fetched, int *skipped) {
+    build_document(html, len, width, want_sheets, fetched, skipped, 0, 0);
 }
 
 /* Builds a page of our own, for when there is nothing to show. Written as
@@ -5348,13 +5353,14 @@ static void load(const char *address, int width, int keep_scroll) {
     /* A form sent with POST is the one fetch that carries something, and
        it is spent once: going back to it afterwards asks again with GET
        rather than sending the form a second time. */
-    int rc;
+    int rc, started = ticks();
     if (load_post) {
         load_post = 0;
         rc = web_post(&here, post_body, into, room, &reply);
     } else {
         rc = web_get(&here, into, room, &reply);
     }
+    int received = ticks();
     if (rc < 0) {
         if (big) free(big);
         web_referrer_from[0] = 0;
@@ -5517,7 +5523,7 @@ static void load(const char *address, int width, int keep_scroll) {
                     "DuckDuckGo's for the same words.</p>",
                     reply.body, reply.len, width, &fetched, &skipped);
     } else {
-        build(reply.body, reply.len, width, 1, &fetched, &skipped);
+        build_document(reply.body, reply.len, width, 1, &fetched, &skipped, started, received);
     }
     if (big) free(big);
     big = 0;
@@ -6594,6 +6600,31 @@ static int watch_blocked(void) {
     return !watch_picture() || jd_media[player].waiting || jd_media[player].seeking;
 }
 
+/* A failed jump can leave currentTime pointing into an empty gap.
+   Find the latest complete ten seconds the element still has, using
+   the overlap of its active tracks rather than the requested time. */
+static double watch_replay_target(void) {
+    if (!watch_picture()) return -1;
+    double ranges[64];
+    int count = jd_media_buffered(player, ranges, 32);
+    for (int i = count - 1; i >= 0; i--) {
+        double start = ranges[2*i+1] - 10;
+        if (start >= 0 && start >= ranges[2*i]) return start;
+    }
+    return -1;
+}
+
+static int watch_replay(void) {
+    double start = watch_replay_target();
+    if (start < 0) return 0;
+    jdmedia *d = &jd_media[player];
+    jval at = js_num(start);
+    nat_media_set_time(&jd_J, js_from_obj(d->el), &at, 1);
+    if (d->paused) jd_player_command(player, JM_TOGGLE);
+    watch_notice = 0;
+    return 1;
+}
+
 static void watch_message(surface *s,int x,int y,int w,int h) {
     rect(s,x,y,w,h,0x141720);
     if (w<250 || h<84) {
@@ -6605,10 +6636,13 @@ static void watch_message(surface *s,int x,int y,int w,int h) {
     if (w>=380 && h>=128)
         face_centred(s,x,mid-15,w,21,"Open the page to check for a prompt.",0xbcc8e0,UI_FACE_BODY);
     int row=mid+(h>=128 ? 16 : 4);
-    rect(s,x+w/2-112,row,106,30,0x435cbf);
-    rect(s,x+w/2+6,row,106,30,0x343947);
-    face_centred(s,x+w/2-112,row,106,30,"Open page",0xffffff,UI_FACE_BODY);
-    face_centred(s,x+w/2+6,row,106,30,"Reload video",0xffffff,UI_FACE_BODY);
+    int replay = w >= 370 && watch_replay_target() >= 0;
+    int left = x+w/2 - (replay ? 171 : 112);
+    const char *label[] = {"Open page", "Reload video", "Replay 10s"};
+    for (int i = 0; i < 2 + replay; i++) {
+        rect(s,left+118*i,row,106,30,i ? 0x343947 : 0x435cbf);
+        face_centred(s,left+118*i,row,106,30,label[i],0xffffff,UI_FACE_BODY);
+    }
 }
 
 /* One viewport for the live frame and its hit target. Leave page mode
@@ -7846,6 +7880,7 @@ static int player_key(u32 raw) {
     int key = KEY_CODE(raw);
     if (!KEY_CTRL(raw)) {
         if (!theater || !watch_picture() || focus_node>=0 || menu_open || jump_slot>=0) return 0;
+        if ((key == 'r' || key == 'R') && watch_blocked()) return watch_replay();
         if (key>='0' && key<='9') {
             double bounds[2];
             if (!jd_seek_bounds(player,bounds)) return 0;
@@ -8069,7 +8104,7 @@ int main(int argc, char **argv) {
     int last_hover = -2;
     int dirty = 1;              /* something changed and a frame is owed */
     int video_due = 0;          /* a video has a new frame (draw_video_frames) */
-    int player_stamp = -1, speed_stamp = -1;
+    int player_stamp = -1, speed_stamp = -1, verification_stamp = 0;
 
     /* Started on something, which may equally be an address or a thing to
        look for: `browser an operating system` should search for one. */
@@ -8762,6 +8797,10 @@ int main(int argc, char **argv) {
         int slot = browser_player_next(player < 0 ? -1 : player - 1);
         if (slot != player || (!in.down && !in.released) || find_field.focused) scrub = -1;
         if (slot != player) { jump_slot = -1; player = slot; dirty = 1; }
+        /* A verification response or recovery can change the overlay
+           without a new frame, DOM mutation or change in whole seconds. */
+        int verification = watch_blocked() ? (watch_replay_target() >= 0 ? 2 : 1) : 0;
+        if (verification_stamp != verification) { verification_stamp = verification; dirty = 1; }
         if (player >= 0) {
             jdmedia *d = &jd_media[player];
             double pos = jd_media_now(player);
@@ -8887,12 +8926,16 @@ int main(int argc, char **argv) {
             if (in.released && scrub<0 && !menu_open && !switch_field.focused && !(bar.focused && sg_n>0)) {
                 int wide=view_w+UI_SCROLL_W, mid=view_x+wide/2;
                 int row=view_y+view_h/2+(view_h>=128 ? 16 : 4);
-                if (wide<250 || view_h<84 || ui_hit(&in,mid-112,row,106,30)) {
+                int replay = wide >= 370 && watch_replay_target() >= 0;
+                int left = mid - (replay ? 171 : 112);
+                if (wide<250 || view_h<84 || ui_hit(&in,left,row,106,30)) {
                     theater=0;
                     dirty=1;
-                } else if (ui_hit(&in,mid+6,row,106,30) && visit_history(0)) {
+                } else if (ui_hit(&in,left+118,row,106,30) && visit_history(0)) {
                     watch_click=1;
                     want_load=dirty=1;
+                } else if (replay && ui_hit(&in,left+236,row,106,30)) {
+                    if (watch_replay()) dirty=1;
                 }
                 in.released=0;
             }

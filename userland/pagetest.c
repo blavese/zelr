@@ -1584,6 +1584,25 @@ int main(void) {
                "document.title = [typeof FileList, f instanceof FileList, f.length, f.item(0), [...f].length,"
                " document.getElementById('t').files, ({}) instanceof FileList].join(' ');</script></body>"),
         "function true 0  0  false");
+    {
+        load("<body><video id=v></video><script>var v=document.getElementById('v');"
+             "v.play().then(function(){document.title='played'});</script>");
+        char err[128];
+        run_scripts(&page, err, sizeof(err), 0);
+        int slot = jd_media_of_node(dom_by_id(&page, "v"));
+        /* Deliver the settlement on its own, with no listener to enter JS. */
+        jd_media_pump();
+        if (slot >= 0) jd_media_tell(slot, "");
+        jd_J.steps = JS_STEP_CAP - 1;
+        jd_media_pump();
+        oks("a play promise gets its own budget after an earlier task ran out of steps",
+            page.title >= 0 ? page.arena + page.title : "", "played");
+        jd_J.steps = 23;
+        jd_J.nest++;
+        jd_begin_task();
+        jd_J.nest--;
+        ok("a nested callback cannot reset a running task's step limit", jd_J.steps == 23);
+    }
     oks("a page defines a thousand custom elements, as YouTube's does, and each is there",
         titled("<body><script>var made = 0; for (var i = 0; i < 1000; i++) {"
                " customElements.define('x-el-' + i, class extends HTMLElement {}); }"
@@ -4113,6 +4132,17 @@ int main(void) {
      * started, and both stopped on an undefined. */
     {
         jsdom_at("https://site.test/nav");
+        load("<script>var e = performance.getEntriesByType('navigation')[0], t = performance.timing;"
+             "document.title = [e.responseEnd, performance.now() >= e.responseEnd,"
+             " t.responseEnd - t.navigationStart, t.domLoading === t.responseEnd].join(' ');</script>");
+        int received = ticks();
+        if (jsdom_open_timed(&page, &qsheet, received - 25, received)) {
+            char err[128] = {0};
+            jsdom_scripts(err, sizeof(err));
+            jsdom_loaded();
+        }
+        oks("the document fetch counts toward page time before the first script runs",
+            page.title >= 0 ? page.arena + page.title : "", "250 true 250 true");
         oks("the page's navigation entry and performance.timing are there as its scripts start, what has not happened yet 0",
             titled("<script>var e = performance.getEntriesByType('navigation')[0], t = performance.timing;"
                    "document.title = [e.entryType, e.name, e.type, e.startTime, e.domContentLoadedEventStart, e.loadEventEnd,"

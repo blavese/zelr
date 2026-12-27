@@ -125,6 +125,16 @@ static void jd_note_error(void) {
    with. */
 static int jd_spent(void) { return jd_J.ran_out || jd_J.allocated >= jd_J.mem_cap; }
 
+/* An independent task can settle a promise without going through
+   jd_call. Do not charge its reactions for idle time or previous work.
+   Never reset the budget inside an active script or a job chain. */
+static void jd_begin_task(void) {
+    if (!jd_J.nest && !jd_J.draining && !jd_J.co_current && !jd_spent()) {
+        jd_J.steps = 0;
+        jd_J.sig = JS_OK;
+    }
+}
+
 /* A call from the browser into the page: a handler, a timer, a reply. What
    it throws is the page's to report and not the browser's to stop on. */
 static jval jd_call(jval fn, jval self, jval *argv, int argc) {
@@ -681,7 +691,7 @@ static jval jd_import_meta(jctx *J, void *module);
 static jval nat_doctype(jctx *J, jval t, jval *a, int n);
 
 /* The moments of the page's navigation entry (jswin.h). */
-enum { NV_INTERACTIVE, NV_DCL_START, NV_DCL_END, NV_COMPLETE, NV_LOAD_START, NV_LOAD_END, NV_COUNT };
+enum { NV_INTERACTIVE, NV_DCL_START, NV_DCL_END, NV_COMPLETE, NV_LOAD_START, NV_LOAD_END, NV_RESPONSE_END, NV_COUNT };
 static void jd_nav_mark(int which);
 
 static void jd_remove(int child) {
@@ -5225,6 +5235,7 @@ static int jsdom_next_due(void) {
 
 static void jd_run_timer(jtimer *t) {
     if (t->native) {
+        jd_begin_task();
         void (*fn)(jval) = t->native;
         jval arg = t->arg;
         memset(t, 0, sizeof(*t));
@@ -7494,7 +7505,7 @@ static void jsdom_close(void) {
     jd_npending = 0;
 }
 
-static int jsdom_open(ddoc *d, csheet *sheet) {
+static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
     jsdom_close();
     if (!d || !jd_page_scripts(d)) return 0;
     jd_sheet = sheet;
@@ -7515,7 +7526,9 @@ static int jsdom_open(ddoc *d, csheet *sheet) {
     jd_nlisten = 0;
     jd_ntimer = 0;
     jd_timer_id = 0;
-    jd_tick0 = ticks();
+    /* Use navigation start even when document parsing and external sheets
+       delay creation of the JS world. Generated pages have no fetch. */
+    jd_tick0 = (started || received) ? started : ticks();
     jd_ready = 0;
     jd_active = -1;
     jd_current_script = -1;
@@ -7552,6 +7565,7 @@ static int jsdom_open(ddoc *d, csheet *sheet) {
     jd_k_mode = js_sym_new(&jd_J, "mode", 4);
 
     jd_setup(&jd_J);
+    jd_nav_at[NV_RESPONSE_END] = (u32)(received - (u32)started) * (1000.0 / JD_HZ);
 
     /* The window is an instance of Window, and so an EventTarget. */
     if (jd_J.global_obj && jd_p[JI_WINDOW]) jd_J.global_obj->proto = jd_p[JI_WINDOW];
@@ -7577,4 +7591,8 @@ static int jsdom_open(ddoc *d, csheet *sheet) {
        a browser's do: their events are told once the scripts have run. */
     jd_media_scan();
     return 1;
+}
+
+static inline int jsdom_open(ddoc *d, csheet *sheet) {
+    return jsdom_open_timed(d, sheet, 0, 0);
 }

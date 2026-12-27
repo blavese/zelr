@@ -63,6 +63,12 @@ typedef struct {
     int await_key;                       /* resume video on a sync sample after clipping */
     media_sample *head, *tail;           /* by decoding time */
     int count;
+    /* Hints point into this list only. Keep the last packet consumed so
+       ordinary appends also become visible after reaching the old tail. */
+    media_sample *audio_hint, *video_hint;
+    double ranges[64];                   /* common 32-range TimeRanges query */
+    int nranges, ranges_valid;
+    double tail_interval;                /* preceding same-track decode cadence */
     char why[80];
 } media_source;
 
@@ -150,7 +156,14 @@ static void media_open(media_t *m) {
     media_sound_setup();
 }
 
+static void media_list_changed(media_source *s) {
+    s->ranges_valid = 0;
+    s->tail_interval = 0;
+    s->audio_hint = s->video_hint = 0;
+}
+
 static void media_free_samples(media_source *s) {
+    media_list_changed(s);
     while (s->head) { media_sample *x = s->head; s->head = x->next; free(x); }
     s->tail = 0;
     s->count = 0;
@@ -249,17 +262,28 @@ static void media_take(void *ctx, const mp4_track *t, long long dts, long long p
     x->kind = t->kind;
     for (int i = 0; i < len; i++) x->data[i] = data[i];
     s->kind |= t->kind;
+    s->ranges_valid = 0;
     /* In decoding order: an append is normally after what is there, a
        re-append of an earlier stretch replaces its samples. */
     if (!s->tail || x->dts > s->tail->dts) {
         if (s->tail) {
-            if (!s->tail->dur && s->tail->kind == x->kind) s->tail->dur = x->dts - s->tail->dts;
+            /* A missing duration can be inferred from the next packet.
+               Across a discontinuity, spanning the entire gap makes
+               seeks into absent media look ready. Use the preceding
+               cadence when the gap exceeds two frame intervals. */
+            if (s->tail->kind == x->kind) {
+                double dt = x->dts - s->tail->dts;
+                int gap = s->tail_interval > 0 && dt > 2*s->tail_interval + 1e-9;
+                if (!s->tail->dur) s->tail->dur = gap ? s->tail_interval : dt;
+                s->tail_interval = gap ? 0 : dt;
+            } else s->tail_interval = 0;
             s->tail->next = x;
         } else s->head = x;
         s->tail = x;
         s->count++;
         return;
     }
+    media_list_changed(s);
     if (x->kind == MP4_VIDEO && c->m->replay && c->m->replay->count) {
         media_replay *r = c->m->replay;
         if (x->pts <= r->picture[(r->first + r->count - 1) % r->capacity].pts / 1000000.0)
@@ -412,7 +436,7 @@ static int media_buffered_kind(media_t *m, int k, int kind, double *r, int max) 
 
 /* What source k holds: its one kind's ranges, or where its pictures' and its
    sound's overlap when it holds both (as the standard has a muxed buffer). */
-static int media_buffered(media_t *m, int k, double *r, int max) {
+static int media_collect_ranges(media_t *m, int k, double *r, int max) {
     media_source *s = &m->src[k];
     if (s->kind != (MP4_VIDEO | MP4_AUDIO)) return media_buffered_kind(m, k, s->kind & MP4_VIDEO ? MP4_VIDEO : MP4_AUDIO, r, max);
     double a[2 * MEDIA_RANGES], b[2 * MEDIA_RANGES];
@@ -427,6 +451,22 @@ static int media_buffered(media_t *m, int k, double *r, int max) {
     return w;
 }
 
+/* A single frame can ask for the same ranges in the script, the player,
+   the network scheduler and the timeline. Rebuild only after a change.
+   Always cache the full common query, even for a one-range caller. */
+static int media_buffered(media_t *m, int k, double *r, int max) {
+    media_source *s = &m->src[k];
+    if (max <= 0) return 0;
+    if (max > 32) return media_collect_ranges(m, k, r, max);
+    if (!s->ranges_valid) {
+        s->nranges = media_collect_ranges(m, k, s->ranges, 32);
+        s->ranges_valid = 1;
+    }
+    int n = s->nranges < max ? s->nranges : max;
+    for (int i = 0; i < 2*n; i++) r[i] = s->ranges[i];
+    return n;
+}
+
 /* Takes out what lies in [from, to) of source k. */
 static void media_remove(media_t *m, int k, double from, double to) {
     media_source *s = &m->src[k];
@@ -436,6 +476,7 @@ static void media_remove(media_t *m, int k, double from, double to) {
             from <= r->picture[(r->first + r->count - 1) % r->capacity].pts / 1000000.0)
             replay_clear(m);
     }
+    media_list_changed(s);
     media_sample **pp = &s->head, *last = 0;
     while (*pp) {
         media_sample *x = *pp;
@@ -535,6 +576,7 @@ static int media_file_moov(media_t *m, const u8 *p, long long n) {
     for (int i = 0; i < (int)sizeof(fresh); i++) ((volatile u8 *)&s->init)[i] = ((u8 *)&fresh)[i];
     s->have_init = 1;
     s->used = 1;
+    s->ranges_valid = 0;
     for (int i = 0; i < fresh.n; i++) s->kind |= fresh.t[i].kind;
     if (fresh.duration && fresh.movie_timescale) m->duration = (double)fresh.duration / fresh.movie_timescale;
     m->file_ready = 1;
@@ -586,6 +628,7 @@ static int media_wave(media_t *m, const u8 *p, long long n) {
             }
             media_source *s = &m->src[0];
             s->init.n = s->used = s->have_init = 1;
+            s->ranges_valid = 0;
             s->kind = s->init.t[0].kind = MP4_AUDIO;
             s->init.t[0].timescale = rate;
             s->init.t[0].channels = channels;
@@ -821,6 +864,7 @@ static void media_note_played(media_t *m, double end) {
 static void media_seek(media_t *m, double t) {
     if (m->playing) media_note_played(m, media_clock(m));
     m->played_from = t;
+    for (int k = 0; k < MEDIA_SOURCES; k++) m->src[k].audio_hint = m->src[k].video_hint = 0;
     media_drop_sound(m);
     m->position = t;
     m->clock_pos = t;
@@ -924,10 +968,12 @@ static void media_sound_step(media_t *m) {
            Refill incrementally while the first samples are playing. */
         int packets = m->long_audio ? 12 : MEDIA_QUEUE;
         while (packets-- && m->qlen + 1024 < MEDIA_QUEUE && m->a_end < media_clock(m) + 2.0) {
-            media_sample *x = s->head;
+            media_sample *x = s->audio_hint;
+            if (!x || x->pts > m->a_next) x = s->head;
             while (x && (x->kind != MP4_AUDIO || (m->pcm_bytes ?
                    x->pts + x->dur <= m->a_next + 0.000001 : x->pts + 0.001 < m->a_next))) x = x->next;
             if (!x) break;
+            s->audio_hint = x;
             int start = 0, frames = 1024;
             if (m->pcm_bytes) {
                 frames = x->len / (m->pcm_bytes * m->a_chans);
@@ -1074,7 +1120,8 @@ static int media_video_step(media_t *m) {
                 return 1;
             }
             if (h264_room(m->vdec) <= 0) return 0;
-            media_sample *x = s->head;
+            media_sample *x = s->video_hint;
+            if (!x || x->dts >= m->vnext) x = s->head;
             while (x && (x->kind != MP4_VIDEO || x->dts < m->vnext)) x = x->next;   /* vnext is just past the last one fed */
             if (m->need_key) {
                 /* Back to the last picture that needs no other at or before
@@ -1101,7 +1148,7 @@ static int media_video_step(media_t *m) {
                 if (m->eos && !m->flushed) { h264_flush(m->vdec); m->flushed = 1; continue; }
                 return 0;
             }
-            m->vnext = x->dts + 0.0005;
+            s->video_hint = x;
             m->vdec->next_pts = (long long)(x->pts * 1000000.0);
             /* Length-prefixed NAL units. */
             int nl = t->nal_len ? t->nal_len : 4, at = 0;
@@ -1153,7 +1200,10 @@ static int media_step(media_t *m) {
             while (s->head && s->head->pts + s->head->dur < m->position - MEDIA_KEEP) {
                 media_sample *x = s->head;
                 s->head = x->next;
-                if (!s->head) s->tail = 0;
+                if (!s->head) { s->tail = 0; s->tail_interval = 0; }
+                s->ranges_valid = 0;
+                if (s->audio_hint == x) s->audio_hint = 0;
+                if (s->video_hint == x) s->video_hint = 0;
                 free(x);
                 s->count--;
             }

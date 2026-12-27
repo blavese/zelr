@@ -39,13 +39,13 @@ These are captures from a 1280 × 800 QEMU guest using [the desktop test](tools/
 | Adjust the display | Open **Settings → Screen**. A manual mode preview reverts after 15 seconds unless you keep it. |
 | Browse | **Ctrl+L** selects the address. **Ctrl+T** opens a tab. **Ctrl+Shift+A** searches tabs. **Ctrl+G** finds text. |
 | Manage privacy | **Ctrl+,** opens preferences. **Ctrl+Shift+P** opens a private tab. Saved files and bookmarks remain after closing it. |
-| Control supported YouTube video in theater mode | **Space** or **K** pauses, **J/L** skips, **M** mutes and **0–9** jumps to a tenth of the available range. |
+| Control supported YouTube video in theater mode | **Space** or **K** pauses, **J/L** skips, **M** mutes and **0–9** jumps to a tenth of the available range. **Ctrl+J** accepts a time such as **1:12**, an offset such as **-10** or a percentage. |
 | Navigate an HLS stream | Click the timeline or use the arrows to move between available segments. **Home** goes to the start of the window and **End** returns to live. **J/L** steps between segments. |
 
 ## Compatibility
 
 - **Web** — Zelr has its own HTML, CSS and JavaScript engines. Responsive rules can change when a window rotates or resizes. Complex web apps may still render differently, reload when switching tabs or fail to run.
-- **Streaming** — The player supports H.264/AAC in compatible HLS streams. Live seeking depends on the segments the server still offers. YouTube verification can interrupt playback after about a minute or block a seek. Use **Open page** to look for a site prompt. **Reload video** reopens the watch page. On a live Twitch channel, choose **Watch live** or click the preview to open the player. Availability depends on a working playlist and compatible rendition. Past broadcasts remain preview-only.
+- **Streaming** — The player supports H.264/AAC in compatible HLS streams. Live seeking depends on the segments the server still offers. YouTube verification can interrupt playback after about a minute or block a seek. Use **Open page** to look for a site prompt. **Reload video** reopens the watch page. If ten seconds of audio and video are still buffered, use **Replay 10s** or **R** to revisit them. This does not unlock further video. On a live Twitch channel, choose **Watch live** or click the preview to open the player. Availability depends on a working playlist and compatible rendition. Past broadcasts remain preview-only.
 - **Display** — Window surfaces support up to 8,294,400 pixels with a 4096-pixel limit per side, including 3840 × 2160 and 2160 × 3840. The adapter must expose the mode and have enough video memory. Automatic fit depends on host support.
 - **Hardware** — Use virtual Ethernet for the most predictable network setup. Physical RTL8852BE Wi-Fi is still in development. Bluetooth Classic keyboard and headphone support depends on a compatible USB radio and device firmware. Pairing on physical devices remains experimental. A VM needs access to a supported radio to scan.
 - **Daily use** — Keep backups and use a test environment. Hardware coverage, browser compatibility and isolation are still evolving.
@@ -66,6 +66,8 @@ python tools/reflowcheck.py
 python tools/glasscheck.py --uhd
 python tools/glasscheck.py --portrait
 python tools/msecheck.py --jump --percent
+python tools/msecheck.py --late-seek
+python tools/msecheck.py --long
 python tools/playcontrols.py
 python tools/playcontrols.py --moving
 python tools/playcheck.py --fmp4 --long

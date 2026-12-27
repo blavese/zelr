@@ -1633,6 +1633,7 @@ static int jd_media_pump(void) {
        Release the slot before calling the page so even a full queue can
        accept the next event raised by its handler. */
     while (told < count && jd_mq_n && !jd_spent()) {
+        jd_begin_task();
         int i = jd_mq_head;
         jd_mq_head = (i + 1) % JD_MQ;
         jd_mq_n--;
@@ -1651,7 +1652,12 @@ static int jd_media_pump(void) {
         told++;
     }
     for (int b = 0; b < JD_SBUFS && !jd_spent(); b++)
-        if (jd_sb[b].self && jd_sb[b].updating) { jd_sb_work(b); js_drain(&jd_J); told++; }
+        if (jd_sb[b].self && jd_sb[b].updating) {
+            jd_begin_task();
+            jd_sb_work(b);
+            js_drain(&jd_J);
+            told++;
+        }
     jd_media_release_card();
     for (int s = 0; s < JD_MEDIA; s++) {
         jdmedia *d = &jd_media[s];
