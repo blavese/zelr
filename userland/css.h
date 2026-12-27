@@ -184,7 +184,7 @@ typedef struct {
     short font_up;                       /* the parent's, which an em of a font size is of */
     unsigned char display_up;            /* the parent's display, for display: inherit */
     unsigned char op_hidden;             /* an opacity near nothing (lay_style makes it hidden) */
-    unsigned char bold, italic, mono;
+    unsigned char bold, italic, mono, icon_font;
     unsigned char underline, strike;
     unsigned char display, align, white, list, visible, balance;
     unsigned char has_bg;
@@ -3601,7 +3601,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->background = 0xFFFFFF;
     st->border_color = 0xD0D0D0;
     st->font_px = st->font_up = (short)root_px;
-    st->bold = st->italic = st->mono = 0;
+    st->bold = st->italic = st->mono = st->icon_font = 0;
     st->underline = st->strike = 0;
     st->display = st->display_up = D_INLINE;
     st->op_hidden = 0;
@@ -3701,6 +3701,7 @@ static inline void css_inherit(cstyle *child, const cstyle *parent) {
     child->bold = parent->bold;
     child->italic = parent->italic;
     child->mono = parent->mono;
+    child->icon_font = parent->icon_font;
     child->align = parent->align;
     child->white = parent->white;
     child->balance = parent->balance;
@@ -4578,12 +4579,16 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             st->italic = (unsigned char)(w_starts_fold(v, "italic")
                                       || w_starts_fold(v, "oblique"));
             break;
-        case P_FONT_FAMILY:
+        case P_FONT_FAMILY: {
+            const char *family = v;
+            while (css_space(*family) || *family == 39 || *family == 34) family++;
+            st->icon_font = w_starts_fold(family, "material icons") || w_starts_fold(family, "material symbols");
             st->mono = 0;
             for (const char *q = v; *q; q++)
                 if (w_lower(q[0]) == 'm' && w_lower(q[1]) == 'o'
                     && w_lower(q[2]) == 'n' && w_lower(q[3]) == 'o') { st->mono = 1; break; }
             break;
+        }
         case P_TEXT_ALIGN:
             if (w_starts_fold(v, "center")) st->align = A_CENTER;
             else if (w_starts_fold(v, "right")) st->align = A_RIGHT;
@@ -5272,21 +5277,18 @@ static inline int css_collect_pe(const csheet *s, const cindex *x, const ddoc *d
 
     const char *cl = dom_attr(d, el, "class");
     if (cl) {
-        char one[64];
+        /* Hash the complete token, exactly as css_index hashed the
+           decoded selector. Utility classes can include a whole grid. */
         int i = 0;
         while (cl[i]) {
             while (cl[i] == ' ' || cl[i] == '\t' || cl[i] == '\n'
                    || cl[i] == '\r') i++;
             if (!cl[i]) break;
-            int w = 0;
+            int start = i;
             while (cl[i] && cl[i] != ' ' && cl[i] != '\t' && cl[i] != '\n'
-                   && cl[i] != '\r') {
-                if (w < 63) one[w++] = cl[i];
-                i++;
-            }
-            one[w] = 0;
-            if (w) css_collect_chain(s, x, d, el, keys[css_hash(one)],
-                                     m, anc, hits, &n, pe);
+                   && cl[i] != '\r') i++;
+            unsigned key = css_key_cls(cl + start, i - start) & (CSS_BUCKETS - 1);
+            css_collect_chain(s, x, d, el, keys[key], m, anc, hits, &n, pe);
         }
     }
 

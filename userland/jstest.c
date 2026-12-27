@@ -1551,6 +1551,14 @@ int main(void) {
            "[/\\s/.test('\\u2003'), /\\S/.test('\\u2003'), /\\W/.test('\\u00e9'), /\\p{L}+/u.exec('h\\u00e9llo w')[0] === 'h\\u00e9llo',"
            " /\\uD83D\\uDE00/.test('\\ud83d\\ude00'), /[\\x80-\\xff]/.test(atob('gA==')), /[\\x80-\\xbf]/.test('\\u00e9')].join()",
            "true,false,true,true,true,true,false");
+    expect("typed constructors copy large offset views, keep float bits and convert signed lanes",
+           "(function(){var src=new Uint8Array(1300000);src[1]=3;src[1299998]=99;"
+           "var view=src.subarray(1,1299999);Object.defineProperty(view, Symbol.iterator, {get:function(){throw 1}});"
+           "var dst=new Uint8Array(view);src[1]=0;"
+           "var raw=new Uint32Array([1,2143289359,3]),f=new Float32Array(raw.buffer,4,1);"
+           "return [dst.length,dst[0],dst[dst.length-1],new Uint32Array(new Float32Array(f).buffer)[0],"
+           "new Uint16Array(new Int8Array([-1,42]))[0]].join()})()",
+           "1299998,3,99,2143289359,65535");
     /* FormatJS's message parser reads Pattern_Syntax and Pattern_White_Space,
        and a page that loaded it (Yahoo's) stopped on the class; the space
        separators (Zs) had been all of White_Space, a tab and a new line too. */

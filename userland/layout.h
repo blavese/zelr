@@ -762,6 +762,20 @@ static inline void lay_ink(lctx *L, litem *it, const cstyle *st, const char *s, 
 static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
                             int *y, int face) {
     if (n <= 0) return;
+    /* Allow long runs without spaces to fit a narrow card even when
+       the card is far from the viewport edge. Keep nowrap intact. */
+    int unspaced=0;
+    if (!L->measuring && n>=6) {
+        for (int at=0;at<n;) {
+            unsigned cp;
+            at+=wt_next(s+at,n-at,&cp);
+            if ((cp>=0xe01 && cp<=0xe5b) || (cp>=0x3041 && cp<=0x30ff) ||
+                (cp>=0x3400 && cp<=0x9fff) || (cp>=0xff66 && cp<=0xff9f)) {
+                unspaced=1;
+                break;
+            }
+        }
+    }
     char folded[256];
     int nf = n < (int)sizeof(folded) - 8 ? lay_fold(s, n, folded, (int)sizeof(folded)) : 0;
     if (nf) { s = folded; n = nf; }
@@ -801,7 +815,7 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
        it would cover a float or the next table cell. Measurements see whole words. */
     if (!L->measuring && L->pen == L->line_left && w > L->line_width && L->line_width > 0 && n > 1
         && st->white != WS_NOWRAP && st->white != WS_PRE
-        && (st->wbreak || L->cell_depth || L->line_width < L->cont_width
+        && (unspaced || st->wbreak || L->cell_depth || L->line_width < L->cont_width
             || (css_view_w > 0 && L->pen + w > css_view_w))) {
         /* Consume complete characters in one pass. Recursing on the rest
            of a long URL used to remeasure each suffix and exhaust the stack. */
@@ -810,7 +824,7 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
             unsigned cp;
             int bytes = wt_next(s+k,n-k,&cp);
             int step = wt_advance(tface_of(face),cp) + st->lspace;
-            if (k > start && used + step > L->line_width) {
+            if (k > start && used + step > L->line_width && !wth_mark(cp)) {
                 lay_word(L, s+start, k-start, st, y, face);
                 int left = L->cont_left, width = L->cont_width, al = L->align;
                 lay_line_end(L, y);
@@ -903,9 +917,41 @@ static void lay_balance(ldoc *o, int first, int left, int width, int align) {
     }
 }
 
+/* Some font families use one named ligature per control. Resolve only
+   whole names in icon runs. Both measurement and painting see the same
+   symbol, while scripts still read the original text. */
+static unsigned lay_icon(const char *s) {
+    static const struct { const char *name; unsigned cp; } names[] = {
+        {"menu",0x2630},{"menu_open",0x2630},{"close",0x2715},{"cancel",0x2715},
+        {"search",0x2315},{"brightness_6",0x25d0},{"contrast",0x25d0},
+        {"expand_more",0x2304},{"expand_less",0x2303},{"keyboard_arrow_down",0x2304},
+        {"keyboard_arrow_up",0x2303},{"keyboard_arrow_left",0x2039},{"keyboard_arrow_right",0x203a},
+        {"chevron_left",0x2039},{"chevron_right",0x203a},{"navigate_next",0x203a},
+        {"arrow_drop_down",0x25be},{"arrow_drop_up",0x25b4},{"arrow_back",0x2190},
+        {"arrow_forward",0x2192},{"arrow_downward",0x2193},{"arrow_upward",0x2191},
+        {"open_in_new",0x2197},{"north_east",0x2197},{"play_arrow",0x25b6},
+        {"check",0x2713},{"done",0x2713},{"favorite",0x2665},{"star",0x2605},
+        {"add",'+'},{"remove",0x2212},{"more_horiz",0x2026},{"more_vert",0x22ee}
+    };
+    while (lay_space(*s)) s++;
+    int n=0;
+    while (s[n] && !lay_space(s[n])) if (++n>24) return 0;
+    const char *end=s+n;
+    while (lay_space(*end)) end++;
+    if (*end) return 0;
+    for (unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++)
+        if (css_named(s,n,names[i].name)) return names[i].cp;
+    return 0;
+}
+
 static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                                 int *y) {
     if (st->font_px <= 0) return;                 /* font-size: 0 */
+    char symbol[5];
+    if (st->icon_font) {
+        unsigned cp=lay_icon(s);
+        if (cp) { symbol[html_utf8(cp,symbol)]=0; s=symbol; }
+    }
     int face = face_pick(st->font_px, st->bold, st->mono);
     if (st->white == WS_PRE) {
         int i = 0;
@@ -1469,6 +1515,9 @@ static inline void lay_hints(lctx *L, int el, cstyle *st, int pct_of) {
         return;
     }
     int tag = d->nodes[el].tag;
+    if (dom_has_class(d,el,"material-icons",14) || dom_has_class(d,el,"material-symbols-outlined",25) ||
+        dom_has_class(d,el,"material-symbols-rounded",24) || dom_has_class(d,el,"material-symbols-sharp",22))
+        st->icon_font=1;
     u32 c;
     const char *v;
 
@@ -3631,7 +3680,10 @@ static void lay_flex_line(lctx *L, const cstyle *st, const int *kid, const int *
             int took = 0;
             for (int i = 0; i < n; i++) {
                 if (want[i] <= low[i]) continue;
-                int cut = (int)((long long)over * want[i] / give);
+                /* Carry rounding forward, so a row a pixel too wide
+                   can still fit without moving its last control outside. */
+                int cut = (int)((long long)(over-took) * want[i] / give);
+                give -= want[i];
                 if (cut > want[i] - low[i]) cut = want[i] - low[i];
                 want[i] -= cut;
                 took += cut;
@@ -3954,7 +4006,10 @@ static void lay_flex(lctx *L, int node, const cstyle *st, int cx, int cw,
             const cstyle *ps = lay_item_parent(L, st, par[i], cw, &pbuf);
             int w = lay_measure(L, kid[i], ps, cw > 0 ? cw : 2000, &h);
             if (w < 1) w = 1;
-            if (w > cw && cw > 0) w = cw;
+            /* During a minimum-width probe the container may be just
+               one pixel wide. Keep a nested row's intrinsic width here.
+               The real pass can still shrink each item to its floor. */
+            if (w > cw && cw > 0 && !L->measuring) w = cw;
 
             cstyle own;
             lay_style(L, kid[i], ps, &own, cw);
@@ -5684,7 +5739,8 @@ static void lay_block(lctx *L, int node, const cstyle *parent, int x,
         int fixed = probe.position == POS_FIXED;
         int cbx = fixed ? 0 : L->pos_x, cby = fixed ? 0 : L->pos_y;
         int cbw = fixed && css_view_w > 0 ? css_view_w : L->pos_w;
-        int aw = cbw > 16 ? cbw : avail;
+        int aw = cbw > 0 ? cbw : avail;
+        if (aw != avail) lay_style(L, node, parent, &probe, aw);
         /* With no width and not both sides given, as wide as what is in it,
            up to the room between where it starts and its box's far side, as
            a browser shrinks one to fit. It was as wide as the room: a label
@@ -6181,15 +6237,16 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
         }
     }
 
-    /* A positioned box is what its positioned descendants are measured
-       from. Saved and put back, because this is a walk and the box two
+    /* Absolute insets refer to the padding box, just inside the border.
+       The content origin would count the padding twice on a leading icon.
+       Saved and put back, because this is a walk and the box two
        levels up is still the right answer for the box after this one. */
     int held_x = L->pos_x, held_y = L->pos_y, held_w = L->pos_w, held_id = L->pos_id;
     int bots_at = L->nbots, rl_at = L->nrl, my_id = 0;
     if (st.position != POS_STATIC) {
-        L->pos_x = cx;
-        L->pos_y = box_top;
-        L->pos_w = cw;
+        L->pos_x = cx - st.pl;
+        L->pos_y = box_top + st.bt;
+        L->pos_w = box_w - st.bl - st.br;
         L->pos_id = my_id = ++L->pos_ids;
     }
 
@@ -6397,9 +6454,9 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
     if (st.position != POS_STATIC && L->nrl > rl_at) {
         int n_rl = L->nrl;
         int hx = L->pos_x, hy = L->pos_y, hw = L->pos_w, hid = L->pos_id, hrel = L->relaying;
-        L->pos_x = cx;
-        L->pos_y = box_top;
-        L->pos_w = cw;
+        L->pos_x = cx - st.pl;
+        L->pos_y = box_top + st.bt;
+        L->pos_w = box_w - st.bl - st.br;
         L->pos_id = my_id;
         cstyle tall;
         lay_cs(&tall, &st);

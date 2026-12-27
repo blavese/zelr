@@ -64,6 +64,75 @@ static u64 wc_leb(wc_decoder *r, int bits, int sign) {
     return 0;
 }
 static u32 wc_u(wc_decoder *r) { return (u32)wc_leb(r,32,0); }
+/* Read an entire vector at a section boundary. The output view can
+   start after a prefix of imported functions. Table indices are stored
+   one-based so that zero can still mean an empty or replaced slot. */
+static jval wc_indices(jctx *J, jval self, jval *a, int n) {
+    (void)self;
+    const u8 *src;
+    u32 size;
+    if (n!=4 || !tx_bytes_of(a[0],&src,&size) || size>2097152 ||
+        !js_is_obj(a[1]) || a[1].obj->kind!=JO_TYPED ||
+        a[2].t!=JS_NUM || a[3].t!=JS_NUM) return js_undef();
+    jtyped *out=a[1].obj->internal;
+    u32 limit=js_d_to_i32(a[2].num), bias=js_d_to_i32(a[3].num);
+    if (!out || out->type!=TA_U16 || out->len>16384 || limit>16384 || bias>1) return js_undef();
+    wc_decoder *r=malloc(sizeof(*r));
+    if (!r) { js_out_of_memory(J); return js_undef(); }
+    r->p=src; r->end=src+size; r->bad=0;
+    u8 *dst=ta_bytes(out->buf)+out->off;
+    for (u32 i=0;i<out->len;i++) {
+        u32 index=wc_u(r);
+        if (r->bad || index>=limit) { r->bad=1; break; }
+        index+=bias;
+        dst[2*i]=(u8)index;
+        dst[2*i+1]=(u8)(index>>8);
+    }
+    jval result=r->bad?js_undef():js_num(r->p-src);
+    free(r);
+    return result;
+}
+
+/* A compiled program commonly carries hundreds of constant data records.
+   Recognize the complete form or leave it to the full section reader.
+   Recheck all ranges before writing even one byte of an imported memory. */
+static jval wc_data(jctx *J, jval self, jval *a, int n) {
+    (void)self;
+    const u8 *src;
+    u32 size;
+    if ((n!=2 && n!=3) || !tx_bytes_of(a[0],&src,&size) || size>2097152 ||
+        a[1].t!=JS_NUM) return js_bool(0);
+    u32 count=js_d_to_i32(a[1].num), capacity=0;
+    if (count>1024) return js_bool(0);
+    u8 *dst=0;
+    if (n==3) {
+        if (!js_is_obj(a[2]) || a[2].obj->kind!=JO_BUFFER) return js_bool(0);
+        dst=ta_bytes(a[2].obj); capacity=ta_buflen(a[2].obj);
+        if (!dst || ((u64)dst+capacity>(u64)src && (u64)src+size>(u64)dst)) return js_bool(0);
+    }
+    wc_decoder *r=malloc(sizeof(*r));
+    if (!r) { js_out_of_memory(J); return js_bool(0); }
+    int ok=1;
+    for (int pass=0;ok && pass<=(dst!=0);pass++) {
+        r->p=src; r->end=src+size; r->bad=0;
+        for (u32 i=0;i<count;i++) {
+            u32 mode=wc_u(r);
+            if ((mode!=0 && (mode!=2 || wc_u(r)!=0)) || wc_byte(r)!=65) { ok=0; break; }
+            u32 off=(u32)wc_leb(r,32,1);
+            if (wc_byte(r)!=11) { ok=0; break; }
+            u32 len=wc_u(r);
+            if (r->bad || len>(u32)(r->end-r->p) || (dst && (u64)off+len>capacity)) {
+                ok=0; break;
+            }
+            if (pass && len) memcpy(dst+off,r->p,len);
+            r->p+=len;
+        }
+        if (r->p!=r->end) ok=0;
+    }
+    free(r);
+    return js_bool(ok);
+}
+
 static int wc_type(u32 t) { return t>=WC_V && t<=WC_I; }
 static void wc_push(wc_decoder *r, u8 type) {
     if (r->sp>=WC_VALUES) r->bad=1;

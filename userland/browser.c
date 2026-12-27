@@ -4174,6 +4174,11 @@ static void base_take(void) {
     }
 }
 
+/* Only an explicit foreground navigation may publish a loading frame.
+   A background tab or a cached page must never paint over the active one. */
+static int loading_frame;
+static void first_paint(int width);
+
 static void build_document(const char *html, int len, int width, int want_sheets,
                            int *fetched, int *skipped, int started, int received) {
     /* Before the tree it is bound to is taken apart under it. */
@@ -4284,6 +4289,14 @@ static void build_document(const char *html, int len, int width, int want_sheets
         jsdom_sheet_text_with(sheet_text_for_script);
         styles_live = want_sheets;
         links_report();
+        if (loading_frame && want_sheets && !theater && doc.count>100) {
+            int scripts=0;
+            for (int i=0;i<doc.count;i++)
+                if (doc.nodes[i].kind==DN_ELEMENT && doc.nodes[i].tag==T_SCRIPT && ++scripts==4) {
+                    first_paint(width);
+                    break;
+                }
+        }
         scripts_ran = jsdom_scripts(script_err, (int)sizeof(script_err));
         ahead_drop();
         jsdom_loaded();
@@ -6714,6 +6727,39 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             rect(s, x, sy + it->h / 2, it->w, 1, col);
     }
 }
+
+/* Paint the styled document while the parser still has scripts to run.
+   Use the landed URL after redirects. Never show content that needs the
+   hidden-page fallback before its scripts have had a chance to run. */
+static void first_paint(int width) {
+    int win=browser_win;
+    if (win<0 || here.secure==URL_FILE) return;
+    hover_node=-1; hover_n=0;
+    find_item=-1;
+    relayout(width);
+    if (page_unhidden || !lay_words(&page)) return;
+    int ww=win_width(win), wh=win_height(win);
+    int vw=ww-6-UI_SCROLL_W, y=TOOLBAR_H+5, vh=wh-y-UI_ROW-5;
+    u32 *px=win_surface(win);
+    if (!px || vw!=width+2*UI_PAD || vh<36) return;
+    surface s={px,ww,wh}, area={px+(u32)y*ww,ww,vh};
+    ui_theme theme=ui_load_theme();
+    fill(&s,theme.bg);
+    ui_toolbar(&s,&theme,ww,TOOLBAR_H);
+    char url[URL_TEXT];
+    url_text(&here,url,sizeof(url));
+    ui_label(&s,&theme,UI_PAD,TOOLBAR_H-UI_ROW+4,url);
+    fill(&area,page.has_canvas?page.canvas:0xffffff);
+    int old=scroll;
+    scroll=0;
+    sel_lo=sel_hi=-1;
+    lay_scroll_boxes(&page,0,vh);
+    draw_page(&area,3+UI_PAD,0,vw,vh);
+    scroll=old;
+    ui_label(&s,&theme,UI_PAD,wh-UI_ROW,"Loading scripts...");
+    win_commit(win);
+}
+
 
 /* --- the window ----------------------------------------------------------- */
 
@@ -9700,7 +9746,9 @@ int main(int argc, char **argv) {
             }
 
             int restore = hist_at >= 0 ? hist[hist_at].scroll : 0;
+            loading_frame = !restore && (w_starts_fold(address, "https://") || w_starts_fold(address, "http://"));
             load(address, view_w - UI_PAD * 2, 0);
+            loading_frame = 0;
             if (restore > 0) {
                 int max_scroll = page.height - view_h;
                 scroll = max_scroll <= 0 ? 0 : restore < max_scroll ? restore : max_scroll;

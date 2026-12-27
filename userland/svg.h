@@ -26,17 +26,12 @@
  *     shorter spelling
  *   transforms: translate, scale, rotate, matrix, nested
  *   viewBox, so a drawing meant for one size lands at another
- *   fill and stroke, in any colour spelling the style sheet understands,
- *     with both winding rules
+ *   fill and stroke, including simple embedded class rules, with both
+ *     winding rules and local linear gradients on fills
  *
- * What is not, and is skipped rather than approximated: gradients, filters,
- * clipping, masks, patterns, and text. Each of those is a renderer of its
- * own — text alone means the font machinery, laid out along a path — and a
- * logo drawn with the shapes above and a flat fill is the overwhelming
- * majority of what a page actually carries. A gradient fill comes out a flat
- * middle grey rather than as nothing, because a shape in roughly the right
- * place is closer than a hole; the shapes inside a clip path or a mask are
- * not drawn at all.
+ * Filters, clipping, masks and text remain unsupported. A radial gradient
+ * or pattern uses a grey fallback. Shapes inside a clip path or mask do
+ * not contribute to the drawing.
  *
  * Curves are flattened to lines before anything is drawn. Filling is a
  * scanline: for every row, where does the outline cross it, and what is
@@ -389,6 +384,7 @@ static inline void sv_path_data(svpath *path, svmat m, const char *d) {
 typedef struct {
     u8 *rgb, *coverage;
     int w, h;
+    float vw, vh;
 } svcanvas;
 
 static inline void sv_span(float *cov, int w, float x0, float x1) {
@@ -513,23 +509,23 @@ static inline void sv_cover(int w, int h, const svpt *pts, int n, const int *sta
 
 typedef struct { svcanvas *cv; int r, g, b; float alpha; } sv_flat;
 
+static inline void sv_blend(svcanvas *cv, int at, float a, float r, float g, float b) {
+    if (!(a > 0.002f)) return;
+    if (a > 1) a = 1;
+    if (cv->coverage) {
+        u8 *opacity = cv->coverage + at;
+        *opacity = (u8)(*opacity + (255 - *opacity) * a);
+    }
+    u8 *px = cv->rgb + at * 3;
+    px[0] = (u8)(px[0] + (r - px[0]) * a);
+    px[1] = (u8)(px[1] + (g - px[1]) * a);
+    px[2] = (u8)(px[2] + (b - px[2]) * a);
+}
+
 static inline void sv_flat_row(void *ctx, int y, const float *cov, int x0, int x1) {
     const sv_flat *f = (const sv_flat *)ctx;
-    for (int x = x0; x < x1; x++) {
-        float a = cov[x] * f->alpha;
-        if (a <= 0.002f) continue;
-        if (a > 1) a = 1;
-
-        int at = y * f->cv->w + x;
-        if (f->cv->coverage) {
-            u8 *opacity = f->cv->coverage + at;
-            *opacity = (u8)(*opacity + (255 - *opacity) * a);
-        }
-        u8 *px = f->cv->rgb + at * 3;
-        px[0] = (u8)(px[0] + (f->r - px[0]) * a);
-        px[1] = (u8)(px[1] + (f->g - px[1]) * a);
-        px[2] = (u8)(px[2] + (f->b - px[2]) * a);
-    }
+    for (int x = x0; x < x1; x++)
+        sv_blend(f->cv, y*f->cv->w+x, cov[x]*f->alpha, f->r, f->g, f->b);
 }
 
 static inline void sv_fill_pts(svcanvas *cv, const svpt *pts, int n,
@@ -599,33 +595,81 @@ static inline void sv_stroke(svcanvas *cv, const svpath *path, u32 colour,
  * it recognises.
  */
 
-/* A property as this element says it, in an attribute or in its style
-   attribute -- where a drawing program is at least as likely to have put
-   it -- or 0 when it says nothing about it. */
-static inline const char *sv_said(const ddoc *d, int el, const char *name) {
-    const char *v = dom_attr(d, el, name);
-    if (v && *v) return v;
+/* Drawings exported from editors often keep their palette in a style
+   element under defs. Collect simple class rules once per drawing. Keep
+   this separate from the page sheet, including when drawing an image in
+   a canvas. Unsupported selectors must never become global rules. */
+typedef struct { const char *name, *body; int len; } sv_class_rule;
+static sv_class_rule sv_rules[128];
+static int sv_nrules;
+static int sv_ramps[128], sv_nramps;
 
-    const char *st = dom_attr(d, el, "style");
-    if (!st) return 0;
-    int nlen = 0;
-    while (name[nlen]) nlen++;
-    for (const char *q = st; *q; q++) {
-        if (w_lower(*q) != w_lower(name[0])) continue;
-        /* The start of a declaration, not the middle of another name:
-           "stroke-width" must not be found inside "fill-stroke-width". */
-        if (q > st && q[-1] != ';' && !sv_space(q[-1])) continue;
-        int i = 0;
-        while (i < nlen && q[i] && w_lower(q[i]) == w_lower(name[i])) i++;
-        if (i != nlen) continue;
-        const char *r = q + nlen;
-        while (*r == ' ') r++;
-        if (*r != ':') continue;
-        r++;
-        while (*r == ' ') r++;
-        return *r ? r : 0;
+static inline void sv_styles(const ddoc *d, int root) {
+    static char sheet[16384];
+    int used = 0;
+    sv_nrules = sv_nramps = 0;
+    for (int el = root; el >= 0; el = dom_next(d, el, root)) {
+        if (d->nodes[el].kind != DN_ELEMENT) continue;
+        if (sv_nramps < 128 && dom_other_is(d, el, "lineargradient"))
+            sv_ramps[sv_nramps++] = el;
+        if (d->nodes[el].tag != T_STYLE || used >= (int)sizeof(sheet)-1 || sv_nrules >= 128)
+            continue;
+        char *p = sheet + used;
+        int n = dom_text_content(d, el, p, sizeof(sheet)-used);
+        used += n+1;
+        for (int i = 0; i < n && sv_nrules < 128; ) {
+            i = css_skip(p, n, i);
+            int open = css_list_end(p, n, i, '{');
+            if (open == n || p[open] != '{') break;
+            int close = css_list_end(p, n, open+1, '}');
+            if (close == n || p[close] != '}' || css_list_end(p, close, open+1, '{') != close) break;
+            p[close] = 0;
+            while (i < open && sv_nrules < 128) {
+                int end = css_list_end(p, open, i, ',');
+                int start = css_skip(p, end, i);
+                if (start < end && p[start] == '.') {
+                    int k = ++start;
+                    while (k < end && css_ident(p[k])) k++;
+                    if (k > start && css_skip(p, end, k) == end)
+                        sv_rules[sv_nrules++] = (sv_class_rule){p+start, p+open+1, k-start};
+                }
+                i = end+1;
+            }
+            i = close+1;
+        }
     }
-    return 0;
+}
+
+static inline const char *sv_decl(const char *st, const char *name) {
+    if (!st) return 0;
+    const char *v = 0;
+    int n = w_len(st);
+    for (int i = 0; i < n; ) {
+        i = css_skip(st, n, i);
+        int end = css_list_end(st, n, i, ';'), k = i;
+        while (k < end && css_ident(st[k])) k++;
+        if (css_named(st+i, k-i, name)) {
+            k = css_skip(st, end, k);
+            if (k < end && st[k] == ':' && (k = css_skip(st, end, k+1)) < end)
+                v = st+k;
+        }
+        i = end+1;
+    }
+    return v;
+}
+
+static inline const char *sv_said(const ddoc *d, int el, const char *name) {
+    const char *v = sv_decl(dom_attr(d, el, "style"), name);
+    if (v) return v;
+    if (sv_nrules && dom_attr(d, el, "class")) {
+        for (int i = sv_nrules-1; i >= 0; i--) {
+            const sv_class_rule *r = &sv_rules[i];
+            if (dom_has_class(d, el, r->name, r->len) && (v = sv_decl(r->body, name)))
+                return v;
+        }
+    }
+    v = dom_attr(d, el, name);
+    return v && *v ? v : 0;
 }
 
 /* The way fill and stroke and their kin are inherited: from the nearest of
@@ -694,13 +738,19 @@ static inline int sv_paint_value(const char *v, u32 *out) {
        whatever was under it. */
     if (w_starts_fold(v, "transparent")) return 0;
 
-    /* A gradient or a pattern is a reference to something this does not
-       draw. Rather than leaving a hole where the shape was, it is filled
-       flat in a middle grey: a shape in roughly the wrong colour reads as
-       part of the drawing, and a hole reads as a broken page. */
+    /* Fallback for unsupported paint servers. */
     if (w_starts_fold(v, "url(")) { *out = 0x9A9A9A; return 1; }
 
-    return css_color(v, out) ? 1 : 0;
+    /* Named colours in a list of declarations must end before the
+       semicolon or the whitespace preceding it. */
+    char token[256];
+    int n = 0;
+    while (n < 255 && v[n] && v[n] != ';') n++;
+    if (v[n] && v[n] != ';') return 0;
+    while (n && css_space(v[n-1])) n--;
+    memcpy(token, v, n);
+    token[n] = 0;
+    return css_color(token, out);
 }
 
 /* Elements whose contents are there to be referred to, not drawn where they
@@ -745,9 +795,7 @@ static inline svmat sv_viewport(const ddoc *d, int el, svmat parent) {
     return sv_mul(m, fit);
 }
 
-static inline svmat sv_transform(const ddoc *d, int el, svmat parent) {
-    if (w_same_fold(dom_tag_name(d, el), "svg")) parent = sv_viewport(d, el, parent);
-    const char *v = dom_attr(d, el, "transform");
+static inline svmat sv_transform_list(const char *v, svmat parent) {
     if (!v || !*v) return parent;
 
     svmat m = parent;
@@ -761,11 +809,12 @@ static inline svmat sv_transform(const ddoc *d, int el, svmat parent) {
         if (!*p) break;
         p++;
 
-        float a[6];
+        float a[6] = {0};
         int n = 0;
         while (n < 6 && sv_more(p)) a[n++] = sv_number(&p);
 
         svmat t = sv_identity();
+        if (!n) break;
         if (w_starts_fold(name, "translate")) {
             t.e = a[0];
             t.f = n > 1 ? a[1] : 0;
@@ -780,6 +829,7 @@ static inline svmat sv_transform(const ddoc *d, int el, svmat parent) {
                series again. Reduced into a turn first, because the series
                is only quick near zero. */
             float deg = a[0];
+            if (!(deg >= -360000 && deg <= 360000)) break;
             while (deg > 180) deg -= 360;
             while (deg < -180) deg += 360;
             float r = deg * 3.14159265358979f / 180.0f;
@@ -810,6 +860,11 @@ static inline svmat sv_transform(const ddoc *d, int el, svmat parent) {
         if (*p) p++;
     }
     return m;
+}
+
+static inline svmat sv_transform(const ddoc *d, int el, svmat parent) {
+    if (w_same_fold(dom_tag_name(d, el), "svg")) parent = sv_viewport(d, el, parent);
+    return sv_transform_list(dom_attr(d, el, "transform"), parent);
 }
 
 /* One shape, whichever kind it is, as a path. */
@@ -918,6 +973,126 @@ static inline int sv_shape(const ddoc *d, int el, svmat m, svpath *path) {
     return 0;
 }
 
+/* Linear gradients use the same coverage and compositing as solid ink.
+   Transform the pixel back to gradient coordinates before projection.
+   Projecting the endpoints in screen space distorts a diagonal on a
+   non-square box. Only follow local references in this drawing. */
+typedef struct { float at, r, g, b, a; } sv_stop;
+typedef struct {
+    svcanvas *cv;
+    float dx, dy, start;
+    sv_stop stop[32];
+    int count;
+} sv_ramp;
+
+static inline void sv_ramp_row(void *ctx, int y, const float *cov, int x0, int x1) {
+    const sv_ramp *g = ctx;
+    float start = g->start + y*g->dy;
+    for (int x = x0; x < x1; x++) {
+        if (cov[x] <= 0) continue;
+        float pos = start + x*g->dx;
+        int k = 0;
+        while (k < g->count && g->stop[k].at <= pos) k++;
+        const sv_stop *a = &g->stop[k ? k-1 : 0], *b = k < g->count ? &g->stop[k] : a;
+        float t = a == b ? 0 : (pos - a->at)/(b->at - a->at);
+        sv_blend(g->cv, y*g->cv->w+x, cov[x]*(a->a+t*(b->a-a->a)),
+                 a->r+t*(b->r-a->r), a->g+t*(b->g-a->g), a->b+t*(b->b-a->b));
+    }
+}
+
+static inline int sv_ramp_id(const ddoc *d, const char *id, int n) {
+    if (n <= 0 || n > 255) return -1;
+    for (int i = 0; i < sv_nramps; i++) {
+        const char *v = dom_attr(d, sv_ramps[i], "id");
+        if (!v) continue;
+        int j = 0;
+        while (j < n && v[j] && id[j] == v[j]) j++;
+        if (j == n && !v[j]) return sv_ramps[i];
+    }
+    return -1;
+}
+
+static inline float sv_units(const char *v, float scale, float fallback) {
+    if (!v) return fallback;
+    float n = sv_number(&v);
+    if (!(n >= -1e8f && n <= 1e8f)) return fallback;
+    return *v == '%' ? .01f*n*scale : n;
+}
+
+static inline int sv_inverse(svmat m, svmat *out) {
+    float det = m.a*m.d-m.b*m.c;
+    if (!(det > 1e-12f || det < -1e-12f)) return 0;
+    *out = (svmat){m.d/det, -m.b/det, -m.c/det, m.a/det,
+                   (m.c*m.f-m.d*m.e)/det, (m.b*m.e-m.a*m.f)/det};
+    return 1;
+}
+
+static inline int sv_linear(const ddoc *d, const char *v, const svpath *path,
+                            svcanvas *cv, svmat m, int evenodd, float alpha) {
+    if (!sv_nramps || !v || !w_starts_fold(v, "url(")) return 0;
+    v += 4;
+    while (css_space(*v)) v++;
+    char quote = *v == '"' || *v == '\'' ? *v++ : 0;
+    if (*v++ != '#') return 0;
+    int n = 0;
+    while (v[n] && (quote ? v[n] != quote : v[n] != ')' && !css_space(v[n]))) n++;
+    int el = sv_ramp_id(d, v, n);
+    if (quote && v[n++] != quote) return 0;
+    while (css_space(v[n])) n++;
+    if (v[n] != ')') return 0;
+    const char *keys[] = {"x1","y1","x2","y2","gradientUnits","gradientTransform","spreadMethod"};
+    const char *attr[7] = {0};
+    sv_ramp g;
+    g.cv = cv; g.count = 0;
+    for (int level = 0; el >= 0 && level < 8; level++) {
+        for (int k = 0; k < 7; k++)
+            if (!attr[k]) attr[k] = dom_attr_fold(d, el, keys[k]);
+        if (!g.count) for (int st = d->nodes[el].first; st >= 0; st = d->nodes[st].next) {
+            if (d->nodes[st].kind != DN_ELEMENT || !dom_other_is(d, st, "stop")) continue;
+            if (g.count == 32) return 0;
+            float off = sv_units(dom_attr(d, st, "offset"), 1, 0);
+            float lo = g.count ? g.stop[g.count-1].at : 0;
+            off = off < lo ? lo : off > 1 ? 1 : off;
+            u32 rgb = 0;
+            float a = sv_units(sv_said(d, st, "stop-opacity"), 1, 1);
+            const char *paint = sv_said(d, st, "stop-color");
+            if (paint && !sv_paint_value(paint, &rgb)) a = 0;
+            a = a < 0 ? 0 : a > 1 ? 1 : a;
+            g.stop[g.count++] = (sv_stop){off, rgb>>16, (rgb>>8)&255, rgb&255, a*alpha};
+        }
+        const char *href = dom_attr(d, el, "href");
+        if (!href) href = dom_attr(d, el, "xlink:href");
+        if (!href || href[0] != '#') break;
+        el = sv_ramp_id(d, href+1, w_len(href+1));
+    }
+    if (!g.count || (attr[6] && !w_same_fold(attr[6], "pad"))) return 0;
+    svmat inv;
+    int user = attr[4] && w_same_fold(attr[4], "userSpaceOnUse");
+    if (!user) {
+        if (!path->n || !sv_inverse(m, &inv)) return 0;
+        svpt a = sv_apply(inv, path->pts[0].x, path->pts[0].y), b = a;
+        for (int i = 1; i < path->n; i++) {
+            svpt p = sv_apply(inv, path->pts[i].x, path->pts[i].y);
+            if (p.x < a.x) a.x = p.x;
+            if (p.y < a.y) a.y = p.y;
+            if (p.x > b.x) b.x = p.x;
+            if (p.y > b.y) b.y = p.y;
+        }
+        m = sv_mul(m, (svmat){b.x-a.x,0,0,b.y-a.y,a.x,a.y});
+    }
+    if (!sv_inverse(sv_transform_list(attr[5], m), &inv)) return 0;
+    float w = user ? cv->vw : 1, h = user ? cv->vh : 1;
+    float x = sv_units(attr[0], w, 0), y = sv_units(attr[1], h, 0);
+    float dx = sv_units(attr[2], w, w)-x, dy = sv_units(attr[3], h, 0)-y;
+    float len = dx*dx+dy*dy;
+    svpt origin = sv_apply(inv, .5f, .5f);
+    g.dx = len ? (inv.a*dx+inv.b*dy)/len : 0;
+    g.dy = len ? (inv.c*dx+inv.d*dy)/len : 0;
+    g.start = len ? ((origin.x-x)*dx+(origin.y-y)*dy)/len : 1;
+    sv_cover(cv->w, cv->h, path->pts, path->n, path->start, path->nsub, evenodd, sv_ramp_row, &g);
+    return 1;
+}
+
 /* One shape filled and stroked as it and what it sits in say: how many
    times it painted. */
 static inline int sv_paint(const ddoc *doc, int el, int root, const svpath *path, svcanvas *cv, svmat m) {
@@ -950,7 +1125,8 @@ static inline int sv_paint(const ddoc *doc, int el, int root, const svpath *path
     if (has_fill && fo > 0.004f) {
         const char *rule = sv_inherit(doc, el, root, "fill-rule");
         int evenodd = rule && w_starts_fold(rule, "evenodd");
-        sv_fill(cv, path, fill, evenodd, fo);
+        if (!sv_linear(doc, fv, path, cv, m, evenodd, fo))
+            sv_fill(cv, path, fill, evenodd, fo);
         drawn++;
     }
 
@@ -1048,6 +1224,7 @@ static inline int svg_render_tree_alpha(const ddoc *doc, int root, int want_w, i
     out->w = out->h = 0;
     out->rgb = 0;
     sv_ink = ink;
+    sv_styles(doc, root);
 
     /* What the drawing thinks its own coordinates are. */
     float vx = 0, vy = 0, vw = 0, vh = 0;
@@ -1078,7 +1255,7 @@ static inline int svg_render_tree_alpha(const ddoc *doc, int root, int want_w, i
     }
 
     svcanvas cv;
-    cv.rgb = rgb; cv.w = w; cv.h = h;
+    cv.rgb = rgb; cv.w = w; cv.h = h; cv.vw = vw; cv.vh = vh;
     cv.coverage = alpha ? (u8 *)calloc((u32)(w*h)) : 0;
     if (alpha && !cv.coverage) { free(rgb); return SVG_TOO_BIG; }
 

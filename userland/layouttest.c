@@ -874,8 +874,30 @@ int main(void) {
         lay("<body>&#x304b;&#x3099; &#x30cf;&#x309a; &#x65e5;&#x672c;&#x8a9e;</body>",600);
         ok("voiced and half-voiced kana combine and Japanese text survives folding",
            word("\xe3\x81\x8c") && word("\xe3\x83\x91") && word("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"));
+        lay("<body>&#xff8c;&#xff9e;&#xff97;&#xff73;&#xff7b;&#xff9e; &#x691c;&#x7d22; &#x7de8;&#x96c6;</body>",600);
+        ok("halfwidth voiced kana and Japanese search and edit labels",
+           word("\xe3\x83\x96\xe3\x83\xa9\xe3\x82\xa6\xe3\x82\xb6") && word("\xe6\xa4\x9c\xe7\xb4\xa2") && word("\xe7\xb7\xa8\xe9\x9b\x86"));
+        lay("<style>.ic{font-family:'Material Symbols Rounded'}.menu:before{font-family:'Material Icons';content:'keyboard_arrow_down'}</style>"
+            "<span class=ic>menu</span> <span class=menu></span> <span>menu</span> <span class=ic>regular</span>",500);
+        ok("icon ligatures stay inside their own font and preserve ordinary labels",
+           word("\xe2\x98\xb0") && word("\xe2\x8c\x84") && word("menu") && word("regular"));
+        int thai=0, missing=0;
+        for (unsigned cp=0xe01;cp<=0xe5b;cp++) {
+            if (cp>0xe3a && cp<0xe3f) continue;
+            const u8 *mask;
+            const face_glyph *g=wt_glyph(font,cp,&mask);
+            int ink=0;
+            for (int i=0;i<g->w*g->h;i++) ink+=mask[i]!=0;
+            if (!ink || (g->advance==0)!=wth_mark(cp)) missing++;
+            thai++;
+        }
+        okn("Thai letters and digits have ink and combining marks use no advance",thai==87 && !missing,missing);
+        lay("<style>body{margin:0}div{width:54px;font-size:16px}</style>"
+            "<div>&#x3042;&#x3044;&#x3046;&#x3048;&#x304a;&#x304b;</div>",600);
+        const litem *early=word("\xe3\x81\x82\xe3\x81\x84\xe3\x81\x86"), *late=word("\xe3\x81\x88\xe3\x81\x8a\xe3\x81\x8b");
+        ok("Japanese text breaks at the card edge before reaching the next column",early && late && late->y>early->y);
         int kana=0, blank=0;
-        for (unsigned cp=0x3001;cp<=0x91d1;cp++) {
+        for (unsigned cp=0x3001;cp<=0x9fff;cp++) {
             if (wk_index(cp)==-1) continue;
             const u8 *mask;
             const face_glyph *g=wt_glyph(font,cp,&mask);
@@ -1863,6 +1885,25 @@ int main(void) {
             ".g div{grid-column:2;background:#eeeeee}</style><div class=g><div id=a>mid</div></div>", 250);
         a = box_of(by_id("a"));
         okn("and no further than the room there is", a && a->w == 250, a ? a->w : -1);
+    }
+
+    /* A utility class longer than the old 63-byte lookup buffer sets
+       the grid columns. With a single column both rails occupied the
+       content row, placing the article below its footer. */
+    {
+        lay("<style>.g{display:grid;grid-template-columns:1fr;grid-template-rows:1fr 1px auto;"
+            "--gutter-width:30px;--breakpoint-wide:900px}.g div{background:#eeeeee}"
+            ".md\\:cols-\\[var\\(--gutter-width\\)_minmax\\(0\\,var\\(--breakpoint-wide\\)\\)_var\\(--gutter-width\\)\\]"
+            "{grid-template-columns:var(--gutter-width) minmax(0,var(--breakpoint-wide)) var(--gutter-width)}"
+            "#l{grid-column:1;grid-row:1/-1}#r{grid-column:3;grid-row:1/-1}"
+            "#f{grid-column:2;grid-row:3}</style>"
+            "<div class='g md:cols-[var(--gutter-width)_minmax(0,var(--breakpoint-wide))_var(--gutter-width)] other'>"
+            "<div id=l></div><div id=main>article</div><div id=r></div><div id=f>footer</div></div>",600);
+        const litem *article = box_of(by_id("main")), *foot = box_of(by_id("f"));
+        okn("a long escaped utility class keeps content between the grid rails",
+            article && article->x == 30 && article->w == 540, article ? article->w : -1);
+        ok("the footer follows the auto-placed article",
+           article && foot && foot->y >= article->y+article->h && foot->x == article->x);
     }
 
     /* --- an item that names its row ----------------------------------------------
@@ -3931,6 +3972,25 @@ int main(void) {
                     *wa = word("wwa"), *wz = word("wwz");
         ok("a row of boxes or words that may not break stays one row cut at a hidden side, and a scrolling one wraps",
            na && ne && ne->y == na->y && !nh && sa && sh && sh->y > sa->y && wa && !wz);
+    }
+    {
+        lay("<style>body{margin:0}.p{position:relative;border:3px solid red;padding:10px 16px 10px 48px;"
+            "width:136px;height:32px}.i,.r,.bar{position:absolute;background:#234;width:24px;height:18px;top:6px}"
+            ".i{left:12px}.r{right:4px}.bar{left:0;bottom:0;top:auto;width:50%;height:4px}</style>"
+            "<div class=p><div id=i class=i></div><div id=r class=r></div><div id=bar class=bar></div>Label</div>",600);
+        const litem *i=box_of(by_id("i")), *r=box_of(by_id("r")), *bar=box_of(by_id("bar")), *label=word("Label");
+        ok("a padded control reserves its padding for a positioned icon",i && i->x==15 && i->y==9 && label && label->x==51);
+        ok("right and percentage insets use the whole padding box",r && r->x==175 && bar && bar->x==3 && bar->w==100);
+    }
+    {
+        lay("<style>body{margin:0}.row{display:flex;width:166px}.items{display:flex}.items span{display:block;width:32px;"
+            "height:16px;min-width:32px;background:#abc}.field{width:100px;min-width:0;height:16px;background:#eee}"
+            ".end{width:20px;height:20px;background:#def;flex-shrink:0}</style>"
+            "<div class=row><div class=field></div><div class=items><span></span><span></span><span id=last></span></div>"
+            "<div class=end id=end></div></div>",400);
+        const litem *last=box_of(by_id("last")), *end=box_of(by_id("end"));
+        ok("nested flex controls keep their minimum room beside a shrinking field",
+           last && end && last->x+last->w<=end->x && end->x+end->w==166);
     }
     {
         /* A fixed box's box is the window: W3Schools' subject bar, fixed at

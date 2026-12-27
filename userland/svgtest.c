@@ -80,6 +80,43 @@ int main(void) {
         ok("an empty drawing gives back neither plane",rc == SVG_NOTHING_IN_IT && !p.rgb && !alpha);
     }
 
+    {
+        int rc = draw("<svg width='60' height='20'><defs><style>/* exported */"
+                      ".a,.b {fill:blue;fill-rule:evenodd}.a{fill:red}.other .c{fill:red}"
+                      "</style></defs><g class='x a'><rect width='15' height='20'/></g>"
+                      "<rect x='15' width='15' height='20' class='b' fill='red'/>"
+                      "<rect x='30' width='15' height='20' class='b' style='fill:blue; fill: red ;'/>"
+                      "<rect x='45' width='15' height='20' class='c'/></svg>",60,20);
+        ok("embedded class lists, source order and inherited paint",
+           rc==SVG_OK && isred(at(5,10)) && at(20,10)==0xff);
+        ok("inline paint wins and an unsupported selector stays inactive",
+           rc==SVG_OK && isred(at(35,10)) && at(50,10)==0);
+        picture_free(&p);
+        rc = draw("<svg width='80' height='20'><rect width='80' height='20' fill='url(#tone)'/>"
+                  "<defs><linearGradient id='tone'><stop stop-color='red'/>"
+                  "<stop offset='100%' stop-color='blue'/></linearGradient></defs></svg>",80,20);
+        ok("a gradient declared after the shape crosses its bounding box",
+           rc==SVG_OK && isred(at(5,10)) && (at(75,10)&255)>225
+           && (at(40,10)&255)>120 && (at(40,10)&255)<137);
+        picture_free(&p);
+        rc = draw("<svg width='40' height='20'><defs><style>.a{stop-color:red}</style>"
+                  "<linearGradient id='paint' gradientUnits='userSpaceOnUse' x2='20' "
+                  "gradientTransform='matrix(-1 0 0 1 40 0)'>"
+                  "<stop offset='0' class='a'/><stop offset='.5' class='a'/>"
+                  "<stop offset='.5' style='stop-color:blue;stop-opacity:0.5'/>"
+                  "</linearGradient><linearGradient id='linked' xlink:href='#paint'/></defs>"
+                  "<rect width='40' height='20' fill='url(&quot;#linked&quot;)'/></svg>",40,20);
+        ok("linked stops inherit a transform and retain a hard edge and transparency",
+           rc==SVG_OK && isred(at(30,8)) && at(29,8)==0x7f7fff && at(5,8)==0x7f7fff);
+        picture_free(&p);
+        rc = draw("<svg width='40' height='20'><linearGradient id='g' href='#g'/>"
+                  "<rect class='b' width='20' height='20'/>"
+                  "<rect x='20' width='20' height='20' fill='url(#g)'/></svg>",40,20);
+        ok("no style leakage between drawings and cyclic gradient links terminate",
+           rc==SVG_OK && at(5,8)==0 && at(30,8)==0x9a9a9a);
+        picture_free(&p);
+    }
+
     /* --- a rectangle, where it was put ------------------------------------- */
     {
         int rc = draw("<svg width='40' height='40'>"

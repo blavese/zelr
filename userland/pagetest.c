@@ -701,6 +701,19 @@ int main(void) {
     puts("a document, and a script on it\n");
 
     /* Small hand-encoded binaries exercise the page API without a toolchain. */
+    oks("WebAssembly checks compact type and table index vectors including invalid tail bytes",
+        titled("<script>var b=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,"
+               "4,4,1,112,0,1,9,7,1,0,65,0,11,1,0,10,6,1,4,0,65,7,11]);"
+               "var v=WebAssembly.validate,r=[v(b)];b[18]=1;r.push(v(b));b[18]=0;b[33]=1;"
+               "r.push(v(b));b[33]=128;r.push(v(b));document.title=r.join();</script>"),
+        "true,false,false,false");
+    oks("WebAssembly checks all constant data offsets before changing imported memory",
+        titled("<script>var W=WebAssembly,m=new W.Memory({initial:1}),v=new Uint8Array(m.buffer);"
+               "var b=new Uint8Array([0,97,115,109,1,0,0,0,2,8,1,1,97,1,98,2,0,1,"
+               "11,13,2,0,65,0,11,1,42,0,65,127,11,1,77]);v[0]=12;var r=[];"
+               "try{new W.Instance(new W.Module(b),{a:{b:m}})}catch(e){r.push(e.name)}"
+               "r.push(v[0]);b[29]=0;new W.Instance(new W.Module(b),{a:{b:m}});"
+               "r.push(v[0]);document.title=r.join();</script>"),"RuntimeError,12,77");
     oks("WebAssembly direct table entries invalidate on foreign replacement and clear",
         titled("<script>var W=WebAssembly;var e=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
                "0,0,1,6,1,96,1,127,1,127,3,3,2,0,0,4,4,1,112,0,2,7,9,2,1,116,1,0,1,102,0,1,9,7,1,0,65,0,11,1,"

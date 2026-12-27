@@ -169,16 +169,26 @@ static jval nat_ta_make(jctx *J, jval t, jval *a, int n) {
         }
         return js_from_obj(ta_make(J, type, so, (u32)off, (u32)len, proto));
     }
-    /* Anything else is copied: another typed array, an iterable, or
-       something with a length. */
+    /* Typed sources are already dense, including views with an offset.
+       Copy matching kinds bit-for-bit (including NaN payloads). A fresh
+       destination cannot alias the source even for converted elements. */
+    if (so->kind == JO_TYPED && so->internal) {
+        jtyped *from = so->internal;
+        jobj *buf = ta_new_buffer(J, 0, (double)from->len * sz);
+        if (!buf) return js_undef();
+        u8 *to = ta_bytes(buf);
+        if (from->type == type)
+            memcpy(to, ta_bytes(from->buf) + from->off, from->len * sz);
+        else for (u32 i = 0; i < from->len; i++)
+            ta_store(type, to + i * sz, js_ta_get(J, so, i).num);
+        return js_from_obj(ta_make(J, type, buf, 0, from->len, proto));
+    }
+    /* Iterable or array-like. */
     jargs A;
     js_args_init(&A);
     jval m = js_get(J, src, J->sym_iterator);
     if (J->sig != JS_OK) return js_undef();
-    if (so->kind == JO_TYPED) {
-        u32 len = js_ta_length(so);
-        for (u32 i = 0; i < len; i++) js_args_push(J, &A, js_ta_get(J, so, i));
-    } else if (js_callable(m)) {
+    if (js_callable(m)) {
         if (!js_iter_collect(J, src, &A)) { js_args_free(&A); return js_undef(); }
     } else {
         u32 len = js_len_of(J, src);
@@ -238,10 +248,12 @@ static jval nat_ta_set(jctx *J, jval t, jval *a, int n) {
         jtyped *s = (jtyped *)src.obj->internal, *d = (jtyped *)o->internal;
         if (s->type == d->type) {
             u32 bytes = len * TA_SIZE[d->type];
-            volatile u8 *to = ta_bytes(d->buf) + d->off + (u32)off * TA_SIZE[d->type];
-            const volatile u8 *from = ta_bytes(s->buf) + s->off;
-            if (to <= from) for (u32 i = 0; i < bytes; i++) to[i] = from[i];
-            else for (u32 i = bytes; i-- > 0; ) to[i] = from[i];
+            u8 *to = ta_bytes(d->buf) + d->off + (u32)off * TA_SIZE[d->type];
+            const u8 *from = ta_bytes(s->buf) + s->off;
+            if (d->buf != s->buf || to + bytes <= from || from + bytes <= to)
+                memcpy(to, from, bytes);
+            else if (to < from) for (u32 i = 0; i < bytes; i++) to[i] = from[i];
+            else if (to > from) for (u32 i = bytes; i-- > 0; ) to[i] = from[i];
             return js_undef();
         }
         double *tmp = (double *)malloc((u64)(len ? len : 1) * sizeof(double));

@@ -130,6 +130,18 @@ static inline unsigned wt_plain(unsigned cp) {
     }
     if (cp >= 0x1d7ce && cp <= 0x1d7ff) return '0' + (cp - 0x1d7ce) % 10;
     if (cp >= 0x24b6 && cp <= 0x24e9) return cp < 0x24d0 ? 'A'+cp-0x24b6 : 'a'+cp-0x24d0;
+    if (cp>=0xff61 && cp<=0xff9f) {
+        static const unsigned short kana[]={
+            0x3002,0x300c,0x300d,0x3001,0x30fb,0x30f2,0x30a1,0x30a3,0x30a5,
+            0x30a7,0x30a9,0x30e3,0x30e5,0x30e7,0x30c3,0x30fc,0x30a2,0x30a4,
+            0x30a6,0x30a8,0x30aa,0x30ab,0x30ad,0x30af,0x30b1,0x30b3,0x30b5,
+            0x30b7,0x30b9,0x30bb,0x30bd,0x30bf,0x30c1,0x30c4,0x30c6,0x30c8,
+            0x30ca,0x30cb,0x30cc,0x30cd,0x30ce,0x30cf,0x30d2,0x30d5,0x30d8,
+            0x30db,0x30de,0x30df,0x30e0,0x30e1,0x30e2,0x30e4,0x30e6,0x30e8,
+            0x30e9,0x30ea,0x30eb,0x30ec,0x30ed,0x30ef,0x30f3,0x3099,0x309a,
+        };
+        return kana[cp-0xff61];
+    }
     if (cp >= 0xff01 && cp <= 0xff5e) return cp - 0xfee0;
     if (cp >= 0x2100 && cp <= 0x214f) {
         switch (cp) {
@@ -254,15 +266,21 @@ static inline int wt_cyr_width(unsigned cp) {
 
 /* Advance in hundredths of an em. */
 static int wk_index(unsigned cp);
+static int wth_mark(unsigned cp);
+static int wth_width(unsigned cp);
 static unsigned wk_voice(unsigned cp, unsigned mark);
 
 static inline int wt_units(unsigned cp) {
+    if ((cp>=0xe01 && cp<=0xe3a) || (cp>=0xe3f && cp<=0xe5b)) return wth_width(cp);
     if (cp>=0x3000 && wk_index(cp)!=-1) return 100;
     if ((cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) return 100;
     if (we_kind(cp)) return 100;
     if (cp >= 0x386 && cp <= 0x3ce) return wt_greek_width(cp);
     if (wt_cyrillic(cp)) return wt_cyr_width(cp);
     switch (cp) {
+        case 0x2039: case 0x203a: return 43;
+        case 0x2303: case 0x2304: case 0x2315: case 0x25d0: case 0x22ee:
+        case 0x2318: case 0x2325: case 0x21e7: case 0x23ce: case 0x232b: return 87;
         case 0x2018: case 0x2019: case 0x201a: case 0xb7: return 26;
         case 0x201c: case 0x201d: case 0x201e: case 0xb0: return 42;
         case 0x2013: case 0x2022: case 0x25cf: case 0x25aa: return 50;
@@ -352,7 +370,7 @@ static inline int wt_prepare(const char *s, int n, char *out, int cap) {
         if (cp>=0x3041 && cp<=0x30fa && i<n) {
             unsigned mark;
             int k=wt_next(s+i,n-i,&mark);
-            unsigned combined=wk_voice(cp,mark);
+            unsigned combined=wk_voice(cp,wt_plain(mark));
             if (combined) { cp=combined; i+=k; }
         }
         /* Compose a modern L + V (+ T), or an LV followed by T. */
@@ -397,6 +415,7 @@ static inline int wt_invisible(unsigned cp) {
 }
 
 static inline int wt_advance(const face_t *f, unsigned cp) {
+    if (cp>=0xe31 && cp<=0xe4e && wth_mark(cp)) return 0;
     if (cp>=0x200b) {
         if (wt_invisible(cp)) return 0;
         if (wk_index(cp)!=-1 || we_kind(cp) || (cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) return f->size;
@@ -459,6 +478,7 @@ static void wt_stroke(wt_tile *t, int x0, int y0, int x1, int y1, int width) {
 
 #include "webhangul.h"
 #include "webkana.h"
+#include "webthai.h"
 
 static void wt_mark(wt_tile *t, int x, int y, int mark, int p) {
     switch (mark) {
@@ -643,6 +663,24 @@ static void wt_greek_draw(wt_tile *t, unsigned cp, int pen) {
 static void wt_symbol(wt_tile *t, unsigned cp, int p) {
     int cx = wt_units(cp)/2;
     switch (cp) {
+        case 0x2303: case 0x2304:
+            wh_path(t,cp==0x2303?"084088":"004880",16,50,54,28,p); break;
+        case 0x2039: case 0x203a:
+            wh_path(t,cp==0x2039?"800488":"008408",10,55,22,40,p); break;
+        case 0x2315:
+            wh_path(t,"205071735523030120 5588",9,70,69,68,p); break;
+        case 0x25d0:
+            wh_path(t,"206082866828060220 4048",10,71,66,66,p);
+            for (int y=11;y<=64;y+=4) wt_stroke(t,y<17||y>58?22:15,y,40,y,p);
+            break;
+        case 0x22ee:
+            for (int y=10;y<=60;y+=25) wt_stroke(t,cx,y,cx,y,p+5);
+            break;
+        case 0x2318: wh_path(t,"2262662622 222010011222 626070817262 262818071626 666878877666",10,70,68,65,p-1); break;
+        case 0x2325: wh_path(t,"01216888 5181 0828",8,65,70,62,p); break;
+        case 0x21e7: wh_path(t,"0440846468282404",10,72,66,72,p-1); break;
+        case 0x23ce: wh_path(t,"808404 200428",7,57,69,46,p); break;
+        case 0x232b: wh_path(t,"308088380430 4266 6246",6,61,75,51,p-1); break;
         case 0x2018: case 0x2019: case 0x201a:
         case 0x201c: case 0x201d: case 0x201e: {
             int y = cp == 0x201a || cp == 0x201e ? 5 : 65;
@@ -852,6 +890,7 @@ static const face_glyph *wt_glyph_colour(const face_t *f, unsigned cp, const u8 
     } else if (cyr) wt_cyr_draw(t,cyr,low,f->bold ? 11 : 8);
     else if (cp >= 0x386 && cp <= 0x3ce) wt_greek_draw(t,greek,f->bold ? 11 : 8);
     else if ((cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) wh_draw(t,cp,f->bold);
+    else if (cp>=0xe01 && cp<=0xe5b) wth_draw(t,cp,f->bold);
     else if (wk_index(cp)!=-1) wk_draw(t,cp,f->bold);
     else wt_symbol(t,cp,f->bold ? 10 : 8);
     if (letter || mark >= 0) {
