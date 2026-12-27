@@ -2613,8 +2613,12 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
 }
 
 static int theater, shell_since, theater_started, watch_styles;
-static int watch_verify, watch_notice, jump_slot = -1;
+static int watch_verify, watch_notice, watch_segment_at, jump_slot = -1;
 static double watch_retry;
+/* An unbuffered user seek can precede the first refusal. Remember a
+   fallback for that one element and target only, never a page seek. */
+static int watch_jump_at, watch_jump_slot, watch_returned;
+static double watch_jump_from, watch_jump_to;
 
 /* The desktop shell is separate from the player scripts. Loading it can
    occupy a socket and then the interpreter for seconds. Keep it queued
@@ -2670,14 +2674,20 @@ static int script_ask_poll(int id, const char **text) {
         if (!a->bundle_since) a->bundle_since=now;
         int elapsed = now-a->bundle_since;
         if (elapsed < 600) {
-            /* A second fragment was sometimes on its way when the
-               grace period expired. Parsing a large bundle then held
-               up delivery until after the audio queue ran dry. Give
-               only an in-flight media fetch extra time to finish. */
-            int media_pending = 0;
-            for (int i = 0; i < ASK_SLOTS; i++)
+            /* Requests are submitted after the script pump. A response
+               can also cause the next fragment to be queued by a timer.
+               Include both gaps in the same bounded grace period. */
+            int media_pending = watch_segment_at && now-watch_segment_at < 100;
+            for (int i = 0; !media_pending && i < ASK_SLOTS; i++)
                 if (asks+i != a && asks[i].used &&
                     w_starts_fold(asks[i].job.u.path, "/videoplayback")) media_pending = 1;
+            for (int i = 0; !media_pending && i < jd_nreq; i++) {
+                if (!jd_req[i].waiting || !jd_req[i].self || jd_req[i].kind == JQ_BEACON) continue;
+                const char *url = jd_kept_str(jd_req[i].self, jd_k_url, "");
+                url_t pending;
+                if (url_join(&base, url, &pending) && w_starts_fold(pending.path, "/videoplayback"))
+                    media_pending = 1;
+            }
             double ranges[64], at=jd_media[slot].m.position;
             int count=jd_media_buffered(slot,ranges,32);
             for (int i=0;i<count;i++) {
@@ -2722,6 +2732,7 @@ static int ask_poll(int id, jd_reply *out) {
         int off = w_len(host) - w_len(".googlevideo.com");
         if (off > 0 && w_same_fold(host + off, ".googlevideo.com")) {
             int state = yt_stream_status((const u8 *)r->body, r->len);
+            if (r->len > 4096) watch_segment_at = ticks();
             if (state) {
                 watch_verify = state == 3 ? ticks() : 0;
                 if (!watch_verify) watch_notice = 0;
@@ -3917,7 +3928,8 @@ static void build_document(const char *html, int len, int width, int want_sheets
     /* The old page's pictures let go before its asks are, since each holds
        the number of a slot that is about to be another file's. */
     pics_drop();
-    watch_verify = watch_notice = 0;
+    watch_verify = watch_notice = watch_segment_at = 0;
+    watch_jump_at = watch_returned = 0;
     jump_slot = -1;
     asks_made = 0;
     asks_drop_all();
@@ -8148,7 +8160,8 @@ static int browser_player_next(int after) {
    audio on the first jump into an empty range. A second jump to the
    same point explicitly retries. Never intercept the page's own seeks. */
 static int watch_hold_jump(double at) {
-    if (!watch_verify || ticks() - watch_verify > 1500 || !watch_picture()) return 0;
+    watch_jump_at = watch_returned = 0;
+    if (!theater || !watch_picture()) return 0;
     jdmedia *d = &jd_media[player];
     if (d->seeking || d->waiting || d->m.ended) return 0;
     if (at < 0) at = 0;
@@ -8160,12 +8173,47 @@ static int watch_hold_jump(double at) {
         if (d->m.position >= r[i*2] - 0.001 && d->m.position < r[i*2+1]) playing_here = 1;
     }
     if (!playing_here) return 0;
+    if (!watch_verify || ticks() - watch_verify > 1500) {
+        if (!d->paused && d->m.playing) {
+            watch_jump_slot = player;
+            watch_jump_from = jd_media_now(player);
+            watch_jump_to = at;
+            watch_jump_at = ticks();
+        }
+        return 0;
+    }
     if (watch_notice && ticks() - watch_notice < 300 && at > watch_retry - 3 && at < watch_retry + 3) {
         watch_notice = 0;
         return 0;
     }
     watch_retry = at;
     watch_notice = ticks();
+    return 1;
+}
+
+/* Wait for an actual refusal. Never infer one from a slow download.
+   A new position, pause, tab navigation or a completed seek wins. */
+static int watch_recover_jump(void) {
+    if (!watch_jump_at) return 0;
+    if (!theater || !watch_picture() || player != watch_jump_slot || ticks()-watch_jump_at > 2500) {
+        watch_jump_at = 0;
+        return 0;
+    }
+    jdmedia *d = &jd_media[player];
+    if (d->paused || !d->seeking || d->seek_to < watch_jump_to-0.01 || d->seek_to > watch_jump_to+0.01) {
+        watch_jump_at = 0;
+        return 0;
+    }
+    if (!watch_verify || watch_verify < watch_jump_at) return 0;
+    watch_jump_at = 0;
+    double r[64];
+    int n = jd_media_buffered(player, r, 32), safe = 0;
+    for (int i = 0; i < n; i++) {
+        if (watch_jump_to >= r[2*i]-0.001 && watch_jump_to < r[2*i+1]) return 0;
+        if (watch_jump_from >= r[2*i] && watch_jump_from+1.05 < r[2*i+1]) safe = 1;
+    }
+    if (!safe || !watch_resume(watch_jump_from)) return 0;
+    watch_returned = ticks();
     return 1;
 }
 
@@ -8425,6 +8473,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
         info[n] = 0;
         if (show_info) ui_label(s, t, x + 4, y + (UI_ROW - face_h(UI_FACE_BODY)) / 2,
                  d->error ? "Cannot play media" : !media_have_sound ? "No sound card" :
+                 watch_returned && mode && ticks() - watch_returned < 300 ? "Jump blocked" :
                  watch_notice && mode && ticks() - watch_notice < 300 ? "Repeat to retry" :
                  watch_verify && mode && (d->seeking || d->waiting) ? "Verification needed" :
                  d->seeking ? "Seeking..." : d->waiting ? "Buffering..." : info);
@@ -9060,6 +9109,7 @@ int main(int argc, char **argv) {
         int page_changed = early_network && jsdom_requests() && jsdom_changed();
         if (jsdom_live() && jsdom_timers() && jsdom_changed()) page_changed = 1;
         movie_slot = -1;
+        if (watch_recover_jump()) dirty = 1;
         if (page_changed) {
             relayout(view_w - UI_PAD * 2);
             dirty = 1;

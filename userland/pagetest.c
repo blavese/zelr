@@ -3090,6 +3090,55 @@ int main(void) {
         oks("whose reply's headers are all there to read but the cookie", content_of(dom_by_id(&page, "x")),
             "content-type: text/plain;x-reply: yes;x-two: spaced;");
 
+        oks("request clones have separate headers, binary bodies and consumption state",
+            titled("<script>var q=new Request('/send',{method:'POST',body:new Uint8Array([0,255,65]),"
+                   "headers:{'Content-Type':'X/Y'}}), c=q.clone(), out=[];"
+                   "c.headers.set('Content-Type','test/data');"
+                   "var p=q.bytes();out.push(q.bodyUsed,c.bodyUsed,q.headers.get('Content-Type'));"
+                   "try{q.clone()}catch(e){out.push(e.name)}"
+                   "try{Response.prototype.clone.call(c)}catch(e){out.push(e.name)}"
+                   "p.then(function(bytes){out.push(bytes instanceof Uint8Array,bytes[0],bytes[1],bytes[2]);"
+                   "return c.blob()}).then(function(b){out.push(b instanceof Blob,b.size,b.type,c.bodyUsed);"
+                   "return c.text()}).catch(function(e){out.push(e.name);document.title=out.join(' ')})</script>"),
+            "true false X/Y TypeError TypeError true 0 255 65 true 3 test/data true TypeError");
+
+        oks("a body locked to a reader cannot be copied or consumed a second way",
+            titled("<script>var q=new Request('/u',{method:'POST',body:'abc'}),out=[],r=q.body.getReader();"
+                   "try{q.clone()}catch(e){out.push(e.name)}"
+                   "q.text().catch(function(e){out.push(e.name,q.bodyUsed);return r.read()})"
+                   ".then(function(v){out.push(new TextDecoder().decode(v.value),q.bodyUsed);return r.read()})"
+                   ".then(function(v){out.push(v.done);document.title=out.join(' ')})</script>"),
+            "TypeError TypeError false abc true true");
+
+        oks("a cancelled response is consumed, empty bodies differ from missing bodies and text decodes UTF-8",
+            titled("<script>var a=new Response(null,{status:204}),b=new Response(''),c=new Response('cancel'),"
+                   "t=new Response(new Uint8Array([239,187,191,65,255])),out=[a.body===null,b.body!==null];"
+                   "try{new Request('/bad',{body:'data'})}catch(e){out.push(e.name)}"
+                   "try{new Response('',{status:204})}catch(e){out.push(e.name)}"
+                   "Promise.all([a.text(),b.text(),c.body.cancel(),t.text()]).then(function(v){"
+                   "out.push(a.bodyUsed,b.bodyUsed,c.bodyUsed,v[3]);document.title=out.join(' ')})</script>"),
+            "true true TypeError TypeError false true true A\xef\xbf\xbd");
+
+        load("<body><p id=x></p><script>"
+             "var p=performance,out=[],q=new Request('/raw',{method:'POST',body:new Uint8Array([0,255,65])});"
+             "p.setResourceTimingBufferSize(1);p.mark('here');"
+             "var po=new PerformanceObserver(function(){});po.observe({type:'resource'});"
+             "fetch(q).then(function(r){var e=p.getEntriesByType('resource')[0];"
+             "out.push(q.bodyUsed,e instanceof PerformanceResourceTiming,e.initiatorType,e.name,e.decodedBodySize,"
+             "e.responseStatus,e.fetchStart===e.startTime,e.responseEnd>=e.fetchStart,e.toJSON().initiatorType);"
+             "var x=new XMLHttpRequest();x.open('GET','https://other.test/res');x.onload=function(){"
+             "var a=po.takeRecords(),b=a[a.length-1];out.push(b.initiatorType,b.decodedBodySize,b.responseStatus,"
+             "p.getEntriesByType('resource').length);p.clearResourceTimings();"
+             "out.push(p.getEntriesByType('resource').length,p.getEntriesByType('mark').length);"
+             "document.getElementById('x').textContent=out.join(' ')};x.send()})</script>");
+        run_scripts(&page, err, (int)sizeof(err), 0);
+        jsdom_requests();
+        oks("fetch transfers the bytes of the request, including NUL", asked_bytes, "0,255,65");
+        jsdom_requests();
+        oks("resource entries are bounded, observed and hide other origins' sizes and status",
+            content_of(dom_by_id(&page, "x")),
+            "true true fetch https://site.test/raw 2 200 true true fetch xmlhttprequest 0 0 1 0 1");
+
         oks("Headers keep names in lower case and join a name given twice",
             titled("<script>var h = new Headers({ 'X-One': 'a' }); h.append('x-one', 'b'); h.set('Accept', 'text/html');"
                    "var keys = []; for (var e of h) keys.push(e[0] + '=' + e[1]);"
@@ -3140,6 +3189,16 @@ int main(void) {
         jsdom_requests();
         oks("and one aborted there ends there", content_of(dom_by_id(&page, "x")), "1,2,4,abort,end 4 0");
 
+        oks("combined cancellation follows the first real abort and cancels a queued fetch",
+            titled("<script>var a=new AbortController(),b=new AbortController(),heard=0,out=[];"
+                   "var s=AbortSignal.any([a.signal,b.signal,b.signal]);"
+                   "s.addEventListener('abort',function(){heard++});"
+                   "b.signal.dispatchEvent(new Event('abort'));out.push(s.aborted);"
+                   "fetch('/skip',{signal:s}).catch(function(e){out.push(e);document.title=out.join(' ')});"
+                   "b.abort('stop');a.abort('later');out.push(s.aborted,s.reason,heard,"
+                   "AbortSignal.any([a.signal,b.signal]).reason,AbortSignal.any([]).aborted);"
+                   "try{AbortSignal.any([a.signal,{}])}catch(e){out.push(e.name)}</script>"),
+            "false true stop 1 later false TypeError stop");
         oks("an AbortSignal of its own says it was aborted, and why",
             titled("<script>var s = AbortSignal.abort(); var heard = 0;"
                    "var ac = new AbortController(); ac.signal.addEventListener('abort', function(){ heard++; });"
@@ -3741,7 +3800,7 @@ int main(void) {
             page.title >= 0 ? page.arena + page.title : "", "waiting 0 TypeError");
         pump_until(1, 1000);
         oks("and on the next pass is told of the page's own marks, the earlier ones too, and of no type it does not record",
-            page.title >= 0 ? page.arena + page.title : "", "early,one:true mark,measure,navigation");
+            page.title >= 0 ? page.arena + page.title : "", "early,one:true mark,measure,navigation,resource");
     }
 
     /* --- shadow roots a script makes --------------------------------------------------

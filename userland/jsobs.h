@@ -638,13 +638,13 @@ static void jd_setup_observers(jctx *J) {
 
 /* --- PerformanceObserver --------------------------------------------------------------------
  *
- * The only performance entries this browser has are the marks and measures
- * a page makes itself and the page's navigation entry (jswin.h), so those are
+ * The performance entries are marks and measures, navigation and
+ * fetch/XHR resource timing (jswin.h), so those are
  * the entry types it supports (PerformanceObserver.supportedEntryTypes), and
  * an observer of them hears
  * of each new one on the next pass, with the ones already made if it asked
  * for them (buffered). One that asks for another type -- long tasks, paint,
- * resources, layout shifts, none of which this browser records -- is told
+ * layout shifts, none of which this browser records -- is told
  * nothing, as the standard says a type the browser does not support is
  * ignored. LinkedIn stopped on the name. */
 
@@ -654,7 +654,7 @@ static jobj *jd_p_pobs, *jd_p_plist;
 static int jd_po_pending;
 
 static int jd_perf_type_known(const jstr *s) {
-    return js_str_is(s, "mark") || js_str_is(s, "measure") || js_str_is(s, "navigation");
+    return js_str_is(s, "mark") || js_str_is(s, "measure") || js_str_is(s, "navigation") || js_str_is(s, "resource");
 }
 
 static int jd_po_watches(jobj *obs, const jstr *type) {
@@ -804,6 +804,7 @@ static jval nat_po_supported(jctx *J, jval t, jval *a, int n) {
         js_arr_push(J, arr, jd_str("mark"));
         js_arr_push(J, arr, jd_str("measure"));
         js_arr_push(J, arr, jd_str("navigation"));
+        js_arr_push(J, arr, jd_str("resource"));
     }
     return js_from_obj(arr);
 }

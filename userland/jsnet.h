@@ -77,6 +77,7 @@ enum { JQ_XHR = 1, JQ_FETCH, JQ_BEACON };
 typedef struct {
     jobj *self;                  /* the request, which holds its own state */
     int   kind, waiting;
+    double start;                /* page clock when queued, before any socket wait */
     int   ask;                   /* the browser's id for it while it is under way, plus one; 0 for none */
 } jxhr;
 
@@ -226,6 +227,7 @@ static int jd_queue(jobj *self, int kind) {
     if (slot < 0) return 0;
     jd_req[slot].self = self;
     jd_req[slot].kind = kind;
+    jd_req[slot].start = jd_now_ms();
     jd_req[slot].waiting = 1;
     return 1;
 }
@@ -678,19 +680,38 @@ static jval nat_controller_abort(jctx *J, jval t, jval *a, int n) {
 
 /* --- Request and Response ------------------------------------------------------------------ */
 
-static jobj *jd_make_request(jctx *J, jobj *proto, jval input, jval init) {
+/* A response's facts, kept under keys no script can name and read through
+   accessors on the prototype, where the standard puts them: Transcend's
+   consent manager takes the getter of url off Response.prototype, and
+   stopped on Vimeo finding none. */
+static const char *const JD_RESP_FIELDS[] = { "status", "ok", "statusText", "headers", "url", "redirected", "type",
+                                              "bodyUsed", 0 };
+enum { JRF_STATUS, JRF_OK, JRF_STEXT, JRF_HEADERS, JRF_URL, JRF_REDIR, JRF_TYPE, JRF_USED, JRF_FIELDS };
+static jstr *jd_k_resp[JRF_FIELDS];
+
+/* Body methods and streams share a single read. The prelude installs a
+   lazy stream with a reader slot. Inspect only own data properties here:
+   checking the lock must never invoke a page getter or construct a stream. */
+static int jd_body_busy(jctx *J, jobj *o) {
+    if (js_to_bool(jd_kept(o, jd_k_resp[JRF_USED]))) return 1;
+    jval stream = jd_kept(o, js_str(J, "_bodyStream"));
+    return js_is_obj(stream) && js_is_obj(jd_kept(stream.obj, js_str(J, "_reader")));
+}
+
+static jobj *jd_make_request(jctx *J, jobj *proto, jval input, jval init, int clone) {
     jobj *r = js_object_with(J, JO_PLAIN, proto ? proto : jd_p_request);
     if (!r) return 0;
     jstr *url = 0, *method = js_str(J, "GET"), *body = 0;
     const char *type = 0;
     jobj *headers = jd_new_headers(J);
     jval signal = js_undef();
-    if (js_is_obj(input) && js_find(input.obj, jd_k_url)) {
+    int inherit = 0;
+    if (js_is_obj(input) && js_find(input.obj, jd_k_resp[JRF_USED]) && js_find(input.obj, jd_k_url)) {
         /* Another Request: what it holds, before init says otherwise. */
         url = jd_kept(input.obj, jd_k_url).str;
         method = jd_kept(input.obj, jd_k_method).str;
         jval b = jd_kept(input.obj, jd_k_body);
-        if (b.t == JS_STR) body = b.str;
+        if (b.t == JS_STR) { body = b.str; inherit = 1; }
         jval h = js_get(J, input, js_str(J, "headers"));
         if (headers && js_is_obj(h)) jd_headers_fill(J, jd_hlist_of(J, js_from_obj(headers)), h);
         signal = jd_kept(input.obj, jd_k_rsig);
@@ -717,11 +738,22 @@ static jobj *jd_make_request(jctx *J, jobj *proto, jval input, jval init) {
             jd_headers_fill(J, list, h);
         }
         jval b = js_get(J, init, js_str(J, "body"));
-        if (b.t != JS_UNDEF && b.t != JS_NULL) body = jd_body_of(J, b, &type);
+        if (b.t != JS_UNDEF && b.t != JS_NULL) {
+            body = jd_body_of(J, b, &type);
+            inherit = 0;
+        }
         jval sg = js_get(J, init, js_str(J, "signal"));
         if (sg.t != JS_UNDEF) signal = sg;
     }
     if (J->sig != JS_OK) return 0;
+    if (body && (js_str_is(method, "GET") || js_str_is(method, "HEAD"))) {
+        js_throw(J, JS_ERR_TYPE, "GET and HEAD requests cannot have a body", J->error_line);
+        return 0;
+    }
+    if (inherit && jd_body_busy(J, input.obj)) {
+        js_throw(J, JS_ERR_TYPE, "that request body is locked or already used", J->error_line);
+        return 0;
+    }
     /* A type the page set wins over the one the body implies. */
     if (headers && type) {
         jobj *list = jd_hlist_of(J, js_from_obj(headers));
@@ -731,15 +763,27 @@ static jobj *jd_make_request(jctx *J, jobj *proto, jval input, jval init) {
     jd_keep(r, jd_k_url, js_from_str(url));
     jd_keep(r, jd_k_method, js_from_str(method));
     if (body) jd_keep(r, jd_k_body, js_from_str(body));
+    jd_keep(r, jd_k_resp[JRF_USED], js_bool(0));
+    if (inherit && !clone) {
+        jd_keep(input.obj, jd_k_resp[JRF_USED], js_bool(1));
+        jd_keep(input.obj, jd_k_body, jd_str(""));
+    }
     if (js_is_obj(signal)) jd_keep(r, jd_k_rsig, signal);
     js_const_prop(J, r, "headers", js_from_obj(headers));
     return r;
 }
 
 static jval nat_request_ctor(jctx *J, jval t, jval *a, int n) {
-    if (J->new_target.t == JS_UNDEF || !js_is_obj(t))
-        return js_throw(J, JS_ERR_TYPE, "Request is made with new", J->error_line);
-    jobj *r = jd_make_request(J, t.obj->proto, js_arg(a, n, 0), js_arg(a, n, 1));
+    if (J->new_target.t == JS_UNDEF || !js_is_obj(t) || !n)
+        return js_throw(J, JS_ERR_TYPE, "Request needs new and an address", J->error_line);
+    jobj *r = jd_make_request(J, t.obj->proto, js_arg(a, n, 0), js_arg(a, n, 1), 0);
+    return r ? js_from_obj(r) : js_undef();
+}
+
+static jval nat_request_clone(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    if (!js_is_obj(t) || !js_find(t.obj, jd_k_url) || !js_find(t.obj, jd_k_resp[JRF_USED])) return jd_illegal(J);
+    jobj *r = jd_make_request(J, 0, t, js_undef(), 1);
     return r ? js_from_obj(r) : js_undef();
 }
 
@@ -756,30 +800,45 @@ static jval nat_request_signal(jctx *J, jval t, jval *a, int n) {
     return js_from_obj(fresh);
 }
 
-/* A response's facts, kept under keys no script can name and read through
-   accessors on the prototype, where the standard puts them: Transcend's
-   consent manager takes the getter of url off Response.prototype, and
-   stopped on Vimeo finding none. */
-static const char *const JD_RESP_FIELDS[] = { "status", "ok", "statusText", "headers", "url", "redirected", "type",
-                                              "bodyUsed", 0 };
-enum { JRF_STATUS, JRF_OK, JRF_STEXT, JRF_HEADERS, JRF_URL, JRF_REDIR, JRF_TYPE, JRF_USED, JRF_FIELDS };
-static jstr *jd_k_resp[JRF_FIELDS];
-
 static jval nat_response_field(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     return js_is_obj(t) ? jd_kept(t.obj, jd_k_resp[(int)J->callee->data.num]) : js_undef();
 }
 
-/* A response's body: text, parsed JSON, or bytes, read once. */
-static jval jd_response_body(jctx *J, jval t) {
-    if (!js_is_obj(t)) return js_undef();
-    if (js_to_bool(jd_kept(t.obj, jd_k_resp[JRF_USED]))) {
-        js_throw(J, JS_ERR_TYPE, "that response's body has been read already", J->error_line);
-        return js_undef();
-    }
+static jval jd_blob_decode(jctx *J, jstr *b, int kind);    /* jswin.h */
+static jval jd_blob_buffer(jctx *J, jstr *b);
+static jstr *jd_blob_type(jctx *J, jval v);
+static jobj *jd_blob_make(jctx *J, jobj *proto, jstr *bytes, jstr *type);
+
+/* A missing body (HEAD, 204, a request without data) can be read as
+   empty repeatedly. A present, zero-byte body still has one reader. */
+static jval jd_body_bytes(jctx *J, jval t) {
+    if (!js_is_obj(t) || !js_find(t.obj, jd_k_resp[JRF_USED])) return jd_illegal(J);
+    return jd_kept(t.obj, js_find(t.obj, jd_k_url) ? jd_k_body : jd_k_rbody);
+}
+
+static jval nat_body_present(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    return js_bool(jd_body_bytes(J, t).t == JS_STR);
+}
+
+static jval nat_body_used(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    if (!js_is_obj(t) || !js_find(t.obj, jd_k_resp[JRF_USED])) return jd_illegal(J);
+    return jd_kept(t.obj, jd_k_resp[JRF_USED]);
+}
+
+static jval jd_take_body(jctx *J, jval t, int by_reader) {
+    jval b = jd_body_bytes(J, t);
+    if (J->sig != JS_OK) return js_undef();
+    if (b.t != JS_STR) return jd_str("");
+    if (by_reader ? js_to_bool(jd_kept(t.obj, jd_k_resp[JRF_USED])) : jd_body_busy(J, t.obj))
+        return js_throw(J, JS_ERR_TYPE, "that body is locked or already used", J->error_line);
     jd_keep(t.obj, jd_k_resp[JRF_USED], js_bool(1));
-    jval b = jd_kept(t.obj, jd_k_rbody);
-    return b.t == JS_STR ? b : jd_str("");
+    /* A retained response must not pin a video segment after the one
+       read. Clones still hold their own references to the original. */
+    jd_keep(t.obj, js_find(t.obj, jd_k_url) ? jd_k_body : jd_k_rbody, jd_str(""));
+    return b;
 }
 
 static jval jd_promise_from(jctx *J, jval v) {
@@ -795,35 +854,54 @@ static jval jd_promise_from(jctx *J, jval v) {
     return js_from_obj(p);
 }
 
-static jval nat_response_text(jctx *J, jval t, jval *a, int n) {
+/* Use the same decoder as Blob.text. Binary reads keep arbitrary bytes
+   intact, including NUL, and never round-trip through Unicode. */
+enum { JB_TEXT, JB_JSON, JB_BUFFER, JB_BYTES, JB_BLOB, JB_PULL, JB_CANCEL };
+static jval nat_body_read(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
-    return jd_promise_from(J, jd_response_body(J, t));
-}
-
-static jval nat_response_json(jctx *J, jval t, jval *a, int n) {
-    (void)a; (void)n;
-    jval b = jd_response_body(J, t);
-    if (J->sig == JS_OK) b = nat_json_parse(J, js_undef(), &b, 1);
-    return jd_promise_from(J, b);
-}
-
-static jval nat_response_buffer(jctx *J, jval t, jval *a, int n) {
-    (void)a; (void)n;
-    jval b = jd_response_body(J, t);
-    if (J->sig != JS_OK) return jd_promise_from(J, js_undef());
-    jobj *buf = ta_new_buffer(J, J->p_buffer, b.t == JS_STR ? b.str->len : 0);
-    if (buf && b.t == JS_STR) {
-        u8 *d = ta_bytes(buf);
-        for (u32 i = 0; i < b.str->len; i++) d[i] = (u8)b.str->s[i];
+    int what = (int)J->callee->data.num;
+    jval b = jd_take_body(J, t, what == JB_PULL || what == JB_CANCEL);
+    jval out = js_undef();
+    if (J->sig == JS_OK && b.t == JS_STR) {
+        if (what == JB_TEXT || what == JB_JSON) {
+            out = jd_blob_decode(J, b.str, TX_UTF8);
+            if (what == JB_JSON && J->sig == JS_OK) out = nat_json_parse(J, js_undef(), &out, 1);
+        } else if (what == JB_BLOB) {
+            jval hdr = jd_kept(t.obj, jd_k_resp[JRF_HEADERS]);
+            if (!js_is_obj(hdr)) hdr = jd_kept(t.obj, js_str(J, "headers"));
+            jval mime = js_undef();
+            jobj *list = js_is_obj(hdr) ? jd_hlist_of(J, hdr) : 0;
+            if (list) mime = jd_headers_get(J, list, js_str(J, "content-type"));
+            jobj *blob = jd_blob_make(J, 0, b.str, jd_blob_type(J, mime));
+            if (blob) out = js_from_obj(blob);
+        } else if (what == JB_BYTES) {
+            jobj *bytes = ta_alloc(J, TA_U8, b.str->len);
+            if (bytes) {
+                if (b.str->len) memcpy(ta_bytes(((jtyped *)bytes->internal)->buf), b.str->s, b.str->len);
+                out = js_from_obj(bytes);
+            }
+        } else if (what != JB_CANCEL) out = jd_blob_buffer(J, b.str);
     }
-    return jd_promise_from(J, js_from_obj(buf));
+    return jd_promise_from(J, out);
+}
+
+static void jd_body_methods(jctx *J, jobj *proto) {
+    static const char *const methods[] = { "text", "json", "arrayBuffer", "bytes", "blob", "_pullBody", "_cancelBody" };
+    for (int i = 0; i <= JB_CANCEL; i++) {
+        jobj *fn = js_native_n(J, methods[i], nat_body_read, 0);
+        if (!fn) continue;
+        fn->flags |= JOF_NOCTOR;
+        fn->data = js_num(i);
+        js_define(J, proto, js_str(J, methods[i]), js_from_obj(fn), JP_ENUM | JP_WRITE | JP_CONF);
+    }
+    jd_method(J, proto, "_hasBody", nat_body_present, 0);
 }
 
 static jobj *jd_make_response(jctx *J, jobj *proto, jstr *body, int status, jstr *status_text,
                               jobj *headers, jstr *url, int redirected) {
     jobj *r = js_object_with(J, JO_PLAIN, proto ? proto : jd_p_response);
     if (!r) return 0;
-    jd_keep(r, jd_k_rbody, body ? js_from_str(body) : jd_str(""));
+    if (body) jd_keep(r, jd_k_rbody, js_from_str(body));
     jd_keep(r, jd_k_resp[JRF_STATUS], js_num(status));
     jd_keep(r, jd_k_resp[JRF_OK], js_bool(status >= 200 && status < 300));
     jd_keep(r, jd_k_resp[JRF_STEXT], js_from_str(status_text ? status_text : js_str(J, "")));
@@ -846,12 +924,20 @@ static jval nat_response_ctor(jctx *J, jval t, jval *a, int n) {
     jobj *headers = jd_new_headers(J);
     if (js_is_obj(init)) {
         jval s = js_get(J, init, js_str(J, "status"));
-        if (s.t != JS_UNDEF) status = (int)js_to_num(J, s);
+        if (s.t != JS_UNDEF) {
+            double value = js_to_num(J, s);
+            status = value >= 200 && value < 600 ? (int)value : 0;
+        }
         jval x = js_get(J, init, js_str(J, "statusText"));
         if (x.t != JS_UNDEF) st = js_to_str(J, x);
         jval h = js_get(J, init, js_str(J, "headers"));
         if (headers && js_is_obj(h)) jd_headers_fill(J, jd_hlist_of(J, js_from_obj(headers)), h);
     }
+    if (J->sig != JS_OK) return js_undef();
+    if (status < 200 || status > 599)
+        return js_throw(J, JS_ERR_RANGE, "response status must be between 200 and 599", J->error_line);
+    if (body && (status == 204 || status == 205 || status == 304))
+        return js_throw(J, JS_ERR_TYPE, "this response status cannot have a body", J->error_line);
     if (headers && type && jd_headers_get(J, jd_hlist_of(J, js_from_obj(headers)), js_str(J, "content-type")).t != JS_STR)
         jd_hlist_add(J, jd_hlist_of(J, js_from_obj(headers)), js_str(J, "content-type"), js_str(J, type));
     jobj *r = jd_make_response(J, t.obj->proto, body, status, st, headers, 0, 0);
@@ -871,16 +957,17 @@ static jval nat_response_json_static(jctx *J, jval t, jval *a, int n) {
 
 static jval nat_response_clone(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
-    if (!js_is_obj(t) || !js_find(t.obj, jd_k_resp[JRF_USED])) return jd_illegal(J);
-    if (js_to_bool(jd_kept(t.obj, jd_k_resp[JRF_USED])))
-        return js_throw(J, JS_ERR_TYPE, "cannot clone a consumed response", J->error_line);
+    if (!js_is_obj(t) || !js_find(t.obj, jd_k_resp[JRF_STATUS])) return jd_illegal(J);
+    if (jd_body_busy(J, t.obj))
+        return js_throw(J, JS_ERR_TYPE, "cannot clone a locked or consumed response", J->error_line);
     /* Immutable bytes can be shared. A Headers list is mutable and needs
        its own copy, including when a stored response is read twice. */
     jobj *headers = jd_new_headers(J);
     if (!headers) return js_undef();
     jd_headers_fill(J, jd_hlist_of(J, js_from_obj(headers)), jd_kept(t.obj, jd_k_resp[JRF_HEADERS]));
     if (J->sig != JS_OK) return js_undef();
-    jobj *r = jd_make_response(J, jd_p_response, jd_kept(t.obj, jd_k_rbody).str,
+    jval body = jd_kept(t.obj, jd_k_rbody);
+    jobj *r = jd_make_response(J, jd_p_response, body.t == JS_STR ? body.str : 0,
                                (int)jd_kept(t.obj, jd_k_resp[JRF_STATUS]).num,
                                jd_kept(t.obj, jd_k_resp[JRF_STEXT]).str, headers,
                                jd_kept(t.obj, jd_k_resp[JRF_URL]).str,
@@ -902,7 +989,7 @@ static jval nat_fetch(jctx *J, jval t, jval *a, int n) {
     (void)t;
     jobj *p = js_promise_new(J);
     if (!p) return js_undef();
-    jobj *r = jd_make_request(J, 0, js_arg(a, n, 0), js_arg(a, n, 1));
+    jobj *r = jd_make_request(J, 0, js_arg(a, n, 0), js_arg(a, n, 1), 0);
     if (!r) {
         jval e = J->sig == JS_THROWN ? J->ret : js_undef();
         J->sig = JS_OK;
@@ -995,7 +1082,10 @@ static void jd_fetch_done(jobj *r, const jd_reply *rp) {
     }
     jstr *url = rp->url && rp->url[0] ? js_str(J, rp->url) : jd_kept(r, jd_k_url).str;
     int redirected = url && !js_str_eq(url, jd_kept(r, jd_k_url).str);
-    jobj *resp = jd_make_response(J, 0, rp->len > 0 && rp->body ? js_str_n(J, rp->body, (u32)rp->len) : 0,
+    int empty = rp->status == 204 || rp->status == 205 || rp->status == 304 ||
+                w_same_fold(jd_kept_str(r, jd_k_method, ""), "HEAD");
+    jstr *body = empty ? 0 : rp->len > 0 && rp->body ? js_str_n(J, rp->body, (u32)rp->len) : js_str(J, "");
+    jobj *resp = jd_make_response(J, 0, body,
                                   rp->status, jd_status_text(J, rp), jd_reply_headers(J, rp), url, redirected);
     js_promise_settle(J, p.obj, 1, js_from_obj(resp));
 }
@@ -1245,9 +1335,11 @@ static void jd_xhr_done(jobj *o, const jd_reply *rp) {
 }
 
 /* An answer handed to the request it is for. */
-static void jd_request_answered(jobj *o, int kind, const jd_reply *rp) {
+static void jd_perf_resource(jobj *o, int kind, const jd_reply *rp, double start);  /* jswin.h */
+static void jd_request_answered(jobj *o, int kind, const jd_reply *rp, double start) {
     if (kind == JQ_BEACON) return;   /* no result is exposed to the page */
     jd_begin_task();
+    if (rp->status > 0) jd_perf_resource(o, kind, rp, start);
     if (kind == JQ_FETCH) jd_fetch_done(o, rp);
     else jd_xhr_done(o, rp);
     /* A promise settled from here, outside any call into the page, has its
@@ -1325,7 +1417,7 @@ __attribute__((unused)) static int jsdom_requests(void) {
         if (st < 0) rp.status = st;
         jobj *o = jd_req[i].self;
         int kind = jd_req[i].kind;
-        if (o) jd_request_answered(o, kind, &rp);
+        if (o) jd_request_answered(o, kind, &rp, jd_req[i].start);
         jd_request_drop(i);
         told++;
         if (jd_spent()) return told;
@@ -1391,7 +1483,7 @@ __attribute__((unused)) static int jsdom_requests(void) {
             if (id >= 0) { jd_req[i].ask = id + 1; continue; }
             rp.status = id;
             jd_req[i].self = 0;
-            jd_request_answered(o, kind, &rp);
+            jd_request_answered(o, kind, &rp, jd_req[i].start);
             return told + 1;
         }
         jd_req[i].waiting = 0;
@@ -1423,7 +1515,7 @@ __attribute__((unused)) static int jsdom_requests(void) {
             jd_do_request(method, url, body, blen, body ? (type ? type : "") : 0, lines, &rp);
             jd_net_waited(asked);
         }
-        jd_request_answered(o, kind, &rp);
+        jd_request_answered(o, kind, &rp, jd_req[i].start);
         free(data);
         return told + 1;
     }
@@ -1500,9 +1592,10 @@ static void jd_setup_net(jctx *J) {
         g->data = js_num(k);
         js_define_accessor(J, jd_p_response, js_str(J, JD_RESP_FIELDS[k]), js_from_obj(g), js_undef(), JP_ENUM | JP_CONF);
     }
-    jd_method(J, jd_p_response, "text", nat_response_text, 0);
-    jd_method(J, jd_p_response, "json", nat_response_json, 0);
-    jd_method(J, jd_p_response, "arrayBuffer", nat_response_buffer, 0);
+    jd_body_methods(J, jd_p_request);
+    jd_body_methods(J, jd_p_response);
+    jd_accessor(J, jd_p_request, "bodyUsed", nat_body_used, 0);
+    jd_method(J, jd_p_request, "clone", nat_request_clone, 0);
     jd_method(J, jd_p_response, "clone", nat_response_clone, 0);
     jobj *rc = jd_ctor_of(jd_p_response);
     if (rc) js_method(J, rc, "json", nat_response_json_static, 1);

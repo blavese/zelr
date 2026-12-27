@@ -808,12 +808,13 @@ static void jd_perf_observed(jobj *entry);        /* jsobs.h */
    PerformanceEntry.prototype and PerformanceResourceTiming.prototype, and
    had copied one with no name, type or start, which made a date of NaN. */
 enum { PE_NAME, PE_TYPE, PE_START, PE_DUR, PE_DETAIL, PE_INITIATOR, PE_HOP, PE_WORKER, PE_NAVTYPE, PE_REDIRECTS,
-       PE_COUNT };
+       PE_DECODED, PE_STATUS, PE_COUNT };
 static const char *const JD_PE_FIELDS[PE_COUNT] = { "name", "entryType", "startTime", "duration", "detail",
                                                     "initiatorType", "nextHopProtocol", "workerStart", "type",
-                                                    "redirectCount" };
+                                                    "redirectCount", "decodedBodySize", "responseStatus" };
 static jstr *jd_k_pe[PE_COUNT];
-static jobj *jd_p_pe_mark, *jd_p_pe_measure;
+static jobj *jd_p_pe_mark, *jd_p_pe_measure, *jd_p_pe_resource;
+static int jd_resources, jd_resource_limit;
 
 static jval jd_pe(jobj *e, int k) { return e ? jd_kept(e, jd_k_pe[k]) : js_undef(); }
 static void jd_pe_put(jobj *e, int k, jval v) { jd_keep(e, jd_k_pe[k], v); }
@@ -834,6 +835,10 @@ static jval nat_pe_json(jctx *J, jval t, jval *a, int n) {
     if (!js_is_obj(t) || jd_pe(t.obj, PE_TYPE).t != JS_STR) return jd_illegal(J);
     jobj *o = js_object(J, JO_PLAIN);
     for (int k = PE_NAME; o && k <= PE_DUR; k++) js_set(J, o, JD_PE_FIELDS[k], js_get(J, t, js_str(J, JD_PE_FIELDS[k])));
+    if (o && js_str_is(jd_pe(t.obj, PE_TYPE).str, "resource")) {
+        static const char *const names[] = { "initiatorType", "fetchStart", "responseEnd", "decodedBodySize", "responseStatus", 0 };
+        for (int i = 0; names[i]; i++) js_set(J, o, names[i], js_get(J, t, js_str(J, names[i])));
+    }
     return js_from_obj(o);
 }
 
@@ -963,6 +968,49 @@ static jval jd_perf_clear(jctx *J, jval *a, int n, const char *type) {
 static jval nat_perf_clear_marks(jctx *J, jval t, jval *a, int n) { (void)t; return jd_perf_clear(J, a, n, "mark"); }
 static jval nat_perf_clear_measures(jctx *J, jval t, jval *a, int n) { (void)t; return jd_perf_clear(J, a, n, "measure"); }
 
+/* Resource Timing for fetch and XHR. The name is the URL the caller
+   supplied. Keep only timestamps for cross-origin or redirected replies:
+   do not expose the destination or the size/status of another origin. */
+static void jd_perf_resource(jobj *o, int kind, const jd_reply *rp, double start) {
+    if (!jd_perf_entries || !jd_p_pe_resource) return;
+    jval name = jd_kept(o, jd_k_url);
+    if (name.t != JS_STR || !name.str || !(w_starts_fold(name.str->s, "http://") ||
+        w_starts_fold(name.str->s, "https://"))) return;
+    double end = jd_now_ms();
+    url_t u, page;
+    if (!url_parse(name.str->s, &u)) return;
+    jobj *e = js_object_with(&jd_J, JO_PLAIN, jd_p_pe_resource);
+    if (!e) return;
+    jd_pe_put(e, PE_NAME, name);
+    jd_pe_put(e, PE_TYPE, jd_str("resource"));
+    jd_pe_put(e, PE_INITIATOR, jd_str(kind == JQ_FETCH ? "fetch" : "xmlhttprequest"));
+    jd_pe_put(e, PE_START, js_num(start));
+    jd_pe_put(e, PE_DUR, js_num(end > start ? end-start : 0));
+    if (url_parse(jd_address, &page) && page.secure == u.secure && page.port == u.port &&
+        w_same_fold(page.host, u.host) && (!rp->url || !*rp->url || w_same(rp->url, name.str->s))) {
+        jd_pe_put(e, PE_DECODED, js_num(rp->len > 0 ? rp->len : 0));
+        jd_pe_put(e, PE_STATUS, js_num(rp->status));
+    }
+    if (jd_resources < jd_resource_limit) {
+        js_arr_push(&jd_J, jd_perf_entries, js_from_obj(e));
+        jd_resources++;
+    }
+    jd_perf_observed(e);
+}
+
+static jval nat_perf_clear_resources(jctx *J, jval t, jval *a, int n) {
+    (void)t; (void)a; (void)n;
+    jd_resources = 0;
+    return jd_perf_clear(J, 0, 0, "resource");
+}
+
+static jval nat_perf_resource_limit(jctx *J, jval t, jval *a, int n) {
+    (void)t;
+    double v = js_to_num(J, js_arg(a, n, 0));
+    if (J->sig == JS_OK) jd_resource_limit = !(v > 0) ? 0 : v > 1024 ? 1024 : (int)v;
+    return js_undef();
+}
+
 static jval nat_perf_json(jctx *J, jval t, jval *a, int n) {
     (void)t; (void)a; (void)n;
     jobj *o = js_object(J, JO_PLAIN);
@@ -1031,8 +1079,18 @@ static jval nat_timing_field(jctx *J, jval t, jval *a, int n) {
 }
 
 static jval nat_nav_field(jctx *J, jval t, jval *a, int n) {
-    (void)t; (void)a; (void)n;
-    double v = jd_nav_field((int)J->callee->data.num);
+    (void)a; (void)n;
+    int field = (int)J->callee->data.num;
+    if (js_is_obj(t)) {
+        jval ty = jd_pe(t.obj, PE_TYPE);
+        if (ty.t == JS_STR && js_str_is(ty.str, "resource")) {
+            double start = jd_pe(t.obj, PE_START).num;
+            if (w_same(JD_NAV_FIELDS[field].name, "fetchStart")) return js_num(start);
+            if (w_same(JD_NAV_FIELDS[field].name, "responseEnd")) return js_num(start + jd_pe(t.obj, PE_DUR).num);
+            return js_num(0);  /* individual DNS and connection phases are not timed */
+        }
+    }
+    double v = jd_nav_field(field);
     return js_num(v < 0 ? 0 : v);
 }
 
@@ -1073,10 +1131,14 @@ static void jd_setup_nav_timing(jctx *J, jobj *perf) {
     for (int k = 0; k < PE_COUNT; k++) jd_k_pe[k] = js_sym_new(J, JD_PE_FIELDS[k], (u32)w_len(JD_PE_FIELDS[k]));
 
     /* The entries' interfaces, each field on the one the standard puts it
-       on. The resource timing fields read the navigation's, the only
-       resource entry there is. */
+       on. Navigation entries inherit the fields shared with fetches. */
     jobj *ep = jd_interface(J, "PerformanceEntry", 0, 0, 0);
     jobj *rp = jd_interface(J, "PerformanceResourceTiming", ep, 0, 0);
+    jd_p_pe_resource = rp;
+    jd_resources = 0;
+    jd_resource_limit = 250;
+    jd_field_getter(J, rp, "decodedBodySize", nat_pe_field, PE_DECODED);
+    jd_field_getter(J, rp, "responseStatus", nat_pe_field, PE_STATUS);
     jobj *pp = jd_interface(J, "PerformanceNavigationTiming", rp, 0, 0);
     jd_p_pe_mark = jd_interface(J, "PerformanceMark", ep, 0, 0);
     jd_p_pe_measure = jd_interface(J, "PerformanceMeasure", ep, 0, 0);
@@ -1090,7 +1152,8 @@ static void jd_setup_nav_timing(jctx *J, jobj *perf) {
     for (int k = 1; k < JD_NAV_NFIELDS; k++) {
         const char *nm = JD_NAV_FIELDS[k].name;
         if (w_same(nm, "domLoading")) continue;
-        int page = w_same(nm, "unloadEventStart") || w_same(nm, "unloadEventEnd") || JD_NAV_FIELDS[k].what >= 0;
+        int page = w_same(nm, "unloadEventStart") || w_same(nm, "unloadEventEnd") ||
+                   (JD_NAV_FIELDS[k].what >= 0 && !w_same(nm, "responseEnd"));
         jd_field_getter(J, page ? pp : rp, nm, nat_nav_field, k);
     }
     jd_accessor(J, pp, "duration", nat_nav_duration, 0);
@@ -2374,10 +2437,8 @@ static void jd_setup_window_more(jctx *J) {
     jd_method(J, pp, "getEntriesByType", nat_perf_by_type, 1);
     jd_method(J, pp, "clearMarks", nat_perf_clear_marks, 0);
     jd_method(J, pp, "clearMeasures", nat_perf_clear_measures, 0);
-    /* No resource entries are kept, so there are none to clear and no
-       buffer to size; Mozilla's consent manager calls both. */
-    jd_method(J, pp, "clearResourceTimings", nat_nothing_js, 0);
-    jd_method(J, pp, "setResourceTimingBufferSize", nat_nothing_js, 1);
+    jd_method(J, pp, "clearResourceTimings", nat_perf_clear_resources, 0);
+    jd_method(J, pp, "setResourceTimingBufferSize", nat_perf_resource_limit, 1);
     jd_method(J, pp, "toJSON", nat_perf_json, 0);
     jobj *perf = js_object_with(J, JO_PLAIN, pp);
     if (perf) js_declare(J, g, js_str(J, "performance"), js_from_obj(perf));
