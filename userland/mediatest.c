@@ -222,6 +222,12 @@ int main(void) {
     media_end_of_stream(&med);
     okn("the end of the stream makes the duration where it ends (ms)", med.duration > 0.99 && med.duration < 1.05,
         (int)(med.duration * 1000));
+    /* A new init must not change older, already buffered samples. */
+    int config_n = s->init.t[0].params_n, length_bytes = s->init.t[0].nal_len;
+    s->init.t[0].params_n = 0;
+    s->init.t[0].nal_len = 1;
+    ok("sync samples remember their own parameter sets and length fields",
+       config_n > 0 && s->head && s->head->params_n == config_n && s->head->nal_len == length_bytes);
     med.replay_budget = 18 * c->width * c->height * 3 / 2;
     media_play(&med);
     play_to(0, 1.2);
@@ -230,6 +236,8 @@ int main(void) {
     okn("played, every picture is Windows' decoding of it, in display order (pictures shown)", inorder, nseen);
     if (!inorder) { puts("          seen:"); for (int i = 0; i < nseen; i++) { putc(' '); putn(seen[i]); } putc('\n'); }
     okn("and none was passed over", med.frames_dropped == 0, med.frames_dropped);
+    s->init.t[0].params_n = config_n;
+    s->init.t[0].nal_len = length_bytes;
 
     /* A seek half way: back to the IDR picture at the half (the stream's
        second GOP) and on from there. */
@@ -263,6 +271,21 @@ int main(void) {
     nr = media_buffered(&med, 0, r, 4);
     okn("taking out the first half leaves what is buffered starting there (ms)", nr == 1 && r[0] > 0.49 && r[0] < 0.51,
         nr ? (int)(r[0] * 1000) : -1);
+    media_close(&med);
+
+    /* Simulate a long pause in the event loop after decoding starts. */
+    media_open(&med);
+    med.test_clock = 0;
+    append_in_pieces(0, MEDIA_VIDEO_INIT, (int)sizeof(MEDIA_VIDEO_INIT), 100);
+    append_in_pieces(0, MEDIA_VIDEO_MEDIA, (int)sizeof(MEDIA_VIDEO_MEDIA), 1777);
+    media_play(&med);
+    media_step(&med);
+    med.test_clock = 0.9;
+    media_step(&med);
+    ok("a late picture advances at a sync sample without seeking audio",
+       med.frames_dropped > 0 && med.vnext >= 0.5 && med.vdec && !med.vdec->errors &&
+       med.frame_time >= 0.49 && !med.seek_picture && !med.seeking &&
+       med.position > 0.89 && med.position < 0.91);
     media_close(&med);
 
     /* Pictures shown in another order than they are decoded, further apart

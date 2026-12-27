@@ -135,7 +135,13 @@ static void js_gc_range(jctx *J, const void *lo, const void *hi) {
 }
 
 static void js_gc_drain(jctx *J) {
+#ifdef JS_AUDIO_POLL
+    unsigned visited = 0;
+#endif
     while (js_gc_n) {
+#ifdef JS_AUDIO_POLL
+        if (!(++visited & 4095)) JS_AUDIO_POLL(J);
+#endif
         jgcitem it = js_gc_stack[--js_gc_n];
         u32 end = js_next_start(it.c, it.i + 1);
         js_gc_range(J, it.c->data + it.i * 16, it.c->data + end * 16);
@@ -245,6 +251,9 @@ static void js_gc_sweep(jctx *J) {
     u32 before = J->allocated;
     jchunk **link = &J->chunks;
     for (jchunk *c = J->chunks; c; ) {
+#ifdef JS_AUDIO_POLL
+        JS_AUDIO_POLL(J);
+#endif
         jchunk *next = c->next;
         u32 nb = c->used / 16;
         u32 *st = js_starts(c), *mk = js_marks(c);

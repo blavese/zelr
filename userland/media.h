@@ -45,6 +45,8 @@ typedef struct media_sample {
     struct media_sample *next;
     double dts, pts, dur;
     int key, len;
+    unsigned short params_n;             /* Annex B decoder config after the video sync sample */
+    u8 nal_len;
     int kind;                            /* MP4_VIDEO or MP4_AUDIO */
     u8 data[];
 } media_sample;
@@ -91,6 +93,8 @@ typedef struct {
     double frame_time;                   /* presentation timestamp of the converted picture */
     int frame_new;                       /* a new frame since it was last drawn */
     double vnext;                        /* the decoding time of the next video sample to feed */
+    u8 video_config[1024];
+    int video_config_n;
     int need_key;                        /* at the start and after a seek: from a picture that needs no other */
     double show_from;                    /* pictures before this are decoded, not shown (a seek's) */
     int frames_shown, frames_dropped, seek_picture, seek_passes;
@@ -250,7 +254,11 @@ static void media_take(void *ctx, const mp4_track *t, long long dts, long long p
             s->await_key = 0;
         }
     }
-    media_sample *x = (media_sample *)malloc(sizeof(media_sample) + (u64)len);
+    /* Later initialization segments may describe a different rendition.
+       Keep the exact configuration at each random access point. */
+    int params = key && t->kind == MP4_VIDEO ? t->params_n : 0;
+    if (params < 0 || params > (int)sizeof(t->params)) return;
+    media_sample *x = (media_sample *)malloc(sizeof(media_sample) + (u64)len + params);
     if (!x) return;
     x->next = 0;
     if (start+span > s->group_end) s->group_end = start+span;
@@ -260,6 +268,9 @@ static void media_take(void *ctx, const mp4_track *t, long long dts, long long p
     x->key = key;
     x->len = len;
     x->kind = t->kind;
+    x->params_n = (unsigned short)params;
+    x->nal_len = t->nal_len ? t->nal_len : 4;
+    for (int i = 0; i < params; i++) x->data[len + i] = t->params[i];
     for (int i = 0; i < len; i++) x->data[i] = data[i];
     s->kind |= t->kind;
     s->ranges_valid = 0;
@@ -1004,7 +1015,8 @@ static void media_sound_step(media_t *m) {
     /* The decode queue can hold seconds of sound. Apply gain on output
        with extra headroom for video decoding and page callbacks in the
        window-sized player. Its controls flush committed samples on changes. */
-    int ahead = media_dev_rate * (m->long_audio ? 3 : 1) / 4 - (int)snd.queued;
+    int quarters = m->long_audio ? 3 : m->vdec ? 2 : 1;
+    int ahead = media_dev_rate * quarters / 4 - (int)snd.queued;
     if (room > ahead) room = ahead;
     int gain = m->muted ? 0 : (int)(m->volume * 65536 + 0.5);
     static short out[4096 * 2];
@@ -1065,6 +1077,49 @@ static int media_convert(media_t *m, const h264_picture *p) {
 
 /* Pictures: decode what is needed for one to be due, and show it when the
    clock reaches it. Returns whether a new frame was made. */
+/* When the audio clock gets ahead, painting every obsolete frame
+   makes the gap grow until eviction removes a still-needed reference.
+   Advance only to a buffered sync sample the audio has already reached.
+   Audio, played ranges and the public seeking state are untouched. */
+static void media_catch_up(media_t *m, media_source *s, double now) {
+    if (!m->playing || m->need_key || m->seek_picture || now < m->vnext + 0.45) return;
+    media_sample *key = 0;
+    int skip = 0, before_key = 0;
+    media_sample *first = s->video_hint ? s->video_hint : s->head;
+    for (media_sample *p = first; p; p = p->next) {
+        if (p->kind != MP4_VIDEO || p->dts < m->vnext) continue;
+        if (p->dts > now + 0.001) break;
+        if (p->key && p->pts <= now + 0.001) { key = p; before_key = skip; }
+        skip++;
+    }
+    if (!key || (!before_key && !m->vdec->need_idr)) return;
+    m->frames_dropped += before_key;
+    m->vnext = key->dts;
+    m->flushed = 0;
+    m->video_config_n = 0;
+    h264_close(m->vdec);
+    h264_open(m->vdec);
+    s->video_hint = key;
+}
+
+static void media_configure_video(media_t *m, const media_sample *x, int first) {
+    if (!x->key || !x->params_n) return;
+    const u8 *params = x->data + x->len;
+    int same = m->video_config_n == x->params_n;
+    for (int i = 0; same && i < x->params_n; i++)
+        if (m->video_config[i] != params[i]) same = 0;
+    if (same && !first) return;
+    if (!first && m->video_config_n) {
+        h264_close(m->vdec);
+        h264_open(m->vdec);
+        m->flushed = 0;
+    }
+    m->video_config_n = x->params_n;
+    for (int i = 0; i < x->params_n; i++) m->video_config[i] = params[i];
+    int at = 0, st, len;
+    while (h264_next_nal(params, x->params_n, &at, &st, &len)) h264_nal(m->vdec, params + st, len);
+}
+
 static int media_video_step(media_t *m) {
     media_replay *r = m->replay;
     if (r && r->next < r->count) {
@@ -1096,6 +1151,8 @@ static int media_video_step(media_t *m) {
             h264_open(m->vdec);
         }
         double now = media_clock(m);
+        media_catch_up(m, s, now);
+        int skipped_late = 0;
         for (int guard = 0; guard < 16; guard++) {
             long long pts;
             if (h264_peek(m->vdec, &pts)) {
@@ -1109,6 +1166,14 @@ static int media_video_step(media_t *m) {
                 h264_frame(m->vdec, &p);
                 long long np;
                 if (m->playing && tp < now - 0.1 && h264_peek(m->vdec, &np) && (double)np / 1000000.0 <= now) {
+                    m->frames_dropped++;
+                    continue;
+                }
+                /* A second frame can be ready to decode even when there
+                   is no second decoded picture in the reorder buffer. */
+                if (!skipped_late && m->playing && !m->seek_picture && tp < now - 0.12 &&
+                    s->video_hint && s->video_hint->next && s->video_hint->next->dts < now - 0.04) {
+                    skipped_late = 1;
                     m->frames_dropped++;
                     continue;
                 }
@@ -1136,11 +1201,7 @@ static int media_video_step(media_t *m) {
                 while (key && (!key->key || key->kind != MP4_VIDEO)) key = key->next;
                 x = key;
                 if (!x) return 0;
-                m->need_key = 0;
-                if (t->params_n) {
-                    int at = 0, st, len;
-                    while (h264_next_nal(t->params, t->params_n, &at, &st, &len)) h264_nal(m->vdec, t->params + st, len);
-                }
+                /* The configuration travels with this keyframe. */
             }
             if (!x) {
                 /* Nothing more to feed: at the end of the stream, what the
@@ -1148,15 +1209,17 @@ static int media_video_step(media_t *m) {
                 if (m->eos && !m->flushed) { h264_flush(m->vdec); m->flushed = 1; continue; }
                 return 0;
             }
+            media_configure_video(m, x, m->need_key);
+            m->need_key = 0;
             s->video_hint = x;
             m->vdec->next_pts = (long long)(x->pts * 1000000.0);
             /* Length-prefixed NAL units. */
-            int nl = t->nal_len ? t->nal_len : 4, at = 0;
-            while (at + nl <= x->len) {
-                int len = 0;
+            int nl = x->nal_len, at = 0;
+            while (nl >= 1 && nl <= 4 && x->len - at >= nl) {
+                u32 len = 0;
                 for (int i = 0; i < nl; i++) len = (len << 8) | x->data[at + i];
                 at += nl;
-                if (len <= 0 || at + len > x->len) break;
+                if (!len || len > (u32)(x->len - at)) break;
                 h264_nal(m->vdec, x->data + at, len);
                 at += len;
             }

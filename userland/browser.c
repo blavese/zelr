@@ -35,8 +35,19 @@
 #include "layout.h"
 #include "responsive.h"
 static void movie_poll(void *context);
+static void movie_sound_poll(void *context);
+#define JS_AUDIO_POLL(J) movie_sound_poll(J)
 #define JS_PLAYBACK_POLL(J) movie_poll(J)
+
+/* All page code runs on this one event loop. The script engine keeps
+   pointers to its own globals, so restore those roots at the same addresses
+   between events. The allocator, window, cookie jars and browser settings
+   are shared. The large trees and JavaScript allocations stay in place. */
+#define TAB_STATE_BEGIN _Pragma("clang section data=\".data.zelr_tab\" bss=\".bss.zelr_tab\"")
+#define TAB_STATE_END   _Pragma("clang section data=\"\" bss=\"\"")
+TAB_STATE_BEGIN
 #include "jsdom.h"
+TAB_STATE_END
 #include "png.h"
 #include "jpeg.h"
 #include "gif.h"
@@ -135,6 +146,7 @@ static char *src;
 static char *cssbuf;
 static char *scriptbuf;              /* mapped, SCRIPT_MAX */
 static char *replybuf;               /* mapped, REPLY_MAX */
+TAB_STATE_BEGIN
 static int  scripts_outside;
 static int  scripts_bytes;           /* what they came to, for SCRIPTS_BYTES */
 static int  asks_made;
@@ -148,11 +160,13 @@ static ldoc   *page_mem;
 #define page  (*page_mem)
 static cmatch match;
 static cinline inl[DOM_NODES];
+TAB_STATE_END
 
 typedef struct { char text[URL_TEXT]; int scroll, recoverable; } hist_t;
 #define TAB_MAX 8
 #define OPTIONS_ADDRESS "about:settings"
 typedef struct {
+    struct tab_world *world;
     hist_t *entries;
     int count, at, priv, pending, zoom;
     char name[96];
@@ -165,7 +179,7 @@ static hist_t *hist = first_history;
 static browser_tab tabs[TAB_MAX];
 static int tab_count = 1, tab_index, private_tab;
 enum { TAB_NEW = TAB_MAX, TAB_PRIVATE, TAB_CLOSE, TAB_REOPEN, TAB_BACKGROUND, TAB_DUPLICATE, TAB_DISMISS };
-static int tab_held = -1, tab_middle = -1, tab_close_hit, tab_resume, tab_focus;
+static int tab_held = -1, tab_middle = -1, tab_close_hit, tab_focus;
 static int links_in_tabs = 1;
 /* Compact regular navigation records only. No forms, POST bodies, cookies
    or session storage in the undo list. */
@@ -189,6 +203,7 @@ static void browser_log(const char *text) { if (!private_tab) puts(text); }
 #define puts browser_log
 static int    hist_n, hist_at = -1;
 
+TAB_STATE_BEGIN
 static url_t    here;
 /* Where the page's own addresses start from: its first <base href> when it
    has one, resolved against here, else here. PeerTube writes its scripts as
@@ -204,6 +219,7 @@ static char  address[URL_TEXT];       /* what the bar says; the window's, below 
 static int   scroll;
 static int   over_link = -1;
 static int   hover_node = -1;
+TAB_STATE_END
 static int   hover_reach[16], hover_n;   /* what :hover reaches there (css_hover_reach) */
 
 /* The size everything relative is relative to. A page that says 1.2em means
@@ -242,6 +258,7 @@ typedef struct {
     int     nat_w, nat_h;        /* its size as the file has it, before pic_shrink */
 } shown;
 
+TAB_STATE_BEGIN
 static shown  pics[PICS_MAX];
 static int    npics;
 static limage pic_sizes[PICS_MAX];
@@ -905,6 +922,7 @@ static const picture *canvas_of(int node, const u8 **alpha) {
 /* The sizes the layout is given: the pictures', and each <video>'s once its
    first frame has said what it is. */
 static limage lay_sizes[PICS_MAX + 8];
+TAB_STATE_END
 
 static int sizes_for_layout(void) {
     int n = 0;
@@ -984,6 +1002,7 @@ static void pic_shrink(picture *p, u8 **alpha, int f) {
  */
 static int browser_win = -1;
 
+TAB_STATE_BEGIN
 static int focus_node = -1;
 static int page_active = -1;      /* what the page was last known to give the keyboard to */
 
@@ -993,6 +1012,7 @@ static int page_active = -1;      /* what the page was last known to give the ke
    there is nothing to keep for the others. */
 static char     focus_buf[1024];
 static ui_field focus_field = { focus_buf, sizeof(focus_buf), 0, 0, 0, 0 };
+TAB_STATE_END
 
 static int field_checked(int el) {
     const char *v = dom_attr(&doc, el, "checked");
@@ -1101,7 +1121,9 @@ static int activate_choice(int el, int kind) {
     return 1;
 }
 
+TAB_STATE_BEGIN
 static int field_anchor = -1, field_first;
+TAB_STATE_END
 
 static int field_limit(int el) {
     const char *p = dom_attr(&doc, el, "maxlength");
@@ -1346,6 +1368,7 @@ static void find_show(int which, int view_h) {
  * the message, and a server reading a ticked box and an unticked one as two
  * different values of the same key is the one thing this must not do.
  */
+TAB_STATE_BEGIN
 static char go_to[URL_TEXT];
 static int  load_post;
 
@@ -1590,6 +1613,7 @@ static void say_more(const char *s) {
    changes as they come. */
 static char status_head[sizeof(status)], status_tail[sizeof(status)];
 static int  pics_said;                  /* the status has the halves to compose */
+TAB_STATE_END
 
 static const char *why(int rc) {
     switch (rc) {
@@ -1857,6 +1881,7 @@ static void gather_imports(const url_t *base, const char *css, int len, int *fet
 /* Whether this address was already read for this page: a page that links
    the same sheet five times (one does) spent five of its slots on it. */
 #define SHEETS_SEEN 128
+TAB_STATE_BEGIN
 static char sheets_seen[SHEETS_SEEN][URL_TEXT];
 static int nsheets_seen;
 
@@ -2931,7 +2956,6 @@ static void sprites_into(ddoc *d);
 static const ddoc *page_drawn(int fresh) {
     trees_gather();
     if (!trees_n && !index_.npe && !sprites_here) return &doc;
-    if (!flat_mem) flat_mem = (ddoc *)map(sizeof(ddoc), PROT_READ | PROT_WRITE);
     if (!flat_mem) return &doc;
     if (fresh || flat_used != doc.used || flat_count != doc.count || flat_dom_seen != jsdom_dom_version()) {
         dom_flat(flat_mem, &doc, tree_host, tree_root, (const char (*)[DOM_SCOPE])tree_scope, trees_n);
@@ -2952,6 +2976,7 @@ static const ddoc *page_drawn(int fresh) {
  * document; jsdom.h takes the scroll off. An element nothing was drawn for
  * has no box, and says so. */
 static u8 box_mark[DOM_NODES / 8];
+TAB_STATE_END
 
 /* A node of what was laid out as the page's own: a box made for a ::before
    or ::after (layout.h, lay_generated), or the words in one, is its host's,
@@ -3137,18 +3162,30 @@ static void script_navigate(const char *url, int replace) {
    it, and relative addresses on the page are taken against it, as they are
    in any browser once a page has moved itself. `push` adds it to the
    history rather than taking the place of the entry there. */
+/* Only entries made by this live document may return through popstate.
+   Keep their state objects in the active collector's root range. */
+TAB_STATE_BEGIN
+static u8 local_entry[HIST_MAX];
+static jval entry_state[HIST_MAX];
+TAB_STATE_END
 static int address_moved;             /* the bar is owed a redraw */
 
 static void push_history(const char *address);
 static void set_address(const char *s);
 
+static void base_take(void);
 static void script_address(const char *url, int push) {
     url_t u;
     if (!url_parse(url, &u) || !w_same_fold(u.host, here.host) || u.secure != here.secure) return;
     url_copy(&here, &u);
+    base_take();
     set_address(url);
     if (push) push_history(url);
     else if (hist_at >= 0) w_copy(hist[hist_at].text, URL_TEXT, url, URL_TEXT);
+    if (hist_at >= 0) {
+        local_entry[hist_at] = 1;
+        entry_state[hist_at] = jd_state;
+    }
     address_moved = 1;
 }
 
@@ -5064,9 +5101,11 @@ static void build_noted(const char *note, const char *html, int len, int width,
 
 /* The site's own page instead of what sites.h reads out of it, for the
    next load only: YouTube's or Twitch's application, run as it is. */
+TAB_STATE_BEGIN
 static int site_readers_off;
 static int youtube_reader;
 static int reader_once, watch_click, watch_start;
+TAB_STATE_END
 
 /* The pictures, as many as have come and how many are still coming,
    between the halves load said. */
@@ -5197,7 +5236,7 @@ static void browser_settings(int width) {
         "Drag tabs to reorder. Right-click a tab or + for actions. Middle-click a tab to close it. "
         "Ctrl+T opens a tab. Ctrl+W closes it. Ctrl+Tab, Ctrl+Page Up and Ctrl+Page Down switch tabs. "
         "Ctrl+1 through Ctrl+8 select a tab. Ctrl+9 selects the last tab. "
-        "Inactive tabs reload when selected. Save your work first.</p>"
+        "Inactive tabs keep the page and form entries in memory. Playback pauses until you return.</p>"
         "<p>Right-click a link to open it in a tab. Ctrl+Shift+K duplicates a tab. "
         "Ctrl+Shift+T restores up to eight recently closed regular tabs, newest first, while history is on. "
         "Each tab keeps its own text zoom.</p>"
@@ -5216,6 +5255,12 @@ static void browser_settings(int width) {
 }
 
 static void load(const char *address, int width, int keep_scroll) {
+    memset(local_entry, 0, sizeof(local_entry));
+    memset(entry_state, 0, sizeof(entry_state));
+    if (hist_at >= 0) {
+        local_entry[hist_at] = 1;
+        entry_state[hist_at] = js_null();
+    }
     int readers = !site_readers_off;
     int prefer_reader = reader_once, clicked = watch_click;
     reader_once = watch_click = watch_start = theater = 0;
@@ -5637,11 +5682,17 @@ static void push_history(const char *address) {
                 hist[i - 1].text[k] = hist[i].text[k];
             hist[i - 1].scroll = hist[i].scroll;
             hist[i - 1].recoverable = hist[i].recoverable;
+            local_entry[i - 1] = local_entry[i];
+            entry_state[i - 1] = entry_state[i];
         }
         hist_n--;
         if (hist_at > 0) hist_at--;
     }
     hist_at++;
+    for (int i = hist_at; i < HIST_MAX; i++) {
+        local_entry[i] = 0;
+        entry_state[i] = js_undef();
+    }
     w_copy(hist[hist_at].text, URL_TEXT, address, URL_TEXT);
     hist[hist_at].scroll = 0;
     hist[hist_at].recoverable = remember_visits && !private_tab;
@@ -6519,15 +6570,102 @@ static void set_address(const char *s) {
     bar.cursor = bar.len;
 }
 
+static const char *hash_part(const char *u) {
+    while (*u && *u != '#') u++;
+    return u;
+}
+
+/* Network URLs omit the fragment. Keep it in the bar and in history. */
+static void attach_hash(char *url, const char *href) {
+    const char *hash = hash_part(href);
+    if (!*hash || *hash_part(url)) return;
+    int len = w_len(url);
+    if (len + w_len(hash) < URL_TEXT) w_copy(url + len, URL_TEXT - len, hash, URL_TEXT - len);
+}
+
+static void scroll_to_hash(const char *hash) {
+    if (*hash != '#') return;
+    hash++;
+    if (!*hash) { scroll = 0; return; }
+    char id[URL_TEXT];
+    site_unescape(hash, w_len(hash), id, sizeof(id), 0);
+    int el = dom_by_id(&doc, id);
+    if (el < 0) {
+        for (int i = 0; i < doc.count; i++) if (doc.nodes[i].tag == T_A) {
+            const char *name = dom_attr(&doc, i, "name");
+            if (name && w_same(id, name)) { el = i; break; }
+        }
+    }
+    int x, y, w, h;
+    if (el >= 0 && box_of(el, &x, &y, &w, &h)) script_scroll(y);
+    else if (w_same_fold(id, "top")) scroll = 0;
+}
+
+static void history_event_due(jval state) {
+    jobj *ev = jd_new_event(jd_evkind("PopStateEvent"), "popstate", 0, 0);
+    if (!ev) return;
+    js_set(&jd_J, ev, "state", state);
+    js_set(&jd_J, ev, "isTrusted", js_bool(1));
+    jd_dispatch_to(ev, js_from_obj(jd_J.global_obj), js_from_obj(jd_J.global_obj));
+}
+
+static void restore_location(const char *old, const char *next, int traversal) {
+    url_t u;
+    if (url_parse(next, &u)) { url_copy(&here, &u); base_take(); }
+    jsdom_at(next);
+    address_moved = 1;
+    if (!jsdom_live() || jd_spent()) return;
+    if (traversal) {
+        jd_state = entry_state[hist_at];
+        jd_later_native(history_event_due, jd_state, 1);
+    }
+    if (!w_same(hash_part(old), hash_part(next))) {
+        jobj *args = js_array(&jd_J);
+        if (args) {
+            js_arr_push(&jd_J, args, jd_str(old));
+            js_arr_push(&jd_J, args, jd_str(next));
+            jd_later_native(jd_hashchange_due, js_from_obj(args), 1);
+        }
+    }
+}
+
+static int same_document(const char *next, int link) {
+    if (hist_at < 0 || !local_entry[hist_at] || w_starts_fold(next, "about:")) return 0;
+    const char *old = hist[hist_at].text, *hash = hash_part(next);
+    int n = hash - next;
+    if (hash_part(old) - old != n || !jd_same_n(old, next, n)) return 0;
+    if (!*hash && !link) return 0; /* submitting the bar can still reload */
+    if (!w_same(old, next)) {
+        /* push_history can shift the array when it reaches its limit. */
+        char previous[URL_TEXT];
+        w_copy(previous, sizeof(previous), old, sizeof(previous));
+        push_history(next);
+        local_entry[hist_at] = 1;
+        entry_state[hist_at] = js_null();
+        jd_state = js_null();
+        restore_location(previous, next, 0);
+    }
+    set_address(hist[hist_at].text);
+    if (*hash) scroll_to_hash(hash);
+    else scroll = 0;
+    return 1;
+}
+
 /* Navigation always starts from the committed page, even while an
    unfinished search is in the address field. Zero reloads that entry. */
 static int visit_history(int delta) {
     if (hist_at < 0 || delta < -hist_at || delta >= hist_n - hist_at) return 0;
     hist[hist_at].scroll = scroll;
+    const char *old = hist[hist_at].text;
     hist_at += delta;
     set_address(hist[hist_at].text);
     bar.focused = bar_fresh = 0;
     suggest_clear();
+    if (delta && local_entry[hist_at]) {
+        restore_location(old, hist[hist_at].text, 1);
+        scroll = hist[hist_at].scroll;
+        return 0;
+    }
     return 1;
 }
 
@@ -6582,9 +6720,11 @@ static u32 *frame_buf;
 static int frame_cap;
 static int frames_whole, frames_alone;        /* for the console, per page */
 
+TAB_STATE_BEGIN
 static int player = -1, scrub = -1;
 static int jump_error, jump_len;
 static char jump_text[16];
+TAB_STATE_END
 
 static int watch_picture(void) {
     if (!jd_open || player < 0 || player>=JD_MEDIA || youtube_reader || !yt_is_watch(&here)) return 0;
@@ -6698,6 +6838,22 @@ static int movie_win, movie_slot = -1, movie_due;
 static double movie_limit;
 static int movie_credit;
 
+static void movie_progress(surface *s);
+
+/* Collection can outlast a sound buffer. Refill from already decoded or
+   demuxed samples only. Never allocate a JS object, touch the DOM, draw
+   a window, dispatch an event or pump the network from the collector. */
+static void movie_sound_poll(void *context) {
+    static int due;
+    if (context != &jd_J || movie_slot < 0 || movie_slot != jd_media_sound_owner) return;
+    int now = ticks();
+    if (now < due) return;
+    due = now + 5;
+    media_t *m = &jd_media[movie_slot].m;
+    if (m->playing && m->a_open && !m->no_sound && !m->ended && media_clock(m) < movie_limit)
+        media_sound_step(m);
+}
+
 static void movie_poll(void *context) {
     if (context != &jd_J || !theater || !jd_open) return;
     int now = ticks();
@@ -6724,15 +6880,16 @@ static void movie_poll(void *context) {
     if (at > m->position && at < movie_limit) m->position = at;
     int frame = media_video_step(m);
     if (frame) {
-        if (jd_video_present(player)) movie_slot=-1;
-        else {
-            int w=win_width(movie_win), h=win_height(movie_win);
-            surface s={win_surface(movie_win),w,h};
-            int y=TOOLBAR_H+3, height=h-y-UI_ROW-3;
-            if (s.px && w>6 && height>0) {
-                theater_frame(&s,3,y,w-6,height);
-                win_commit_rect(movie_win,3,y,w-6,height);
-            }
+        /* A rendition change queues a resize notification. Keep feeding
+           sound and pictures until the interpreter can dispatch it. */
+        jd_video_present(player);
+        int w = win_width(movie_win), h = win_height(movie_win);
+        surface s = {win_surface(movie_win), w, h};
+        int y = TOOLBAR_H + 3, height = h-y-UI_ROW-3;
+        if (s.px && w > 6 && height > 0) {
+            theater_frame(&s, 3, y, w-6, height);
+            win_commit_rect(movie_win, 3, y, w-6, height);
+            movie_progress(&s);
         }
     }
     /* Charge neither the decoder nor the display copy to the running
@@ -6800,8 +6957,10 @@ static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, in
    looking sixty times a second at a page nobody is touching. */
 /* What the console is told of a page once it is all there: where it
    landed, its title and the status. */
+TAB_STATE_BEGIN
 static char announce_at[URL_TEXT];
-static int  announce_owed, announce_resume, pics_relayout, pics_laid_at;
+static int  announce_owed, pics_relayout, pics_laid_at;
+TAB_STATE_END
 
 /* Another browser, on an address or (0) the start page: a program of its
    own, so each window's page, scripts and memory are its own, and closing
@@ -6883,6 +7042,11 @@ static int follow_link(const char *href, const char *joined) {
         return 1;
     }
     if (!joined || !joined[0]) return 0;
+    char full[URL_TEXT];
+    w_copy(full, sizeof(full), joined, sizeof(full));
+    attach_hash(full, href);
+    if (same_document(full, 1)) return 0;
+    joined = full;
     watch_click = 1;
     set_address(joined);
     push_history(joined);
@@ -6993,7 +7157,7 @@ static void menu_build(int li, int node, int x, int y) {
     }
     if (li >= 0) {
         w_copy(menu_href, sizeof(menu_href), page.text + page.links[li].href, sizeof(menu_href));
-        if (link_target(li, &u)) url_text(&u, menu_link, sizeof(menu_link));
+        if (link_target(li, &u)) { url_text(&u, menu_link, sizeof(menu_link)); attach_hash(menu_link, menu_href); }
         int play = w_starts_fold(menu_href, "play:"), about = w_starts_fold(menu_href, "about:");
         if (play || menu_link[0]) menu_add(MA_LINK_OPEN);
         if (!play && !about && menu_link[0]) {
@@ -7139,7 +7303,7 @@ static int menu_do(int act) {
 }
 
 static void announce_page(void) {
-    if (announce_owed && !announce_resume) hs_note(announce_at, title);
+    if (announce_owed) hs_note(announce_at, title);
     announce_owed = 0;
     puts("browser: ");
     puts(announce_at);
@@ -7176,8 +7340,149 @@ static void tab_clear_draft(browser_tab *tab) {
     tab->draft = 0;
 }
 
+/* Demand-paged backing for one document. JS objects and the document
+   trees are never copied. Only the active renderer roots move, while no
+   script, GC or network callback is on the stack. */
+extern u8 __tab_init_lo[], __tab_init_hi[], __tab_zero_lo[], __tab_zero_hi[];
+static u8 *initial_roots;
+static u64 init_bytes, zero_bytes;
+
+typedef struct tab_world {
+    ddoc tree, flat;
+    csheet styles;
+    ldoc layout;
+    char html[SRC_MAX], arena[DOC_ARENA], vars[LAY_ARENA];
+    char top[URL_HOST], ref[URL_TEXT];
+    int files, policy, layout_used, paused[JD_MEDIA];
+    u64 stored;
+    u8 roots[];
+} tab_world;
+
+/* The engine has large, mostly unused tables. Compact the occupied
+   blocks so a small page does not commit nine MiB on each switch. */
+#define TAB_BLOCK 4096
+static u64 world_blocks(void) { return (zero_bytes + TAB_BLOCK - 1) / TAB_BLOCK; }
+static u64 world_size(void) { return sizeof(tab_world) + init_bytes + world_blocks() + zero_bytes; }
+
+static tab_world *world_new(void) {
+    return map(world_size(), PROT_READ | PROT_WRITE);
+}
+
+static void world_store(tab_world *w) {
+    memcpy(w->roots, __tab_init_lo, init_bytes);
+    u8 *used = w->roots + init_bytes, *packed = used + world_blocks();
+    u64 n = 0;
+    for (u64 off = 0; off < zero_bytes; off += TAB_BLOCK) {
+        u64 len = zero_bytes - off < TAB_BLOCK ? zero_bytes - off : TAB_BLOCK;
+        const u8 *block = __tab_zero_lo + off;
+        u64 bits = 0, i = 0;
+        typedef u64 word __attribute__((may_alias));
+        for (; i + 8 <= len; i += 8) bits |= *(const word *)(block + i);
+        for (; i < len; i++) bits |= block[i];
+        used[off / TAB_BLOCK] = !!bits;
+        if (bits) { memcpy(packed + n, block, len); n += len; }
+    }
+    if (n < w->stored) {
+        u64 first = ((u64)(packed+n)+4095) & ~4095ull;
+        u64 end = ((u64)(packed+w->stored)+4095) & ~4095ull;
+        if (end > first) discard_pages((void *)first, end-first);
+    }
+    w->stored = n;
+    w_copy(w->top, sizeof(w->top), ck_top, sizeof(ck_top));
+    w_copy(w->ref, sizeof(w->ref), web_referrer_from, sizeof(web_referrer_from));
+    w->policy = web_referrer_policy;
+    w->files = web_files_ok;
+    w->layout_used = lay_arena_used;
+}
+
+static void world_enter(tab_world *w, int live) {
+    /* Session storage is moved by tab_activate, local storage by the
+       private/regular boundary. Neither belongs to the document. */
+    jstore stores[] = {jd_stores[0], jd_stores[1]};
+    memcpy(__tab_init_lo, live ? w->roots : initial_roots, init_bytes);
+    if (live || doc_mem) memset(__tab_zero_lo, 0, zero_bytes);
+    if (live) {
+        const u8 *used = w->roots + init_bytes, *packed = used + world_blocks();
+        for (u64 off = 0; off < zero_bytes; off += TAB_BLOCK) {
+            if (!used[off / TAB_BLOCK]) continue;
+            u64 len = zero_bytes - off < TAB_BLOCK ? zero_bytes - off : TAB_BLOCK;
+            memcpy(__tab_zero_lo + off, packed, len);
+            packed += len;
+        }
+    }
+    jd_stores[0] = stores[0];
+    jd_stores[1] = stores[1];
+    src = w->html;
+    doc_mem = &w->tree;
+    flat_mem = &w->flat;
+    sheet_mem = &w->styles;
+    page_mem = &w->layout;
+    lay_arena = w->vars;
+    lay_arena_used = w->layout_used;
+    if (!live) dom_use_arena(doc_mem, w->arena, DOC_ARENA);
+    w_copy(ck_top, sizeof(ck_top), w->top, sizeof(w->top));
+    w_copy(web_referrer_from, sizeof(web_referrer_from), w->ref, sizeof(w->ref));
+    web_referrer_policy = w->policy;
+    web_files_ok = w->files;
+}
+
+static int world_start(void) {
+    init_bytes = (u64)__tab_init_hi - (u64)__tab_init_lo;
+    zero_bytes = (u64)__tab_zero_hi - (u64)__tab_zero_lo;
+    if (!init_bytes || !zero_bytes) return 0;
+    initial_roots = malloc(init_bytes);
+    if (!initial_roots) return 0;
+    memcpy(initial_roots, __tab_init_lo, init_bytes);
+    tab_world *w = world_new();
+    if (!w) return 0;
+    tabs[0].world = w;
+    world_enter(w, 0);
+    return 1;
+}
+
+static void world_pause(tab_world *w) {
+    asks_hang_up_idle(1);
+    for (int i = 0; i < JD_MEDIA; i++) {
+        media_t *m = &jd_media[i].m;
+        w->paused[i] = m->playing;
+        if (m->playing) media_pause(m);
+    }
+    world_store(w);
+}
+
+static void world_resume(tab_world *w) {
+    for (int i = 0; i < JD_MEDIA; i++) {
+        if (w->paused[i]) media_play(&jd_media[i].m);
+        w->paused[i] = 0;
+    }
+}
+
+/* Closing an inactive tab runs its normal destructors, then restores
+   the active roots without pausing or restarting the foreground player. */
+static void world_dispose(int index) {
+    tab_world *w = tabs[index].world;
+    if (!w) return;
+    tab_world *active = tabs[tab_index].world;
+    if (index != tab_index) {
+        world_store(active);
+        world_enter(w, 1);
+        for (int i = 0; i < JD_MEDIA; i++) jd_media[i].m.no_sound = 1;
+    }
+    pics_drop();
+    jsdom_close();
+    ahead_drop();
+    asks_drop_all();
+    links_forget();
+    free(js_gc_stack);
+    free(jc_svg_scratch);
+    if (index != tab_index) world_enter(active, 1);
+    unmap(w, world_size());
+    tabs[index].world = 0;
+}
+
 static void tab_remove(int index) {
     browser_tab *gone = &tabs[index];
+    world_dispose(index);
     if (gone->priv) private_count--;
     else recent_save(gone);
     tab_clear_draft(gone);
@@ -7211,8 +7516,8 @@ static void tab_move(int from, int to) {
     else if (to <= tab_index && tab_index < from) tab_index++;
 }
 
-/* Keep one live renderer. A suspended tab owns only navigation entries,
-   its session storage and a title. Never replay POST bodies on activation. */
+/* 1 loads a new destination, 2 changes only the strip and 3 resumes
+   the page at its last event boundary without submitting a request. */
 static int tab_activate(int request) {
     tab_held = tab_middle = -1;
     if (request < 0 || request == tab_index) return 0;
@@ -7259,6 +7564,27 @@ static int tab_activate(int request) {
     }
     if (announce_owed) announce_page();
     if (hist_at >= 0) hist[hist_at].scroll = scroll;
+    /* Reserve the target before touching the current document. */
+    int target = request;
+    if (request == TAB_CLOSE) {
+        /* Prefer a neighbour in the same privacy group. Reserve a still
+           unopened destination before destroying the current page. */
+        target = tab_index + 1 < tab_count ? tab_index + 1 : tab_index - 1;
+        for (int d = 1; d < tab_count; d++) {
+            int right = tab_index+d, left = tab_index-d;
+            if (right < tab_count && tabs[right].priv == private_tab) { target = right; break; }
+            if (left >= 0 && tabs[left].priv == private_tab) { target = left; break; }
+        }
+    }
+    tab_world *fresh = 0;
+    if (create || !tabs[target].world) {
+        fresh = world_new();
+        if (!fresh) {
+            free(entries);
+            say("Not enough memory to keep another page open", 0);
+            return 0;
+        }
+    }
     browser_tab *old = &tabs[tab_index];
     old->entries = hist;
     old->count = hist_n;
@@ -7272,6 +7598,7 @@ static int tab_activate(int request) {
         old->draft = malloc(bytes);
         if (!old->draft) {
             if (entries) free(entries);
+            if (fresh) unmap(fresh, world_size());
             say("Not enough memory to keep this draft", 0);
             return 0;
         }
@@ -7279,10 +7606,7 @@ static int tab_activate(int request) {
         old->cursor = bar.cursor;
     }
     w_copy(old->name, sizeof(old->name), title, sizeof(old->name));
-    pic_wait_drop();
-    jsdom_close();
-    ahead_drop();
-    asks_drop_all();
+    if (request != TAB_CLOSE) world_pause(old->world);
     old->session = jd_stores[1];
     jd_stores[1] = (jstore){0};
     if (create) {
@@ -7298,15 +7622,8 @@ static int tab_activate(int request) {
             tabs[request].zoom = root_px;
         }
     } else if (request == TAB_CLOSE) {
+        request = target > tab_index ? target-1 : target;
         tab_remove(tab_index);
-        request = tab_index < tab_count ? tab_index : tab_count-1;
-        /* Avoid exposing a private page just because it is next to a
-           regular tab that closed. Prefer a neighbour in the same group. */
-        for (int d = 0; d < tab_count; d++) {
-            int right = tab_index+d, left = tab_index-1-d;
-            if (right < tab_count && tabs[right].priv == private_tab) { request = right; break; }
-            if (left >= 0 && tabs[left].priv == private_tab) { request = left; break; }
-        }
     }
     data_action = DATA_IDLE;
     tab_index = request;
@@ -7331,7 +7648,10 @@ static int tab_activate(int request) {
         tab_dispose_store(&spare_local);
     }
     private_tab = next->priv;
-    tab_resume = !create && !next->pending;
+    int live = next->world != 0;
+    if (!live) next->world = fresh;
+    world_enter(next->world, live);
+    if (live) world_resume(next->world);
     tab_focus = create && !reopen && !duplicate && !tab_url[0];
     next->pending = 0;
     jd_stores[1] = next->session;
@@ -7339,17 +7659,24 @@ static int tab_activate(int request) {
     hist = next->entries;
     hist_n = next->count;
     hist_at = next->at;
-    scroll = 0;
+    if (!live) scroll = 0;
     root_px = next->zoom ? next->zoom : default_px;
     if (create && !reopen && !duplicate) push_history(tab_url[0] ? tab_url : START_ADDRESS);
     set_address(hist[hist_at].text);
-    nav_from[0] = page_referrer[0] = web_referrer_from[0] = 0;
+    if (!live) nav_from[0] = page_referrer[0] = web_referrer_from[0] = 0;
     want_go = hist_go = go_is_post = load_post = go_replace = go_is_refresh = 0;
-    picker = focus_node = player = jump_slot = scrub = -1;
+    picker = jump_slot = scrub = -1;
+    if (!live) focus_node = player = -1;
     sg_read = bar.focused = bar_fresh = menu_open = 0;
     suggest_clear();
     win_set_text(browser_win, "", 0);
-    return 1;
+    if (live && next->draft) {
+        set_address(next->draft);
+        bar.cursor = next->cursor > bar.len ? bar.len : next->cursor;
+        bar.focused = 1;
+        tab_clear_draft(next);
+    }
+    return live ? 3 : 1;
 }
 
 static int tab_width(int w) {
@@ -7556,8 +7883,10 @@ static void switch_key(u32 raw, int shift) {
 /* The watch page can spend seconds rebuilding itself in the middle
    of a short clip. Let the native decoder present buffered frames in
    between. Yield for input, resizing, new data or a page timer pass. */
+TAB_STATE_BEGIN
 static int watch_until, watch_owner = -1;
 static double watch_end;
+TAB_STATE_END
 
 static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *frames) {
     int slot = jd_media_sound_owner;
@@ -8067,19 +8396,25 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
     return changed;
 }
 
+/* Keep the elapsed time and slider current during a long page task.
+   No input handling or script callbacks here. */
+static void movie_progress(surface *s) {
+    static int last;
+    int now = ticks();
+    if (now-last < 50 || scrub >= 0 || jump_slot >= 0 || menu_open || switch_field.focused) return;
+    last = now;
+    ui_input passive = {0};
+    passive.mx = passive.my = -1;
+    ui_theme theme = ui_load_theme();
+    player_bar(s, &passive, &theme, s->w, s->h);
+    win_commit_rect(movie_win, 0, s->h-UI_ROW, s->w, UI_ROW);
+}
+
 int main(int argc, char **argv) {
-    src = (char *)map(SRC_MAX, PROT_READ | PROT_WRITE);
     cssbuf = (char *)map(CSS_MAX, PROT_READ | PROT_WRITE);
     scriptbuf = (char *)map(SCRIPT_MAX, PROT_READ | PROT_WRITE);
     replybuf = (char *)map(REPLY_MAX, PROT_READ | PROT_WRITE);
-    doc_mem = (ddoc *)map(sizeof(ddoc), PROT_READ | PROT_WRITE);
-    /* Twice the largest page this reads, since every string of it goes here;
-       mapped, so a page costs only the part it uses (dom_use_arena). */
-    char *arena = (char *)map(DOC_ARENA, PROT_READ | PROT_WRITE);
-    if (doc_mem) dom_use_arena(doc_mem, arena, DOC_ARENA);
-    sheet_mem = (csheet *)map(sizeof(csheet), PROT_READ | PROT_WRITE);
-    page_mem = (ldoc *)map(sizeof(ldoc), PROT_READ | PROT_WRITE);
-    if (!src || !cssbuf || !doc_mem || !sheet_mem || !page_mem) exit(1);
+    if (!cssbuf || !world_start()) exit(1);
 
     int win = win_create("Browser", 860, 620);
     if (win < 0) exit(1);
@@ -8344,7 +8679,7 @@ int main(int argc, char **argv) {
                 else if (k == KEY_PAGE_DOWN) tab_request = (tab_index+1)%tab_count;
                 else if (k == '9') tab_request = tab_count - 1;
                 else if (k >= '1' && k <= '8' && (int)(k - '1') < tab_count) tab_request = k - '1';
-                else if (letter == 't' && !watch_picture()) tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
+                else if (letter == 't') tab_request = private_tab ? TAB_PRIVATE : TAB_NEW;
                 else if (letter == 'p' && in.key_shift[ki]) tab_request = TAB_PRIVATE;
                 else if (letter == 'w') tab_request = TAB_CLOSE;
                 else if (k == '\t') tab_request = (tab_index + (in.key_shift[ki] ? tab_count-1 : 1)) % tab_count;
@@ -8417,7 +8752,7 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
-            if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 't' && watch_picture()) {
+            if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'y' && in.key_shift[ki] && watch_picture()) {
                 theater = !theater;
                 dirty = 1;
                 continue;
@@ -8505,8 +8840,7 @@ int main(int argc, char **argv) {
                        look for, which is what an address bar has meant for
                        twenty years. */
                     go_or_search(address);
-                    push_history(address);
-                    want_load = 1;
+                    if (!same_document(address, 0)) { push_history(address); want_load = 1; }
                 } else if ((k == KEY_DOWN || k == KEY_UP) && sg_n > 0) {
                     if (k == KEY_DOWN) sg_at = sg_at + 1 < sg_n ? sg_at + 1 : sg_at;
                     else sg_at = sg_at >= 0 ? sg_at - 1 : -1;
@@ -8770,6 +9104,20 @@ int main(int argc, char **argv) {
                 view_h = h - view_y - UI_ROW - 3;
                 if (view_h < 40) view_h = 40;
                 css_view_h = view_h;
+                if (changed == 3) {
+                    want_load = 0;
+                    want_width = 0;
+                    last_hover = -2;
+                    find_close();
+                    css_view_w = view_w - UI_PAD * 2;
+                    ++page_loads;   /* shared layout scratch belongs to the last tab */
+                    relayout(css_view_w);
+                    jsdom_view(css_view_w, view_h, scroll);
+                    publish_text();
+                    laid_for = view_w;
+                    laid_height = view_h;
+                    player_stamp = speed_stamp = -1;
+                }
                 in.pressed = in.released = in.middle_released = 0;
                 scrolled = 0;
             }
@@ -8849,10 +9197,13 @@ int main(int argc, char **argv) {
                at each other would go round for ever. */
             if (!go_is_refresh) refreshes = 0;
             go_is_refresh = 0;
-            fill(&s, t.bg);
-            ui_toolbar(&s, &t, w, TOOLBAR_H);
-            ui_label(&s, &t, UI_PAD, TOOLBAR_H + 20, "fetching...");
-            win_commit(win);
+            /* Internal pages and local files have no network wait. */
+            if (w_starts_fold(address, "https://") || w_starts_fold(address, "http://")) {
+                fill(&s, t.bg);
+                ui_toolbar(&s, &t, w, TOOLBAR_H);
+                ui_label(&s, &t, UI_PAD, TOOLBAR_H + 20, "Loading page...");
+                win_commit(win);
+            }
 
             int restore = hist_at >= 0 ? hist[hist_at].scroll : 0;
             load(address, view_w - UI_PAD * 2, 0);
@@ -8873,7 +9224,9 @@ int main(int argc, char **argv) {
                 w_copy(landed, sizeof(landed), address, sizeof(landed));
             else
                 url_text(&here, landed, sizeof(landed));
+            if (!w_starts_fold(address, "about:")) attach_hash(landed, address);
             set_address(landed);
+            if (!restore && *hash_part(landed)) scroll_to_hash(hash_part(landed));
             if (hist_at >= 0) w_copy(hist[hist_at].text, URL_TEXT, landed,
                                      URL_TEXT);
             w_copy(announce_at, sizeof(announce_at), landed, sizeof(announce_at));
@@ -8893,17 +9246,6 @@ int main(int argc, char **argv) {
             frames_alone = frames_whole = 0;
             /* Said once its pictures are in too (announce_page), which is
                what anything reading the console takes this line to mean. */
-            announce_resume = tab_resume;
-            browser_tab *resumed = &tabs[tab_index];
-            if (tab_resume && resumed->draft) {
-                if (focus_node >= 0) give_focus(-1);
-                set_address(resumed->draft);
-                bar.cursor = resumed->cursor > bar.len ? bar.len : resumed->cursor;
-                bar.focused = 1;
-                bar_fresh = 0;
-                tab_clear_draft(resumed);
-            }
-            tab_resume = 0;
             if (tab_focus) {
                 if (focus_node >= 0) give_focus(-1);
                 bar.focused = bar_fresh = 1;
@@ -9243,6 +9585,7 @@ int main(int argc, char **argv) {
             if (!w_starts_fold(href, "play:") && link_target(over_link, &next)) {
                 char text_of[URL_TEXT];
                 url_text(&next, text_of, sizeof(text_of));
+                attach_hash(text_of, href);
                 if ((private_tab || links_in_tabs) && !in.shift) tab_queue(over_link, text_of);
                 else open_window(text_of);
                 dirty = 1;
@@ -9358,8 +9701,7 @@ int main(int argc, char **argv) {
             } else {
                 suggest_clear();
                 go_or_search(address);
-                push_history(address);
-                want_load = 1;
+                if (!same_document(address, 0)) { push_history(address); want_load = 1; }
             }
         }
 
@@ -9372,6 +9714,7 @@ int main(int argc, char **argv) {
                 url_t u;
                 if (link_target(over_link, &u)) {
                     url_text(&u, hover, sizeof(hover));
+                    attach_hash(hover, page.text + page.links[over_link].href);
                     left = hover;
                 }
             }

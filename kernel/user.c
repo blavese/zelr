@@ -241,22 +241,10 @@ static vma_t *vma_holding(task_t *t, u64 addr) {
 u64 user_fills(void) { return faults_filled; }
 u64 user_returns(void) { return pages_returned; }
 
-u64 user_mmap(u64 len, int prot) {
-    task_t *t = task_current();
-    if (!t || !t->dir || !len || (prot & ~(PROT_READ|PROT_WRITE))) return 0;
-    if (len > USER_MMAP_MAX - USER_MMAP_BASE) return 0;
-
-    len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-
-    if (t->memory_limit && reserved_bytes(t)+len > t->memory_limit) return 0;
-    int slot = -1;
-    for (int i = 0; i < t->nvma; i++) if (!t->vma[i].base) { slot = i; break; }
-    if (slot < 0 && t->nvma < VMA_MAX) slot = t->nvma++;
-    if (slot < 0) return 0;                  /* too many; said rather than hidden */
-
+static u64 place_mapping(task_t *t, int slot, u64 len, int prot, u64 start, u64 end) {
     /* A collision rules out every starting page before the end of the
        overlapping mapping. Skip directly there, even for sparse maps. */
-    for (u64 at = USER_MMAP_BASE; at + len <= USER_MMAP_MAX;) {
+    for (u64 at = start; at + len <= end;) {
         u64 next = at;
         for (int i = 0; i < t->nvma; i++) {
             const vma_t *v = &t->vma[i];
@@ -270,6 +258,26 @@ u64 user_mmap(u64 len, int prot) {
         return at;
     }
 
+    return 0;
+}
+
+u64 user_mmap(u64 len, int prot) {
+    task_t *t = task_current();
+    if (!t || !t->dir || !len || (prot & ~(PROT_READ|PROT_WRITE))) return 0;
+    if (len > USER_MMAP_MAX - USER_MMAP_BASE) return 0;
+
+    len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+    if (t->memory_limit && reserved_bytes(t)+len > t->memory_limit) return 0;
+    int slot = -1;
+    for (int i = 0; i < t->nvma; i++) if (!t->vma[i].base) { slot = i; break; }
+    if (slot < 0 && t->nvma < VMA_MAX) slot = t->nvma++;
+    if (slot < 0) return 0;                  /* too many; said rather than hidden */
+
+    u64 at = place_mapping(t, slot, len, prot, USER_MMAP_BASE, USER_MMAP_MAX);
+    if (at) return at;
+    at = place_mapping(t, slot, len, prot, USER_MMAP_EXTRA, USER_MMAP_END);
+    if (at) return at;
     t->vma[slot].base = 0;
     return 0;
 }

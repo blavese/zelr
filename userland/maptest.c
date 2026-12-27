@@ -228,6 +228,22 @@ int main(void) {
     }
     ok("combined heap and mapping limit survives fork and releases room",
        capped > 0 && wait_for(capped) == 0);
+    /* Three large lazy reservations cannot all fit between the heap
+       and image. Touch both ends and verify a released range is clean. */
+    char *a = map(BIG, PROT_READ|PROT_WRITE);
+    char *b = map(BIG, PROT_READ|PROT_WRITE);
+    char *c = map(BIG, PROT_READ|PROT_WRITE);
+    if (a && b && c) {
+        a[0] = 1; b[0] = 2; c[0] = 3; c[BIG-1] = 4;
+        ok("sparse mappings beyond the original gap stay independent",
+           a[0] == 1 && b[0] == 2 && c[0] == 3 && c[BIG-1] == 4);
+        ok("an extended mapping can be released", unmap(c, BIG) == 0);
+        c = map(BIG, PROT_READ|PROT_WRITE);
+        ok("a reused extended mapping has no old contents", c && !c[0] && !c[BIG-1]);
+    } else ok("reserve several sparse mappings", 0);
+    if (c) unmap(c, BIG);
+    if (b) unmap(b, BIG);
+    if (a) unmap(a, BIG);
     int held = 0;
     for (int i = 0; i < 32; i++)
         if (map(4096, PROT_READ | PROT_WRITE)) held++;

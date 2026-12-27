@@ -55,8 +55,9 @@ bool user_build_stack(u64 dir, int argc, const char *const *argv,
 
 /* --- memory a program asks for, and is given when it touches it ---------
  *
- * Between the heap's ceiling and the program image there are 128 MiB that
- * nothing else uses. That is where a mapping goes.
+ * Prefer the 128 MiB gap between the heap and image. When it fills,
+ * additional mappings can use a separate address range above the windows.
+ * The same per-task slot count and memory limit apply to both ranges.
  *
  * Nothing is allocated when one is made. A mapping is an entry in a list
  * saying which addresses this program is allowed to reach for, and the
@@ -72,6 +73,11 @@ bool user_build_stack(u64 dir, int argc, const char *const *argv,
 #define PROT_NONE  0
 #define PROT_READ  1
 #define PROT_WRITE 2
+
+/* Extra sparse maps go above the image, stack and window surfaces. Keep
+   the original placement and per-request limit for existing programs. */
+#define USER_MMAP_EXTRA (USER_SPACE_BASE + 0x100000000ull)
+#define USER_MMAP_END   (USER_MMAP_EXTRA + 0x40000000ull)
 
 /* Reserves a range and returns where it starts, or 0. The length is rounded
    up to whole pages. Nothing is mapped yet. */
