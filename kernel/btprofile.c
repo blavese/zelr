@@ -39,7 +39,7 @@ typedef struct {
     u32 timestamp, epoch_sample;
     u16 sequence;
     sbc_state encoder;
-    bool test;
+    bool test,unplug;
     u32 reports;
 } session;
 static session link;
@@ -62,6 +62,7 @@ static void abort_link(session *s) {
     stop_output(s);
     s->state=ERROR;
 }
+bool profile_unplugged(void) { return link.unplug; }
 void profile_stop(void) {
     if (link.state==DOWN) return;
     stop_output(&link);
@@ -254,6 +255,18 @@ static void sink_request(session *s,const u8 *p,unsigned n) {
         bytes=4;
     } else if ((p[1]==2 || p[1]==12) && n==3 && p[2]==4) {
         bytes=sizeof reply;
+    } else if (p[1]==4) {
+        /* GET_CONFIGURATION reports the negotiated SBC settings, not
+           the entire capability range advertised during discovery. */
+        if (n!=3 || p[2]!=4 || !(active || s->state==OPEN || s->state==START)) {
+            reply[0]|=1;
+            reply[2]=n!=3 ? 0x11 : p[2]!=4 ? 0x12 : 0x31;
+            bytes=3;
+        } else {
+            reply[9]=s->encoder.loudness ? 0x19:0x1a;
+            reply[10]=reply[11]=sbc_pool(&s->encoder);
+            bytes=sizeof reply;
+        }
     } else if (p[1]==7 || p[1]==9) {
         if (n!=3 || p[2]!=4 || (p[1]==7 ? s->state!=PAUSED : s->state!=PLAY)) {
             reply[0]|=1;
@@ -346,7 +359,12 @@ static void data(session *s,u16 cid,const u8 *p,unsigned n) {
         }
     } else if (cid==LOCAL && s->ch[0].open) {
         if (s->role==AUDIO) avdtp(s,p,n);
-        else if (s->state==BOOT && n==1) {
+        else if (n==1 && p[0]==0x15 && (s->state==KEYS_READY || s->state==BOOT)) {
+            /* HID Virtual Cable Unplug on the control channel only.
+               Release held modifiers before asking HCI to close. */
+            s->unplug=true;
+            abort_link(s);
+        } else if (s->state==BOOT && n==1) {
             if (!p[0]) transition(s,KEYS_READY);
             else if (p[0]==1 && s->boot_retries<3) {
                 /* HID NOT_READY while the keyboard is waking up. */
@@ -595,6 +613,13 @@ bool profile_test(void) {
     for (unsigned i=0;i<sizeof first;i++) usb_bytes(&s,first+i,1);
     usb_bytes(&s,end,8); usb_bytes(&s,end+8,4);
     if (s.reports!=3 || s.received || s.used) return false;
+    const u8 unplug=0x15;
+    data(&s,LOCAL+1,&unplug,1);
+    if (s.unplug || s.state!=KEYS_READY) return false;
+    data(&s,LOCAL,&unplug,1);
+    if (!s.unplug || s.state!=ERROR) return false;
+    s.unplug=false;
+    s.state=KEYS_READY;
     u8 bad[]={1,32,255,255,0};
     usb_bytes(&s,bad,sizeof bad);
     if (s.state!=ERROR) return false;
@@ -640,6 +665,14 @@ bool profile_test(void) {
     avdtp(&s,set,2); avdtp(&s,opened_ok,2); test_open(&s,1);
     avdtp(&s,started,2);
     if (s.state!=PLAY) return false;
+    s.out=s.in;
+    const u8 query[]={0x80,4,4};
+    avdtp(&s,query,3);
+    const u8 *reply=s.tx[s.out%QUEUE].data+8;
+    if (reply[0]!=0x82 || reply[9]!=0x1a || reply[10]!=32 || reply[11]!=32) return false;
+    s.out=s.in;
+    avdtp(&s,query,2);
+    if (s.tx[s.out%QUEUE].data[10]!=0x11) return false;
     s.out=s.in;
     const u8 suspend[]={0x90,9,4},resume[]={0xa0,7,4},wrong[]={0xb0,7,8};
     avdtp(&s,suspend,3);

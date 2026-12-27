@@ -51,3 +51,5 @@ bool wifi_queue_test(void);
 void wifi_load_trusted(const char *path);
 const char *wifi_submit(const u8 *image,u32 size,unsigned cut);
 void wifi_trim(void);
+void wifi_radio(bool rc);
+bool wifi_radio_test(void);

@@ -554,7 +554,8 @@ is supported. Examples below assume the first result.
   The driver checks other advertised sinks if one rejects the format.
   It reassembles split capability responses from headsets. Both profiles
   can retry channel configuration once if the peer requests a smaller MTU.
-  A connected sink can suspend and restart the stream over AVDTP.
+  A connected sink can query its negotiated SBC configuration and
+  suspend or restart the stream over AVDTP.
   The Bluetooth route stays reserved while suspended. Zelr can split
   outgoing frames across smaller controller packets and continue a
   partial frame when the controller returns buffer credits.
@@ -563,6 +564,8 @@ is supported. Examples below assume the first result.
 - `bt pair 1` opens a link only. When two devices show comparison codes,
   enter `bt confirm NNNNNN` only if the six digits agree. Use `bt cancel`
   at the confirmation prompt to decline.
+- If a keyboard sends Virtual Cable Unplug on its control channel,
+  Zelr releases held keys and requests disconnection.
 - Check `bt list` for status. Use `bt disconnect` to end the session.
   After a streaming session the local output is muted to avoid playing
   private audio through speakers. Unmute in Settings when ready.
@@ -629,7 +632,21 @@ exclude the header and trailing data. All candidates remain untrusted.
 No Windows driver is executed and nothing is transferred to the radio.
 
 **Hardware experiments.** These commands are unverified on physical
-hardware. Use a test machine. Neither runs during boot.
+hardware. Use a test machine. None runs during boot. A failed power
+sequence can leave the chip partially powered. Power off before retrying.
+
+- `wifi start` requests early MAC power on a cold, idle RTL8852BE cut 2
+  or 3 in PCI D0. It sequences the platform reset, crystal interface and
+  isolation controls. It leaves power on. It does not initialize the packet
+  buffers, firmware processor or baseband.
+- `wifi calibrate` is a separate receive RC experiment requiring an
+  already released baseband, idle firmware and responsive RF paths.
+  The early power sequence alone cannot satisfy these requirements.
+  It saves both paths, triggers a measurement on each and tries to
+  restore the previous codes if either fails. This does not perform
+  transmitter calibration or enable association. Both commands temporarily
+  disable PCI memory decoding to check BAR2 size and refuse active bus
+  mastering. Use a dedicated test system with no active Bluetooth session.
 
 - `wifi trims` temporarily powers the factory trim read path on a supported
   idle device. It requests the power marker, thermal trim and PA bias for
@@ -645,7 +662,10 @@ hardware. Use a test machine. Neither runs during boot.
   After claiming the queue it retains the DMA buffers until reboot, even
   on failure. The firmware queue alone cannot connect to an access point.
 
-Hardware references include the [PCI register definitions](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/pci.h.html)
+Hardware references include the [MAC power sequence](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b.c.html),
+[receiver calibration](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b_rfk.c.html),
+[PHY interface](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/phy.c.html),
+[PCI register definitions](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/pci.h.html)
 and [RTL8852B factory trim layout](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b_common.c.html).
 
 The optional host checker uses the same parser. Build it with

@@ -447,6 +447,12 @@ bool bt_busy(void) {
     return slot && radio.state!=IDLE && radio.state!=FAILED && radio.state!=READY;
 }
 
+static void close_peer(client *c) {
+    u8 p[]={c->handle,c->handle>>8,0x13};
+    profile_stop();
+    step(c,CLOSING,6); issue(c,0x0406,p,3);
+}
+
 /* Only one task may consume HCI completions or advance the same profile.
    USB interrupts still enqueue events while a command is in flight. */
 static unsigned servicing;
@@ -468,6 +474,7 @@ static void service_events(void) {
     }
     if (radio.state==ONLINE) profile_run(radio.handle,radio.role,radio.mtu,radio.credits);
     else profile_stop();
+    if (radio.state==ONLINE && profile_unplugged()) close_peer(&radio);
     if (radio.deadline && timer_ticks()>=radio.deadline) {
         if (radio.state==NAMING) {
             step(&radio,READY,0);
@@ -513,9 +520,7 @@ static void run_command(u32 argc,char **argv) {
         else if (!strcmp(argv[1],"confirm") && argc==3) confirm(c,argv[2]);
         else if (!strcmp(argv[1],"cancel") && c->state==CHECK) confirm(c,"");
         else if (!strcmp(argv[1],"disconnect") && c->handle!=0xffff) {
-            u8 p[]={c->handle,c->handle>>8,0x13};
-            profile_stop();
-            step(c,CLOSING,6); issue(c,0x0406,p,3);
+            close_peer(c);
         }
     }
     kprintf("Bluetooth  %s\n",bt_status());
