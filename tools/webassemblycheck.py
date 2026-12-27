@@ -24,6 +24,8 @@ p{font-size:23px;margin:10px 0}
 <p class="icons">&#x1f680; &#x1f30d; &#x1f525; &#x2728; &#x2615; &#x1f44d; &#x1f389; &#x1f4bb;</p>
 <p class="icons">&#x1f914; &#x1f60c; &#x1f929; &#x1f431; &#x1f436; &#x1f43b; &#x1f43c; &#x1f308;</p>
 <p class="icons">&#x1f338; &#x1f332; &#x1f355; &#x1f354; &#x1f3c6; &#x1f3ae; &#x1f4f1; &#x26bd;</p>
+<p class="icons">&#x1f438; &#x1f430; &#x1f41d; &#x1f98b; &#x1f352; &#x1f369; &#x1f3a7; &#x1f48e;</p>
+<p>&#x65e5;&#x672c;&#x8a9e; &middot; &#x3053;&#x3093;&#x306b;&#x3061;&#x306f; &middot; &#x30d6;&#x30e9;&#x30a6;&#x30b6;</p>
 <p>&#xc548;&#xb155;&#xd558;&#xc138;&#xc694; &middot; &#xd55c;&#xad6d;&#xc5b4; &middot; &#xd55c;&#xae00;</p>
 <p>Ti&#x1ebf;ng Vi&#x1ec7;t &middot; &#x110;&#x1b0;&#x1edd;ng ph&#x1ed1; H&#xe0; N&#x1ed9;i</p>
 <script>
@@ -64,6 +66,7 @@ def main():
             print("PASS WebAssembly promise, 64-bit addition and DOM update")
             for name, colour in [("smile", (255, 223, 73)), ("heart", (250, 48, 74)),
                                  ("blue heart", (39, 135, 255)), ("check", (25, 180, 92)),
+                                 ("frog", (116, 217, 79)), ("doughnut", (255, 117, 168)),
                                  ("flower", (255, 158, 201)), ("cat", (246, 160, 61))]:
                 pixels = count_in(px, w, PAGE, colour)
                 if pixels < 25:

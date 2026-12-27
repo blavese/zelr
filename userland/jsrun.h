@@ -1825,7 +1825,7 @@ static void js_hoist_body(jctx *J, int block, jscope *var_sc, jscope *lex_sc) {
 static int js_tick(jctx *J) {
     /* The first step of a run starts its clock: every place a run begins
        sets steps to 0. */
-    if (++J->steps == 1) J->run_since = ticks();
+    if (++J->steps == 1) { J->run_since = ticks(); J->wasm_credit = 0; }
 #ifdef JS_PLAYBACK_POLL
     if ((J->steps & 4095) == 0) JS_PLAYBACK_POLL(J);
 #endif

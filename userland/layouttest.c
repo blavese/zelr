@@ -822,13 +822,13 @@ int main(void) {
      * source and should not introduce extra boxes or advances. */
     {
         lay("<p id=t>a\xF0\x9F\x98\x80" "b\xE2\x98\x95\xEF\xB8\x8F" "c\xE2\x80\x8D" "d"
-            "&#x1F600;e\xE4\xB8\x80</p>", 600);
+            "&#x1F600;e\xE4\xB8\x80\xE4\xB8\x81</p>", 600);
         int t = by_id("t");
         int c = t >= 0 ? doc.nodes[t].first : -1;
         const char *s = c >= 0 && doc.nodes[c].text >= 0 ? doc.arena + doc.nodes[c].text : "";
         ok("symbols stay in the DOM even when the face lacks the glyph",
-           w_same(s,"a\xf0\x9f\x98\x80" "b\xe2\x98\x95\xef\xb8\x8f" "c\xe2\x80\x8d" "d\xf0\x9f\x98\x80" "e\xe4\xb8\x80")
-           && word("a\xf0\x9f\x98\x80" "b\xe2\x98\x95" "cd\xf0\x9f\x98\x80" "e?"));
+           w_same(s,"a\xf0\x9f\x98\x80" "b\xe2\x98\x95\xef\xb8\x8f" "c\xe2\x80\x8d" "d\xf0\x9f\x98\x80" "e\xe4\xb8\x80\xe4\xb8\x81")
+           && word("a\xf0\x9f\x98\x80" "b\xe2\x98\x95" "cd\xf0\x9f\x98\x80" "e\xe4\xb8\x80?"));
         lay("<body><em>caf&eacute;</em> <b>&#x1d589;&#x1d586;&#x1d591;</b> <span>cost&nbsp;&euro;</span></body>",500);
         const litem *coffee = word("caf\xc3\xa9");
         ok("italic accents use one advance and decorative letters have readable alternatives",
@@ -871,6 +871,20 @@ int main(void) {
         ok("precomposed Hangul, combined jamo and individual letters survive folding",
            word("\xed\x95\x9c\xea\xb8\x80") && word("\xed\x95\x9c") && word("\xea\xb0\x81") &&
            word("\xe3\x84\xb1\xe3\x85\x8e") && word("\xe2\x84\xb9"));
+        lay("<body>&#x304b;&#x3099; &#x30cf;&#x309a; &#x65e5;&#x672c;&#x8a9e;</body>",600);
+        ok("voiced and half-voiced kana combine and Japanese text survives folding",
+           word("\xe3\x81\x8c") && word("\xe3\x83\x91") && word("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"));
+        int kana=0, blank=0;
+        for (unsigned cp=0x3001;cp<=0x91d1;cp++) {
+            if (wk_index(cp)==-1) continue;
+            const u8 *mask;
+            const face_glyph *g=wt_glyph(font,cp,&mask);
+            int ink=0;
+            for (int i=0;i<g->w*g->h;i++) if (mask[i]) ink++;
+            if (!ink || g->advance!=font->size || wt_advance(font,cp)!=font->size) blank++;
+            if (wk_index(cp)==-2) kana++;
+        }
+        okn("all 176 kana and additional Japanese glyphs have ink and consistent widths",kana==176 && !blank,blank);
         int syllables=0, groups=0, bad=0;
         for (unsigned cp=0xac00;cp<=0xd7a3;cp++) {
             if (wt_advance(font,cp)!=font->size) bad++;
@@ -2126,6 +2140,22 @@ int main(void) {
         ok("long text beside a float stays clear of its edge", pieces>1 && !outside);
     }
 
+    {
+        lay("<style>body{margin:0;padding:0;box-sizing:border-box}body *{box-sizing:inherit}"
+            "nav{display:grid;grid-template-columns:auto 1fr 1fr;width:600px;padding:0 20px;height:60px;background:red}"
+            ".logo{width:120px;height:60px;padding:0 15px;background:blue}"
+            ".links{display:flex;align-items:center;width:100%;background:green}"
+            "aside{background:yellow}</style><body><nav id=nav><div id=logo class=logo></div>"
+            "<div id=links class=links><span>Docs</span><span>Examples</span></div><aside id=tools>Tools</aside></nav>",720);
+        const litem *nav=box_of(by_id("nav")), *logo=box_of(by_id("logo")), *links=box_of(by_id("links"));
+        const litem *tools=box_of(by_id("tools")), *docs=word("Docs");
+        okn("explicit box sizing inheritance includes padding in the header width",
+            nav && logo && nav->w==600 && logo->w==120,nav?nav->w:-1);
+        okn("auto and percentage grid items leave room for the last column",
+            links && tools && nav && links->x==nav->x+140 && links->w==220 && tools->x==nav->x+360 && tools->w==220,links?links->w:-1);
+        okn("stretched flex menu centres its text inside a tall grid row",
+            docs && docs->y>=14 && docs->y<=26,docs?docs->y:-1);
+    }
     /* --- a table narrower than its cells' lines ---------------------------------- */
     {
         lay("<style>body{margin:0}main{height:400px;background:white}.lead{height:120px}"

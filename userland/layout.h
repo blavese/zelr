@@ -114,7 +114,7 @@ typedef struct {
 typedef struct {
     int url;                      /* -1 for a gradient alone */
     unsigned char mask, fit, rep, swp, shp, ppx, ppy, extra;
-    short sw, sh, px, py;
+    short sw, sh, px, py, dx, dy;
     /* A gradient: how many stops (0 for none), whether it goes under
        the picture, its angle in degrees (0 up, 90 to the right, as CSS
        has them), and each stop's colour, alpha and place in hundredths of
@@ -2496,6 +2496,7 @@ static inline int lay_bg(lctx *L, const cstyle *st) {
     b->url = at;
     b->mask = st->bg_mask;
     b->fit = st->bg_fit;
+    b->dx = st->bg_dx; b->dy = st->bg_dy;
     b->rep = st->bg_rep;
     b->sw = st->bg_sw; b->swp = st->bg_swp;
     b->sh = st->bg_sh; b->shp = st->bg_shp;
@@ -3531,6 +3532,15 @@ static void lay_stretch(lctx *L, int node, const cstyle *ps, int cw, int align_i
     lay_style(L, node, ps, &own, cw);
     int al = own.align_self >= 0 ? own.align_self : align_items;
     if (al != AI_STRETCH || own.height >= 0 || own.max_height >= 0) return;
+    if (own.display == D_FLEX && !own.flex_wrap &&
+        (own.flex_dir == FD_ROW || own.flex_dir == FD_ROW_REVERSE) &&
+        (own.align_items == AI_CENTER || own.align_items == AI_END)) {
+        int dy = own.align_items == AI_CENTER ? more / 2 : more;
+        for (int k = first; k < end; k++) {
+            litem *it = &L->out->items[k];
+            if (it->node != node) it->y += dy;
+        }
+    }
     for (int k = first; k < end; k++) {
         litem *it = &L->out->items[k];
         if (it->node == node && (it->kind == LK_BOX || it->kind == LK_EDGE)) { it->h += more; return; }
@@ -4608,10 +4618,8 @@ static int lay_centres_table(const ddoc *d, int table) {
  * grid-template-rows, and dense packing. */
 #define LAY_GRID_COLS 32
 
-/* A track's kind: a length, a percentage, a share of what is left (fr, and
-   auto, which is near enough), or capped: minmax(least, a length), which
-   grows from its least toward its cap before the shares are handed out. */
-enum { GT_PX = 0, GT_PCT, GT_FR, GT_CAP, GT_EMPTY };
+/* Auto columns take their measured width beside flexible tracks. */
+enum { GT_PX = 0, GT_PCT, GT_FR, GT_CAP, GT_EMPTY, GT_AUTO };
 
 /* A line of a grid by name: grid-template-columns can name the lines
    between its tracks, [content-start] 1fr [content-end], and an item be
@@ -4670,7 +4678,7 @@ static const char *lay_grid_component(const char *p, const cstyle *st, int root_
     }
     if (lay_same_fold(tok, "auto") || lay_same_fold(tok, "min-content")
         || lay_same_fold(tok, "max-content")) {
-        *kind = GT_FR;
+        *kind = nested ? GT_FR : GT_AUTO;
         *v = 100;
         return p;
     }
@@ -4777,6 +4785,10 @@ static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items
         int ak = GT_FR, av = 100, am = 0;
         if (st->grid_auto) lay_grid_track(st->grid_auto, st, L->root_px, cw, &ak, &av, &am);
         while (n < items && n < LAY_GRID_COLS) { kind[n] = ak; val[n] = av; mins[n] = am; n++; }
+    }
+    /* Row and named-area callers do not measure auto columns. */
+    if (!names || n < 2) {
+        for (int j = 0; j < n; j++) if (kind[j] == GT_AUTO) kind[j] = GT_FR;
     }
     return n;
 }
@@ -5005,13 +5017,23 @@ static int lay_grid_place(const cstyle *own, int ncols, const lgline *names, int
 static int lay_grid_least(lctx *L, int k, const cstyle *st, const cstyle *own, int cw) {
     int m;
     if (own->clip) m = 0;
-    else if (own->width >= 0)
+    /* Percentage sizes refer to the final track, not the grid's
+       entire width during intrinsic sizing. */
+    else if (own->width >= 0 && !own->width_pct)
         m = own->width + (own->border_box ? 0 : own->pl + own->pr + own->bl + own->br);
     else if (own->min_width >= 0)
         m = own->min_width + (own->border_box ? 0 : own->pl + own->pr + own->bl + own->br);
     else {
         int h;
-        m = lay_measure(L, k, st, 1, &h);
+        if (own->width_pct && own->display == D_FLEX && !own->flex_wrap &&
+            (own->flex_dir == FD_ROW || own->flex_dir == FD_ROW_REVERSE)) {
+            /* Intrinsic width of a single-line menu. Measuring its 100%
+               against one pixel shrinks adjacent links over each other. */
+            int saved = L->flex_sized;
+            L->flex_sized = k;
+            m = lay_measure(L, k, st, cw, &h);
+            L->flex_sized = saved;
+        } else m = lay_measure(L, k, st, 1, &h);
     }
     m += (own->ml > 0 ? own->ml : 0) + (own->mr > 0 ? own->mr : 0);
     (void)cw;
@@ -5418,12 +5440,20 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
             }
             if (span == 1) {
                 int m = lay_grid_least(L, k, ps, &own, cw);
-                if (kind[col] == GT_FR && m > base[col]) base[col] = m;
+                if ((kind[col] == GT_FR || kind[col] == GT_AUTO) && m > base[col]) base[col] = m;
                 if (m > most) most = m;
             }
             col += span;
         }
-        for (int c = 0; c < ncols; c++) if (empty & (1u << c)) kind[c] = GT_EMPTY;
+        int fractional = 0;
+        for (int c = 0; c < ncols; c++) {
+            if (empty & (1u << c)) kind[c] = GT_EMPTY;
+            else if (kind[c] == GT_FR) fractional = 1;
+        }
+        for (int c = 0; c < ncols; c++) if (kind[c] == GT_AUTO) {
+            kind[c] = fractional ? GT_PX : GT_FR;
+            if (fractional) val[c] = base[c];
+        }
         lay_grid_share(cw, gap, ncols, kind, val, base, width);
 
         /* One that would scroll sideways cannot be scrolled inside a page

@@ -1,0 +1,858 @@
+/* WebAssembly code sections. The JS front end handles module sections,
+ * linking and JS objects. Only this decoder creates the private instruction
+ * stream. No page byte is executed directly, even after reentry from JS.
+ * All counts, type indices and control targets are checked before use. */
+#pragma once
+
+enum { WC_I=127, WC_L=126, WC_F=125, WC_D=124, WC_V=123,
+       WC_LOCALS=1024, WC_VALUES=1024, WC_LABELS=512, WC_PARAMS=32,
+       WC_STACK=16384, WC_DEPTH=256, WC_LIMIT=1048576 };
+typedef union {
+    u64 q, longs[2];
+    i64 l;
+    u32 i, words[4];
+    int s;
+    u8 bytes[16];
+    float f, floats[4];
+    double d, doubles[2];
+} wc_value;
+typedef struct { u8 n, ret, arg[WC_PARAMS]; } wc_sig;
+typedef struct { u32 pc, end; u16 type, locals, peak; } wc_fn;
+typedef struct { u16 op, base; u32 x; } wc_ins;
+typedef struct {
+    u32 count, imports, types, len, cap;
+    wc_sig *sig;
+    wc_fn *fn;
+    wc_ins *code;
+} wc_mod;
+
+typedef struct {
+    u32 start, link;
+    u16 base;
+    u8 kind, result, dead, other;
+} wc_block;
+typedef struct {
+    wc_mod *m;
+    const u8 *p, *end;
+    int bad, memory, table, data;
+    u32 ng, sp, depth;
+    u8 globals[1024], locals[WC_LOCALS], stack[WC_VALUES];
+    wc_block labels[WC_LABELS];
+} wc_decoder;
+
+static u8 wc_byte(wc_decoder *r) {
+    if (r->p >= r->end) { r->bad=1; return 0; }
+    return *r->p++;
+}
+
+static u64 wc_leb(wc_decoder *r, int bits, int sign) {
+    u64 v=0;
+    for (int shift=0; shift<bits; shift+=7) {
+        u8 c=wc_byte(r);
+        int remain=bits-shift;
+        if (remain<7) {
+            int limit=1<<(remain-sign);
+            if (c>=128 || (c>=limit && (!sign || c<128-limit))) r->bad=1;
+        }
+        v|=(u64)(c&127)<<shift;
+        if (c<128) {
+            if (sign && (c&64) && shift<57) v|=~0ull<<(shift+7);
+            return v;
+        }
+    }
+    r->bad=1;
+    return 0;
+}
+static u32 wc_u(wc_decoder *r) { return (u32)wc_leb(r,32,0); }
+static int wc_type(u32 t) { return t>=WC_V && t<=WC_I; }
+static void wc_push(wc_decoder *r, u8 type) {
+    if (r->sp>=WC_VALUES) r->bad=1;
+    else r->stack[r->sp++]=type;
+}
+static u8 wc_pop(wc_decoder *r, u8 type) {
+    wc_block *b=&r->labels[r->depth-1];
+    if (r->sp<=b->base) {
+        if (!b->dead) r->bad=1;
+        return type;
+    }
+    u8 t=r->stack[--r->sp];
+    if (type && t && t!=type) r->bad=1;
+    return t?t:type;
+}
+static void wc_dead(wc_decoder *r) {
+    wc_block *b=&r->labels[r->depth-1];
+    r->sp=b->base;
+    b->dead=1;
+}
+
+/* Branches with the same destination are threaded through x until the
+   decoder closes the label. The high bit of base preserves a return value. */
+static void wc_target(wc_mod *m, wc_block *b, wc_ins *i, int preserve) {
+    i->base=b->base|(preserve?0x8000:0);
+    if (b->kind==3) i->x=b->start;
+    else { i->x=b->link; b->link=(u32)(i-m->code)+1; }
+}
+static void wc_patch(wc_mod *m, wc_block *b) {
+    while (b->link) {
+        wc_ins *i=&m->code[b->link-1];
+        b->link=i->x;
+        i->x=m->len;
+    }
+}
+
+static const u8 wc_align[]={2,3,2,3,0,0,1,1,0,0,1,1,2,2,2,3,2,3,0,1,0,1,2};
+static const u8 wc_in[]={126,125,125,124,124,127,127,125,125,124,124,127,127,
+                         126,126,124,127,127,126,126,125,125,124,127,126};
+static const u8 wc_lane_type[]={127,127,127,126,125,124};
+static const u8 wc_lane_width[]={1,2,4,8,4,8};
+
+static int wc_simd(wc_decoder *r, wc_ins *i) {
+    u32 op=wc_u(r);
+    wc_mod *m=r->m;
+    if (op>255) return 0;
+    i->op=256+op;
+    if (!op || (op>=7 && op<=11) || (op>=84 && op<=93)) {
+        u32 align=op==0||op==11?4:op<11?op-7:op<92?(op-84)%4:op-90;
+        if (!r->memory || wc_u(r)>align) return 0;
+        i->x=wc_u(r);
+        if (op>=84 && op<=91) {
+            i->base=wc_byte(r);
+            if (i->base>=(16u>>align)) return 0;
+            wc_pop(r,WC_V);
+        } else if (op==11) wc_pop(r,WC_V);
+        wc_pop(r,WC_I);
+        if (op!=11 && (op<88 || op>91)) wc_push(r,WC_V);
+    } else if (op==12 || op==13) {
+        if (m->cap-m->len<2 || r->end-r->p<16) return 0;
+        if (op==13) {
+            for (int j=0;j<16;j++) if (r->p[j]>=32) return 0;
+            wc_pop(r,WC_V); wc_pop(r,WC_V);
+        }
+        memcpy(m->code+m->len,r->p,16);
+        r->p+=16; m->len+=2;
+        wc_push(r,WC_V);
+    } else if (op>=15 && op<=20) {
+        wc_pop(r,wc_lane_type[op-15]); wc_push(r,WC_V);
+    } else if (op>=21 && op<=34) {
+        int lane=op<24?0:op<27?1:2+(op-27)/2;
+        int set=op==23 || op==26 || (op>=28 && !(op&1));
+        i->base=wc_lane_width[lane];
+        i->x=wc_byte(r);
+        if (i->x>=16u/i->base) return 0;
+        if (set) wc_pop(r,wc_lane_type[lane]);
+        wc_pop(r,WC_V);
+        wc_push(r,set?WC_V:wc_lane_type[lane]);
+    } else if (op==83) {
+        wc_pop(r,WC_V); wc_push(r,WC_I);
+    } else if ((op>=203 && op<=205) || (op>=171 && op<=173)) {
+        wc_pop(r,WC_I); wc_pop(r,WC_V); wc_push(r,WC_V);
+    } else if (op==77 || (op>=103 && op<=106) || (op>=199 && op<=202) ||
+               op==224 || op==225 || op==227 || op==236 || op==237 || op==239 ||
+               (op>=248 && op<=251)) {
+        wc_pop(r,WC_V); wc_push(r,WC_V);
+    } else if ((op>=65 && op<=76) || (op>=78 && op<=82) ||
+               (op>=228 && op<=235) || (op>=240 && op<=247) ||
+               op==174 || op==177 || op==181 || op==206 || op==209 || op==213) {
+        if (op==82) wc_pop(r,WC_V);
+        wc_pop(r,WC_V); wc_pop(r,WC_V); wc_push(r,WC_V);
+    } else return 0;
+    return !r->bad;
+}
+
+static int wc_body(wc_decoder *r, wc_fn *fn) {
+    wc_mod *m=r->m;
+    wc_sig *sig=&m->sig[fn->type];
+    fn->pc=m->len; fn->locals=sig->n;
+    memcpy(r->locals,sig->arg,sig->n);
+    u32 groups=wc_u(r);
+    if (groups>256) return 0;
+    while (groups--) {
+        u32 n=wc_u(r);
+        u8 t=wc_byte(r);
+        if (n>WC_LOCALS-(u32)fn->locals || !wc_type(t)) return 0;
+        memset(r->locals+fn->locals,t,n);
+        fn->locals+=n;
+    }
+    r->depth=1; r->sp=0;
+    r->labels[0]=(wc_block){.result=sig->ret};
+    while (r->depth) {
+        if (r->bad || m->len>=m->cap || r->p>=r->end) return 0;
+        wc_block *b=&r->labels[r->depth-1];
+        u8 op=wc_byte(r), t=0;
+        wc_ins *i=&m->code[m->len++];
+        i->op=op;
+        if (op==0) wc_dead(r);
+        else if (op==1) {}
+        else if (op>=2 && op<=4) {
+            if (op==4) wc_pop(r,WC_I);
+            t=wc_byte(r);
+            if (r->depth>=WC_LABELS || (t!=64 && !wc_type(t))) return 0;
+            wc_block *child=&r->labels[r->depth++];
+            *child=(wc_block){.kind=op,.result=t==64?0:t,.start=m->len,.base=r->sp};
+        } else if (op==5 || op==11) {
+            if (b->result) wc_pop(r,b->result);
+            if (r->sp!=b->base) return 0;
+            if (op==5) {
+                if (b->kind!=4 || b->other) return 0;
+                /* Only the false edge skips to else. Earlier branches to
+                   the if label still have to jump over both arms. */
+                m->code[b->start-1].x=m->len;
+                b->other=1; b->dead=0;
+                wc_target(m,b,i,0);
+            } else {
+                if (b->kind==4 && b->result && !b->other) return 0;
+                if (b->kind==4 && !b->other) m->code[b->start-1].x=m->len;
+                wc_patch(m,b);
+                r->depth--;
+                if (b->result) wc_push(r,b->result);
+            }
+        } else if (op>=12 && op<=15) {
+            if (op==13 || op==14) wc_pop(r,WC_I);
+            u32 n=op==14?wc_u(r):0;
+            if (n>8192 || (op==14 && n+1>m->cap-m->len)) return 0;
+            if (op==14) i->x=n;
+            for (u32 j=0;j<=n;j++) {
+                u32 depth=op==15?r->depth-1:wc_u(r);
+                if (depth>=r->depth) return 0;
+                wc_block *label=&r->labels[r->depth-depth-1];
+                u8 ret=label->kind==3?0:label->result;
+                if (j && t!=ret) return 0;
+                t=ret;
+                wc_target(m,label,op==14?&m->code[m->len++]:i,t!=0);
+            }
+            if (t) { wc_pop(r,t); if (op==13) wc_push(r,t); }
+            if (op!=13) wc_dead(r);
+        } else if (op==16 || op==17) {
+            i->x=wc_u(r);
+            if (op==17) {
+                if (!r->table || wc_u(r)!=0 || i->x>=m->types) return 0;
+                wc_pop(r,WC_I);
+            } else if (i->x>=m->count) return 0;
+            wc_sig *s=&m->sig[op==16?m->fn[i->x].type:i->x];
+            for (int k=s->n-1;k>=0;k--) wc_pop(r,s->arg[k]);
+            if (s->ret) wc_push(r,s->ret);
+        } else if (op==26) wc_pop(r,0);
+        else if (op==27) {
+            wc_pop(r,WC_I); t=wc_pop(r,0); wc_push(r,wc_pop(r,t));
+        } else if (op>=32 && op<=34) {
+            i->x=wc_u(r);
+            if (i->x>=fn->locals) return 0;
+            t=r->locals[i->x];
+            if (op!=32) wc_pop(r,t);
+            if (op!=33) wc_push(r,t);
+        } else if (op==35 || op==36) {
+            i->x=wc_u(r);
+            if (i->x>=r->ng) return 0;
+            t=r->globals[i->x];
+            i->base=t&127;
+            if (op==35) wc_push(r,i->base);
+            else { if (!(t&128)) return 0; wc_pop(r,i->base); }
+        } else if (op>=40 && op<=62) {
+            if (!r->memory || wc_u(r)>wc_align[op-40]) return 0;
+            i->x=wc_u(r);
+            t=op==42||op==56?WC_F:op==43||op==57?WC_D:
+              op==41||op==55||(op>=48&&op<=53)||op>=60?WC_L:WC_I;
+            if (op>=54) wc_pop(r,t);
+            wc_pop(r,WC_I);
+            if (op<54) wc_push(r,t);
+        } else if (op==63 || op==64) {
+            if (!r->memory || wc_byte(r)!=0) return 0;
+            if (op==64) wc_pop(r,WC_I);
+            wc_push(r,WC_I);
+        } else if (op>=65 && op<=68) {
+            wc_push(r,192-op);
+            if (op==65) i->x=(u32)wc_leb(r,32,1);
+            else if (op==66) {
+                if (m->len>=m->cap) return 0;
+                u64 v=wc_leb(r,64,1);
+                memcpy(&m->code[m->len++],&v,8);
+            } else {
+                int n=op==67?4:8;
+                if (r->end-r->p<n || (n==8 && m->len>=m->cap)) return 0;
+                if (n==4) memcpy(&i->x,r->p,4);
+                else memcpy(&m->code[m->len++],r->p,8);
+                r->p+=n;
+            }
+        } else if (op>=69 && op<=166) {
+            t=op<80?WC_I:op<91?WC_L:op<97?WC_F:op<103?WC_D:
+              op<121?WC_I:op<139?WC_L:op<153?WC_F:WC_D;
+            wc_pop(r,t);
+            if ((op<=102 && op!=69 && op!=80) || (op>=106 && op<=120) ||
+                (op>=124 && op<=138) || (op>=139 && (op-139)%14>=7)) wc_pop(r,t);
+            wc_push(r,op<103?WC_I:t);
+        } else if (op>=167 && op<=196) {
+            wc_pop(r,op<192?wc_in[op-167]:op<=193?WC_I:WC_L);
+            wc_push(r,op<=171||op==188||op==192||op==193?WC_I:
+                       op<=177||op==189||op>=194?WC_L:op<=182||op==190?WC_F:WC_D);
+        } else if (op==252) {
+            u32 mode=wc_u(r);
+            if (mode>11) return 0;
+            i->base=mode;
+            if (mode<8) {
+                wc_pop(r,mode&2?WC_D:WC_F); wc_push(r,mode<4?WC_I:WC_L);
+            } else {
+                if (mode<=9) {
+                    i->x=wc_u(r);
+                    if (r->data<0 || i->x>=(u32)r->data) return 0;
+                }
+                if (mode!=9) {
+                    if (!r->memory || wc_byte(r) || (mode==10 && wc_byte(r))) return 0;
+                    wc_pop(r,WC_I); wc_pop(r,WC_I); wc_pop(r,WC_I);
+                }
+            }
+        } else if (op==253) {
+            if (!wc_simd(r,i)) return 0;
+        } else return 0;
+        if (r->sp>fn->peak) fn->peak=r->sp;
+    }
+    fn->end=m->len;
+    return !r->bad && r->p==r->end;
+}
+
+/* The signature records and function type indices arrive as bounded,
+   fixed-width buffers. Copy them before any call back to the page. */
+static jval wc_decode(jctx *J, jval self, jval *a, int n) {
+    (void)self;
+    const u8 *code,*types,*ids,*gl;
+    u32 bytes,nt,nf,ng;
+    if (n!=8 || !tx_bytes_of(a[0],&code,&bytes) || bytes>2097152 ||
+        !tx_bytes_of(a[1],&types,&nt) || nt%sizeof(wc_sig) || nt>1024*sizeof(wc_sig) ||
+        !tx_bytes_of(a[2],&ids,&nf) || nf%2 || nf>16384*2 ||
+        !tx_bytes_of(a[3],&gl,&ng) || ng>1024) return js_undef();
+    for (int j=4;j<8;j++) if (a[j].t!=JS_NUM) return js_undef();
+    u32 imports=js_d_to_i32(a[4].num);
+    if (imports>nf/2) return js_undef();
+    jobj *obj=js_object(J,JO_WASM);
+    if (!obj) return js_undef();
+    wc_mod *m=js_alloc(J,sizeof(*m));
+    if (!m) return js_undef();
+    obj->internal=m;
+    m->imports=imports; m->types=nt/sizeof(wc_sig); m->count=nf/2;
+    m->cap=bytes>WC_LIMIT?WC_LIMIT:bytes;
+    m->sig=js_alloc(J,nt);
+    m->fn=js_alloc(J,m->count*sizeof(wc_fn));
+    m->code=js_alloc(J,m->cap*sizeof(wc_ins));
+    if (!m->sig || !m->fn || !m->code || J->sig!=JS_OK) return js_undef();
+    memcpy(m->sig,types,nt);
+    for (u32 j=0;j<m->types;j++) {
+        wc_sig *s=m->sig+j;
+        if (s->n>WC_PARAMS || (s->ret && !wc_type(s->ret))) return js_undef();
+        for (int k=0;k<s->n;k++) if (!wc_type(s->arg[k])) return js_undef();
+    }
+    for (u32 j=0;j<m->count;j++) {
+        u32 type=ids[j*2]|(ids[j*2+1]<<8);
+        if (type>=m->types) return js_undef();
+        m->fn[j].type=type;
+    }
+    wc_decoder *r=malloc(sizeof(*r));
+    if (!r) return js_undef();
+    memset(r,0,sizeof(*r));
+    r->m=m; r->p=code; r->end=code+bytes;
+    r->memory=a[5].num==1; r->table=a[6].num==1;
+    r->data=js_d_to_i32(a[7].num); r->ng=ng;
+    memcpy(r->globals,gl,ng);
+    int ok=1;
+    for (u32 j=0;j<ng;j++) if (!wc_type(gl[j]&127)) ok=0;
+    for (u32 j=imports;ok && j<m->count;j++) {
+        u32 size=wc_u(r);
+        if (r->bad || size>(u32)(r->end-r->p) || !js_tick(J)) { ok=0; break; }
+        r->end=r->p+size;
+        ok=wc_body(r,&m->fn[j]);
+        r->end=code+bytes;
+    }
+    ok=ok && r->p==r->end;
+    free(r);
+    return ok?js_from_obj(obj):js_undef();
+}
+
+static double wc_float(u32 op, double a, double b) {
+    if (op>=2 && op<=5 && (a==0 || a!=a)) return a;
+    switch (op) {
+    case 0: return js_fabs(a);
+    case 1: return -a;
+    case 2: return -js_floor(-a);
+    case 3: return js_floor(a);
+    case 4: return a<0 && a>-1?-0.0:js_trunc(a);
+    case 5: {
+        double lo=js_floor(a), d=a-lo;
+        if (d<0.5 || (d==0.5 && lo*0.5==js_trunc(lo*0.5))) return lo;
+        return -js_floor(-a);
+    }
+    case 6: return js_sqrt(a);
+    case 7: return a+b;
+    case 8: return a-b;
+    case 9: return a*b;
+    case 10: return a/b;
+    case 11: case 12:
+        if (a!=a || b!=b) return a+b;
+        if (a==b) return ((wc_value){.d=a}.q>>63)==(op==11)?a:b;
+        return (a<b)==(op==11)?a:b;
+    default: {
+        wc_value x={.d=a}, y={.d=b};
+        x.q=(x.q&~(1ull<<63))|(y.q&(1ull<<63));
+        return x.d;
+    }
+    }
+}
+static int wc_compare(int op, double a, double b) {
+    return op==0?a==b:op==1?a!=b:op==2?a<b:op==3?a>b:op==4?a<=b:a>=b;
+}
+static int wc_convert(wc_value *x, int kind, int saturate) {
+    double d=kind&2?x->d:(double)x->f;
+    if (d==d) d=js_trunc(d);
+    int wide=kind&4, uns=kind&1;
+    double bound=wide?0x1p63:0x1p31;
+    if (uns) bound*=2;
+    if (!(d>=(uns?0:-bound) && d<bound)) {
+        if (!saturate) return 0;
+        u64 high=wide?1ull<<63:1ull<<31;
+        x->q=d!=d?0:d<0?(uns?0:high):(uns?high*2-1:high-1);
+    } else x->q=uns?(u64)d:(u64)(i64)d;
+    return 1;
+}
+static const char *wc_numeric(int op, wc_value *v, u32 *sp) {
+    int binary=(op<=102 && op!=69 && op!=80) || (op>=106 && op<=120) ||
+               (op>=124 && op<=138) || (op>=139 && op<=166 && (op-139)%14>=7);
+    wc_value b=v[*sp-1];
+    *sp-=binary;
+    wc_value *p=v+*sp-1, a=*p;
+    if (op==69 || op==80) p->i=op==69?!a.i:!a.q;
+    else if (op<91) {
+        int k=op<80?op-70:op-81;
+        i64 x=op<80?a.s:a.l, y=op<80?b.s:b.l;
+        u64 u=op<80?a.i:a.q, w=op<80?b.i:b.q;
+        p->i=k==0?x==y:k==1?x!=y:k==2?x<y:k==3?u<w:k==4?x>y:
+             k==5?u>w:k==6?x<=y:k==7?u<=w:k==8?x>=y:u>=w;
+    } else if (op<=102) p->i=op<97?wc_compare(op-91,a.f,b.f):wc_compare(op-97,a.d,b.d);
+    else if (op<=138) {
+        int wide=op>=121, k=op-(wide?121:103);
+        u64 x=wide?a.q:a.i, y=wide?b.q:b.i;
+        i64 s=wide?a.l:a.s, t=wide?b.l:b.s;
+        int mask=wide?63:31, shift=y&mask;
+        if (k>=6 && k<=9 && !y) return "Division by zero";
+        if ((k==6 || k==8) && x==(1ull<<mask) && t==-1) {
+            if (k==6) return "Integer overflow";
+            p->q=0;
+            return 0;
+        }
+        switch (k) {
+        case 0: p->q=x?__builtin_clzll(x)-(wide?0:32):mask+1; break;
+        case 1: p->q=x?__builtin_ctzll(x):mask+1; break;
+        case 2: p->q=__builtin_popcountll(x); break;
+        case 3: p->q=x+y; break;
+        case 4: p->q=x-y; break;
+        case 5: p->q=x*y; break;
+        case 6: p->l=s/t; break;
+        case 7: p->q=x/y; break;
+        case 8: p->l=s%t; break;
+        case 9: p->q=x%y; break;
+        case 10: p->q=x&y; break;
+        case 11: p->q=x|y; break;
+        case 12: p->q=x^y; break;
+        case 13: p->q=x<<shift; break;
+        case 14: p->l=s>>shift; break;
+        case 15: p->q=x>>shift; break;
+        case 16: p->q=(x<<shift)|(x>>(-shift&mask)); break;
+        case 17: p->q=(x>>shift)|(x<<(-shift&mask)); break;
+        }
+    } else if (op<153) p->f=(float)wc_float(op-139,a.f,b.f);
+    else if (op<=166) p->d=wc_float(op-153,a.d,b.d);
+    else if ((op>=168 && op<=171) || (op>=174 && op<=177)) {
+        if (!wc_convert(p,op-(op<174?168:170),0)) return "Invalid conversion";
+    } else switch (op) {
+    case 172: case 196: p->l=a.s; break;
+    case 173: p->q=a.i; break;
+    case 178: p->f=(float)a.s; break;
+    case 179: p->f=(float)a.i; break;
+    case 180: p->f=(float)a.l; break;
+    case 181: p->f=(float)a.q; break;
+    case 182: p->f=(float)a.d; break;
+    case 183: p->d=(double)a.s; break;
+    case 184: p->d=(double)a.i; break;
+    case 185: p->d=(double)a.l; break;
+    case 186: p->d=(double)a.q; break;
+    case 187: p->d=a.f; break;
+    case 192: case 194: p->l=(signed char)a.i; break;
+    case 193: case 195: p->l=(short)a.i; break;
+    /* Wrap and reinterpret already have the correct low bits. */
+    }
+    return 0;
+}
+
+static void wc_splat(wc_value *p, int width) {
+    for (int j=width;j<16;j++) p->bytes[j]=p->bytes[j%width];
+}
+static void wc_vector(wc_ins *ins, wc_value *v, u32 *sp, wc_ins **pc) {
+    int op=ins->op-256;
+    if (op==12) {
+        memcpy(&v[(*sp)++],*pc,16);
+        *pc+=2;
+        return;
+    }
+    wc_value b=v[*sp-1], c={0};
+    if (op==82) { c=b; b=v[--*sp-1]; }
+    int set=op==23 || op==26 || (op>=28 && op<=34 && !(op&1));
+    if (op==13 || set || (op>=65 && op<=82 && op!=77) ||
+        (op>=171 && op<=181) || (op>=203 && op<=213) ||
+        (op>=228 && op<=235) || (op>=240 && op<=247)) --*sp;
+    wc_value *p=v+*sp-1, a=*p;
+    if (op==13) {
+        u8 *indices=(u8 *)*pc;
+        for (int j=0;j<16;j++) {
+            u8 k=indices[j];
+            p->bytes[j]=k<16?a.bytes[k]:b.bytes[k-16];
+        }
+        *pc+=2;
+    } else if (op<=20) wc_splat(p,wc_lane_width[op-15]);
+    else if (op<=34) {
+        int off=ins->base*ins->x;
+        if (set) memcpy(p->bytes+off,&b,ins->base);
+        else {
+            p->q=0;
+            memcpy(p,a.bytes+off,ins->base);
+            if (op==21) p->s=(signed char)p->i;
+            if (op==24) p->s=(short)p->i;
+        }
+    } else if (op<=76) {
+        if (op<71) for (int j=0;j<4;j++) p->words[j]=-wc_compare(op-65,a.floats[j],b.floats[j]);
+        else for (int j=0;j<2;j++) p->longs[j]=0ull-wc_compare(op-71,a.doubles[j],b.doubles[j]);
+    } else if (op<=82) {
+        for (int j=0;j<2;j++) {
+            u64 x=a.longs[j], y=b.longs[j], z=c.longs[j];
+            p->longs[j]=op==77?~x:op==78?x&y:op==79?x&~y:op==80?x|y:op==81?x^y:(x&z)|(y&~z);
+        }
+    } else if (op==83) p->i=!!(a.q|a.longs[1]);
+    else if (op>=199 && op<=202) {
+        for (int j=0;j<2;j++) {
+            u32 x=a.words[j+2*((op-199)&1)];
+            p->longs[j]=op<201?(u64)(i64)(int)x:x;
+        }
+    } else if (op>=171 && op<=213) {
+        int wide=op>=203, k=op-(wide?203:171), shift=b.i&(wide?63:31);
+        for (int j=0;j<(wide?2:4);j++) {
+            u64 x=wide?a.longs[j]:a.words[j],y=wide?b.longs[j]:b.words[j];
+            i64 sx=wide?(i64)x:(int)x;
+            u64 result=k==0?x<<shift:k==1?(u64)(sx>>shift):k==2?x>>shift:
+                       k==3?x+y:k==6?x-y:x*y;
+            if (wide) p->longs[j]=result;
+            else p->words[j]=(u32)result;
+        }
+    } else if (op>=248) {
+        for (int j=0;j<4;j++) {
+            wc_value t={.i=a.words[j]};
+            if (op<=249) { wc_convert(&t,op&1,1); p->words[j]=t.i; }
+            else p->floats[j]=op==250?(float)t.s:(float)t.i;
+        }
+    } else {
+        int wide=op>=236, k=op<224?op-103+2:op-(wide?236:224);
+        if (op>=224) k=k==3?6:k>=4?k+3:k;
+        for (int j=0;j<(wide?2:4);j++) {
+            double x=wide?a.doubles[j]:a.floats[j], y=wide?b.doubles[j]:b.floats[j];
+            double z=k==13?(y<x?y:x):k==14?(x<y?y:x):wc_float(k,x,y);
+            if (wide) p->doubles[j]=z;
+            else p->floats[j]=(float)z;
+        }
+    }
+}
+
+static jval wc_to_js(jctx *J, wc_value x, u8 type) {
+    if (type==WC_L) {
+        jbint *b=jsb_from_u64(J,x.l<0?0-x.q:x.q,x.l<0);
+        return b?js_from_big(b):js_undef();
+    }
+    return type==WC_I?js_num(x.s):type==WC_F?js_num(x.f):type==WC_D?js_num(x.d):js_undef();
+}
+
+static int wc_from_js(jval v, wc_value *x, u8 type) {
+    if (type==WC_L) {
+        if (v.t!=JS_BIG || !v.big) return 0;
+        jbint *b=v.big;
+        u64 q=b->n?b->d[0]:0;
+        if (b->n>=2) q|=(u64)b->d[1]<<32;
+        x->q=b->neg?0-q:q;
+        return 1;
+    }
+    if (v.t!=JS_NUM) return 0;
+    if (type==WC_I) x->s=js_d_to_i32(v.num);
+    else if (type==WC_F) x->f=(float)v.num;
+    else if (type==WC_D) x->d=v.num;
+    else return 0;
+    return 1;
+}
+
+/* Each call frame shares its arguments with its caller. Nothing on this
+   stack is a pointer to a JS value. JS callbacks can trigger GC and grow
+   memory, so refresh the buffer after returning from the host. */
+typedef struct { wc_ins *pc; wc_fn *fn; u32 base, sp; } wc_frame;
+typedef struct {
+    wc_frame frames[WC_DEPTH];
+    wc_value slots[WC_STACK];
+} wc_workspace;
+
+static int wc_memory(jval buffer, u8 **data, u32 *size) {
+    if (buffer.t==JS_UNDEF) { *data=0; *size=0; return 1; }
+    if (!js_is_obj(buffer) || buffer.obj->kind!=JO_BUFFER) return 0;
+    *data=ta_bytes(buffer.obj); *size=ta_buflen(buffer.obj);
+    return *data && (*size&65535)==0;
+}
+static int wc_equal_sig(wc_sig *a, wc_sig *b) {
+    if (a->ret!=b->ret || a->n!=b->n) return 0;
+    for (int j=0;j<a->n;j++) if (a->arg[j]!=b->arg[j]) return 0;
+    return 1;
+}
+
+static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
+                           jval hook, jval buffer, u8 *fast, const u8 *targets,
+                           u32 target_count, jval *result) {
+    u8 *mem;
+    u32 bytes,base=0,depth=0,sp=0;
+    wc_fn *fn=&m->fn[id];
+    wc_ins *pc=m->code+fn->pc;
+    jval args[WC_PARAMS+3];
+    if (!wc_memory(buffer,&mem,&bytes)) return "Invalid linear memory";
+    wc_value *v=ws->slots;
+    u32 params=m->sig[fn->type].n;
+    memset(v+params,0,(fn->locals-params)*sizeof(*v));
+    sp=fn->locals;
+    const char *bounds="Memory access out of bounds";
+    for (;;) {
+        if (!J->wasm_fuel) return "Instruction limit";
+        J->wasm_fuel--;
+        if (!js_tick(J)) return 0;
+        if (pc==m->code+fn->end) {
+            int ret=m->sig[fn->type].ret;
+            if (sp!=base+fn->locals+(ret!=0)) return "Invalid return";
+            if (!depth) {
+                if (ret) *result=wc_to_js(J,v[sp-1],ret);
+                return 0;
+            }
+            if (ret) v[base]=v[sp-1];
+            wc_frame frame=ws->frames[--depth];
+            pc=frame.pc; fn=frame.fn; base=frame.base; sp=frame.sp;
+            continue;
+        }
+        wc_ins *i=pc++;
+        u32 op=i->op, x=i->x;
+        if (!op) return "Unreachable instruction";
+        if (op<=3 || op==11) continue;
+        if (op==4) { if (!v[--sp].i) pc=m->code+x; continue; }
+        if (op==5) { pc=m->code+x; continue; }
+        if (op<=15) {
+            if (op==13 && !v[--sp].i) continue;
+            if (op==14) { u32 ix=v[--sp].i; i=pc+(ix<x?ix:x); }
+            u32 dest=base+fn->locals+(i->base&0x7fff);
+            if (i->base&0x8000) { v[dest]=v[sp-1]; dest++; }
+            sp=dest; pc=m->code+i->x;
+            continue;
+        }
+        if (op==16 || op==17) {
+            int external=0;
+            u32 index=0;
+            wc_sig *s=&m->sig[op==16?m->fn[x].type:x];
+            if (op==17) {
+                index=v[--sp].i;
+                u16 cached=0;
+                if (index<target_count) memcpy(&cached,targets+index*2,2);
+                if (cached) x=cached-1;
+                else {
+                    jval lookup[]={js_num(-1),js_num(index)};
+                    jval target=js_call(J,hook,js_undef(),lookup,2);
+                    if (J->sig!=JS_OK) return 0;
+                    if (target.t!=JS_NUM) return "Uninitialised table entry";
+                    external=target.num==-1;
+                    if (!external) x=(u32)js_d_to_i32(target.num);
+                }
+                if (!external) {
+                    if (x>=m->count || !wc_equal_sig(s,&m->sig[m->fn[x].type])) return "Call type mismatch";
+                }
+            }
+            sp-=s->n;
+            if (!external && x>=m->imports) {
+                wc_fn *next=m->fn+x;
+                if (depth>=WC_DEPTH || sp+next->locals+next->peak>WC_STACK) return "Call depth limit";
+                ws->frames[depth++]=(wc_frame){pc,fn,base,sp+(s->ret!=0)};
+                base=sp; fn=next; pc=m->code+fn->pc;
+                memset(v+sp+s->n,0,(fn->locals-s->n)*sizeof(*v));
+                sp+=fn->locals;
+                continue;
+            }
+            int n=0;
+            if (external) { args[n++]=js_num(-8); args[n++]=js_num(index); }
+            args[n++]=js_num(x);
+            for (int j=0;j<s->n;j++) {
+                if (s->arg[j]==WC_V) return "Vector argument at JavaScript boundary";
+                args[n++]=wc_to_js(J,v[sp+j],s->arg[j]);
+            }
+            if (J->sig!=JS_OK) return 0;
+            jval answer=js_call(J,hook,js_undef(),args,n);
+            if (J->sig!=JS_OK) return 0;
+            if (s->ret && !wc_from_js(answer,&v[sp++],s->ret)) return "Invalid import result";
+            if (mem) {
+                args[0]=js_num(-5);
+                buffer=js_call(J,hook,js_undef(),args,1);
+                if (J->sig!=JS_OK) return 0;
+                if (!wc_memory(buffer,&mem,&bytes)) return bounds;
+            }
+            continue;
+        }
+        if (op==26) { sp--; continue; }
+        if (op==27) {
+            if (!v[sp-1].i) v[sp-3]=v[sp-2];
+            sp-=2;
+            continue;
+        }
+        if (op==32) { v[sp++]=v[base+x]; continue; }
+        if (op==33 || op==34) { v[base+x]=v[sp-1]; sp-=op==33; continue; }
+        if (op==35 || op==36) {
+            if (fast && x==0 && i->base==WC_I) {
+                if (op==35) memcpy(&v[sp++],fast,4);
+                else memcpy(fast,&v[--sp],4);
+                continue;
+            }
+            args[0]=js_num(op==35?-2:-3); args[1]=js_num(x);
+            if (op==36) args[2]=wc_to_js(J,v[--sp],i->base);
+            if (J->sig!=JS_OK) return 0;
+            jval res=js_call(J,hook,js_undef(),args,op==35?2:3);
+            if (J->sig!=JS_OK) return 0;
+            if (op==35 && !wc_from_js(res,&v[sp++],i->base)) return "Invalid global";
+            continue;
+        }
+        if (op>=40 && op<=62) {
+            u32 n=1u<<wc_align[op-40];
+            int store=op>=54;
+            sp-=store+1;
+            u64 at=(u64)v[sp].i+x;
+            if (at+n>bytes) return bounds;
+            if (store) {
+                if (n==4) memcpy(mem+at,&v[sp+1],4);
+                else if (n==8) memcpy(mem+at,&v[sp+1],8);
+                else if (n==2) memcpy(mem+at,&v[sp+1],2);
+                else mem[at]=v[sp+1].bytes[0];
+            } else {
+                wc_value t={0};
+                if (n==4) memcpy(&t,mem+at,4);
+                else if (n==8) memcpy(&t,mem+at,8);
+                else if (n==2) memcpy(&t,mem+at,2);
+                else t.i=mem[at];
+                if (op==44 || op==48) t.l=(signed char)t.i;
+                if (op==46 || op==50) t.l=(short)t.i;
+                if (op==52) t.l=t.s;
+                v[sp++]=t;
+            }
+            continue;
+        }
+        if (op==63) { v[sp++].i=bytes>>16; continue; }
+        if (op==64) {
+            args[0]=js_num(-4); args[1]=js_num(v[sp-1].i);
+            jval res=js_call(J,hook,js_undef(),args,2);
+            if (J->sig!=JS_OK) return 0;
+            if (!wc_from_js(res,&v[sp-1],WC_I)) return bounds;
+            args[0]=js_num(-5);
+            buffer=js_call(J,hook,js_undef(),args,1);
+            if (J->sig!=JS_OK) return 0;
+            if (!wc_memory(buffer,&mem,&bytes)) return bounds;
+            continue;
+        }
+        if (op<=68) {
+            if (op==65 || op==67) v[sp++].i=x;
+            else { memcpy(&v[sp++],pc,8); pc++; }
+            continue;
+        }
+        if (op==252) {
+            u32 mode=i->base;
+            if (mode<8) { wc_convert(&v[sp-1],mode,1); continue; }
+            if (mode==9) {
+                args[0]=js_num(-7); args[1]=js_num(x);
+                js_call(J,hook,js_undef(),args,2);
+                if (J->sig!=JS_OK) return 0;
+                continue;
+            }
+            u32 len=v[--sp].i, src=v[--sp].i, dst=v[--sp].i, size=bytes;
+            const u8 *from=mem;
+            if ((u64)dst+len>bytes) return bounds;
+            if (mode==8) {
+                args[0]=js_num(-6); args[1]=js_num(x);
+                jval part=js_call(J,hook,js_undef(),args,2);
+                if (J->sig!=JS_OK) return 0;
+                if (!tx_bytes_of(part,&from,&size)) size=0;
+            }
+            if (mode!=11 && (u64)src+len>size) return bounds;
+            if ((len>>4)>J->wasm_fuel) return "Instruction limit";
+            J->wasm_fuel-=len>>4;
+            if (!len) continue;
+            if (mode==11) memset(mem+dst,src&255,len);
+            else if (mode==10 && src<dst && src+len>dst) {
+                for (u32 j=len;j;j--) mem[dst+j-1]=mem[src+j-1];
+            } else if (mode==10 && dst<src && dst+len>src) {
+                for (u32 j=0;j<len;j++) mem[dst+j]=mem[src+j];
+            } else if (mode!=10 || dst!=src) memcpy(mem+dst,from+src,len);
+            continue;
+        }
+        if (op>=256) {
+            u32 sub=op-256;
+            if (!sub || (sub>=7 && sub<=11) || (sub>=84 && sub<=93)) {
+                int lane=sub>=84 && sub<=91;
+                u32 n=sub==0||sub==11?16:1u<<(sub<11?sub-7:lane?(sub-84)%4:sub-90);
+                wc_value t={0};
+                if (lane || sub==11) t=v[--sp];
+                u64 at=(u64)v[--sp].i+x;
+                if (at+n>bytes) return bounds;
+                u8 *to=t.bytes+n*i->base;
+                if (sub==11 || (sub>=88 && sub<=91)) memcpy(mem+at,to,n);
+                else {
+                    memcpy(to,mem+at,n);
+                    if (sub>=7 && sub<=10) wc_splat(&t,n);
+                    v[sp++]=t;
+                }
+            } else wc_vector(i,v,&sp,&pc);
+            continue;
+        }
+        const char *err=wc_numeric(op,v,&sp);
+        if (err) return err;
+    }
+}
+
+/* JS exceptions propagate untouched. A string from this private function
+   is a trap, translated by the wrapper into a WebAssembly.RuntimeError. */
+static jval wc_run(jctx *J, jval self, jval *a, int n) {
+    (void)self;
+    if (n<6 || !js_is_obj(a[0]) || a[0].obj->kind!=JO_WASM || a[1].t!=JS_NUM ||
+        !js_callable(a[2])) return js_undef();
+    wc_mod *m=a[0].obj->internal;
+    u32 id=js_d_to_i32(a[1].num);
+    if (!m || id>=m->count || id<m->imports) return js_undef();
+    wc_sig *s=&m->sig[m->fn[id].type];
+    if (n!=6+s->n || s->ret==WC_V || J->wasm_depth>=24)
+        return js_from_str(js_str(J,"Invalid call or reentry limit"));
+    wc_workspace *ws=malloc(sizeof(*ws));
+    if (!ws) return js_from_str(js_str(J,"WebAssembly stack allocation failed"));
+    const char *err=0;
+    jval result=js_undef();
+    for (int j=0;j<s->n;j++)
+        if (!wc_from_js(a[j+6],&ws->slots[j],s->arg[j])) err="Invalid argument";
+    u8 *fast=0;
+    if (js_is_obj(a[4]) && a[4].obj->kind==JO_TYPED && a[4].obj->internal) {
+        jtyped *t=a[4].obj->internal;
+        if (t->type==TA_I32 && t->len==1) fast=ta_bytes(t->buf)+t->off;
+    }
+    const u8 *targets=0;
+    u32 target_count=0;
+    if (tx_bytes_of(a[5],&targets,&target_count)) target_count/=2;
+    /* Keep imported JS and reentrant Wasm on the same work budget.
+       Large modules get up to 15 seconds of extra execution time in
+       total per task, never a fresh deadline for each call. */
+    int ordinary=J->time_cap, begin=0;
+    int extra=ordinary>0 && !J->wasm_depth && m->len>=65536 ? 1500-J->wasm_credit : 0;
+    if (extra>0) { begin=ticks(); J->time_cap+=extra; }
+    if (!J->wasm_depth++) J->wasm_fuel=m->len>=65536?64000000:4000000;
+    if (!err) err=wc_eval(J,ws,m,id,a[2],a[3],fast,targets,target_count,&result);
+    if (extra>0) {
+        int elapsed=ticks()-begin;
+        if (elapsed>extra) elapsed=extra;
+        if (elapsed>0) { J->run_since+=elapsed; J->wasm_credit+=elapsed; }
+        J->time_cap=ordinary;
+    }
+    J->wasm_depth--;
+    free(ws);
+    return err?js_from_str(js_str(J,err)):result;
+}

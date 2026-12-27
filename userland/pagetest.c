@@ -701,6 +701,52 @@ int main(void) {
     puts("a document, and a script on it\n");
 
     /* Small hand-encoded binaries exercise the page API without a toolchain. */
+    oks("WebAssembly direct table entries invalidate on foreign replacement and clear",
+        titled("<script>var W=WebAssembly;var e=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,3,2,0,0,4,4,1,112,0,2,7,9,2,1,116,1,0,1,102,0,1,9,7,1,0,65,0,11,1,"
+               "0,10,19,2,7,0,32,0,65,1,106,11,9,0,65,41,32,0,17,0,0,11]))).exports,r=[e.f(0)];e.t.set(0,"
+               "new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,"
+               "4,5,1,112,1,1,3,7,9,2,1,116,1,0,1,102,0,0,9,7,1,0,65,0,11,1,0,10,9,1,7,0,32,0,65,2,108,"
+               "11]))).exports.f);r.push(e.f(0));e.t.set(0,null);"
+               "try{e.f(0)}catch(err){r.push(err.name)}document.title=r.join();</script>"),
+        "42,82,RuntimeError");
+    oks("WebAssembly validates a 6000-function module and runs the last function",
+        titled("<script>var W=WebAssembly;var b=new Uint8Array(366036);b.set([0,97,115,109,1,0,0,0,1,5,1,96,0,"
+               "1,127,3,242,46,240,46]);var p=6020;b.set([7,6,1,1,102,0,239,46,10,196,252,21,240,46],p);p+=14;"
+               "var small=new Uint8Array([4,0,65,1,11]);b.set(small,p);var k=1;while(k<5999){var j=Math.min(k,"
+               "5999-k);b.copyWithin(p+k*5,p,p+j*5);k+=j;}p+=29995;b.set([148,146,20,0],p);p+=4;b.fill(1,p,"
+               "p+330000);b.set([65,42,11],p+330000);var m=new W.Module(b);b[b.length-2]=40;"
+               "var a=new W.Instance(m);b[b.length-3]=106;document.title=[a.exports.f(),W.validate(b)].join();"
+               "</script>"),
+        "42,false");
+    oks("WebAssembly SIMD integer and float lanes, shuffle and invalid indices",
+        titled("<script>var W=WebAssembly;var a=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,18,1,16,0,32,0,253,17,32,1,253,17,253,"
+               "174,1,253,27,3,11]))).exports.f,b=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,"
+               "0,0,0,1,7,1,96,2,125,125,1,125,3,2,1,0,7,5,1,1,102,0,0,10,18,1,16,0,32,0,253,19,32,1,253,19,"
+               "253,230,1,253,31,1,11]))).exports.f,c=new W.Instance(new W.Module(new Uint8Array([0,97,115,"
+               "109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,47,1,45,0,253,12,0,1,2,3,4,5,6,7,8,9,"
+               "10,11,12,13,14,15,65,42,253,15,253,13,30,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,253,22,0,"
+               "11]))).exports.f;document.title=[a(40,2),b(1.25,4),c(),W.validate(new Uint8Array([0,97,115,"
+               "109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,11,1,9,0,65,42,253,17,253,27,4,"
+               "11]))].join();</script>"),
+        "42,5,42,false");
+    oks("WebAssembly unaligned vectors trap at the end of memory",
+        titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,10,23,1,21,0,32,0,65,42,253,17,"
+               "253,11,4,0,32,0,253,0,4,0,253,27,2,11]))).exports.f,r=[f(7),f(65520)];"
+               "try{f(65521)}catch(e){r.push(e.name)}document.title=r.join();</script>"),
+        "42,42,RuntimeError");
+    oks("WebAssembly memory grow refreshes the running instance",
+        titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,10,11,1,9,0,32,0,64,0,63,0,106,"
+               "11]))).exports.f;document.title=[f(1),f(2)].join();</script>"),
+        "3,1");
+    oks("WebAssembly select and conditional branches preserve values",
+        titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,16,1,14,0,2,127,65,7,32,0,13,0,26,65,8,11,"
+               "11]))).exports.f;document.title=[f(1),f(0)].join();</script>"),
+        "7,8");
     oks("WebAssembly passive data is copied and dropped separately for each instance",
         titled("<script>var W=WebAssembly;var m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,"
                "1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,12,1,1,10,22,1,20,0,65,1,65,0,65,2,252,8,0,0,252,9,"
@@ -2604,6 +2650,24 @@ int main(void) {
         jsdom_request_with(0);
     }
     {
+        url_t session, target;
+        url_parse("https://session.example/start", &session);
+        ck_forget_all();
+        w_copy(ck_top, URL_HOST, session.host, URL_HOST);
+        static response_t answer;
+        static web_shape sh = {.hlen=-1,.want=0};
+        char head[] = "HTTP/1.1 302 Found\r\nLocation: /start\r\nSet-Cookie: sid=one; Secure; HttpOnly; Path=/\r\n\r\n";
+        web_read_answer(&session, head, sizeof(head), sizeof(head)-1, &sh, &answer);
+        ok("a same-address redirect can establish a secure session",
+           web_follow(&session, &answer, 0, 0, &target));
+        answer.status = 307;
+        ok("a session redirect cannot replay a form to itself",
+           !web_follow(&session, &answer, "POST", "form", &target));
+        web_read_answer(&session, head, sizeof(head), sizeof(head)-1, &sh, &answer);
+        ok("the same cookie twice stops a redirect loop",
+           !web_follow(&session, &answer, "GET", 0, &target));
+        ok("a POST can redirect to a GET on the same page",
+           web_follow(&session, &answer, "POST", "form", &target));
         url_t embedded;
         char isolated[128];
         url_parse("https://media.example.org/video", &embedded);

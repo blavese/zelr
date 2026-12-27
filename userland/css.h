@@ -209,7 +209,7 @@ typedef struct {
        everything, because content-box makes a box with padding wider
        than the number you asked for. A browser that ignores it lays
        every such page out too wide, compounding at every nesting. */
-    unsigned char border_box;
+    unsigned char border_box, parent_border_box;
 
     /* Taken out of the flow, or offset from where it would have been.
        See lay_positioned in layout.h. */
@@ -269,7 +269,7 @@ typedef struct {
     const char *bg_grad, *text_gradient;
     unsigned char bg_clip_text;
     unsigned char bg_mask, bg_fit, bg_rep, bg_swp, bg_shp, bg_ppx, bg_ppy;
-    short bg_sw, bg_sh, bg_px, bg_py;
+    short bg_sw, bg_sh, bg_px, bg_py, bg_dx, bg_dy;
 
     /* Preserve straight text colour until the background has cascaded. */
     unsigned char ink_alpha;
@@ -3596,7 +3596,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
        box-sizing was never set here, so a box that said nothing about it was
        border-box whenever the last style in that place had been, and its
        padding counted or not by chance. */
-    st->border_box = 0;
+    st->border_box = st->parent_border_box = 0;
     st->color = 0x1A1A1A;
     st->background = 0xFFFFFF;
     st->border_color = 0xD0D0D0;
@@ -3648,6 +3648,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->bg_grad = st->text_gradient = 0;
     st->bg_clip_text = 0;
     st->bg_mask = st->bg_fit = st->bg_rep = st->bg_swp = st->bg_shp = 0;
+    st->bg_dx = st->bg_dy = 0;
     st->bg_sw = st->bg_sh = -1;
     st->bg_px = st->bg_py = 0;
     st->bg_ppx = st->bg_ppy = 1;
@@ -3694,6 +3695,7 @@ static inline void css_inherit(cstyle *child, const cstyle *parent) {
     child->text_gradient = parent->text_gradient;
     child->font_px = child->font_up = parent->font_px;
     child->display_up = parent->display;
+    child->parent_border_box = parent->border_box;
     child->ratio_up_w = parent->ratio_w;
     child->ratio_up_h = parent->ratio_h;
     child->bold = parent->bold;
@@ -3825,6 +3827,29 @@ static inline cposition css_position(char tok[][48], int n, const cstyle *st, in
     short x = 50, y = 50;
     unsigned char xp = 1, yp = 1;
     if (!n) return (cposition){0, 0, 1, 1};
+    /* Three or four tokens pair offsets with the preceding edge. */
+    if (n >= 3) {
+        int axes = 0;
+        for (int j = 0; j < n; j++) {
+            short edge;
+            unsigned char percent;
+            int axis = css_bg_one_pos(tok[j], st->font_px, root_px, &edge, &percent);
+            if (axis != 1 && axis != 2) continue;
+            short off = 0;
+            unsigned char rel = 1;
+            if (j + 1 < n && !w_starts_fold(tok[j+1], "center") &&
+                css_bg_one_pos(tok[j+1], st->font_px, root_px, &off, &rel) == 3) j++;
+            else { off = 0; rel = 1; }
+            if (edge) {
+                if (rel) off = (short)(100 - off);
+                else rel = 2; /* pixel inset from the far edge */
+            }
+            if (axis == 1) { x = off; xp = rel; }
+            else { y = off; yp = rel; }
+            axes |= axis;
+        }
+        if (axes) return (cposition){x, y, xp, yp};
+    }
     short a = 0, b = 0;
     unsigned char ap = 1, bp = 1;
     int ka = css_bg_one_pos(tok[0], st->font_px, root_px, &a, &ap);
@@ -3850,6 +3875,7 @@ static inline void css_bg_pos(char tok[][48], int n, cstyle *st, int root_px) {
 
 static inline void css_bg_size(char tok[][48], int n, cstyle *st, int root_px) {
     st->bg_fit = 0;
+    st->bg_dx = st->bg_dy = 0;
     st->bg_sw = st->bg_sh = -1;
     st->bg_swp = st->bg_shp = 0;
     if (n == 0) return;
@@ -3859,6 +3885,17 @@ static inline void css_bg_size(char tok[][48], int n, cstyle *st, int root_px) {
         clen L = css_len_at(tok[k], st->font_px, root_px, -1);
         short val = -1;
         unsigned char pct = 0;
+        /* Keep affine percentage calculations until the painted box
+           has a size. For example, calc(100% - 1rem) on a logo. */
+        if (w_starts_fold(tok[k], "calc(") && L.unit == U_PX) {
+            clen at100 = css_len_at(tok[k], st->font_px, root_px, 100);
+            int offset = L.v / 100, slope = (at100.v - L.v) / 100;
+            if (offset >= -4000 && offset <= 4000 && slope > 0 && slope <= 4000) {
+                if (k == 0) st->bg_dx = (short)offset; else st->bg_dy = (short)offset;
+                L.unit = U_PCT;
+                L.v = slope * 100;
+            }
+        }
         if (L.unit == U_PCT) { val = (short)(L.v / 100); pct = 1; }
         else if (L.unit != U_AUTO) {
             int px = css_px(L, st->font_px, root_px, 0);
@@ -4590,8 +4627,8 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             else st->list = LS_DISC;
             break;
         case P_BOX_SIZING:
-            /* content-box is the default and nobody wants it. */
-            st->border_box = (unsigned char)w_starts_fold(v, "border-box");
+            st->border_box = w_same_fold(v, "inherit") ? st->parent_border_box
+                                                      : w_starts_fold(v, "border-box");
             break;
 
         case P_FLOAT:

@@ -47,6 +47,7 @@ static inline int web_err_from(int rc) {
 
 typedef struct {
     int   status;
+    int   cookie_changed;         /* a redirect set a cookie this URL will send */
     char *body;
     int   len;
     int   truncated;               /* the page is bigger than the buffer */
@@ -846,7 +847,14 @@ static inline int web_read_answer(const url_t *u, char *buf, int cap, int total,
     wh_header(buf, hlen, "location", r->location, sizeof(r->location));
     wh_header(buf, hlen, "content-type", r->ctype, sizeof(r->ctype));
     wh_header(buf, hlen, "referrer-policy", r->refpol, sizeof(r->refpol));
-    ck_take(u, buf, hlen);
+    r->cookie_changed = 0;
+    if (r->location[0] && r->status >= 300 && r->status < 400) {
+        char before[CK_VALUE], after[CK_VALUE];
+        ck_header(u, before, sizeof(before));
+        ck_take(u, buf, hlen);
+        ck_header(u, after, sizeof(after));
+        r->cookie_changed = !w_same(before, after);
+    } else ck_take(u, buf, hlen);
 
     r->body = buf + hlen + skip;
     r->len = total - hlen - skip;
@@ -1010,24 +1018,28 @@ static inline int web_fetch(const url_t *u, const char *body,
    than followed until the machine gives up. */
 #define WEB_MAX_HOPS 6
 
+/* A site can establish its session with a redirect to the same address.
+   Retry only when the outgoing cookies or the method will actually change.
+   A 307/308 must never replay a form back to itself. */
+static inline int web_follow(const url_t *u, const response_t *r, const char *method,
+                             const char *body, url_t *next) {
+    int rc = r->status;
+    if (rc != 301 && rc != 302 && rc != 303 && rc != 307 && rc != 308) return 0;
+    if (!r->location[0] || !url_join(u, r->location, next)) return 0;
+    if (!w_same_fold(next->host, u->host) || !w_same(next->path, u->path)
+        || next->port != u->port || next->secure != u->secure) return 1;
+    if (body || (method && !w_same_fold(method, "GET") && !w_same_fold(method, "HEAD")))
+        return rc == 303 || ((rc == 301 || rc == 302) && (!method || w_same_fold(method, "POST")));
+    return r->cookie_changed;
+}
+
 static inline int web_send_hops(url_t *u, const char *body, char *buf, int cap,
                                 response_t *r) {
     for (int hop = 0; hop < WEB_MAX_HOPS; hop++) {
         int rc = web_fetch(u, body, buf, cap, r);
         if (rc < 0) return rc;
-        if (rc != 301 && rc != 302 && rc != 303 && rc != 307 && rc != 308)
-            return rc;
-        if (!r->location[0]) return rc;
-
         url_t next;
-        if (!url_join(u, r->location, &next)) return rc;
-        /* Pointing at itself. The scheme is part of that: http to https on
-           the same host and path is the single most common redirect there
-           is, and treating it as a loop would refuse every site that does
-           the right thing. */
-        if (w_same(next.host, u->host) && w_same(next.path, u->path)
-            && next.port == u->port && next.secure == u->secure)
-            return rc;
+        if (hop + 1 == WEB_MAX_HOPS || !web_follow(u, r, web_method, body, &next)) return rc;
         url_copy(u, &next);
 
         /* What a redirect after a form means. 303 says plainly to ask again
@@ -1576,22 +1588,17 @@ static inline int web_job_step(web_job *j) {
     }
 
     /* Redirects, as web_send_hops follows them. */
-    if ((rc == 301 || rc == 302 || rc == 303 || rc == 307 || rc == 308) && j->r.location[0]
-        && j->hops < WEB_MAX_HOPS - 1) {
-        url_t next;
-        if (url_join(&j->u, j->r.location, &next)
-            && !(w_same(next.host, j->u.host) && w_same(next.path, j->u.path)
-                 && next.port == j->u.port && next.secure == j->u.secure)) {
-            url_copy(&j->u, &next);
-            j->hops++;
-            if (j->body && (rc == 301 || rc == 302 || rc == 303)) j->body = 0;
-            if (j->method && !w_same_fold(j->method, "HEAD")
-                && (rc == 303 || ((rc == 301 || rc == 302) && w_same_fold(j->method, "POST")))) {
-                j->method = 0;
-                j->body = 0;
-            }
-            return web_job_send_fresh(j) < 0 ? j->err : 0;
+    url_t next;
+    if (j->hops < WEB_MAX_HOPS - 1 && web_follow(&j->u, &j->r, j->method, j->body, &next)) {
+        url_copy(&j->u, &next);
+        j->hops++;
+        if (j->body && (rc == 301 || rc == 302 || rc == 303)) j->body = 0;
+        if (j->method && !w_same_fold(j->method, "HEAD")
+            && (rc == 303 || ((rc == 301 || rc == 302) && w_same_fold(j->method, "POST")))) {
+            j->method = 0;
+            j->body = 0;
         }
+        return web_job_send_fresh(j) < 0 ? j->err : 0;
     }
     j->state = WJ_DONE;
     return 1;

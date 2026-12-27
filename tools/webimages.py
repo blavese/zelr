@@ -48,13 +48,22 @@ var hero=document.getElementById('hero'), broken=document.getElementById('broken
 var seen=0;
 function record(n) {
   seen |= n;
-  if (seen===31) document.getElementById('events').style.background='#2bb66a';
+  if (seen===127) document.getElementById('events').style.background='#2bb66a';
 }
 if (!hero.complete && !broken.complete) record(1);
 hero.onload=function(){if(this.complete && this.naturalWidth===200)record(2)};
 hero.decode().then(function(){record(4)});
 broken.onerror=function(){if(this.complete)record(8)};
 broken.decode().catch(function(e){if(e.name==='EncodingError')record(16)});
+// Canvas loaders commonly construct an Image without inserting it.
+var url=URL.createObjectURL(new Blob([new Uint8Array([PNG_BYTES])],{type:'image/png'}));
+var texture=new Image();
+texture.onload=function(){
+  if (texture.width===200 && texture.height===80) record(32);
+  URL.revokeObjectURL(url);
+};
+texture.src=url;
+texture.decode().then(function(){if(texture.naturalWidth===200)record(64)});
 var gallery=document.getElementById('gallery');
 for (var j=0;j<24;j++) {
   var item=document.createElement('img');
@@ -67,12 +76,20 @@ def main():
     build_once()
     requests = Counter()
     story = b"<body style='background:#c84196'><p>Next story</p></body>"
-    files = {"/": PAGE, "/story": story, "/hero.png": solid(PHOTO), "/tile.png": solid(PREVIEW),
+    content = PAGE.replace(b"PNG_BYTES", b",".join(str(v).encode() for v in solid(PHOTO)))
+    files = {"/": content, "/story": story, "/hero.png": solid(PHOTO), "/tile.png": solid(PREVIEW),
              "/placeholder.png": solid((112, 120, 124))}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests[self.path] += 1
+            if self.path == "/story" and "visit=yes" not in self.headers.get("Cookie", ""):
+                self.send_response(302)
+                self.send_header("Location", "/story")
+                self.send_header("Set-Cookie", "visit=yes; HttpOnly; Path=/story")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             data = files.get(self.path, b"")
             self.send_response(200 if data else 404)
             self.send_header("Content-Type", "text/html" if self.path in ("/", "/story") else "image/png")
@@ -124,6 +141,9 @@ def main():
             left, top, _, _ = box_of(*screen, PHOTO)
             mon.click(left + 38, top - 36)
             expect("reading-link-destination", [((200, 65, 150), 120000)])
+            if requests["/story"] != 2:
+                raise SystemExit("FAIL expected one session redirect " + repr(requests))
+            print("PASS same-address redirect after cookie setup")
         finally:
             vm.stop()
             server.shutdown()

@@ -19,8 +19,11 @@ header{width:300px;height:10px;background:#1abf7c}
 #c{background:radial-gradient(circle at left top,white,transparent)}
 #d{--end:blue;background:radial-gradient(circle 12px at 32% 50%,yellow 0% 80%,transparent 90%),
   linear-gradient(1.571rad,red,var(--end))}
+#line{position:absolute;left:340px;top:10px;width:150px;height:70px;
+ background:linear-gradient(to right,red 0% 60%,blue 60% 100%) no-repeat;
+ background-size:calc(100% - 30px) 3px;background-position:left 100% top 100%}
 strong{font-size:36px;background:linear-gradient(90deg,red 0% 50%,blue 50% 100%);background-clip:text;color:transparent}
-</style><body><header></header><div id=a></div><div id=b></div><div id=c></div><div id=d><svg width="300" height="90" viewBox="0 0 300 90">
+</style><body><header></header><section id=line></section><div id=a></div><div id=b></div><div id=c></div><div id=d><svg width="300" height="90" viewBox="0 0 300 90">
 <rect x="130" y="10" width="40" height="70" fill="#00ff00"/></svg></div>\n<strong>MMMMMM</strong>"""
 MARKER = (26, 191, 124)
 BASE = (33, 27, 48)
@@ -56,6 +59,10 @@ def main():
                     raise SystemExit(f"FAIL {label} {actual} expected {expected} {shot}")
                 print("PASS", label, actual, flush=True)
 
+            check("underline leaves its label clear", 393, 32, BASE)
+            check("calculated width leaves a gap", 355, 68, BASE)
+            check("positioned gradient underline", 372, 68, (255, 0, 0))
+            check("second colour at the right edge", 485, 68, (0, 0, 255))
             check("round corner", 2, 2, BASE)
             check("circle core", 93, 55, (255, 0, 0))
             check("circle hard edge", 96, 55, (0, 0, 255))

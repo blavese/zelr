@@ -215,6 +215,7 @@ typedef enum {
     JO_BOXED,                 /* new String(...), new Number(...) and the like */
     JO_ERROR, JO_DATE, JO_MAP, JO_SET, JO_WEAKMAP, JO_WEAKSET,
     JO_PROMISE, JO_GEN, JO_ITER, JO_BUFFER, JO_TYPED, JO_VIEW,
+    JO_WASM,                  /* validated, private WebAssembly code */
     JO_CODEC                  /* a TextDecoder, which remembers half a character */
 } jokind;
 
@@ -448,6 +449,8 @@ typedef struct jctx {
     /* what is happening */
     jsignal sig;
     jval    ret;              /* the value of a return, or what was thrown */
+    u32     wasm_fuel, wasm_depth;
+    int     wasm_credit;
     u32     steps;
     int     run_since, time_cap;  /* when this run began, in ticks, and how long it may go */
     int     depth;

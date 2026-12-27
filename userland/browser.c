@@ -781,11 +781,34 @@ static inline u32 gradient_pixel(const gradient_box *box, const lbg *g, int col,
        | (u32)(b2 > 255 ? 255 : b2);
 }
 
+static int bg_offset(int space, int amount, int unit) {
+    if (unit == 2) return space - amount;
+    return unit ? (int)((long long)space * amount / 100) : amount;
+}
+
+static int bg_extent(int size, int value, int percent, int offset, int automatic) {
+    if (value < 0) return automatic;
+    long long n = percent ? (long long)size * value / 100 + offset : value;
+    return n < 0 ? 0 : n > 1000000 ? 1000000 : (int)n;
+}
+
 /* Sample at pixel centres, clipping before the loops so a very large
    background costs only the visible part of the viewport. */
 static void draw_gradient(surface *s, const litem *it, const lbg *g, int x, int sy, int ox, int oy, int vw, int vh) {
     int bw = it->w, bh = it->h;
-    gradient_box box = gradient_geometry(g, bw, bh);
+    /* A gradient is an image with no intrinsic size. A navigation
+       underline can be only two pixels high in a much taller link. */
+    int tw = bw, th = bh, x0 = 0, y0 = 0, repeat_x = 0, repeat_y = 0;
+    if (g->url < 0 && g == &page.bgs[it->bgi]) {
+        tw = bg_extent(bw, g->sw, g->swp, g->dx, bw);
+        th = bg_extent(bh, g->sh, g->shp, g->dy, bh);
+        if (tw < 1 || th < 1) return;
+        x0 = bg_offset(bw-tw, g->px, g->ppx);
+        y0 = bg_offset(bh-th, g->py, g->ppy);
+        repeat_x = g->rep == 0 || g->rep == 2;
+        repeat_y = g->rep == 0 || g->rep == 3;
+    }
+    gradient_box box = gradient_geometry(g, tw, th);
     int left = ox < 0 ? 0 : ox, top = oy < 0 ? 0 : oy;
     int right = ox+vw > s->w ? s->w : ox+vw;
     int bottom = oy+vh > s->h ? s->h : oy+vh;
@@ -795,11 +818,23 @@ static void draw_gradient(surface *s, const litem *it, const lbg *g, int x, int 
     int end = bh < bottom-sy ? bh : bottom-sy;
     for (int row = sy < top ? top-sy : 0; row < end; row++) {
         int dy = sy + row;
+        int ty = row-y0;
+        if ((unsigned)ty >= (unsigned)th) {
+            if (!repeat_y) continue;
+            ty %= th;
+            if (ty < 0) ty += th;
+        }
         int inset = web_inset(row, bw, bh, it->radius);
         int limit = last < bw-inset ? last : bw-inset;
         for (int col = first > inset ? first : inset; col < limit; col++) {
             u32 *d = &s->px[(u32)dy * s->w + x + col];
-            *d = gradient_pixel(&box, g, col, row, *d);
+            int tx = col-x0;
+            if ((unsigned)tx >= (unsigned)tw) {
+                if (!repeat_x) continue;
+                tx %= tw;
+                if (tx < 0) tx += tw;
+            }
+            *d = gradient_pixel(&box, g, tx, ty, *d);
         }
     }
 }
@@ -865,8 +900,8 @@ static void draw_picture_layer(surface *s, const litem *it, int x, int sy, int o
         tw = (int)((nw * f) >> 16);
         th = (int)((nh * f) >> 16);
     } else {
-        int sw = g->sw < 0 ? -1 : g->swp ? bw * g->sw / 100 : g->sw;
-        int sh = g->sh < 0 ? -1 : g->shp ? bh * g->sh / 100 : g->sh;
+        int sw = bg_extent(bw, g->sw, g->swp, g->dx, -1);
+        int sh = bg_extent(bh, g->sh, g->shp, g->dy, -1);
         if (sw < 0 && sh < 0) { tw = nw; th = nh; }
         else if (sh < 0) { tw = sw; th = (int)((long long)nh * sw / nw); }
         else if (sw < 0) { th = sh; tw = (int)((long long)nw * sh / nh); }
@@ -876,8 +911,8 @@ static void draw_picture_layer(surface *s, const litem *it, int x, int sy, int o
     if (b->svg && !bg_svg_at(b, tw, th)) return;
     if (!b->rgb) return;
     int pw = b->dw, ph = b->dh;
-    int x0 = g->ppx ? (bw - tw) * g->px / 100 : g->px;
-    int y0 = g->ppy ? (bh - th) * g->py / 100 : g->py;
+    int x0 = bg_offset(bw-tw, g->px, g->ppx);
+    int y0 = bg_offset(bh-th, g->py, g->ppy);
     int across = g->rep == 0 || g->rep == 2, down = g->rep == 0 || g->rep == 3;
     u32 c = it->bg;
     int cr = (int)((c >> 16) & 255), cg = (int)((c >> 8) & 255), cb = (int)(c & 255);
@@ -3824,13 +3859,27 @@ static void sprites_into(ddoc *d) {
     }
 }
 
+/* Canvas libraries use a detached Image to decode embedded textures.
+   Keep that bitmap until the page goes away or its source is replaced.
+   Only local sources get this exception to the connected-element rule. */
+static int pic_detached_local(int i) {
+    if (!jsdom_live() || i < 0 || i >= doc.count || !jd_wrap || !jd_wrap[i]) return 0;
+    const char *src = dom_attr(&doc, i, "src");
+    return src && (jd_is_blob_url(src) || w_starts_fold(src, "data:"));
+}
+
+static int pic_active(int i) {
+    return pic_in_page(i) || pic_detached_local(i);
+}
+
 /* The picture an img element in the page wants, hashed: 0 for none. */
 static u32 pic_wanted(int i, url_t *u) {
     if (doc.nodes[i].kind != DN_ELEMENT || doc.nodes[i].tag != T_IMG) return 0;
-    if (in_template(i) || !pic_in_page(i)) return 0;
+    if (in_template(i) || !pic_active(i)) return 0;
     const char *src = pic_source(i);
     if (!src) return 0;
-    if (w_starts_fold(src, "data:")) return pic_key(src);
+    if (w_starts_fold(src, "data:") || jd_is_blob_url(src)) return pic_key(src);
+    if (!pic_in_page(i)) return 0;
     if (!url_join(&base, src, u)) return 0;
     char text[URL_TEXT];
     url_text(u, text, sizeof(text));
@@ -3920,7 +3969,7 @@ static void pics_rehome(void) {
     u8 out[PICS_MAX];
     int any = 0;
     for (int k = 0; k < npics; k++) {
-        out[k] = !pic_in_page(pics[k].node);
+        out[k] = !pic_active(pics[k].node);
         any |= out[k];
     }
     for (int k = 0; k < npic_wait; k++)
@@ -3966,18 +4015,27 @@ static void pictures_follow(void) {
     pics_rehome();
     for (int i = 0; i < doc.count && npic_wait < PIC_WAIT; i++) {
         if (doc.nodes[i].kind != DN_ELEMENT || doc.nodes[i].tag != T_IMG) continue;
-        if (in_template(i) || !pic_in_page(i)) continue;
+        if (in_template(i) || !pic_active(i)) continue;
         const char *src = pic_source(i);
         if (!src) continue;
-        if (w_starts_fold(src, "data:")) {
+        if (w_starts_fold(src, "data:") || jd_is_blob_url(src)) {
             u32 key = pic_key(src);
             if (pic_known(i, key)) continue;
-            int dn = pic_data_uri(src, cssbuf, CSS_MAX);
-            if (dn > 0 && pic_take(i, (const u8 *)cssbuf, dn)) pics[npics - 1].key = key;
+            int dn = 0;
+            const u8 *data = (const u8 *)cssbuf;
+            if (jd_is_blob_url(src)) {
+                jstr *bytes, *type;
+                if (jsdom_live() && jd_blob_lookup(src, &bytes, &type) && bytes && bytes->len <= CSS_MAX) {
+                    data = (const u8 *)bytes->s;
+                    dn = (int)bytes->len;
+                }
+            } else dn = pic_data_uri(src, cssbuf, CSS_MAX);
+            if (dn > 0 && pic_take(i, data, dn)) pics[npics - 1].key = key;
             else if (npic_tried < PIC_TRIED) { pic_tried[npic_tried].node = i; pic_tried[npic_tried++].key = key; }
             jd_img_settled(i, key);
             continue;
         }
+        if (!pic_in_page(i)) continue;
         url_t u;
         if (!url_join(&base, src, &u)) continue;
         char text[URL_TEXT];
@@ -5675,6 +5733,18 @@ static void load(const char *address, int width, int keep_scroll) {
         if (pol >= 0) web_referrer_policy = pol;
     }
 
+    if (here.secure != URL_FILE && (rc == 301 || rc == 302 || rc == 303 || rc == 307 || rc == 308
+        || reply.len == 0)) {
+        int redirect = rc >= 300 && rc < 400;
+        const char *heading = redirect ? "Redirect stopped" : "Empty response";
+        show_message(heading, redirect
+            ? "The address repeated or the site sent too many redirects. Go back or try the site's home page."
+            : "The server returned no page content. Use Reload to try again or go back.", width);
+        say(heading, 0);
+        w_copy(title, sizeof(title), heading, sizeof(title));
+        if (big) free(big);
+        return;
+    }
     int kind = rc < 400 ? body_kind(&reply) : BODY_PAGE;
     if (kind == BODY_FILE) {
         char name[96], path[160], n[16];
@@ -7214,7 +7284,8 @@ static void movie_sound_poll(void *context) {
 }
 
 static void movie_poll(void *context) {
-    if (context != &jd_J || !theater || !jd_open) return;
+    /* A long module load can outlive a second socket's send window. */
+    if (context != &jd_J || !jd_open || (!theater && !jd_J.wasm_depth)) return;
     int now = ticks();
     static int net_due, cursor;
     if (now>=net_due) {
@@ -7227,6 +7298,7 @@ static void movie_poll(void *context) {
             break;
         }
     }
+    if (!theater) return;
     /* A slow frame should never delay a refill until another frame is due. */
     movie_sound_poll(context);
     if (movie_slot < 0 || movie_slot!=player || player!=jd_media_sound_owner ||

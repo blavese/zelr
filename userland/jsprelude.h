@@ -47,6 +47,8 @@
  * is where dispatch looks (jsdom.h). No touch handlers: a page reads
  * 'ontouchstart' in window as a touch screen. */
 
+#include "wasmcode.h"
+
 static const char JD_PRELUDE[] =
 #include "jswasm.h"
     "(function (g) {\n"
@@ -1981,6 +1983,8 @@ static const char JD_PRELUDE[] =
    failure here is the browser's own fault and is not the page's to see. */
 static void jd_setup_prelude(jctx *J) {
     jsignal outer = J->sig;
+    js_declare(J, J->global, js_str(J, "__wasmDecode"), js_from_obj(js_native_n(J, "__wasmDecode", wc_decode, 8)));
+    js_declare(J, J->global, js_str(J, "__wasmInvoke"), js_from_obj(js_native_n(J, "__wasmInvoke", wc_run, 4)));
     J->own_src = J->nsrcs + 1;
     js_eval_source(J, js_str(J, JD_PRELUDE), J->global, J->global_lex, js_from_obj(J->global_obj));
     J->sig = outer;
