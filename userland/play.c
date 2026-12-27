@@ -199,7 +199,7 @@ static void au_put(long long pts, const u8 *p, int n) {
     a->next = 0;
     a->pts = pts;
     a->n = n;
-    for (int i = 0; i < n; i++) a->data[i] = p[i];
+    memcpy(a->data,p,(u64)n);
     if (au_tail) au_tail->next = a; else au_head = a;
     au_tail = a;
     au_count++;
@@ -313,8 +313,57 @@ static aac_dec dec;
 static int dec_open;
 static int frames_decoded, frames_bad;
 
+/* Different renditions and inserted breaks can use different AAC
+   formats. Keep the existing queue in one timebase until the next seek.
+   Convert new frames to that rate before appending behind older PCM. */
+static int input_rate, input_phase;
+static int prepare_audio(int sfi, int channels) {
+    if (dec_open && dec.rate_idx==aac_rate_row(sfi) && dec.channels==channels) return 1;
+    dec_open=aac_open(&dec,sfi,channels);
+    if (!dec_open) return 0;
+    input_rate=AAC_RATES[dec.rate_idx].rate;
+    input_phase=0;
+    if (audio_end<0 && !qlen) stream_rate=input_rate;
+    step=(u32)(((u64)stream_rate<<16)/(dev_rate ? dev_rate : stream_rate));
+    return 1;
+}
+
+static void append_audio(const short *pcm) {
+    if (stream_rate==input_rate) {
+        queue_put(pcm,1024,dec.channels);
+        return;
+    }
+    int channels=dec.channels;
+    while (input_phase<1024*stream_rate) {
+        int i=input_phase/stream_rate, w=input_phase%stream_rate;
+        int next=i==1023 ? i : i+1;
+        short pair[2];
+        for (int k=0;k<2;k++) {
+            int c=k<channels ? k : 0;
+            int a=pcm[i*channels+c], b=pcm[next*channels+c];
+            pair[k]=(short)(a+(long long)(b-a)*w/stream_rate);
+        }
+        queue_put(pair,1,2);
+        input_phase+=input_rate;
+    }
+    input_phase-=1024*stream_rate;
+}
+
+/* A discontinuity may restart timestamps at zero. Join the next
+   interval to the end of the buffered audio and retain the A/V offset. */
+static long long pts_offset, join_at=-1;
+static long long stream_pts(long long pts) {
+    if (pts<0) return pts;
+    if (join_at>=0) {
+        pts_offset=join_at-pts;
+        join_at=-1;
+    }
+    return pts+pts_offset;
+}
+
 static void on_pes(void *ctx, int type, long long pts, const u8 *p, int n) {
     (void)ctx;
+    if (type==TS_H264 || type==TS_AAC) pts=stream_pts(pts);
     if (type == TS_H264) {
         have_video = 1;
         au_put(pts, p, n);
@@ -326,14 +375,9 @@ static void on_pes(void *ctx, int type, long long pts, const u8 *p, int n) {
     while (at + 7 <= n) {
         aac_adts h;
         if (!aac_adts_read(p + at, n - at, &h) || at + h.frame_len > n) break;
-        if (!dec_open) {
-            dec_open = aac_open(&dec, h.sfi, h.channels);
-            if (!dec_open) { say("the stream's sound is not one this can play"); return; }
-            stream_rate = AAC_RATES[dec.rate_idx].rate;
-            step = (u32)(((u64)stream_rate << 16) / (u32)(dev_rate ? dev_rate : stream_rate));
-        }
+        if (!prepare_audio(h.sfi,h.channels)) { frames_bad++; return; }
         if (aac_decode(&dec, p + at + h.header_len, h.frame_len - h.header_len, pcm) == 1024) {
-            queue_put(pcm, 1024, dec.channels);
+            append_audio(pcm);
             frames_decoded++;
             made++;
         } else {
@@ -343,8 +387,8 @@ static void on_pes(void *ctx, int type, long long pts, const u8 *p, int n) {
     }
     /* The time at the end of the queue: from the packet's own when it has
        one, so the clock keeps to the stream's even across a lost piece. */
-    if (made && stream_rate) {
-        long long dur = (long long)made * 1024 * 90000 / stream_rate;
+    if (made && input_rate) {
+        long long dur = (long long)made * 1024 * 90000 / input_rate;
         audio_end = pts >= 0 ? pts + dur : (audio_end >= 0 ? audio_end + dur : -1);
     }
 }
@@ -366,6 +410,7 @@ static void on_sample(void *ctx, const mp4_track *t, long long dts, long long pt
                       int key, const u8 *data, int len) {
     (void)ctx; (void)dts; (void)dur;
     long long p90 = t->timescale ? pts * 90000 / (long long)t->timescale : 0;
+    if (t->kind==MP4_VIDEO || t->kind==MP4_AUDIO) p90=stream_pts(p90);
     if (t->kind == MP4_VIDEO) {
         if (!annexb) annexb = (u8 *)malloc(ANNEXB_MAX);
         if (!annexb) return;
@@ -387,17 +432,12 @@ static void on_sample(void *ctx, const mp4_track *t, long long dts, long long pt
         return;
     }
     if (t->kind != MP4_AUDIO) return;
-    if (!dec_open) {
-        dec_open = aac_open(&dec, t->sfi, t->channels ? t->channels : 2);
-        if (!dec_open) { say("the stream's sound is not one this can play"); return; }
-        stream_rate = AAC_RATES[dec.rate_idx].rate;
-        step = (u32)(((u64)stream_rate << 16) / (u32)(dev_rate ? dev_rate : stream_rate));
-    }
+    if (!prepare_audio(t->sfi,t->channels ? t->channels : 2)) { frames_bad++; return; }
     static short pcm[1024 * AAC_MAX_CH];
     if (aac_decode(&dec, data, len, pcm) == 1024) {
-        queue_put(pcm, 1024, dec.channels);
+        append_audio(pcm);
         frames_decoded++;
-        if (stream_rate) audio_end = p90 + 1024LL * 90000 / stream_rate;
+        audio_end = p90 + 1024LL * 90000 / input_rate;
     } else {
         frames_bad++;
     }
@@ -535,7 +575,8 @@ static void reset_pipeline(void) {
     h264_open(&vdec);
     dec_open = qhead = qlen = frac = 0;
     written_frames = frames_decoded = 0;
-    video_base = audio_end = last_au_pts = -1;
+    video_base = audio_end = last_au_pts = join_at = -1;
+    pts_offset=0;
     decode_ticks = decoded_span = video_failed = video_done = frames_bad = 0;
     drain_tick = -1;
     ahead_ms = 0;
@@ -576,8 +617,8 @@ static void control(int key) {
         live_request = 1;
     } else if (timeline()) {
         int at = requested >= 0 ? requested : hls_at(&list, position_ms);
-        if (key == KEY_RIGHT && at+1 < list.count) requested = at+1;
-        else if (key == KEY_LEFT) requested = at > 0 ? at-1 : 0;
+        if ((key == KEY_RIGHT || key=='l' || key=='L') && at+1 < list.count) requested = at+1;
+        else if (key == KEY_LEFT || key=='j' || key=='J') requested = at > 0 ? at-1 : 0;
         else if (key == KEY_HOME) requested = 0;
         else if (key == KEY_END) requested = list.count-1;
         else if (key >= '0' && key <= '9')
@@ -672,6 +713,44 @@ static void draw_bar(int win) {
     if (n >= 0) face_draw(&s, list.ended ? TRACK_X : TRACK_X+88, h-BAR+4, line, t.fg, UI_FACE_BODY);
 }
 
+static void poll_controls(int win) {
+    win_event ev;
+    while (win >= 0 && win_poll(win, &ev)==1) {
+        if (ev.type == WIN_EV_CLOSE) { hls_drop_all(); exit(0); }
+        if (ev.type == WIN_EV_RESIZE) { boxed_w = -1; dirty = 1; }
+        if (ev.type == WIN_EV_KEY) control(KEY_CODE(ev.key));
+        if (ev.type == WIN_EV_MOUSE && (ev.buttons & WIN_BTN_DOWN) &&
+            (ev.buttons & WIN_BTN_LEFT) && ev.y >= win_height(win)-BAR)
+            click_bar(ev.x, win_width(win));
+    }
+}
+
+/* hls_read uses this between small socket waits. Never re-enter a fetch
+   or replace the playlist while the parser has pointers into it. */
+static int stream_win=-1, reading_segment, service_tick=-1;
+static int service_stream(void) {
+    int now=ticks();
+    if (now==service_tick) return 1;
+    service_tick=now;
+    int win=stream_win;
+    if (reading_segment) {
+        poll_controls(win);
+        if (requested>=0 || live_request) return 0;
+    }
+    if (!playing) return 1;
+    int frame=0;
+    if (!paused) {
+        feed();
+        drain();
+        frame=video_step(win);
+    }
+    if (win>=0 && (frame || dirty)) {
+        if (dirty) { draw_bar(win); dirty=0; }
+        win_commit(win);
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const char *what = argc > 1 ? argv[1] : "";
     int win = win_create("Player", 640, 360 + BAR);
@@ -745,27 +824,22 @@ int main(int argc, char **argv) {
         say(st == 404 ? "the channel is not live" : "the stream could not be reached");
     }
     playing = media[0] != 0;
+    stream_win=win;
+    hls_service=service_stream;
     for (;;) {
-        win_event ev;
         int viewport_w, viewport_h;
         if (win>=0 && !win_begin_frame(win,&viewport_w,&viewport_h)) { hls_drop_all(); return 0; }
         static int old_w,old_h;
         if (win>=0 && (viewport_w!=old_w || viewport_h!=old_h)) {
             old_w=viewport_w; old_h=viewport_h; dirty=1;
         }
-        while (win >= 0 && win_poll(win, &ev)==1) {
-            if (ev.type == WIN_EV_CLOSE) { hls_drop_all(); exit(0); }
-            if (ev.type == WIN_EV_RESIZE) { boxed_w = -1; dirty = 1; }
-            if (ev.type == WIN_EV_KEY) control(KEY_CODE(ev.key));
-            if (ev.type == WIN_EV_MOUSE && (ev.buttons & WIN_BTN_DOWN) &&
-                (ev.buttons & WIN_BTN_LEFT) && ev.y >= win_height(win)-BAR)
-                click_bar(ev.x, win_width(win));
-        }
+        poll_controls(win);
         if (live_request) {
             /* The saved segment numbers can be stale after a long pause.
                Force an immediate refresh and join the newest pair. */
             reset_pipeline();
             list.count = live_request = retry_at = fails = 0;
+            requested=-1;
             next_seq = -1;
             last_list = -1000;
             say("returning to live");
@@ -845,18 +919,27 @@ int main(int argc, char **argv) {
             if (left && ahead_ms < AHEAD_MS && ticks() >= retry_at) {
                 static char uri[HLS_URI], map_uri[HLS_URI];
                 int index = (int)(next_seq-list.first);
-                if (hls_resolve(playlist_base, textbuf, &list, index, uri, map_uri) &&
-                    take_segment(uri, map_uri)) {
+                if (list.segs[index].discontinuity) {
+                    join_at=audio_end>=0 ? audio_end : au_tail ? au_tail->pts+3000 : -1;
+                    dec_open=0;
+                }
+                int old_bad=frames_bad;
+                reading_segment=1;
+                int ok=hls_resolve(playlist_base,textbuf,&list,index,uri,map_uri) &&
+                       take_segment(uri,map_uri);
+                reading_segment=0;
+                if (requested>=0 || live_request) continue;
+                if (ok) {
                     next_seq++;
                     fails = 0;
-                    if (frames_bad) say("some of the sound could not be decoded");
+                    if (frames_bad>old_bad) say("some of the sound could not be decoded");
                     else if (!w_same(status, "playing")) say("playing");
                 } else {
                     say("a segment could not be fetched");
                     retry_at = ticks()+100;
                     if (++fails >= 3) { next_seq++; fails = 0; }
                 }
-                feed();
+                if (!paused) feed();
                 continue;
             }
             /* Wait for the card as well as the software queue. A final

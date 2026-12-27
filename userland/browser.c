@@ -2519,6 +2519,7 @@ typedef struct {
     char   *body;                       /* a copy: the page's string may go before a retry needs it */
     char    landed[URL_TEXT], ctype[64];
     int     idle_since;                 /* the tick it was last ended */
+    int     bundle_since;               /* first poll of a complete large script */
 } ask_t;
 
 static ask_t asks[ASK_SLOTS];
@@ -2572,6 +2573,7 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
     }
     if (counted) asks_made++;
     a->used = 1;
+    a->bundle_since = 0;
     int rc = web_job_start(&a->job, &u, a->method, a->body, blen, type ? a->type : 0, a->extra, "*/*", max);
     if (rc == WEB_ERR_BUSY) {
         asks_hang_up_idle(1);
@@ -2631,6 +2633,24 @@ static int script_ask_poll(int id, const char **text) {
     if (r->status < 200 || r->status >= 300 || r->len <= 0 || r->truncated || r->cut
         || scripts_bytes + r->len > SCRIPTS_BYTES)
         return WEB_ERR_EMPTY;
+    /* A large async script can use the main thread longer than the
+       first media fragment lasts. Allow a short, bounded opportunity
+       to append more data before starting it. The completed job keeps
+       its own response and no script has run yet. */
+    int slot=jd_media_sound_owner;
+    if (theater && !watch_verify && r->len>=4*1024*1024 &&
+        slot>=0 && slot<JD_MEDIA && jd_media[slot].m.playing &&
+        !jd_media[slot].paused && !jd_media[slot].seeking) {
+        int now=ticks();
+        if (!a->bundle_since) a->bundle_since=now;
+        if (now-a->bundle_since<600) {
+            double ranges[64], at=jd_media[slot].m.position;
+            int count=jd_media_buffered(slot,ranges,32);
+            for (int i=0;i<count;i++)
+                if (ranges[i*2]<=at+0.05 && ranges[i*2+1]>at &&
+                    ranges[i*2+1]-at<30) return 0;
+        }
+    }
     scripts_outside++;
     scripts_bytes += r->len;
     *text = r->body;
@@ -6566,19 +6586,38 @@ static int watch_picture(void) {
     return d->el && d->ms && !d->error && d->pic && d->pic_w > 0 && d->pic_h > 0;
 }
 
+/* A site may detach its player after requesting verification. Keep a
+   path back to the real page in that case. Never click site controls
+   or retry a refused request on the user's behalf. */
+static int watch_blocked(void) {
+    if (!theater || !watch_verify || !yt_is_watch(&here)) return 0;
+    return !watch_picture() || jd_media[player].waiting || jd_media[player].seeking;
+}
+
+static void watch_message(surface *s,int x,int y,int w,int h) {
+    rect(s,x,y,w,h,0x141720);
+    if (w<250 || h<84) {
+        face_centred(s,x,y,w,h,"Open page",0xffffff,UI_FACE_BODY);
+        return;
+    }
+    int mid=y+h/2;
+    face_centred(s,x,mid-40,w,23,"YouTube needs verification",0xffffff,UI_FACE_BODY);
+    if (w>=380 && h>=128)
+        face_centred(s,x,mid-15,w,21,"Open the page to check for a prompt.",0xbcc8e0,UI_FACE_BODY);
+    int row=mid+(h>=128 ? 16 : 4);
+    rect(s,x+w/2-112,row,106,30,0x435cbf);
+    rect(s,x+w/2+6,row,106,30,0x343947);
+    face_centred(s,x+w/2-112,row,106,30,"Open page",0xffffff,UI_FACE_BODY);
+    face_centred(s,x+w/2+6,row,106,30,"Reload video",0xffffff,UI_FACE_BODY);
+}
+
 /* One viewport for the live frame and its hit target. Leave page mode
    available for the site's menus, captions and other controls. */
 static void theater_frame(surface *s, int x, int y, int w, int h) {
     jdmedia *d = &jd_media[player];
     if (x < 0 || y < 0 || x + w > s->w || y + h > s->h || w <= 0 || h <= 0) return;
-    if (watch_verify && d->waiting && !d->seeking) {
-        rect(s, x, y, w, h, 0x141720);
-        if (w >= 260 && h >= 72) {
-            face_centred(s, x, y + h/2 - 27, w, 26, "YouTube needs verification", 0xf2f4fa, UI_FACE_BODY);
-            face_centred(s, x, y + h/2 + 1, w, 26,
-                         w >= 400 ? "Open Page for site controls or seek back with Ctrl+J" : "Ctrl+T opens the page",
-                         0xbcc8e0, UI_FACE_BODY);
-        }
+    if (watch_verify && (d->waiting || d->seeking)) {
+        watch_message(s,x,y,w,h);
         return;
     }
     int dw = w, dh = (int)((long long)w * d->pic_h / d->pic_w);
@@ -6618,19 +6657,30 @@ static void theater_frame(surface *s, int x, int y, int w, int h) {
     }
 }
 
-/* A script can occupy the interpreter longer than the hardware audio
-   queue. Only service an already playing stream here. No events, page
-   callbacks, network operations or layout while JS is on the stack. */
+/* Keep buffered playback and outstanding sockets moving during large
+   scripts. Only progress jobs whose storage belongs to the browser.
+   No page callbacks, event dispatch or layout until the VM returns. */
 static int movie_win, movie_slot = -1, movie_due;
 static double movie_limit;
 static int movie_credit;
 
 static void movie_poll(void *context) {
-    if (movie_slot < 0 || context != &jd_J || movie_slot != player ||
-        player != jd_media_sound_owner || !theater || !watch_picture()) return;
+    if (context != &jd_J || !theater || !jd_open) return;
     int now = ticks();
-    if (now < movie_due) return;
-    movie_due = now + 3;
+    static int net_due, cursor;
+    if (now>=net_due) {
+        net_due=now+2;
+        for (int i=0;i<ASK_SLOTS;i++) {
+            ask_t *a=&asks[cursor];
+            cursor=(cursor+1)%ASK_SLOTS;
+            if (!a->used || (a->job.state!=WJ_READING && a->job.state!=WJ_CONNECTING)) continue;
+            web_job_step(&a->job);
+            break;
+        }
+    }
+    if (movie_slot < 0 || movie_slot!=player || player!=jd_media_sound_owner ||
+        now<movie_due || !watch_picture()) return;
+    movie_due = now + 2;
     jdmedia *d = &jd_media[player];
     media_t *m = &d->m;
     if (!m->playing || d->paused || d->seeking || m->seek_picture || !m->a_open ||
@@ -6639,25 +6689,26 @@ static void movie_poll(void *context) {
     double at = media_clock(m);
     if (at > m->position && at < movie_limit) m->position = at;
     int frame = media_video_step(m);
-    /* Exclude measured decoder work from the script clock, up to five
-       seconds per event-loop pass. The instruction limit is unchanged. */
-    int elapsed = ticks() - now;
-    if (elapsed > movie_credit) elapsed = movie_credit;
-    if (elapsed > 0) {
-        jd_J.run_since += elapsed;
-        movie_credit -= elapsed;
+    if (frame) {
+        if (jd_video_present(player)) movie_slot=-1;
+        else {
+            int w=win_width(movie_win), h=win_height(movie_win);
+            surface s={win_surface(movie_win),w,h};
+            int y=TOOLBAR_H+3, height=h-y-UI_ROW-3;
+            if (s.px && w>6 && height>0) {
+                theater_frame(&s,3,y,w-6,height);
+                win_commit_rect(movie_win,3,y,w-6,height);
+            }
+        }
     }
-    if (!frame) return;
-    if (jd_video_present(player)) {
-        movie_slot = -1;
-        return;
+    /* Charge neither the decoder nor the display copy to the running
+       script. The credit is bounded and never applies to parser time. */
+    int elapsed=ticks()-now;
+    if (elapsed>movie_credit) elapsed=movie_credit;
+    if (elapsed>0 && jd_J.steps) {
+        jd_J.run_since+=elapsed;
+        movie_credit-=elapsed;
     }
-    int w = win_width(movie_win), h = win_height(movie_win);
-    surface s = { win_surface(movie_win), w, h };
-    int y = TOOLBAR_H + 3, height = h - y - UI_ROW - 3;
-    if (!s.px || w <= 6 || height <= 0) return;
-    theater_frame(&s, 3, y, w - 6, height);
-    win_commit_rect(movie_win, 3, y, w - 6, height);
 }
 
 static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, int view_w, int view_h, u32 well) {
@@ -8325,7 +8376,8 @@ int main(int argc, char **argv) {
                 (key_ctrl_letter(raw) == 'r' || key_ctrl_letter(raw) == 'u'))) {
                 if (visit_history(0)) {
                     site_readers_off = in.key_shift[ki] || key_ctrl_letter(raw) == 'u';
-                    reader_once = !site_readers_off;
+                    reader_once = !site_readers_off && !yt_is_watch(&here);
+                    watch_click = !site_readers_off && yt_is_watch(&here);
                     want_load = dirty = 1;
                 }
                 continue;
@@ -8571,7 +8623,7 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        int early_network = theater && jsdom_live() && jd_requests_under_way();
+        int early_network = theater && jsdom_live() && (jd_requests_under_way() || jd_requests_waiting());
         int page_changed = early_network && jsdom_requests() && jsdom_changed();
         if (jsdom_live() && jsdom_timers() && jsdom_changed()) page_changed = 1;
         movie_slot = -1;
@@ -8831,7 +8883,21 @@ int main(int argc, char **argv) {
         int dy = in.my - view_y + scroll;
         over_link = -1;
         int node_under = -1;
-        if (theater && watch_picture() && ui_hit(&in, view_x, view_y, view_w + UI_SCROLL_W, view_h)) {
+        if (watch_blocked() && ui_hit(&in,view_x,view_y,view_w+UI_SCROLL_W,view_h)) {
+            if (in.released && scrub<0 && !menu_open && !switch_field.focused && !(bar.focused && sg_n>0)) {
+                int wide=view_w+UI_SCROLL_W, mid=view_x+wide/2;
+                int row=view_y+view_h/2+(view_h>=128 ? 16 : 4);
+                if (wide<250 || view_h<84 || ui_hit(&in,mid-112,row,106,30)) {
+                    theater=0;
+                    dirty=1;
+                } else if (ui_hit(&in,mid+6,row,106,30) && visit_history(0)) {
+                    watch_click=1;
+                    want_load=dirty=1;
+                }
+                in.released=0;
+            }
+            in.pressed=in.right_pressed=0;
+        } else if (theater && watch_picture() && ui_hit(&in, view_x, view_y, view_w + UI_SCROLL_W, view_h)) {
             if (in.released && scrub < 0 && !menu_open && !(bar.focused && sg_n > 0)) {
                 jd_player_command(player, JM_TOGGLE);
                 in.released = 0;
@@ -9162,7 +9228,8 @@ int main(int argc, char **argv) {
         if (w >= 340) {
             if (ui_button(&s, &in, &t, bx, UI_PAD, 62, "Reload") && visit_history(0)) {
                 site_readers_off = in.shift;
-                reader_once = !in.shift;
+                reader_once = !in.shift && !yt_is_watch(&here);
+                watch_click = !in.shift && yt_is_watch(&here);
                 want_load = 1;
             }
             bx += 62 + UI_GAP;
@@ -9274,7 +9341,9 @@ int main(int argc, char **argv) {
         }
 
         /* --- and the page under it ------------------------------------------ */
-        if (theater && watch_picture()) {
+        if (watch_blocked()) {
+            watch_message(&s,view_x,view_y,view_w+UI_SCROLL_W,view_h);
+        } else if (theater && watch_picture()) {
             theater_frame(&s, view_x, view_y, view_w + UI_SCROLL_W, view_h);
         } else {
             ui_well(&s, &t, view_x, view_y, view_w + UI_SCROLL_W, view_h, 0, 0, 0, 0);

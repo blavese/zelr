@@ -815,6 +815,11 @@ static void js_next(jlex *L) {
 }
 
 static int js_node(jctx *J, ntype kind, int line) {
+#ifdef JS_PLAYBACK_POLL
+    /* Parsing a bundle can outlast the audio device queue before the
+       interpreter even gets its first chance to yield. */
+    if (!(J->nnodes & 8191)) JS_PLAYBACK_POLL(J);
+#endif
     if (J->nnodes >= J->ncap) {
         if (J->ncap >= JS_NODES_CAP) {
             js_fail_at(J, line, "this page's scripts are too big to read", 0, 0);

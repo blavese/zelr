@@ -108,6 +108,27 @@ typedef struct { char host[URL_HOST]; int port, secure, sock; } hls_conn;
 static hls_conn hls_conns[HLS_CONNS];
 static int hls_conn_next;
 
+/* Keep presenting the already-buffered stream while another segment
+   arrives. The callback may request cancellation after a user seek. */
+static int (*hls_service)(void);
+static int hls_cancelled;
+static int hls_pump(void) {
+    if (!hls_cancelled && hls_service && !hls_service()) hls_cancelled = 1;
+    return !hls_cancelled;
+}
+
+/* A short socket wait lets the player run at least once per frame.
+   Silence limits are measured from actual network progress. */
+static int hls_read(int sock, char *dst, int cap, int timeout) {
+    int start=ticks();
+    do {
+        if (!hls_pump()) return -1;
+        int n=recv(sock,dst,cap);
+        if (n) return n;
+    } while (ticks()-start < timeout);
+    return 0;
+}
+
 static int hls_send_all(int sock, const char *p, int n) {
     while (n > 0) {
         int k = n > 1400 ? 1400 : n;
@@ -137,8 +158,14 @@ static int hls_connect(const hls_where *w, int fresh) {
         disconnect(hls_conns[i].sock);
         hls_conns[i].sock = 0;
     }
-    int s = w->secure ? connect_tls(w->host, w->port) : connect(w->host, w->port);
+    int s = w->secure ? connect_tls_nowait(w->host,w->port) : connect_nowait(w->host,w->port);
     if (s < 0) return -1;
+    int start=ticks(), state;
+    while (!(state=sock_state(s))) {
+        if (!hls_pump() || ticks()-start>=1800) { disconnect(s); return -1; }
+        sleep_ms(10);
+    }
+    if (state<0 || sock_wait(s,20)<0) { disconnect(s); return -1; }
     hls_conn *c = &hls_conns[i];
     w_copy(c->host, sizeof(c->host), w->host, sizeof(c->host));
     c->port = w->port;
@@ -154,11 +181,10 @@ static void hls_drop_all(void) {
 /* Reads until `need` bytes are in hand (or the end); how many there are. */
 static int hls_fill(int sock, char *buf, int have, int need, int cap) {
     if (need > cap) need = cap;
-    int quiet = 0;
     while (have < need) {
-        int k = recv(sock, buf + have, cap - have > 65536 ? 65536 : cap - have);
-        if (k > 0) { have += k; quiet = 0; continue; }
-        if (k == NET_EOF || k < 0 || ++quiet > 3) break;    /* closed, or twelve seconds of nothing */
+        int k=hls_read(sock,buf+have,cap-have>65536 ? 65536 : cap-have,1200);
+        if (k<=0) break;
+        have+=k;
     }
     return have;
 }
@@ -208,10 +234,11 @@ static int hls_get_once(const char *url, char *out, int cap, int *status, int fr
     static char head[HLS_URI + 8192];
     int have = 0, end = -1;
     while (end < 0 && have < (int)sizeof(head) - 1) {
-        int k = recv(c->sock, head + have, (int)sizeof(head) - 1 - have);
+        int k = hls_read(c->sock,head+have,(int)sizeof(head)-1-have,400);
         if (k <= 0) { disconnect(c->sock); c->sock = 0; return -3; }
+        int first=have>3 ? have : 3;
         have += k;
-        for (int i = 3; i < have; i++)
+        for (int i = first; i < have; i++)
             if (head[i - 3] == '\r' && head[i - 2] == '\n' && head[i - 1] == '\r' && head[i] == '\n') { end = i + 1; break; }
     }
     if (end < 0) { disconnect(c->sock); c->sock = 0; return -4; }
@@ -332,9 +359,11 @@ incomplete:
    forward a secure request through a cleartext redirect. */
 static int hls_fetch(const char *url, char *out, int cap, int *status, char *final) {
     static char hops[2][HLS_URI], location[HLS_URI];
+    hls_cancelled=0;
     for (int i = 0; i <= 5; i++) {
         int got = hls_get_once(url, out, cap, status, 0, location);
-        if (got == -3) got = hls_get_once(url, out, cap, status, 1, location);
+        if (got == -3 && !hls_cancelled) got = hls_get_once(url, out, cap, status, 1, location);
+        if (hls_cancelled) { hls_drop_all(); return -8; }
         if (got < 0) return got;
         if (*status != 301 && *status != 302 && *status != 303 && *status != 307 && *status != 308) {
             if (*status == 200 && final && final != url) w_copy(final, HLS_URI, url, HLS_URI);
@@ -358,7 +387,7 @@ typedef struct { char uri[HLS_URI]; int bandwidth, width, height, fps; char name
 /* Keep offsets into the playlist rather than a complete URI for
    every segment. A changing EXT-X-MAP belongs to the following segments. */
 #define HLS_SEGMENTS 16384
-typedef struct { int uri, map, start_ms; } hls_segment;
+typedef struct { int uri, map, start_ms, discontinuity; } hls_segment;
 typedef struct {
     hls_segment segs[HLS_SEGMENTS];
     int count, duration_ms, ended, len;
@@ -448,7 +477,7 @@ static int hls_master(const char *base, const char *s, int n, hls_variant *out, 
 /* Parse once per playlist refresh. Resolve only the URI we need next. */
 static int hls_media(hls_playlist *list, const char *s, int n) {
     static char line[HLS_URI + 256];
-    int at = 0, map = -1, ms = 0;
+    int at = 0, map = -1, ms = 0, boundary = 0;
     list->count = list->ended = list->duration_ms = 0;
     list->first = 0;
     list->len = n;
@@ -457,6 +486,7 @@ static int hls_media(hls_playlist *list, const char *s, int n) {
         int offset = at;
         if (!hls_line(s, n, &at, line, sizeof(line))) break;
         if (w_starts_fold(line, "#EXT-X-MAP:")) map = offset;
+        else if (w_same(line,"#EXT-X-DISCONTINUITY")) boundary=1;
         else if (w_starts_fold(line, "#EXT-X-MEDIA-SEQUENCE:")) {
             long long seq = 0;
             for (const char *p = line + 22; *p >= '0' && *p <= '9'; p++) {
@@ -479,7 +509,8 @@ static int hls_media(hls_playlist *list, const char *s, int n) {
         } else if (line[0] && line[0] != '#') {
             if (list->count == HLS_SEGMENTS || list->duration_ms > 2147483647-ms ||
                 w_len(line) >= HLS_URI) return 0;
-            list->segs[list->count++] = (hls_segment){offset, map, list->duration_ms};
+            list->segs[list->count++] = (hls_segment){offset, map, list->duration_ms, boundary};
+            boundary=0;
             list->duration_ms += ms;
             ms = 0;
         }

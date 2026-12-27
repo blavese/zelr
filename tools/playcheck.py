@@ -28,7 +28,7 @@ What going wrong would look or sound like:
   the end of the list mishandled     less than six seconds, or no end said
   the colours or the frames wrong    the four colours not seen, in pairs
 
-  python tools/playcheck.py [--fmp4 | --video-only] [--long] [--redirects]
+  python tools/playcheck.py [--fmp4 | --video-only] [--long] [--redirects] [--slow] [--reset-pts]
 """
 from array import array
 import http.server
@@ -278,6 +278,8 @@ def playlist(seconds):
     if FMP4:
         lines.append('#EXT-X-MAP:URI="init.mp4"')
     for i in range(SEGMENTS):
+        if i and "--reset-pts" in sys.argv:
+            lines.append("#EXT-X-DISCONTINUITY")
         lines += ["#EXTINF:%.3f," % seconds, ("seg%d.m4s" if FMP4 else "seg%d.ts") % i]
     lines.append("#EXT-X-ENDLIST")
     return ("\n".join(lines) + "\n").encode()
@@ -337,7 +339,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/live/init.mp4" and FMP4:
             body, ctype = Handler.init, "video/mp4"
         elif m and int(m.group(1)) < SEGMENTS and (m.group(2) == "m4s") == FMP4:
-            body, ctype = Handler.segs[int(m.group(1))], "video/mp4" if FMP4 else "video/mp2t"
+            body, ctype = Handler.segs[0 if "--reset-pts" in sys.argv else int(m.group(1))], "video/mp4" if FMP4 else "video/mp2t"
         else:
             body, ctype = b"no", "text/plain"
             self.send_response(404)
@@ -345,6 +347,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        # Longer than the audio device queue. A blocking player goes
+        # silent while waiting for the second segment's headers or body.
+        slow = "--slow" in sys.argv and m and int(m.group(1)) == 1
+        if slow:
+            time.sleep(0.55)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         if REDIRECTS and m:
@@ -352,6 +359,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Trailer", "X-Test")
             self.end_headers()
             for part in (body[:23], body[23:]):
+                if slow and len(part)>23:
+                    time.sleep(0.5)
                 self.wfile.write(("%x;ext=1\r\n" % len(part)).encode() + part + b"\r")
                 time.sleep(0.02)
                 self.wfile.write(b"\n")
@@ -361,6 +370,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if slow:
+            self.wfile.write(body[:23])
+            time.sleep(0.5)
+            body=body[23:]
         self.wfile.write(body)
 
 

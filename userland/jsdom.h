@@ -5931,7 +5931,17 @@ static int jd_run_text(int node, const char *src, const char *text, u32 len) {
     jsignal outer = jd_J.sig;
     jval outer_ret = jd_J.ret;
     jd_J.sig = JS_OK;
+    /* A large external entry point may initialise a whole application.
+       Allow up to two extra seconds per MiB, once for this top-level
+       script only. Timers, event handlers and shorter host limits keep
+       their own budgets. The instruction and memory caps still apply. */
+    int ordinary=jd_J.time_cap;
+    if (src && len>=4u*1024*1024 && !jd_J.nest && ordinary==JS_TIME_CAP && ordinary>0) {
+        u32 mb=(len-1)/(1024*1024)+1;
+        jd_J.time_cap+=200*(int)(mb<10 ? mb : 10);
+    }
     int good = js_run(&jd_J, text, len);
+    jd_J.time_cap=ordinary;
     if (!good) jd_note_error();
     if (jd_script_done) jd_script_done(node, src, len, good ? "" : jd_J.error);
     jd_J.sig = outer;

@@ -641,7 +641,9 @@ static inline void sp_theme(site_page *p, int twitch) {
         ".games img{aspect-ratio:3/4}.live{background:#eb0400;color:#fff;font-size:12px;"
         "font-weight:bold;padding:3px 6px;border-radius:4px;position:absolute;left:8px;top:8px}"
         ".art{position:relative}a[href^='play:']{display:inline-block;background:#9147ff;color:white;"
-        "border-radius:6px;padding:8px 18px;font-weight:bold}h1{color:#fff}");
+        "border-radius:6px;padding:8px 18px;font-weight:bold}h1{color:#fff}"
+        "a.preview[href]{display:block;background:transparent;padding:0}"
+        "a.preview img{max-width:100%;height:auto;border-radius:7px}");
     sp_raw(p, "</style></head><body>\n");
 }
 
@@ -2477,22 +2479,31 @@ static inline int twitch_page(int kind, const char *name, const char *s, int n,
                 game[0] = 0;
                 int g = sj_find(s, st, se, "game");
                 if (g >= 0 && s[g] == '{') sj_field(s, g, n, "name", game, sizeof(game));
+                /* Keep the action above the fold and let the preview
+                   itself start the same stream, even on small displays. */
+                char login[64];
+                int playable=site_ident(name,login,sizeof login,"_") && w_len(login)==w_len(name);
+                if (playable) twitch_watch(&p,login);
                 sp_raw(&p, "<p><b>live:</b> ");
                 sp_text(&p, title);
-                sp_raw(&p, "</p>\n<p>");
-                twitch_picture(&p, pic, 640, 360);
-                sp_raw(&p, "</p>\n<p>");
+                sp_raw(&p, "</p>\n");
+                if (pic[0]) {
+                    int start=p.n;
+                    sp_raw(&p,"<p>");
+                    if (playable) {
+                        sp_raw(&p,"<a class=\"preview\" href=\"play:twitch:");
+                        sp_raw(&p,login);
+                        sp_raw(&p,"\">");
+                    }
+                    int before=p.n;
+                    twitch_picture(&p,pic,640,360);
+                    if (p.n==before) { p.n=start; p.out[start]=0; }
+                    else sp_raw(&p,playable ? "</a></p>\n" : "</p>\n");
+                }
+                sp_raw(&p,"<p>");
                 if (game[0]) { sp_text(&p, game); sp_raw(&p, " &middot; "); }
                 sp_num(&p, site_atoll(viewers));
                 sp_raw(&p, " watching</p>\n");
-                /* The stream itself, to the player (play.c), which the browser
-                   starts for a play: address rather than going to it. */
-                static char login[64];
-                if (site_ident(name, login, sizeof(login), "_") && w_len(login) == w_len(name)) {
-                    sp_raw(&p, "<p><a href=\"play:twitch:");
-                    sp_raw(&p, login);
-                    sp_raw(&p, "\">watch</a></p>\n");
-                }
             } else {
                 int lb = sj_find(s, user, ue, "lastBroadcast");
                 title[0] = 0;
