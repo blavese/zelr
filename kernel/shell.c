@@ -102,7 +102,8 @@ static void cmd_help(void) {
             "  format          erase the disk and start clean\n"
             "  net             network status\n"
             "  dhcp            ask the network for an address\n"
-            "  bt scan | list | name N | keyboard N | audio N | pair N | confirm CODE | cancel | disconnect\n"
+            "  bt scan | list | info | name N | keyboard N | audio N | pair N | confirm CODE | cancel | disconnect\n"
+            "  wifi wake | inspect PATH   RTL8852BE power and firmware checks\n"
             "  wifi [scan | join NETWORK [PASSWORD] | leave]   wireless networks\n"
             "  ping ADDRESS    ping a host by ip or name\n"
             "  resolve HOST    look up a hostname\n"
@@ -382,6 +383,7 @@ static void wifi_list(void) {
 }
 
 static void cmd_wifi(u32 argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"wake")) { wifi_wake(); return; }
     if (argc>=2 && !strcmp(argv[1],"inspect")) {
         if (argc==3) wifi_inspect(argv[2]);
         else kprintf("usage: wifi inspect /usb/rtwlane601.sys\n");

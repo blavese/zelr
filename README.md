@@ -529,7 +529,9 @@ enter `bt scan`, wait about eight seconds, then enter `bt list`. Check
 the device address before selecting its number. Only one session at a time
 is supported. Examples below assume the first result.
 
-- To look up a name, use `bt name 1` and then `bt list`. Names and
+- Scanning requests extended inquiry results so available names appear
+  automatically. Controllers that reject this request use basic inquiry.
+  To look up a name, use `bt name 1` and then `bt list`. Names and
   categories come from the device and do not verify its identity.
   Zelr uses the timing information from discovery when connecting.
 
@@ -545,6 +547,8 @@ is supported. Examples below assume the first result.
   an impostor. Use it only if you trust the device and surroundings.
   It never permits keyboard input. Playback uses 48 kHz stereo SBC.
   The driver checks other advertised sinks if one rejects the format.
+  It reassembles split capability responses from headsets. Both profiles
+  can retry channel configuration once if the peer requests a smaller MTU.
   A connected sink can suspend and restart the stream over AVDTP.
   The Bluetooth route stays reserved while suspended. Zelr can split
   outgoing frames across smaller controller packets and continue a
@@ -575,6 +579,11 @@ calibration and a packet transport. The common wireless station accepts a
 driver-provided channel list for active and passive scanning, with separate
 5 GHz rates. This is covered by synthetic beacons. The simulated access
 point remains a test fixture.
+
+If `wifi` reports PCI low power, `wifi wake` requests D0 on a quiescent
+RTL8852BE and repeats the chip probe. It skips devices with bus mastering
+enabled and D3hot transitions that require a reset. This optional command
+can leave the PCI function powered on. It does not start the RF hardware.
 
 To inspect an existing local Realtek 601 package, run
 `wifi inspect /usb/rtwlane601.sys` with the actual path on your own media.

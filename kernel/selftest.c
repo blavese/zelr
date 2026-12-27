@@ -755,6 +755,7 @@ static void test_disk(void) {
 }
 
 static void test_net(void) {
+    ok("RTL8852BE PCI resume guards and power status preservation",wifi_power_test());
     ok("RTL8852BE staging rejects bad destinations, wrong cuts and partial writes",wifi_stage_test());
     ok("RTL8852BE firmware directory bounds and cut matching",wifi_directory_test());
     ok("Bluetooth SBC allocation, silent frame CRC and channel separation",sbc_test());

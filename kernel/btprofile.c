@@ -13,7 +13,7 @@ enum { LIMIT=1024, SIGNAL=1, LOCAL=0x40, QUEUE=12 };
 typedef struct {
     u16 remote, mtu;
     u8 req, config;
-    bool ours, theirs, open;
+    bool ours, theirs, open, retried;
 } channel;
 enum stage { DOWN, OPENING, BOOT, KEYS_READY, DISCOVER, CAPS, SET, OPEN, START, PLAY, PAUSED, ERROR };
 typedef struct {
@@ -23,6 +23,8 @@ typedef struct {
     u8 serial, label, sink;
     u64 candidates;
     u8 pending_signal, boot_retries;
+    u8 response[LIMIT], remaining;
+    unsigned response_size;
     u64 retry_at;
     struct { u16 size; u8 data[96]; } tx[QUEUE];
     unsigned in,out;
@@ -126,6 +128,7 @@ static void command(session *s,int state,u8 code) {
     u8 b[]={0,code,s->sink,4,1,0,7,6,0,0,0x12,0x1a,32,32};
     s->label=(s->label+1)&15;
     b[0]=s->label<<4;
+    s->remaining=0;
     s->pending_signal=code;
     transition(s,state);
     queue(s,s->ch[0].remote,b,code==1 ? 2 : code==3 ? sizeof b : 3);
@@ -180,6 +183,19 @@ static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
         ch->theirs=true;
     } else if (code==5 && n>=6 && ch->remote && id==ch->config) {
         if (get(p+4)==4) return;
+        /* Some peers reject an explicit MTU and propose a lower one.
+           Retry once with their value, or omit the rejected option. */
+        u16 result=get(p+4);
+        if (!ch->retried && !ch->ours && !get(p+2) && (result==1 || result==3) &&
+            n==10 && p[6]==1 && p[7]==2) {
+            u16 proposed=get(p+8);
+            if (result==1 && (proposed<48 || proposed>LIMIT)) { abort_link(s); return; }
+            ch->retried=true;
+            put(reply,ch->remote);
+            reply[4]=1; reply[5]=2; put(reply+6,proposed);
+            signal(s,4,ch->config=++s->serial,reply,result==1 ? 8:4);
+            return;
+        }
         if (get(p+4) || get(p+2)) { abort_link(s); return; }
         ch->ours=true;
     } else if (code==6 && n==4 && get(p+2)==ch->remote) {
@@ -234,7 +250,32 @@ static void sink_request(session *s,const u8 *p,unsigned n) {
 
 static void avdtp(session *s,const u8 *p,unsigned n) {
     if (n>=2 && !(p[0]&15)) { sink_request(s,p,n); return; }
-    if (n<2 || (p[0]>>4)!=s->label || p[1]!=s->pending_signal || !s->pending_signal) return;
+    if (!n || (p[0]>>4)!=s->label || !s->pending_signal) return;
+    /* AVDTP signalling can be split independently of ACL and USB.
+       Only assemble accepted responses to our outstanding request. */
+    unsigned type=(p[0]>>2)&3;
+    if (type) {
+        if ((p[0]&3)!=2 || n<2) return;
+        if (type==1) {
+            if (n<3 || p[2]!=s->pending_signal || p[1]<2 || n-1>LIMIT) return;
+            s->remaining=p[1]-1;
+            s->response[0]=p[0]&0xf3;
+            memcpy(s->response+1,p+2,n-2);
+            s->response_size=n-1;
+            return;
+        }
+        if (!s->remaining) return;
+        if ((type==3)!=(s->remaining==1) || n-1>LIMIT-s->response_size) {
+            s->remaining=0;
+            return;
+        }
+        memcpy(s->response+s->response_size,p+1,n-1);
+        s->response_size+=n-1;
+        if (--s->remaining) return;
+        p=s->response;
+        n=s->response_size;
+    }
+    if (n<2 || p[1]!=s->pending_signal) return;
     if ((p[0]&15)==3 || (p[0]&15)==1) {
         if (s->state==CAPS || s->state==SET) next_sink(s);
         else abort_link(s);
@@ -467,6 +508,19 @@ static void test_open(session *s,int i) {
 bool profile_test(void) {
     static session s;
     s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
+    connect(&s,0);
+    u8 peer[]={80,0,LOCAL,0,0,0,0,0};
+    control(&s,3,s.ch[0].req,peer,8);
+    u8 original=s.ch[0].config;
+    u8 lower[]={LOCAL,0,0,0,1,0,1,2,0xa0,2};
+    control(&s,5,original,lower,sizeof lower);
+    if (s.ch[0].config==original || !s.ch[0].retried || s.in!=3 ||
+        get(s.tx[2].data+18)!=672) return false;
+    control(&s,5,original,peer+2,6);
+    if (s.ch[0].ours) return false;
+    control(&s,5,s.ch[0].config,peer+2,6);
+    if (!s.ch[0].ours) return false;
+    s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
     connect(&s,0); test_open(&s,0);
     if (s.state!=OPENING || !s.ch[1].req) return false;
     test_open(&s,1);
@@ -513,7 +567,17 @@ bool profile_test(void) {
     const u8 sinks[]={0x12,1,4,8};
     const u8 caps[]={0x22,2,1,0,7,6,0,0,0xff,0xff,2,53};
     avdtp(&s,sinks,sizeof sinks);
-    avdtp(&s,caps,sizeof caps);
+    const u8 start_caps[]={0x26,3,2,1,0,7};
+    const u8 mid_caps[]={0x2a,6,0,0};
+    const u8 end_caps[]={0x2e,0xff,0xff,2,53};
+    avdtp(&s,start_caps,sizeof start_caps);
+    avdtp(&s,end_caps,sizeof end_caps);
+    if (s.remaining || s.state!=CAPS) return false;
+    avdtp(&s,start_caps,sizeof start_caps);
+    avdtp(&s,mid_caps,sizeof mid_caps);
+    if (s.remaining!=1 || s.state!=CAPS) return false;
+    avdtp(&s,end_caps,sizeof end_caps);
+    if (s.response_size!=sizeof caps || memcmp(s.response,caps,sizeof caps)) return false;
     if (s.state!=SET || s.tx[5].data[18]!=0x12) return false;
     const u8 set[]={0x32,3},opened_ok[]={0x42,6},started[]={0x52,7};
     avdtp(&s,set,2); avdtp(&s,opened_ok,2); test_open(&s,1);

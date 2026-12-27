@@ -9,7 +9,7 @@
 #include "printf.h"
 
 enum phase { OFF, IDLE, RESET, MASK, SIMPLE, SCAN, READY, CONNECT, AUTH,
-             CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING, VERSION };
+             CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING, VERSION, INQUIRY_MODE };
 enum { PEERS=8, EVENTS=16 };
 typedef struct {
     enum phase state;
@@ -123,6 +123,13 @@ static void event(client *c,const u8 *e,unsigned size) {
     case 0x0e: { /* Command complete */
         if (n<4) return;
         u16 op=word(p+1);
+        /* Extended inquiry gives names without a second connection.
+           Older controllers may reject the mode and retain basic inquiry. */
+        if (c->state==INQUIRY_MODE && op==0x0c45) {
+            const u8 inquiry[]={0x33,0x8b,0x9e,6,PEERS};
+            step(c,SCAN,12); issue(c,0x0401,inquiry,5);
+            return;
+        }
         if (p[3]) { fail(c,"Controller rejected command"); return; }
         if (c->state==RESET && op==0x0c03) {
             step(c,VERSION,4); issue(c,0x1001,0,0);
@@ -139,8 +146,8 @@ static void event(client *c,const u8 *e,unsigned size) {
             issue(c,0x1005,0,0);
         } else if (c->state==SIMPLE && op==0x1005 && n>=11) {
             c->mtu=word(p+4); c->credits=word(p+7);
-            const u8 inquiry[]={0x33,0x8b,0x9e,6,PEERS};
-            step(c,SCAN,12); issue(c,0x0401,inquiry,5);
+            args[0]=2;
+            step(c,INQUIRY_MODE,4); issue(c,0x0c45,args,1);
         }
         break;
     }
@@ -385,7 +392,8 @@ const char *bt_status(void) {
         "No compatible USB radio","Classic radio ready, use bt scan","Resetting","Configuring",
         "Starting pairing mode","Discovering Classic devices","Scan complete, use bt list",
         "Connecting","Authenticating","Compare numbers with bt list","Waiting for peer",
-        "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list","Reading radio version"};
+        "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list","Reading radio version",
+        "Requesting device names"};
     if (radio.state==ONLINE) return profile_status();
     if (radio.state==APPROVED && radio.passkey) return "Keyboard passkey, use bt list";
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
@@ -461,6 +469,15 @@ bool bt_test(void) {
     if (c.maker!=0x5d || c.subversion!=0x8852 || last_op!=0x0c01) return false;
     EV(14,4,1,1,12,0); EV(14,4,1,0x56,12,0);
     EV(14,11,1,5,16,0,0,4,0,8,0,0,0);
+    if (last_op!=0x0c45 || c.state!=INQUIRY_MODE) return false;
+    client legacy=c;
+    EV(14,4,1,0x45,12,0);
+    u8 extended[257]={0x2f,255,1,1,2,3,4,5,6,1,0,0,5,0,4,0,0,4,9,'K','e','y'};
+    event(&c,extended,sizeof extended);
+    if (c.count!=1 || strcmp(c.name[0],"Key") || c.major[0]!=5 ||
+        c.clock[0][0]!=4 || c.clock[0][1]!=0x80) return false;
+    c=legacy;
+    EV(14,4,1,0x45,12,0x11);
     if (c.mtu!=1024 || c.credits!=8 || c.state!=SCAN || last_op!=0x0401) return false;
     EV(2,15,1,1,2); /* truncated */
     if (c.count) return false;

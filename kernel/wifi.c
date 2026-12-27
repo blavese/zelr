@@ -1,5 +1,6 @@
 /* See include/wifi.h. Finding the card, and being straight about it. */
 #include "wifi.h"
+#include "timer.h"
 #include "pci.h"
 #include "paging.h"
 #include "vfs.h"
@@ -177,10 +178,12 @@ void wifi_check_media(void) {
 }
 
 static void probe_8852(const pci_dev_t *d) {
+    silicon=-1;
     u8 b=d->bus,s=d->slot,f=d->func;
     u16 pm=pci_find_cap(d,1);
     const char *why="memory decoding disabled";
-    if (pm && (pci_read16(b,s,f,pm+4)&3)) why="PCI low power";
+    if (pm>0xf8) why="invalid PCI power capability";
+    else if (pm && (pci_read16(b,s,f,pm+4)&3)) why="PCI low power, try wifi wake";
     else {
         u32 lo=pci_read32(b,s,f,0x18);
         u64 base=lo&~15u;
@@ -210,6 +213,60 @@ static void probe_8852(const pci_dev_t *d) {
         }
     }
     kformat(report,sizeof report,"RTL8852BE, %s",why);
+}
+
+/* Only resume a quiescent function. PMCSR bit 15 is write-one-to-clear.
+   A D3hot function that cannot retain its configuration needs a full
+   reset and BAR restoration, outside the scope of this probe. */
+static bool wake_word(u16 cmd,u16 pmcsr,u16 *value) {
+    if (cmd==0xffff || pmcsr==0xffff || (cmd&4) || !(pmcsr&3)) return false;
+    if ((pmcsr&3)==3 && !(pmcsr&8)) return false;
+    *value=pmcsr&0x7ffc;
+    return true;
+}
+
+bool wifi_power_test(void) {
+    u16 word=0;
+    return !wake_word(4,0x0b,&word) && !wake_word(0,3,&word) &&
+           !wake_word(0,0xffff,&word) && !wake_word(0,0,&word) &&
+           wake_word(2,0x810b,&word) && word==0x108 &&
+           wake_word(0,0x102,&word) && word==0x100;
+}
+
+void wifi_wake(void) {
+    pci_dev_t d;
+    if (vendor!=0x10ec || device!=0xb852 || !pci_find(0x10ec,0xb852,&d)) {
+        kprintf("No RTL8852BE on PCI\n");
+        return;
+    }
+    u8 b=d.bus,s=d.slot,f=d.func;
+    u16 pm=pci_find_cap(&d,1);
+    if (pm>0xf8) { kprintf("Invalid PCI power capability\n"); return; }
+    u16 csr=pm ? pci_read16(b,s,f,pm+4) : 0;
+    if (csr&3) {
+        u16 value,cmd=pci_read16(b,s,f,4);
+        if (!wake_word(cmd,csr,&value)) {
+            kprintf("Wake skipped. Device busy, inaccessible or reset required.\n");
+            return;
+        }
+        u32 bar=pci_read32(b,s,f,0x18),high=pci_read32(b,s,f,0x1c);
+        if (pci_read32(b,s,f,0)!=0xb85210ec || pci_read16(b,s,f,pm+4)!=csr) {
+            kprintf("PCI state changed, wake skipped\n");
+            return;
+        }
+        silicon=-1;
+        pci_write16(b,s,f,pm+4,value);
+        spin_delay_ms(20);
+        if (pci_read32(b,s,f,0)!=0xb85210ec || (pci_read16(b,s,f,pm+4)&3) ||
+            pci_read16(b,s,f,4)!=cmd || pci_read32(b,s,f,0x18)!=bar ||
+            ((bar&7)==4 && pci_read32(b,s,f,0x1c)!=high)) {
+            kformat(report,sizeof report,"RTL8852BE, PCI resume failed");
+            kprintf("%s\n",report);
+            return;
+        }
+    }
+    probe_8852(&d);
+    kprintf("%s\n",report);
 }
 
 void wifi_init(void) {
