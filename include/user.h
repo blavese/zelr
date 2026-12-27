@@ -75,10 +75,14 @@ bool user_build_stack(u64 dir, int argc, const char *const *argv,
 
 /* Reserves a range and returns where it starts, or 0. The length is rounded
    up to whole pages. Nothing is mapped yet. */
+u64 user_fills(void);
+u64 user_returns(void);
 u64 user_mmap(u64 len, int prot);
 
 /* Gives one back: the pages that did arrive are freed and the range stops
    being one this program may reach for. */
+bool user_limit_memory(u64 bytes);
+bool user_discard(u64 at, u64 len);
 bool user_munmap(u64 at, u64 len);
 
 /* A page a program reached for inside something it mapped, supplied.

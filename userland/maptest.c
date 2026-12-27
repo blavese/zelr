@@ -56,6 +56,24 @@ int main(void) {
     puts("maptest\n");
 
     /* --- a program's zero data costs what it touches -------------------- */
+    volatile char *tail = sbrk(8192);
+    if (tail) {
+        tail[4096] = 11;
+        u32 low = free_kb();
+        sbrk(-4096);
+        ok("heap shrink returns a frame", free_kb() >= low + 4);
+        ok("regrown heap starts clean", sbrk(4096) == tail+4096 && !tail[4096]);
+        sbrk(-8192);
+    } else ok("heap allocation", 0);
+    char *scratch = map(12288, PROT_READ|PROT_WRITE);
+    if (scratch) {
+        scratch[0] = scratch[4096] = scratch[8192] = 9;
+        ok("discard is bounded", discard_pages(scratch+1,4096)<0 &&
+           discard_pages(scratch+8192,8192)<0 && discard_pages(scratch,0)<0);
+        ok("discard preserves neighbours", !discard_pages(scratch+4096,4096) &&
+           scratch[0]==9 && !scratch[4096] && scratch[8192]==9);
+        unmap(scratch,12288);
+    } else ok("scratch allocation", 0);
     u32 zb = free_kb();
     for (u32 i = 0; i < 8; i++) zeros[i * MEG] = (char)(i + 1);
     int zcost = (int)zb - (int)free_kb();
@@ -69,6 +87,8 @@ int main(void) {
 
     /* --- the promise costs nothing ------------------------------------- */
     u32 before = free_kb();
+    ok("reject lengths that wrap during page rounding", !map(~0ull, PROT_READ));
+    ok("reject unknown memory permissions", !map(4096, 8));
     char *p = (char *)map(BIG, PROT_READ | PROT_WRITE);
     ok("sixty-four megabytes can be asked for", p != 0);
     if (!p) { puts("MAPTEST_FAIL\n"); return 1; }
@@ -181,6 +201,33 @@ int main(void) {
        gone > 0 && wait_for(gone) == FAULTED);
 
     /* --- more than the kernel will hold ---------------------------------- */
+    zelr_sysinfo *ro = map(4096, PROT_READ);
+    ok("system calls refuse read-only output pages", ro && sysinfo(ro) < 0);
+    if (ro) unmap(ro,4096);
+    zelr_sysinfo *shared = map(4096, PROT_READ|PROT_WRITE);
+    if (shared) *(volatile char *)shared = 1;
+    int child_writer = shared ? fork() : -1;
+    if (child_writer == 0) exit(sysinfo(shared) == 0 ? 0 : 1);
+    ok("system calls write to a private copy after fork",
+       child_writer > 0 && wait_for(child_writer) == 0 && *(volatile char *)shared == 1);
+    if (shared) unmap(shared,4096);
+    volatile char *guard = map(4096, PROT_NONE);
+    int probe = guard ? fork() : -1;
+    if (probe == 0) { char v = guard[0]; exit(v); }
+    ok("reserved guard pages cannot be read", probe > 0 && wait_for(probe) == FAULTED);
+    if (guard) unmap((void *)guard, 4096);
+    int capped = fork();
+    if (!capped) {
+        if (limit_memory(8192) || !sbrk(1)) exit(1);
+        void *only = map(4096, PROT_READ);
+        if (!only || map(1, PROT_READ) || sbrk(4096) || !limit_memory(4096)) exit(2);
+        int sub = fork();
+        if (!sub) exit(limit_memory(16384) < 0 && !map(1, PROT_READ) ? 0 : 3);
+        if (sub < 0 || wait_for(sub) || unmap(only,4096) || !sbrk(4096)) exit(4);
+        exit(0);
+    }
+    ok("combined heap and mapping limit survives fork and releases room",
+       capped > 0 && wait_for(capped) == 0);
     int held = 0;
     for (int i = 0; i < 32; i++)
         if (map(4096, PROT_READ | PROT_WRITE)) held++;

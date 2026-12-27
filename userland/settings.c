@@ -925,17 +925,26 @@ static int show_file(surface *s, ui_theme *t, int x, int y, int w,
     int line_start = 0;
     for (int i = 0; i <= n; i++) {
         if (buf[i] != '\n' && buf[i] != 0) continue;
-        char was = buf[i];
-        buf[i] = 0;
-        if (buf[line_start]) {
+        int cols = w / FONT_W;
+        if (cols < 1) cols = 1;
+        while (line_start < i) {
+            int end = i;
+            if (end-line_start > cols) {
+                end = line_start+cols;
+                while (end > line_start && buf[end] != ' ') end--;
+                if (end == line_start) end += cols;
+            }
+            char was = buf[end];
+            buf[end] = 0;
             if (y <= bottom + 60) text(s, x, y, buf + line_start, t->fg);
+            buf[end] = was;
             y += FONT_H + 2;
+            line_start = end;
+            while (line_start < i && buf[line_start] == ' ') line_start++;
         }
-        buf[i] = was;
         line_start = i + 1;
 
     }
-    (void)w;
     return y + UI_GAP;
 }
 
@@ -1691,16 +1700,62 @@ static int page_time(surface *s, ui_input *in, ui_theme *t,
     return y + 24;
 }
 
+static int system_view;
+
 static int page_system(surface *s, ui_input *in, ui_theme *t,
                        int x, int y, int w, int h) {
-    (void)in;
-    y = ui_section(s, t, x, y, w, "Memory");
-    y = show_file(s, t, x, y, w, "/sys/memory", h - 60);
-    y = ui_section(s, t, x, y, w, "Processors");
-    y = show_file(s, t, x, y, w, "/sys/cpu", h - 60);
-    y = ui_section(s, t, x, y, w, "Devices");
+    static const char *const names[] = {"Devices","Performance","Details"};
+    int bw = (w-2*UI_GAP)/3;
+    for (int i = 0; i < 3; i++) {
+        int bx = x+i*(bw+UI_GAP);
+        if (i == system_view) ui_button_primary(s,in,t,bx,y,bw,names[i]);
+        else if (ui_button(s,in,t,bx,y,bw,names[i])) system_view = i;
+    }
+    y += UI_BTN_H+UI_GAP;
+    if (!system_view) {
+        static const struct { const char *name; int target; } rows[] = {
+            {"Network",14},{"Traffic",14},{"Wireless",7},{"Sound",13},
+            {"USB audio",13},{"Bluetooth",-1},{"USB input",-1},{"Touchpad",-1},
+            {"Display",5},{"Graphics",5},{"Disk",11},{"Files",11}
+        };
+        char data[2048], note[160];
+        int n = slurp("/sys/hardware",data,sizeof(data)-1);
+        data[n > 0 ? n : 0] = 0;
+        y = ui_section(s,t,x,y,w,"Device Manager");
+        if (n <= 0) { ui_dim_label(s,t,x,y,"Hardware report unavailable"); return y+24; }
+        for (int i = 0; i < (int)(sizeof(rows)/sizeof(rows[0])); i++) {
+            sys_value(data,rows[i].name,note,sizeof(note));
+            if (!note[0]) continue;
+            int detail = w < 430;
+            int xb = detail ? x+6 : x+114;
+            int rh = detail ? 48 : 34;
+            int active = rows[i].target >= 0;
+            if (active && ui_hit(in,x,y,w,rh)) {
+                round_rect(s,x,y,w,rh,6,t->soft);
+                if (in->released) { in->released = 0; page = rows[i].target; }
+            }
+            ui_label(s,t,x+6,y+6,rows[i].name);
+            face_draw_clip(s,xb,y+(detail?26:6),xb,x+w-16,note,t->fg,UI_FACE_BODY);
+            if (active) ui_dim_label(s,t,x+w-14,y+6,">");
+            y += rh;
+        }
+        ui_dim_label(s,t,x,y+6,"Select a marked row to open its settings.");
+        return y+36;
+    }
+    if (system_view == 1) {
+        y = ui_section(s, t, x, y, w, "Memory");
+        y = show_file(s, t, x, y, w, "/sys/memory", h - 60);
+        y = ui_section(s, t, x, y, w, "Uptime and scheduling");
+        y = show_file(s, t, x, y, w, "/sys/uptime", h - 60);
+        y = ui_section(s, t, x, y, w, "Processors");
+        y = show_file(s, t, x, y, w, "/sys/cpu", h - 60);
+        y = ui_section(s, t, x, y, w, "Tasks");
+        return show_file(s, t, x, y, w, "/sys/tasks", h - 60);
+    }
+    y = ui_section(s, t, x, y, w, "Driver details");
     y = show_file(s, t, x, y, w, "/sys/devices", h - 60);
-    return y;
+    y = ui_section(s, t, x, y, w, "Screen");
+    return show_file(s, t, x, y, w, "/sys/screen", h - 60);
 }
 
 /* --- storage ---------------------------------------------------------------
@@ -1977,6 +2032,8 @@ int main(int argc, char **argv) {
         if (!*a && !*b) page = i;
     }
 
+    if (argc > 1 && !strcmp(argv[1],"devices")) page = 10;
+    if (argc > 1 && !strcmp(argv[1],"performance")) { page = 10; system_view = 1; }
     int win = win_create("Settings", 700, 580);
     settings_win = win;
     if (win < 0) exit(1);

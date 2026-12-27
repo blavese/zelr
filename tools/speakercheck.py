@@ -1,5 +1,6 @@
 """Check both speaker buttons with the VM output redirected to a file."""
 import os
+import sys
 import tempfile
 import time
 
@@ -11,9 +12,12 @@ def main():
     build_once()
     with tempfile.TemporaryDirectory(dir=BUILD) as temp:
         wav = os.path.join(temp, "speaker.wav")
+        # Give the emulated USB sink 128 ms of stereo PCM for host scheduling jitter.
+        card = (["-device", "qemu-xhci,id=usb", "-device", "usb-audio,bus=usb.0,audiodev=a0,buffer=24576"]
+                if "--usb" in sys.argv else
+                ["-device", "intel-hda", "-device", "hda-output,audiodev=a0"])
         vm = Guest(os.path.join(temp, "guest.img"), memory=512, args="console wlansim",
-                   extra=["-nic", "none", "-audiodev", "wav,id=a0,path=" + wav.replace(os.sep, "/"),
-                          "-device", "intel-hda", "-device", "hda-output,audiodev=a0"])
+                   extra=["-nic", "none", "-audiodev", "wav,id=a0,path=" + wav.replace(os.sep, "/")] + card)
         try:
             vm.wait_boot()
             vm.type("desktop\n")
@@ -36,7 +40,7 @@ def main():
             click(364, 298)
             time.sleep(1)
             click(502, 298)
-            time.sleep(1)
+            time.sleep(2.5)
             mon.send("sendkey m", settle=1)
             click(364, 298)
             time.sleep(1)
@@ -46,7 +50,11 @@ def main():
             mon.send("sendkey left", settle=0.6)
             assert volume("lower") != original
             mon.send("sendkey right", settle=0.6)
-            assert volume("restored") == original
+            # A slow guest may still show the previous frame at 600 ms.
+            deadline = time.monotonic() + 5
+            while volume("restored") != original:
+                assert time.monotonic() < deadline, "volume did not return"
+                time.sleep(.2)
             click(205, 482)
             time.sleep(1)
             mon.screen("speaker-network")

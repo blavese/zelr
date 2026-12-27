@@ -80,9 +80,15 @@ bool blk_device_removable(u32 id) {
  * tested. (Measured: the boot log asked for 32 sectors, worked on every ATA
  * machine, and silently never wrote a byte on any AHCI one, which is to say
  * on every machine made this century.) */
+/* Validate the entire request before splitting it into commands. */
+static bool fits(const blkdev_t *d, u32 lba, u32 count) {
+    u32 size = d->sectors ? d->sectors() : 0;
+    return count && lba < size && count <= size-lba;
+}
+
 bool blk_read_on(u32 id, u32 lba, u32 count, void *buf) {
     const blkdev_t *d = dev_at(id);
-    if (!d || !d->read || !count) return false;
+    if (!d || !d->read || !buf || !fits(d, lba, count)) return false;
 
     u32 run = d->max_run ? d->max_run() : count;
     if (!run) return false;
@@ -102,7 +108,7 @@ bool blk_read_on(u32 id, u32 lba, u32 count, void *buf) {
 
 bool blk_write_on(u32 id, u32 lba, u32 count, const void *buf) {
     const blkdev_t *d = dev_at(id);
-    if (!d || !d->write || !count) return false;
+    if (!d || !d->write || !buf || !fits(d, lba, count)) return false;
 
     u32 run = d->max_run ? d->max_run() : count;
     if (!run) return false;

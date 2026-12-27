@@ -369,8 +369,14 @@ u32 smp_helper(void) {
        what was typed meanwhile. An idle one cannot be given a program while
        the caller holds the lock, so idle here stays idle until it has the
        work. */
-    for (u32 i = 1; i < ncpus; i++)
-        if (cpus[i].info.started && !smp_work_pending(i) && sched_cpu_idle(i)) return i;
+    /* Rotate compositor work among idle helpers. The caller holds the
+       kernel lock. Busy processors keep their current user task. */
+    static u32 last;
+    for (u32 count = 1; count < ncpus; count++) {
+        if (++last >= ncpus) last = 1;
+        if (cpus[last].info.started && !smp_work_pending(last) && sched_cpu_idle(last))
+            return last;
+    }
     return 0;
 }
 

@@ -309,6 +309,7 @@ task_t *task_fork(const char *name, u64 dir, const registers_t *frame,
            like everything else; the ones that had not are still a
            promise, and the child inherits the promise. */
         for (int i = 0; i < VMA_MAX; i++) t->vma[i] = parent->vma[i];
+        t->memory_limit = parent->memory_limit;
         t->nvma = parent->nvma;
         t->zero_lo = parent->zero_lo;
         t->zero_hi = parent->zero_hi;

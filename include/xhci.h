@@ -109,6 +109,8 @@ bool xhci_set_packet_size(u8 slot, u16 max_packet);
 /* What an endpoint is for. The controller needs to be told, because it
    schedules each kind differently: interrupt endpoints get a guaranteed
    slice every so many frames, bulk gets whatever is left over. */
+#define XHCI_EP_ISO_OUT     1
+bool xhci_iso_out(u8 slot, u8 dci, void *data, u32 len);
 #define XHCI_EP_BULK_OUT    2
 #define XHCI_EP_BULK_IN     6
 #define XHCI_EP_INT_IN      7

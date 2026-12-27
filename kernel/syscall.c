@@ -55,7 +55,7 @@
 static bool user_range_ok(u64 addr, u64 len) {
     if (len == 0) return true;
     if (addr < USER_MIN) return false;
-    if (addr + len < addr) return false;                 /* wrapped */
+    if (addr >= USER_SPACE_END || len > USER_SPACE_END-addr) return false;
 
     u64 dir = paging_current_directory();
     for (u64 a = addr & ~0xFFFull; a < addr + len; a += PAGE_SIZE) {
@@ -67,6 +67,19 @@ static bool user_range_ok(u64 addr, u64 len) {
            and gave straight to a call (a page's worth of network data
            received into it) failed as if it were a bad pointer. */
         if (!user_fault_fill(a, 0) || !virt_is_user_in(dir, a)) return false;
+    }
+    return true;
+}
+
+/* Output buffers must also be writable. Resolve shared fork pages
+   before handing a pointer to a driver, while a failure can still be
+   reported to the caller without consuming input or changing files. */
+static bool user_output_ok(u64 addr, u64 len) {
+    if (!user_range_ok(addr,len)) return false;
+    if (!len) return true;
+    u64 dir = paging_current_directory();
+    for (u64 a = addr & ~(PAGE_SIZE-1); a < addr+len; a += PAGE_SIZE) {
+        if (!paging_entry_writable(dir,a) && !paging_resolve_cow(dir,a)) return false;
     }
     return true;
 }
@@ -393,7 +406,7 @@ static i64 sys_poll(registers_t *r) {
     if (n > POLL_MAX) return -1;
 
     u64 bytes = (u64)n * sizeof(pollfd_t);
-    if (n && !user_range_ok(r->rbx, bytes)) return -1;
+    if (n && !user_output_ok(r->rbx, bytes)) return -1;
 
     /* Copied in and back out rather than worked on where it lies. This
        sleeps, and a program that is asleep can be forked or can have
@@ -404,7 +417,7 @@ static i64 sys_poll(registers_t *r) {
 
     int got = fd_poll(set, n, (int)(i32)r->rdx);
 
-    if (!user_range_ok(r->rbx, bytes)) return -1;   /* it may have gone */
+    if (!user_output_ok(r->rbx, bytes)) return -1;   /* it may have gone */
     for (u32 i = 0; i < n; i++) ((pollfd_t *)r->rbx)[i].revents = set[i].revents;
     return got;
 }
@@ -425,6 +438,14 @@ static i64 sys_mmap(registers_t *r) {
        kernel picks, because a program that picks is a program that can
        pick something already in use. */
     return (i64)user_mmap(r->rbx, (int)r->rcx);
+}
+
+static i64 sys_memory_limit(registers_t *r) {
+    return user_limit_memory(r->rbx) ? 0 : -1;
+}
+
+static i64 sys_discard(registers_t *r) {
+    return user_discard(r->rbx, r->rcx) ? 0 : -1;
 }
 
 static i64 sys_munmap(registers_t *r) {
@@ -484,12 +505,12 @@ static i64 sys_clip_set(registers_t *r) {
 static i64 sys_clip_get(registers_t *r) {
     u32 cap = (u32)r->rcx;
     if (cap == 0) return (i64)clip_len();      /* asking how much there is */
-    if (!user_range_ok(r->rbx, cap)) return -1;
+    if (!user_output_ok(r->rbx, cap)) return -1;
     return (i64)clip_get((char *)r->rbx, cap);
 }
 
 static i64 sys_sound_info(registers_t *r) {
-    if (!user_range_ok(r->rbx, sizeof(sound_info_t))) return -1;
+    if (!user_output_ok(r->rbx, sizeof(sound_info_t))) return -1;
     sound_info_t *out = (sound_info_t *)r->rbx;
     out->present = sound_present() ? 1 : 0;
     out->rate = sound_rate();
@@ -536,7 +557,7 @@ static i64 sys_power(registers_t *r) {
 
 static i64 sys_tasks(registers_t *r) {
     u32 index = (u32)r->rbx;
-    if (!user_range_ok(r->rcx, sizeof(zelr_task_t))) return -1;
+    if (!user_output_ok(r->rcx, sizeof(zelr_task_t))) return -1;
 
     task_t *head = task_list();
     if (!head) return 0;
@@ -606,7 +627,7 @@ static i64 sys_read_file(registers_t *r) {
     u64 buf = r->rcx;
     u64 cap = r->rdx;
 
-    if (!user_range_ok(name_addr, 1) || !user_range_ok(buf, cap)) return -1;
+    if (!user_range_ok(name_addr, 1) || !user_output_ok(buf, cap)) return -1;
 
     char name[FS_NAME_MAX];
     const char *src = (const char *)name_addr;
@@ -640,7 +661,7 @@ static i64 sys_close(registers_t *r) {
 static i64 sys_fread(registers_t *r) {
     u64 buf = r->rcx, len = r->rdx;
     if (len > 1024 * 1024) return -1;
-    if (!user_range_ok(buf, len)) return -1;
+    if (!user_output_ok(buf, len)) return -1;
     return fd_read((int)r->rbx, (void *)buf, len);
 }
 
@@ -669,7 +690,7 @@ static i64 sys_dup2(registers_t *r) {
 
 /* Hands back two numbers, into an array of two the caller owns. */
 static i64 sys_pipe(registers_t *r) {
-    if (!user_range_ok(r->rbx, sizeof(int) * 2)) return -1;
+    if (!user_output_ok(r->rbx, sizeof(int) * 2)) return -1;
     int ends[2];
     if (!fd_pipe(ends)) return -1;
     int *out = (int *)r->rbx;
@@ -713,7 +734,7 @@ _Static_assert(sizeof(((zelr_stat_t *)0)->name) >= VFS_NAME_MAX,
 static i64 sys_readdir(registers_t *r) {
     char path[VFS_PATH_MAX];
     if (!copy_path(r->rbx, path, sizeof(path))) return -1;
-    if (!user_range_ok(r->rdx, sizeof(zelr_stat_t))) return -1;
+    if (!user_output_ok(r->rdx, sizeof(zelr_stat_t))) return -1;
 
     zelr_stat_t st;
     memset(&st, 0, sizeof(st));
@@ -728,7 +749,7 @@ static i64 sys_readdir(registers_t *r) {
 static i64 sys_stat(registers_t *r) {
     char path[VFS_PATH_MAX];
     if (!copy_path(r->rbx, path, sizeof(path))) return -1;
-    if (!user_range_ok(r->rcx, sizeof(zelr_stat_t))) return -1;
+    if (!user_output_ok(r->rcx, sizeof(zelr_stat_t))) return -1;
 
     zelr_stat_t st;
     memset(&st, 0, sizeof(st));
@@ -742,7 +763,7 @@ static i64 sys_stat(registers_t *r) {
 static i64 sys_file_times(registers_t *r) {
     char path[VFS_PATH_MAX];
     if (!copy_path(r->rbx, path, sizeof(path))) return -1;
-    if (!user_range_ok(r->rcx, sizeof(zelr_times_t))) return -1;
+    if (!user_output_ok(r->rcx, sizeof(zelr_times_t))) return -1;
 
     rtc_time_t w, m;
     if (!vfs_times(path, &w, &m)) return -1;
@@ -775,7 +796,7 @@ static i64 sys_chdir(registers_t *r) {
 static i64 sys_getcwd(registers_t *r) {
     u64 buf = r->rbx, cap = r->rcx;
     if (cap == 0) return -1;
-    if (!user_range_ok(buf, cap)) return -1;
+    if (!user_output_ok(buf, cap)) return -1;
     const char *at = vfs_cwd();
     u32 n = (u32)strlen(at);
     if (n + 1 > cap) return -1;
@@ -995,7 +1016,7 @@ static i64 sys_connect_tls(registers_t *r) {
 static i64 sys_tls_status(registers_t *r) {
     u64 buf = r->rbx, cap = r->rcx;
     if (cap == 0 || cap > 256) return -1;
-    if (!user_range_ok(buf, cap)) return -1;
+    if (!user_output_ok(buf, cap)) return -1;
 
     /* The last one, machine wide, which is what this call has always
        meant and is what the asking program can still answer with: a
@@ -1037,7 +1058,7 @@ static i64 sys_recv(registers_t *r) {
     if (s->tcp < 0) return -2;
     u64 buf = r->rcx, len = r->rdx;
     if (len == 0 || len > 65536) return -1;
-    if (!user_range_ok(buf, len)) return -1;
+    if (!user_output_ok(buf, len)) return -1;
 
     if (s->secure) {
         u32 n = tls_recv(s->tcp, (u8 *)buf, len, s->wait_ms);
@@ -1136,7 +1157,7 @@ void syscall_abandon(u32 pid) {
 static i64 sys_resolve(registers_t *r) {
     char host[128];
     if (!copy_path(r->rbx, host, sizeof(host))) return -1;
-    if (!user_range_ok(r->rcx, 4)) return -1;
+    if (!user_output_ok(r->rcx, 4)) return -1;
     if (!net_up()) return -1;
 
     ipv4_t ip = net_parse_ip(host);
@@ -1146,7 +1167,7 @@ static i64 sys_resolve(registers_t *r) {
 }
 
 static i64 sys_netinfo(registers_t *r) {
-    if (!user_range_ok(r->rbx, sizeof(zelr_netinfo_t))) return -1;
+    if (!user_output_ok(r->rbx, sizeof(zelr_netinfo_t))) return -1;
     zelr_netinfo_t info;
     memset(&info, 0, sizeof(info));
     info.up = net_up() ? 1 : 0;
@@ -1198,7 +1219,7 @@ static i64 sys_win_size(registers_t *r) {
 
 static i64 sys_win_poll(registers_t *r) {
     u64 out = r->rcx;
-    if (!user_range_ok(out, sizeof(wm_event_t))) return -1;
+    if (!user_output_ok(out, sizeof(wm_event_t))) return -1;
 
     wm_event_t ev;
     if (!winsrv_poll(caller_pid(), (int)r->rbx, &ev)) return 0;
@@ -1250,7 +1271,7 @@ static i64 sys_win_text(registers_t *r) {
 static i64 sys_win_find(registers_t *r) {
     u64 addr = r->rbx;
     int cap = (int)r->rcx;
-    if (cap <= 0 || !user_range_ok(addr, (u64)cap)) return -1;
+    if (cap <= 0 || !user_output_ok(addr, (u64)cap)) return -1;
     return wm_find_query((char *)addr, cap);
 }
 
@@ -1269,7 +1290,7 @@ static i64 sys_win_close(registers_t *r) {
 }
 
 static i64 sys_sysinfo(registers_t *r) {
-    if (!user_range_ok(r->rbx, sizeof(zelr_sysinfo_t))) return -1;
+    if (!user_output_ok(r->rbx, sizeof(zelr_sysinfo_t))) return -1;
 
     zelr_sysinfo_t info;
     memset(&info, 0, sizeof(info));
@@ -1299,7 +1320,7 @@ static i64 sys_random(registers_t *r) {
     u64 buf = r->rbx, len = r->rcx;
     if (len > RANDOM_CALL_MAX) len = RANDOM_CALL_MAX;
     if (!rng_ready()) return -1;
-    if (!user_range_ok(buf, len)) return -1;
+    if (!user_output_ok(buf, len)) return -1;
     u8 block[64];
     for (u64 done = 0; done < len; ) {
         u32 n = len - done < sizeof(block) ? (u32)(len - done) : (u32)sizeof(block);
@@ -1382,6 +1403,8 @@ static const syscall_fn TABLE[] = {
     [SYS_SIGSEND]     = sys_sigsend,
     [SYS_SIGRETURN]   = sys_sigreturn,
     [SYS_MMAP]        = sys_mmap,
+    [SYS_MEMORY_LIMIT] = sys_memory_limit,
+    [SYS_DISCARD]      = sys_discard,
     [SYS_MUNMAP]      = sys_munmap,
     [SYS_FSYNC]       = sys_fsync,
     [SYS_RENAME]      = sys_rename,

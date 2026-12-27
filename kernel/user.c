@@ -144,13 +144,38 @@ static bool load_flat(u64 dir, u64 base, const u8 *data, u64 size) {
 
 /* --- the heap a program grows for itself ---------------------------------
  *
- * One page at a time, mapped into the calling program's own address space.
- * There is no shared pool and no reclaiming: a page handed to a program
- * belongs to it until the program exits, when the whole directory goes.
- * That is the right trade here, because the alternative is a kernel that
- * tracks every allocation twice, once down here and once in the allocator
- * in ring 3 that is already tracking them.
+ * Release only whole pages. The allocator keeps the partial tail.
  */
+static u64 faults_filled, pages_returned;
+static void give_back(task_t *t, u64 first, u64 end) {
+    bool changed = false;
+    for (u64 a = first; a < end; a += PAGE_SIZE) {
+        u64 phys = virt_to_phys_in(t->dir, a);
+        if (!phys) continue;
+        unmap_page_in(t->dir, a);
+        pmm_free_frame(phys);
+        pages_returned++;
+        changed = true;
+    }
+    if (changed) paging_switch(t->dir);
+}
+
+static u64 reserved_bytes(task_t *t) {
+    u64 total = (t->brk - t->brk_base + PAGE_SIZE-1) & ~(PAGE_SIZE-1);
+    for (int i=0; i<t->nvma; i++)
+        if (t->vma[i].base) total += t->vma[i].len;
+    return total;
+}
+
+bool user_limit_memory(u64 bytes) {
+    task_t *t = task_current();
+    if (!t || !t->dir || !bytes || bytes > USER_MMAP_MAX-USER_HEAP_BASE ||
+        (t->memory_limit && bytes > t->memory_limit) || reserved_bytes(t) > bytes)
+        return false;
+    t->memory_limit = bytes;
+    return true;
+}
+
 u64 user_sbrk(i64 delta) {
     task_t *t = task_current();
     if (!t || !t->dir) return 0;
@@ -163,12 +188,9 @@ u64 user_sbrk(i64 delta) {
     if (delta == 0) return was;
 
     if (delta < 0) {
-        /* Giving it back is accepted and does nothing. Unmapping would mean
-           freeing frames that the allocator above may still have a free
-           list threaded through, and the saving is a page. */
-        u64 back = (u64)(-delta);
-        if (back > t->brk - t->brk_base) t->brk = t->brk_base;
-        else t->brk -= back;
+        u64 back = 0ull - (u64)delta;
+        t->brk = back > was - t->brk_base ? t->brk_base : was - back;
+        give_back(t, (t->brk + PAGE_SIZE-1) & ~(PAGE_SIZE-1), was);
         return was;
     }
 
@@ -178,11 +200,10 @@ u64 user_sbrk(i64 delta) {
 
     u64 first = (was + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1);
     u64 last  = (want + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1);
+    if (t->memory_limit && reserved_bytes(t) + (last-first) > t->memory_limit) return 0;
     for (u64 va = first; va < last; va += PAGE_SIZE) {
         if (!alloc_user_page(t->dir, va)) {
-            /* What was mapped stays mapped; the break does not move, so the
-               pages are simply unused until the program asks again. Telling
-               the caller no is the whole of the failure. */
+            give_back(t, first, va);
             return 0;
         }
     }
@@ -215,34 +236,34 @@ static vma_t *vma_holding(task_t *t, u64 addr) {
     return 0;
 }
 
-/* Whether anything already claims any part of [base, base+len). */
-static bool vma_clear(task_t *t, u64 base, u64 len) {
-    for (int i = 0; i < t->nvma; i++) {
-        if (!t->vma[i].base) continue;
-        u64 a = t->vma[i].base, b = a + t->vma[i].len;
-        if (base < b && a < base + len) return false;
-    }
-    return true;
-}
+/* Cumulative counts, independent of the current process. */
+
+u64 user_fills(void) { return faults_filled; }
+u64 user_returns(void) { return pages_returned; }
 
 u64 user_mmap(u64 len, int prot) {
     task_t *t = task_current();
-    if (!t || !t->dir || !len) return 0;
-
-    len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (!t || !t->dir || !len || (prot & ~(PROT_READ|PROT_WRITE))) return 0;
     if (len > USER_MMAP_MAX - USER_MMAP_BASE) return 0;
 
+    len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+    if (t->memory_limit && reserved_bytes(t)+len > t->memory_limit) return 0;
     int slot = -1;
     for (int i = 0; i < t->nvma; i++) if (!t->vma[i].base) { slot = i; break; }
     if (slot < 0 && t->nvma < VMA_MAX) slot = t->nvma++;
     if (slot < 0) return 0;                  /* too many; said rather than hidden */
 
-    /* The lowest gap that fits, walked a page at a time from the bottom of
-       the window. There are at most sixteen ranges, so this is cheap and it
-       reuses what munmap gave back rather than marching up until the window
-       is gone. */
-    for (u64 at = USER_MMAP_BASE; at + len <= USER_MMAP_MAX; at += PAGE_SIZE) {
-        if (!vma_clear(t, at, len)) continue;
+    /* A collision rules out every starting page before the end of the
+       overlapping mapping. Skip directly there, even for sparse maps. */
+    for (u64 at = USER_MMAP_BASE; at + len <= USER_MMAP_MAX;) {
+        u64 next = at;
+        for (int i = 0; i < t->nvma; i++) {
+            const vma_t *v = &t->vma[i];
+            if (v->base && v->base < at+len && v->base+v->len > next)
+                next = v->base+v->len;
+        }
+        if (next != at) { at = next; continue; }
         t->vma[slot].base = at;
         t->vma[slot].len = len;
         t->vma[slot].prot = (u32)prot;
@@ -253,9 +274,19 @@ u64 user_mmap(u64 len, int prot) {
     return 0;
 }
 
+/* Retain the mapping. Future faults supply fresh zero pages. */
+bool user_discard(u64 at, u64 len) {
+    task_t *t = task_current();
+    if (!t || !t->dir || !len || ((at|len) & (PAGE_SIZE-1))) return false;
+    vma_t *v = vma_holding(t, at);
+    if (!v || len > v->len - (at-v->base)) return false;
+    give_back(t, at, at+len);
+    return true;
+}
+
 bool user_munmap(u64 at, u64 len) {
     task_t *t = task_current();
-    if (!t || !t->dir || !len) return false;
+    if (!t || !t->dir || !len || len > USER_MMAP_MAX - USER_MMAP_BASE) return false;
 
     len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     at &= ~(PAGE_SIZE - 1);
@@ -267,15 +298,9 @@ bool user_munmap(u64 at, u64 len) {
     for (int i = 0; i < t->nvma; i++) {
         if (t->vma[i].base != at || t->vma[i].len != len) continue;
 
-        for (u64 a = at; a < at + len; a += PAGE_SIZE) {
-            u64 phys = virt_to_phys_in(t->dir, a);
-            if (!phys) continue;               /* never touched, never given */
-            unmap_page_in(t->dir, a);
-            pmm_free_frame(phys);
-        }
+        give_back(t, at, at+len);
         t->vma[i].base = 0;
         t->vma[i].len = 0;
-        paging_switch(t->dir);                 /* the entries just changed */
         return true;
     }
     return false;
@@ -314,11 +339,12 @@ bool user_fault_fill(u64 addr, u64 err) {
             pmm_free_frame(frame);
             return false;
         }
+        faults_filled++;
         return true;
     }
 
     vma_t *v = vma_holding(t, addr);
-    if (!v) return false;
+    if (!v || v->prot == PROT_NONE) return false;
 
     /* Writing to a range asked for read-only is the program's mistake, not
        a page that has not arrived. */
@@ -337,6 +363,7 @@ bool user_fault_fill(u64 addr, u64 err) {
         pmm_free_frame(frame);
         return false;
     }
+    faults_filled++;
     return true;
 }
 

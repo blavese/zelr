@@ -1,3 +1,4 @@
+#include "rtl8168.h"
 /* Boot-time self test. `run.sh -T` boots with this enabled, so the whole
    kernel can be checked from a script without a human watching a screen. */
 #include "selftest.h"
@@ -675,7 +676,27 @@ static void test_interrupts(void) {
 }
 
 
+static u32 small_capacity(void) { return 4; }
+static u32 single_sector(void) { return 1; }
+static u32 commands;
+static bool count_command(u32 lba, u32 count, const void *src) {
+    (void)lba; (void)count; (void)src;
+    commands++;
+    return true;
+}
+
 static void test_disk(void) {
+    static const blkdev_t fake = { .driver="bounds", .sectors=small_capacity,
+        .max_run=single_sector, .write=count_command };
+    u32 id = blk_register(&fake);
+    if (id != BLK_NONE) {
+        static const u8 zeros[1024];
+        commands = 0;
+        ok("reject whole write before sector split", !blk_write_on(id,3,2,zeros) &&
+           !blk_write_on(id,2,0xffffffffu,zeros) && !commands);
+        ok("write through final sector", blk_write_on(id,2,2,zeros) && commands == 2);
+        blk_unregister(id);
+    }
     if (!blk_present()) { kprintf("  SKIP  no disk attached\n"); return; }
     ok("disk reports a size", blk_sectors() > 0);
 
@@ -728,6 +749,7 @@ static void test_disk(void) {
 }
 
 static void test_net(void) {
+    ok("RTL8168 ring wrap, ownership, padding and receive bounds", gbe_ring_test());
     /* Before the skip, because the interesting case for this one is the
        machine that has no driven card: a network controller sitting on the
        bus with nothing here able to drive it must be reported as that and
@@ -7477,6 +7499,8 @@ static u32 fake_widget_type(u8 nid) {
 static int fake_conns(u8 nid, const u8 **list) {
     static const u8 SPEAKER[] = { 0x0e, 0x0f, 0x10, 0x11, 0x0c };
     static const u8 MIXER[] = { 0x0b, 0x03 };
+    static const u8 RANGE[] = { 0x0e, 0x91, 0x0c };
+    if (codec_bare == 3 && nid == 0x0d) { *list = RANGE; return 3; }
     static const u8 HEADPHONE[] = { 0x07 };
     static const u8 SELECTOR[] = { 0x04 };
     if (codec_bare == 1 || (codec_bare == 2 && nid == 0x0d)) return 0;
@@ -7542,6 +7566,11 @@ static void test_codec_routes(void) {
        codec_was_told(0x0d, 0x707C0) && codec_was_told(0x0d, 0x70C02) && codec_was_told(0x0d, 0x3B040)
        && codec_was_told(0x03, 0x3B040));
 
+    ncodec_log = 0;
+    codec_bare = 3;
+    found = hda_test_route(fake_codec, &pin, &dac);
+    ok("HDA expands connection ranges before selecting the fifth input",
+       found && pin == 0x0d && dac == 3 && codec_was_told(0x0d, 0x70104));
     ncodec_log = 0;
     codec_bare = 2;
     found = hda_test_route(fake_codec, &pin, &dac);

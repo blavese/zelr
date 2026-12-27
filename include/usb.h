@@ -26,6 +26,8 @@ void usb_poll(void);
 bool usb_present(void);
 u32  usb_keyboards(void);
 u32  usb_mice(void);
+u32 usb_audio_devices(void);
+u32 usb_bluetooth_devices(void);
 u32  usb_hubs(void);
 u32  usb_disks(void);
 
@@ -41,3 +43,7 @@ u32  usb_reports(void);
 
 /* One line for the boot log and the system information window. */
 const char *usb_describe(void);
+
+bool usb_pcm_available(void);
+bool usb_pcm_start(void *ring, u32 bytes);
+u32 usb_pcm_position(void);

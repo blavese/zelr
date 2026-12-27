@@ -263,6 +263,8 @@
 #define SYS_DHCP_START    74
 #define SYS_DISPLAY_TRIAL 75
 #define SYS_WIN_HOVER     76
+#define SYS_DISCARD       77
+#define SYS_MEMORY_LIMIT  78
 
 typedef struct {
     u16 year, made_year;

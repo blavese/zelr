@@ -277,9 +277,8 @@ static int pin_score(u8 nid) {
  * Only the lowest byte of each answer was read, so entry one, two or three
  * came back as entry nought again, and a pin or a mixer with more than one
  * input was looked behind through its first alone. QEMU's codec has one
- * input everywhere and never showed it; the codecs in machines put the
- * converter behind a mixer's second input as often as its first. A range
- * (the top bit of an entry) is taken as its last widget. */
+ * input everywhere. Expand range entries before assigning the selector
+ * and mixer indices, including ranges across verb responses. */
 static u32 conn_list(u8 nid, u8 *out, u32 cap) {
     u32 len = param(nid, P_CONN_LEN);
     bool wide = (len & 0x80) != 0;
@@ -289,7 +288,14 @@ static u32 conn_list(u8 nid, u8 *out, u32 cap) {
         if (!codec(nid, GET_CONN(i), &resp)) break;
         for (u32 k = 0; k < per && i + k < count && n < cap; k++) {
             u32 e = wide ? (resp >> (16 * k)) & 0xFFFF : (resp >> (8 * k)) & 0xFF;
-            out[n++] = (u8)(e & (wide ? 0x7FFF : 0x7F));
+            u32 range = wide ? 0x8000 : 0x80;
+            u32 end = e & (range-1);
+            if (end > 255) return 0;
+            if (e & range) {
+                if (!n || out[n-1] >= end) return 0;
+                for (u32 id = out[n-1]+1; id <= end && n < cap; id++)
+                    out[n++] = (u8)id;
+            } else out[n++] = (u8)end;
         }
     }
     return n;

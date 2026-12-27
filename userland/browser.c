@@ -4228,6 +4228,7 @@ static char saved_said[200];
 static int bm_put(char *out, int w, int cap, const char *s, int n);
 
 static void save_page(void) {
+    if (!replybuf) { say("Out of memory for this download", 0); return; }
     if (hist_at < 0) return;
     const char *addr = hist[hist_at].text;
     url_t u;
@@ -5123,6 +5124,10 @@ static void load(const char *address, int width, int keep_scroll) {
     youtube_reader = 0;
     /* What was still coming for the last page is not this one's. */
     pic_wait_drop();
+    /* Fetch scratch space has no lifetime across navigations. */
+    if (scriptbuf) discard_pages(scriptbuf, SCRIPT_MAX);
+    if (replybuf) discard_pages(replybuf, REPLY_MAX);
+    if (cssbuf) discard_pages(cssbuf, CSS_MAX);
     ck_top[0] = 0;
     pics_said = 0;
     /* The browser's own pages are no site's: a link on one may go anywhere,
@@ -6866,6 +6871,7 @@ static void menu_copy(const char *what, const char *addr) {
    it and saved as a download followed to is (a stretch at a time past what
    one answer holds), and said the same way. */
 static void save_address(const char *addr) {
+    if (!replybuf) { say("Out of memory for this download", 0); return; }
     url_t u;
     response_t r;
     char name[96], path[160];

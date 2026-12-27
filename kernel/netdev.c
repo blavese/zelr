@@ -17,12 +17,13 @@
 #include "e1000.h"
 #include "pcnet.h"
 #include "rtl8139.h"
+#include "rtl8168.h"
 #include "usbnet.h"
 #include "wlan.h"
 #include "timer.h"
 #include "net.h"
 
-typedef enum { NIC_NONE, NIC_E1000, NIC_PCNET, NIC_RTL8139, NIC_USB, NIC_WLAN } nic_t;
+typedef enum { NIC_NONE, NIC_E1000, NIC_PCNET, NIC_RTL8139, NIC_GBE, NIC_USB, NIC_WLAN } nic_t;
 static nic_t nic = NIC_NONE;
 
 /* Asked every time rather than remembered, because the answer changes when
@@ -51,6 +52,7 @@ bool netdev_init(void) {
     if (e1000_init())  { nic = NIC_E1000;   return true; }
     if (pcnet_init())  { nic = NIC_PCNET;   return true; }
     if (rtl_init())    { nic = NIC_RTL8139; return true; }
+    if (gbe_init())    { nic = NIC_GBE;     return true; }
     nic = NIC_NONE;
     return false;
 }
@@ -60,6 +62,7 @@ bool netdev_up(void) {
         case NIC_E1000:   return e1000_up();
         case NIC_PCNET:   return pcnet_up();
         case NIC_RTL8139: return rtl_up();
+        case NIC_GBE:     return gbe_up();
         case NIC_USB:     return true;
         case NIC_WLAN:    return true;
         default:          return false;
@@ -71,6 +74,7 @@ bool netdev_send(const void *data, u16 len) {
         case NIC_E1000:   return e1000_send(data, len);
         case NIC_PCNET:   return pcnet_send(data, len);
         case NIC_RTL8139: return rtl_send(data, len);
+        case NIC_GBE:     return gbe_send(data, len);
         case NIC_USB:     return usbnet_send(data, len);
         case NIC_WLAN:    return wlan_send_eth((const u8 *)data, len);
         default:          return false;
@@ -92,6 +96,7 @@ void netdev_poll(void) {
         case NIC_E1000:   e1000_poll(); break;
         case NIC_PCNET:   pcnet_poll(); break;
         case NIC_RTL8139: rtl_poll();   break;
+        case NIC_GBE:     gbe_poll();   break;
         case NIC_USB:     usbnet_poll(); break;
         case NIC_WLAN:    wlan_tick(); break;
         default: break;
@@ -104,6 +109,7 @@ const u8 *netdev_mac(void) {
         case NIC_E1000:   return e1000_mac();
         case NIC_PCNET:   return pcnet_mac();
         case NIC_RTL8139: return rtl_mac();
+        case NIC_GBE:     return gbe_mac();
         case NIC_USB:     return usbnet_mac();
         case NIC_WLAN:    return wlan_radio_of()->mac;
         default:          return zero;
@@ -115,6 +121,7 @@ u32 netdev_rx_count(void) {
         case NIC_E1000:   return e1000_rx_count();
         case NIC_PCNET:   return pcnet_rx_count();
         case NIC_RTL8139: return rtl_rx_count();
+        case NIC_GBE:     return gbe_rx_count();
         case NIC_USB:     return usbnet_rx_count();
         case NIC_WLAN:    return wlan_rx_count();
         default:          return 0;
@@ -126,6 +133,7 @@ u32 netdev_tx_count(void) {
         case NIC_E1000:   return e1000_tx_count();
         case NIC_PCNET:   return pcnet_tx_count();
         case NIC_RTL8139: return rtl_tx_count();
+        case NIC_GBE:     return gbe_tx_count();
         case NIC_USB:     return usbnet_tx_count();
         case NIC_WLAN:    return wlan_tx_count();
         default:          return 0;
@@ -166,6 +174,7 @@ const char *netdev_name(void) {
         case NIC_E1000:   return "e1000";
         case NIC_PCNET:   return "pcnet";
         case NIC_RTL8139: return "rtl8139";
+        case NIC_GBE:     return "rtl8168";
         case NIC_USB:     return usbnet_name();
         case NIC_WLAN:    return wlan_radio_of()->name;
         default:          return "none";

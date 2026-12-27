@@ -216,6 +216,7 @@ static void fat_forget_volume_held(u32 vol) {
 
 
 static bool vol_read(u32 lba, u32 count, void *buf) {
+    if (lba > 0xffffffffu - part_base) return false;
     if (part_sectors && (lba >= part_sectors || count > part_sectors - lba))
         return false;
     return blk_read_on(CUR.dev, part_base + lba, count, buf);
@@ -236,6 +237,7 @@ void fat_test_writes_left(u32 n)          { test_writes_left = n; }
 void fat_test_subdirs_unreadable(bool on) { test_subdirs_unreadable = on; }
 
 static bool vol_write(u32 lba, u32 count, const void *buf) {
+    if (lba > 0xffffffffu - part_base) return false;
     if (part_sectors && (lba >= part_sectors || count > part_sectors - lba))
         return false;
     if (test_writes_left != 0xFFFFFFFFu) {

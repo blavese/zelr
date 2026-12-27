@@ -79,3 +79,5 @@ void sound_poll(void);
 
 /* For the self test: where the ring the controller reads begins. */
 const void *sound_ring_address(void);
+
+void sound_usb_detached(void);

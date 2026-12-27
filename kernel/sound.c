@@ -13,6 +13,7 @@
  * nobody is writing to goes quiet on its own within one pass.
  */
 #include "sound.h"
+#include "usb.h"
 #include "hda.h"
 #include "ens.h"
 #include "ac97.h"
@@ -36,29 +37,35 @@
 #define GUARD_FRAMES 256
 
 /* All drivers expose a circular stereo PCM buffer and a byte cursor. */
-typedef enum { SND_NONE, SND_HDA, SND_ENS, SND_AC97 } snd_dev_t;
+typedef enum { SND_NONE, SND_HDA, SND_ENS, SND_AC97, SND_USB } snd_dev_t;
 static snd_dev_t device;
 
 static u32 snd_rate(void) {
+    if (device == SND_USB) return 48000;
     return device == SND_HDA ? hda_rate() : device == SND_ENS ? ens_rate() : device == SND_AC97 ? 48000 : 0;
 }
 static u32 snd_channels(void) {
+    if (device == SND_USB) return 2;
     return device == SND_HDA ? hda_channels()
          : device == SND_ENS ? ens_channels() : device == SND_AC97 ? 2 : 0;
 }
 static u32 snd_frame_bytes(void) {
+    if (device == SND_USB) return 4;
     return device == SND_HDA ? hda_frame_bytes()
          : device == SND_ENS ? ens_frame_bytes() : device == SND_AC97 ? 4 : 0;
 }
 static u32 snd_position(void) {
+    if (device == SND_USB) return usb_pcm_position();
     return device == SND_HDA ? hda_position()
          : device == SND_ENS ? ens_position() : device == SND_AC97 ? ac97_position() : 0;
 }
 static const char *snd_name(void) {
+    if (device == SND_USB) return "USB PCM 48 kHz stereo";
     return device == SND_HDA ? hda_describe()
          : device == SND_ENS ? ens_describe() : device == SND_AC97 ? "ac97 Intel ICH" : "none";
 }
 static bool snd_start(void *buf, u32 bytes, u32 rate) {
+    if (device == SND_USB) return usb_pcm_start(buf, bytes);
     return device == SND_HDA ? hda_start(buf, bytes, rate)
          : device == SND_ENS ? ens_start(buf, bytes, rate)
          : device == SND_AC97 && ac97_start(buf, bytes);
@@ -453,8 +460,8 @@ bool sound_init(void) {
        and cannot produce this one at all. sound_rate reports what happened
        rather than what was wanted, and everything that makes a sound reads
        it. */
-    for (snd_dev_t try = SND_HDA; try <= SND_AC97; try++) {
-        if (!(try == SND_HDA ? hda_init() : try == SND_ENS ? ens_init() : ac97_init())) continue;
+    for (snd_dev_t try = SND_HDA; try <= SND_USB; try++) {
+        if (!(try == SND_HDA ? hda_init() : try == SND_ENS ? ens_init() : try == SND_USB ? usb_pcm_available() : ac97_init())) continue;
         device = try;
         frame_bytes = snd_frame_bytes();
         if (frame_bytes == 4 && snd_start(ring, ring_bytes, 48000)) break;
@@ -470,4 +477,12 @@ bool sound_init(void) {
     started_at = timer_ticks();
     ready = true;
     return true;
+}
+
+
+void sound_usb_detached(void) {
+    if (device == SND_USB) {
+        ready = false;
+        device = SND_NONE;
+    }
 }

@@ -231,6 +231,8 @@ typedef long long          zelr_word;
 #define SYS_DHCP_START    74
 #define SYS_DISPLAY_TRIAL 75
 #define SYS_WIN_HOVER     76
+#define SYS_DISCARD       77
+#define SYS_MEMORY_LIMIT  78
 
 typedef struct {
     u16 year, made_year;
@@ -791,6 +793,17 @@ static inline void *map(u64 len, int prot) {
 /* Gives one back, whole. The address and length must be the ones map
    returned: a partial unmap would mean splitting one range into two, and an
    unmap that fails halfway has taken the pages and kept the promise. */
+/* Lower this process's combined heap + anonymous reservation ceiling.
+   Limits count whole pages and survive fork and exec. */
+static inline int limit_memory(u64 bytes) {
+    return (int)syscall(SYS_MEMORY_LIMIT, (zelr_word)bytes, 0, 0);
+}
+
+/* Drop whole anonymous pages, keeping their addresses reserved. */
+static inline int discard_pages(void *at, u64 len) {
+    return (int)syscall(SYS_DISCARD, (zelr_word)at, (zelr_word)len, 0);
+}
+
 static inline int unmap(void *at, u64 len) {
     return (int)syscall(SYS_MUNMAP, (zelr_word)at, (zelr_word)len, 0);
 }

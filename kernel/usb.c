@@ -20,6 +20,7 @@
  * time that comes back it is decoded and handed to the same ring buffer the
  * PS/2 keyboard fills, so nothing above here knows the difference. */
 #include "usb.h"
+#include "sound.h"
 #include "xhci.h"
 #include "keyboard.h"
 #include "mouse.h"
@@ -116,6 +117,36 @@ typedef struct {
 } device_t;
 
 static device_t devices[MAX_DEVICES];
+/* A slot exists even for a device with no boot HID endpoint. Track its
+   root independently of the input array, including children of hubs. */
+typedef struct { u32 root; bool used, hub, disk, net, audio, radio; } attachment;
+static attachment attached[XHCI_MAX_SLOTS];
+
+static void inspect_functions(u8 slot, const u8 *cfg, u16 total) {
+    for (u32 at = 0; at+2 <= total;) {
+        const u8 *r = cfg+at;
+        if (r[0] < 2 || r[0] > total-at) break;
+        if (r[1] == DESC_INTERFACE && r[0] >= sizeof(interface_desc_t)) {
+            const interface_desc_t *i = (const interface_desc_t *)r;
+            if (i->iclass == 1 && i->subclass == 2) attached[slot].audio = true;
+            if (i->iclass == 0xe0 && i->subclass == 1 && i->protocol == 1)
+                attached[slot].radio = true;
+        }
+        at += r[0];
+    }
+}
+
+u32 usb_audio_devices(void) {
+    u32 n = 0;
+    for (int i=1; i<XHCI_MAX_SLOTS; i++) if (attached[i].audio) n++;
+    return n;
+}
+u32 usb_bluetooth_devices(void) {
+    u32 n = 0;
+    for (int i=1; i<XHCI_MAX_SLOTS; i++) if (attached[i].radio) n++;
+    return n;
+}
+
 static u32 nkeyboards, nmice, nhubs, ndisks, nnets;
 static volatile u32 nreports;
 static bool started;
@@ -248,7 +279,37 @@ static void on_mouse(device_t *d, u32 len) {
     }
 }
 
+/* USB Audio Class 1. Full-speed, fixed 48 kHz stereo, signed PCM16.
+   A millisecond carries 48 stereo frames. Keep packets aligned so a
+   transaction cannot cross a 64 KiB DMA boundary. */
+#define PCM_PACKET 192
+#define PCM_DEPTH 28  /* milliseconds queued, below 31 usable ring entries */
+static struct {
+    u8 slot, iface, alt, dci;
+    u8 *ring, *packets;
+    u32 bytes, cursor, next;
+    bool active;
+} pcm;
+
+static void pcm_complete(void) {
+    u8 *packet = pcm.packets + pcm.next*256;
+    u32 first = pcm.bytes-pcm.cursor;
+    if (first > PCM_PACKET) first = PCM_PACKET;
+    memcpy(packet, pcm.ring+pcm.cursor, first);
+    if (first < PCM_PACKET) memcpy(packet+first, pcm.ring, PCM_PACKET-first);
+    pcm.cursor = (pcm.cursor+PCM_PACKET)%pcm.bytes;
+    pcm.next = (pcm.next+1)%PCM_DEPTH;
+    if (!xhci_iso_out(pcm.slot,pcm.dci,packet,PCM_PACKET)) pcm.active = false;
+}
+
+bool usb_pcm_available(void) { return pcm.slot != 0; }
+u32 usb_pcm_position(void) { return pcm.cursor; }
+
 static void on_report(u8 slot, u8 dci, u32 residual) {
+    if (pcm.active && slot == pcm.slot && dci == pcm.dci) {
+        pcm_complete();
+        return;
+    }
     for (u32 i = 0; i < MAX_DEVICES; i++) {
         device_t *d = &devices[i];
         if (!d->used || d->slot != slot || d->dci != dci) continue;
@@ -289,6 +350,58 @@ static bool request(u8 slot, u8 type, u8 req, u16 value, u16 index,
     usb_setup_t s = { type, req, value, index, len };
     if (!xhci_control(slot, &s, len ? bounce : 0, len)) return false;
     if (len && out) memcpy(out, bounce, len);
+    return true;
+}
+
+static void pcm_probe(u8 slot, const u8 *cfg, u16 total) {
+    const interface_desc_t *iface = 0;
+    bool linear = false, format = false;
+    for (u32 at=0; at+2<=total;) {
+        const u8 *r = cfg+at;
+        if (r[0]<2 || r[0]>total-at) break;
+        if (r[1]==DESC_INTERFACE) {
+            iface = r[0]>=9 ? (const interface_desc_t *)r : 0;
+            if (iface && (iface->iclass != 1 || iface->subclass != 2 ||
+                          iface->protocol || !iface->alternate || iface->endpoints != 1))
+                iface = 0;
+            linear = format = false;
+        } else if (iface && r[1]==0x24 && r[0]>=7 && r[2]==1) {
+            linear = r[5]==1 && r[6]==0;
+        } else if (iface && r[1]==0x24 && r[0]>=11 && r[2]==2) {
+            format = r[3]==1 && r[4]==2 && r[5]==2 && r[6]==16 && r[7]==1 &&
+                     r[8]==0x80 && r[9]==0xbb && r[10]==0;
+        } else if (iface && linear && format && r[1]==DESC_ENDPOINT && r[0]>=7 &&
+                   r[2] && r[2]<16 && (r[3]==0x0d || r[3]==0x09) &&
+                   r[4]==PCM_PACKET && !r[5] && r[6]==1) {
+            pcm.slot = slot;
+            pcm.iface = iface->number;
+            pcm.alt = iface->alternate;
+            pcm.dci = r[2]*2;
+            return;
+        }
+        at += r[0];
+    }
+}
+
+bool usb_pcm_start(void *ring, u32 bytes) {
+    if (!ring || bytes < PCM_PACKET || !pcm.slot || pcm.active) return false;
+    if (!pcm.packets) {
+        void *p = kmalloc(PCM_DEPTH*256+255);
+        if (!p) return false;
+        pcm.packets = (u8 *)(((u64)p+255)&~255ull);
+    }
+    if (!request(pcm.slot,1,11,pcm.alt,pcm.iface,0,0)) return false;
+    if (!xhci_open_endpoint(pcm.slot,pcm.dci,XHCI_EP_ISO_OUT,PCM_PACKET,3)) {
+        request(pcm.slot,1,11,0,pcm.iface,0,0);
+        return false;
+    }
+    memset(pcm.packets,0,PCM_DEPTH*256);
+    pcm.ring = ring;
+    pcm.bytes = bytes;
+    pcm.cursor = pcm.next = 0;
+    for (int i=0; i<PCM_DEPTH; i++)
+        if (!xhci_iso_out(pcm.slot,pcm.dci,pcm.packets+i*256,PCM_PACKET)) return false;
+    pcm.active = true;
     return true;
 }
 
@@ -437,7 +550,7 @@ static bool claim_interface(u8 slot, u32 root_port,
         const u8 *rec = cfg + at;
         u8 len = rec[0];
         u8 type = rec[1];
-        if (len < 2) break;
+        if (len < 2 || len > total-at) break;
 
         if (type == DESC_INTERFACE && len >= sizeof(interface_desc_t)) {
             const interface_desc_t *i = (const interface_desc_t *)rec;
@@ -529,6 +642,7 @@ static bool claim_interface(u8 slot, u32 root_port,
         if (comm_iface == 0xFF) return false;
         if (!usbnet_attach(slot, bulk_in, bulk_out, comm_iface)) return false;
 
+        attached[slot].net = true;
         nnets++;
         bb_log("usb network on slot %d, in ep %d out ep %d", slot,
                bulk_in, bulk_out);
@@ -550,6 +664,7 @@ static bool claim_interface(u8 slot, u32 root_port,
         if (!xhci_open_endpoint(slot, hi, hi_kind, bulk_mps, 0)) return false;
 
         if (!usbdisk_attach(slot, bulk_in, bulk_out)) return false;
+        attached[slot].disk = true;
         ndisks++;
         bb_log("usb disk on slot %d, in ep %d out ep %d", slot, bulk_in, bulk_out);
 
@@ -616,7 +731,8 @@ static void walk_hub(u8 slot, const xhci_where_t *hub, u8 tier,
 /* One device, wherever it is in the tree. */
 static void enumerate(const xhci_where_t *where, u8 tier) {
     u8 slot = xhci_attach(where);
-    if (!slot) return;
+    if (!slot || slot >= XHCI_MAX_SLOTS) return;
+    attached[slot] = (attachment){ .root = where->root_port, .used = true };
 
     /* Eight bytes first, because until the device has said how big its
        control transfers may be, eight is the only size that is safe to ask
@@ -645,10 +761,14 @@ static void enumerate(const xhci_where_t *where, u8 tier) {
            interfaces, which is the one place a class code is about the whole
            device rather than about one thing it does. */
         if (dev.device_class == CLASS_HUB) {
+            attached[slot].hub = true;
             nhubs++;
             bb_log("usb hub on slot %d, tier %d", slot, tier);
             walk_hub(slot, where, tier, where->speed);
         } else {
+            inspect_functions(slot, cfg, total);
+            if (!pcm.slot && attached[slot].audio && where->speed == XHCI_SPEED_FULL)
+                pcm_probe(slot,cfg,total);
             claim_interface(slot, where->root_port, cfg, total);
         }
     }
@@ -685,11 +805,28 @@ static void forget_root(u32 port) {
         if (!d->used || d->root != port) continue;
         if (d->keyboard) { if (nkeyboards) nkeyboards--; }
         else             { if (nmice) nmice--; }
-        /* Before the disk goes, so nothing is left pointing at it. */
-        diskfs_unmount_removable();
-        usbdisk_detach(d->slot);
-        xhci_detach(d->slot);
         d->used = false;
+    }
+    for (int slot = XHCI_MAX_SLOTS-1; slot > 0; slot--) {
+        attachment *a = &attached[slot];
+        if (!a->used || a->root != port) continue;
+        if (pcm.slot == slot) {
+            pcm.active = false;
+            pcm.slot = 0;
+            sound_usb_detached();
+        }
+        if (a->disk) {
+            diskfs_unmount_removable();
+            usbdisk_detach(slot);
+            if (ndisks) ndisks--;
+        }
+        if (a->net) {
+            usbnet_detach(slot);
+            if (nnets) nnets--;
+        }
+        if (a->hub && nhubs) nhubs--;
+        xhci_detach(slot);
+        *a = (attachment){0};
         bb_log("usb device on port %d unplugged", port);
     }
 }

@@ -515,8 +515,14 @@ by asking the chipset for sleep state five, and what has to be written to ask
 is two numbers the firmware chose and left in its own bytecode. The kernel
 finds them by reading it. `shutdown` in the shell.
 
-**Sound** is Intel HD Audio, which is the controller every machine made this
-century has. The controller half is small: a list of buffer descriptors and a
+**Device Manager.** Open Settings > System or run `settings devices` to
+see hardware, driver status, and unsupported formats. Performance and
+Details show kernel counters and hardware information. In the shell,
+`cat /sys/hardware` and `cat /sys/memory` give text reports. Detection of a
+Bluetooth radio or PCI Wi-Fi device does not imply pairing or connectivity.
+
+**Sound** first tries Intel HD Audio. The codec graph walker now expands
+connection ranges on mixers and selectors, including Realtek-style routes. The controller half is small: a list of buffer descriptors and a
 run bit, and once it is running whatever is in the buffer is what comes out.
 The work is the codec behind it, a graph of converters, mixers and physical
 sockets where nothing says which of them you can actually hear. The driver
@@ -551,7 +557,14 @@ and enter `beep 440 450` at the Zelr prompt.
 
 Zelr also supports Intel 82801AA AC'97 (8086:2415) stereo output at 48 kHz.
 Enable an emulated sound card and host audio output in the VM settings.
-The kernel tries HD Audio, Ensoniq and then AC'97 until a stream starts.
+The kernel tries HD Audio, Ensoniq, AC'97 and finally USB audio at boot.
+The experimental xHCI output supports full-speed USB Audio Class 1 devices
+with one adaptive or synchronous output endpoint, fixed 48 kHz stereo,
+16-bit PCM and 192 bytes per millisecond. Connect before boot. Reboot
+after reconnecting. Capture, asynchronous feedback and UAC2 are unsupported.
+Run `python tools/speakercheck.py --usb` to check stereo output and mute
+with a WAV file. Run `python tools/hardwarecheck.py` for USB removal and
+memory protection checks.
 Run `python tools/soundcheck.py --ac97` to measure its output in QEMU.
 Run `python tools/soundcheck.py --second-hda` to test a second HD Audio
 controller when the first one has no codec.
@@ -890,7 +903,11 @@ anything written from scratch, so it is the card most people who try this on
 their own machine will actually get: no registers at fixed addresses, an
 address port and two data ports, and a block of memory in a fixed layout that
 the card is told to go and read. A Realtek RTL8139 driver covers QEMU's older
-default with a circular receive buffer and four transmit descriptors. If none
+default with a circular receive buffer and four transmit descriptors.
+An experimental polling driver for RTL8168/8111 (PCI 10ec:8168) uses
+descriptor rings and relies on firmware for PHY setup. Ring logic has
+synthetic tests. Physical link and traffic still need hardware validation.
+If none
 of them matches, the machine says which controller it found and that there is
 no driver for it, rather than saying there is no card. On top of any of them:
 ethernet, ARP with a cache, IPv4 with checksums,

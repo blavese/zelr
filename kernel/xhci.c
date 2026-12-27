@@ -812,7 +812,7 @@ bool xhci_open_endpoint(u8 slot, u8 dci, u8 kind, u16 max_packet,
     u32 *ep = ctx_at(s->input_ctx, dci + 1);
     ep[0] = (u32)interval << 16;
     ep[1] = ((u32)kind << 3)
-          | (3u << 1)                     /* three tries before giving up */
+          | (kind == XHCI_EP_ISO_OUT ? 0 : 3u << 1) /* no retries for isochronous */
           | ((u32)max_packet << 16);
     ep[2] = (u32)((u64)s->ep[dci].trb | 1);
     ep[3] = (u32)((u64)s->ep[dci].trb >> 32);
@@ -861,6 +861,19 @@ int xhci_bulk(u8 slot, u8 dci, void *data, u32 len, bool in) {
     if (code != COMP_SUCCESS && code != COMP_SHORT_PACKET) return -1;
     u32 left = xfer_left[slot][dci];
     return (int)(len > left ? len - left : 0);
+}
+
+/* One full-speed interval per transfer. Schedule immediately (SIA),
+   one packet, no bursts. The audio queue owns each buffer until IOC. */
+bool xhci_iso_out(u8 slot, u8 dci, void *data, u32 len) {
+    if (!present || slot >= XHCI_MAX_SLOTS || !slots[slot].used ||
+        dci < 2 || dci >= MAX_DCI || (dci&1) || !slots[slot].ep[dci].trb ||
+        !data || !len || len > 1023 || ((u64)data & 65535)+len > 65536)
+        return false;
+    ring_push(&slots[slot].ep[dci], (u64)data, len,
+              TRB_TYPE(5) | TRB_IOC | (1u << 31));
+    doorbell(slot,dci);
+    return true;
 }
 
 bool xhci_bulk_queue(u8 slot, u8 dci, void *data, u32 len, u32 *mark) {

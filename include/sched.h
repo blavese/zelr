@@ -94,6 +94,7 @@ typedef struct task {
        Zero until the first request, because a program that never allocates
        should not be charged a page for the privilege. */
     u64  brk, brk_base;
+    u64  memory_limit;   /* 0 uses the full heap and mapping ranges */
 
     /* Who forked this one, so a program can be asked about its parent and so
        a wait can be refused when the waiter is not entitled to it. Zero for

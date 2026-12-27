@@ -522,7 +522,7 @@ void fb_glass(int x, int y, int w, int h, int r, u32 tint, int opacity, int band
             if (cols <= 512) {
                 if (prev != i) {
                     int j = i+1 < cols ? i+1 : i;
-                    left = gfx_mix(tiles[a%3][i], tiles[b%3][i], (dy%8)*32);
+                    left = prev >= 0 && i == prev+1 ? next : gfx_mix(tiles[a%3][i], tiles[b%3][i], (dy%8)*32);
                     next = gfx_mix(tiles[a%3][j], tiles[b%3][j], (dy%8)*32);
                     prev = i;
                 }
@@ -530,7 +530,7 @@ void fb_glass(int x, int y, int w, int h, int r, u32 tint, int opacity, int band
             }
             int inner = edge ? row_cover(px,x+1,w-2,r ? r-1 : 0,edge-1,&corner) : 0;
             u32 c = gfx_mix(base, tint, opacity);
-            c = gfx_mix(c, 0xffffff, gloss + (255-inner)/(py-y < h/2 ? 2 : 4));
+            if (gloss || inner != 255) c = gfx_mix(c, 0xffffff, gloss + (255-inner)/(py-y < h/2 ? 2 : 4));
             dst[px] = mask == 255 ? c : gfx_mix(dst[px], c, mask);
         }
     }
