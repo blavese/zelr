@@ -41,6 +41,7 @@ typedef struct {
     u8   rsn[64];                /* its RSN element as it sent it */
     int  rsn_len;
 } wlan_bss;
+bool wlan_decode_bss(const u8 *f, u32 len, int signal, int fallback, wlan_bss *out);
 
 typedef struct {
     void (*tx)(const u8 *frame, u32 len);     /* a whole frame, no FCS */

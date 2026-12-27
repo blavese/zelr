@@ -74,6 +74,27 @@ static bool complete(txqueue *q,u32 report) {
     return true;
 }
 
+/* RPQ pages carry one or more release words. Validate the envelope
+   before retiring anything. A stale word cannot release a new generation. */
+static unsigned releases(txqueue *data,txqueue *management,const u8 *page,u32 size) {
+    if (!page || size<24) return 0;
+    u32 bd,info;
+    memcpy(&bd,page,4);
+    memcpy(&info,page+4,4);
+    unsigned end=bd&0x3fff;
+    unsigned offset=4+(info>>31 ? 32:16)+2*((info>>14)&3)+8*((info>>28)&7);
+    if ((bd&0xc000)!=0xc000 || end>size || offset>=end ||
+        ((info>>24)&15)!=7 || (end-offset)%4 || (info&0x3fff)!=end-offset) return 0;
+    unsigned retired=0;
+    for (;offset<end;offset+=4) {
+        u32 word;
+        memcpy(&word,page+offset,4);
+        txqueue *q=((word>>8)&31)==0x12 ? management:data;
+        if (q && complete(q,word)) retired++;
+    }
+    return retired;
+}
+
 /* Software device side: resolve both DMA offsets independently, validate
    ownership and deliver only the described payload to the simulated AP. */
 static bool deliver(txqueue *q,u32 dma,void (*sink)(const u8 *,u32)) {
@@ -88,7 +109,9 @@ static bool deliver(txqueue *q,u32 dma,void (*sink)(const u8 *,u32)) {
         b.flags!=0x8001 || (w->body[2]&0x3fff)!=b.size ||
         b.addr-dma!=(u32)(q->bytes[i]-(u8 *)q)) return false;
     if (sink) sink(q->bytes[i],b.size);
-    return complete(q,((u32)q->token[i]<<16)|((w->body[2]>>17&31)<<8));
+    u32 report[6]={0xc018,0x07000004,0,0,0,
+        ((u32)q->token[i]<<16)|((w->body[2]>>17&31)<<8)};
+    return releases(q->channel ? 0:q,q->channel ? q:0,(const u8 *)report,sizeof report)==1;
 }
 
 void wifi_tx_loopback(const u8 *mac,u32 size,void (*sink)(const u8 *,u32)) {
@@ -123,6 +146,15 @@ bool wifi_tx_test(void) {
         complete(q,second) && !complete(q,second) && !q->read &&
         complete(q,first) && q->read==2 && !q->outstanding && q->failed==1 &&
         q->acked==TX_SLOTS+1;
+    ok=ok && submit(q,base,frame,26) && submit(q,base,frame,26);
+    u32 batch[]={0xc02c,0x87000008,0,0,0,0,0,0,0,
+                 ((u32)q->token[3]<<16)|0x1200,((u32)q->token[2]<<16)|0x1200};
+    const u8 *page=(const u8 *)batch;
+    ok=ok && !releases(0,q,page,43);
+    batch[1]^=1u<<24;
+    ok=ok && !releases(0,q,page,44) && q->outstanding==12;
+    batch[1]^=1u<<24;
+    ok=ok && releases(0,q,page,44)==2 && !q->outstanding && !releases(0,q,page,44);
     kfree(q);
     return ok;
 }

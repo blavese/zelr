@@ -56,6 +56,7 @@ void wifi_radio(enum wifi_action action);
 bool wifi_radio_test(void);
 bool wifi_ax_receive(const u8 *buf,u32 capacity,int dbm);
 bool wifi_rx_test(void);
+void wifi_listen(const char *action);
 void wifi_rx_probe(bool survey);
 bool wifi_station_ready(u64 addr);
 bool wifi_route_test(void);

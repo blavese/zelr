@@ -11,7 +11,7 @@
 
 enum phase { OFF, IDLE, RESET, MASK, SIMPLE, SCAN, READY, CONNECT, AUTH,
              CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING, VERSION, INQUIRY_MODE,
-             ROM_QUERY, PATCH, VERIFY };
+             ROM_QUERY, PATCH, VERIFY, COMMANDS, SECURE, KEY_SIZE };
 enum { PEERS=8, EVENTS=16 };
 typedef struct {
     enum phase state;
@@ -29,7 +29,7 @@ typedef struct {
     int role;
     bool keyboard, no_display, passkey, consent, retried_page;
     u32 number;
-    bool comparable, authenticated;
+    bool comparable, authenticated, p256;
     u64 deadline;
     const char *error;
     bool (*send)(u16, const u8 *, u8);
@@ -252,7 +252,23 @@ static void event(client *c,const u8 *e,unsigned size) {
         } else if (c->state==MASK && op==0x0c01) {
             step(c,SIMPLE,4); args[0]=1; issue(c,0x0c56,args,1);
         } else if (c->state==SIMPLE && op==0x0c56) {
-            issue(c,0x1005,0,0);
+            step(c,COMMANDS,4); issue(c,0x1002,0,0);
+        } else if (c->state==COMMANDS && op==0x1002) {
+            if (n!=68) { fail(c,"Invalid command bitmap"); return; }
+            if (p[4+32]&8) {
+                args[0]=1;
+                step(c,SECURE,4); issue(c,0x0c7a,args,1);
+            } else {
+                step(c,SIMPLE,4); issue(c,0x1005,0,0);
+            }
+        } else if (c->state==SECURE && op==0x0c7a) {
+            if (n!=4) { fail(c,"Invalid Secure Connections response"); return; }
+            step(c,SIMPLE,4); issue(c,0x1005,0,0);
+        } else if (c->state==KEY_SIZE && op==0x1408) {
+            if (n!=7 || word(p+4)!=c->handle || p[6]!=16) {
+                fail(c,"Invalid Secure Connections key size"); return;
+            }
+            step(c,ONLINE,0);
         } else if (c->state==SIMPLE && op==0x1005 && n>=11) {
             c->mtu=word(p+4); c->credits=word(p+7);
             args[0]=2;
@@ -350,9 +366,11 @@ static void event(client *c,const u8 *e,unsigned size) {
         if (n==7 && p[0] && same(c,p+1)) fail(c,"Pairing rejected");
         break;
     case 0x18:
-        if (n==23 && c->state==APPROVED && same(c,p))
+        if (n==23 && c->state==APPROVED && same(c,p)) {
+            c->p256=p[22]==7 || p[22]==8;
             c->authenticated=(p[22]==5 || p[22]==8 ||
                 (c->role==AUDIO && c->no_display && c->consent && (p[22]==4 || p[22]==7)));
+        }
         break;
     case 6:
         if (n!=3 || word(p+1)!=c->handle) return;
@@ -364,8 +382,10 @@ static void event(client *c,const u8 *e,unsigned size) {
         break;
     case 8:
         if (n!=4 || word(p+1)!=c->handle) return;
-        if (p[0] || (p[3]!=1 && p[3]!=2)) fail(c,"Encryption unavailable");
-        else if (c->state==ENCRYPT) step(c,ONLINE,0);
+        if (p[0] || p[3]!=(c->p256 ? 2:1)) fail(c,"Encryption unavailable");
+        else if (c->state==ENCRYPT && p[3]==2) {
+            step(c,KEY_SIZE,4); issue(c,0x1408,p+1,2);
+        } else if (c->state==ENCRYPT) step(c,ONLINE,0);
         break;
     }
 }
@@ -378,7 +398,7 @@ static void scan(client *c) {
 static void pair(client *c,unsigned i) {
     if (c->state!=READY || i>=c->count) return;
     c->keyboard=c->passkey=c->no_display=c->consent=false;
-    c->selected=i; c->authenticated=c->comparable=false;
+    c->selected=i; c->p256=c->authenticated=c->comparable=false;
     page_peer(c,false);
 }
 static void confirm(client *c,const char *code) {
@@ -511,7 +531,8 @@ const char *bt_status(void) {
         "Starting pairing mode","Discovering Classic devices","Scan complete, use bt list",
         "Connecting","Authenticating","Compare numbers with bt list","Waiting for peer",
         "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list","Reading radio version",
-        "Requesting device names","Reading RTL ROM","Loading RTL patch","Checking RTL patch"};
+        "Requesting device names","Reading RTL ROM","Loading RTL patch","Checking RTL patch",
+        "Reading Bluetooth capabilities","Enabling Secure Connections","Checking encryption key size"};
     if (radio.state==ONLINE) return profile_status();
     if (radio.state==APPROVED && radio.passkey) return "Keyboard passkey, use bt list";
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
@@ -633,6 +654,16 @@ bool bt_test(void) {
     EV(14,12,1,1,16,0,11,2,0,11,0x5d,0,0x52,0x88);
     if (c.maker!=0x5d || c.subversion!=0x8852 || last_op!=0x0c01) return false;
     EV(14,4,1,1,12,0); EV(14,4,1,0x56,12,0);
+    if (last_op!=0x1002) return false;
+    client caps=c;
+    u8 supported[70]={14,68,1,2,16};
+    event(&c,supported,sizeof supported);
+    if (last_op!=0x1005) return false;
+    c=caps; supported[38]=8;
+    event(&c,supported,sizeof supported);
+    if (last_op!=0x0c7a) return false;
+    EV(14,4,1,0x7a,12,0);
+    if (last_op!=0x1005) return false;
     EV(14,11,1,5,16,0,0,4,0,8,0,0,0);
     if (last_op!=0x0c45 || c.state!=INQUIRY_MODE) return false;
     client legacy=c;
@@ -695,6 +726,21 @@ bool bt_test(void) {
     key[24]=5; event(&c,key,sizeof key);
     EV(6,3,0,7,0);
     if (c.state!=ENCRYPT || last_op!=0x0413) return false;
+    caps=c;
+    c=bad;
+    key[24]=8; event(&c,key,sizeof key);
+    EV(6,3,0,7,0);
+    EV(8,4,0,7,0,2);
+    if (last_op!=0x1408 || c.state!=KEY_SIZE) return false;
+    EV(14,7,1,8,20,0,7,0,12);
+    if (c.state!=FAILED) return false;
+    c=bad;
+    key[24]=8; event(&c,key,sizeof key);
+    EV(6,3,0,7,0);
+    EV(8,4,0,7,0,2);
+    EV(14,7,1,8,20,0,7,0,16);
+    if (c.state!=ONLINE) return false;
+    c=caps;
     EV(8,4,0,7,0,1);
     if (c.state!=ONLINE) return false;
     EV(5,4,0,7,0,0x13);

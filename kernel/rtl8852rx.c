@@ -59,7 +59,7 @@ bool wifi_rx_test(void) {
     return !unpack(packet,sizeof packet,&n);
 }
 
-/* RXQ only, one bounded session after the trusted firmware handoff.
+/* RXQ only, one session after the trusted firmware handoff.
    Keep all TX channels, write pointers and the report queue stopped.
    A diagnostic must never inject another device's frames into wlan_rx. */
 enum { SLOTS=128, PAGE_BYTES=4096, CONFIG=0x1000/4, STOP=0x1010/4,
@@ -77,7 +77,34 @@ typedef struct {
     volatile u32 *reg;
     rxmem *mem;
     unsigned next,received,frames,beacons;
+    wlan_bss *table;
+    unsigned count;
 } receiver;
+
+static unsigned busy,session;
+enum { OFFLINE, STARTING, LISTENING, STOPPING };
+static wlan_bss nearby[WLAN_BSS_MAX];
+static unsigned seen,frames,beacons;
+static const char *result;
+
+static void remember(receiver *r,const u8 *mac,u32 n) {
+    wlan_bss b;
+    if (!r->table || !wlan_decode_bss(mac,n,0,0,&b) || b.channel>11) return;
+    unsigned i=0;
+    while (i<r->count && memcmp(r->table[i].bssid,b.bssid,6)) i++;
+    if (i==WLAN_BSS_MAX) return;
+    r->table[i]=b;
+    if (i==r->count) r->count++;
+}
+
+static void publish(receiver *r) {
+    if (__sync_lock_test_and_set(&busy,1)) return;
+    frames=r->frames;
+    beacons=r->beacons;
+    seen=r->count;
+    memcpy(nearby,r->table,seen*sizeof *nearby);
+    __sync_lock_release(&busy);
+}
 
 static bool idle(receiver *r) {
     volatile u32 *m=r->reg;
@@ -110,7 +137,10 @@ static bool consume(receiver *r) {
         const u8 *mac=unpack(page,PAGE_BYTES,&n);
         if (mac) {
             r->frames++;
-            if (mac[0]==0x80 && n>=36) r->beacons++;
+            if (mac[0]==0x80 && n>=36) {
+                r->beacons++;
+                remember(r,mac,n);
+            }
         }
         r->received++;
         memset(page,0,PAGE_BYTES);
@@ -232,19 +262,27 @@ static const char *listen_rx(receiver *r,bool survey) {
         ok=pci_read16(b,s,f,4)==(cmd|4);
     }
     if (ok) {
+        if (r->table) __sync_bool_compare_and_swap(&session,STARTING,LISTENING);
         m[STOP]=stop&~1u;
         spin_deadline_t end;
         u64 until=timer_ticks()+30ull*timer_hz();
         if (!survey) spin_deadline_start(&end,250);
         do {
+            if (r->table && __atomic_load_n(&session,__ATOMIC_ACQUIRE)==STOPPING) break;
+            if (pci_read32(b,s,f,0)!=0xb85210ec || pci_read32(b,s,f,0x18)!=low ||
+                ((low&7)==4 && pci_read32(b,s,f,0x1c)!=(addr>>32)) ||
+                pci_read16(b,s,f,4)!=(cmd|4))
+                return "PCI ownership changed, power cycle required";
+            unsigned before=r->received;
             ok=m[STOP]==(stop&~1u) && m[CONFIG]==active &&
                 (m[0x1e0/4]&0xe1)==0xe0 && consume(r);
             if (!ok) break;
             if (survey) {
                 if (m[CMAC]!=(saved.mac|MAC_LISTEN)) { ok=false; break; }
+                if (r->table && before!=r->received) publish(r);
                 task_sleep(10);
             }
-        } while (survey ? timer_ticks()<until :
+        } while (survey ? (r->table || timer_ticks()<until) :
                  r->received<512 && !spin_deadline_passed(&end));
     }
     m[STOP]=stop;
@@ -268,6 +306,53 @@ void wifi_rx_probe(bool survey) {
                  r.received,r.frames,r.beacons);
 }
 
+static void listen_task(void) {
+    wlan_bss entries[WLAN_BSS_MAX]={0};
+    receiver r={.table=entries};
+    const char *why=listen_rx(&r,true);
+    while (__sync_lock_test_and_set(&busy,1)) task_sleep(1);
+    result=why ? why:"stopped";
+    frames=r.frames;
+    beacons=r.beacons;
+    memset(nearby,0,sizeof nearby);
+    memset(entries,0,sizeof entries);
+    seen=0;
+    __atomic_store_n(&session,OFFLINE,__ATOMIC_RELEASE);
+    __sync_lock_release(&busy);
+    task_exit();
+}
+
+void wifi_listen(const char *action) {
+    if (__sync_lock_test_and_set(&busy,1)) { kprintf("Receiver busy, retry\n"); return; }
+    unsigned state=__atomic_load_n(&session,__ATOMIC_ACQUIRE);
+    if (!strcmp(action,"start") && state==OFFLINE) {
+        seen=frames=beacons=0;
+        __atomic_store_n(&session,STARTING,__ATOMIC_RELEASE);
+        if (!task_create("wifi-rx",listen_task)) {
+            __atomic_store_n(&session,OFFLINE,__ATOMIC_RELEASE);
+            result="cannot start receiver";
+        }
+    } else if (!strcmp(action,"stop") && state!=OFFLINE) {
+        __atomic_store_n(&session,STOPPING,__ATOMIC_RELEASE);
+    } else if (strcmp(action,"status") && strcmp(action,"list") &&
+               strcmp(action,"start") && strcmp(action,"stop")) {
+        __sync_lock_release(&busy);
+        kprintf("Usage: wifi listen start|status|list|stop\n");
+        return;
+    }
+    state=__atomic_load_n(&session,__ATOMIC_ACQUIRE);
+    const char *msg=state==STARTING ? "starting":state==LISTENING ? "listening":
+        state==STOPPING ? "stopping":result ? result:"idle";
+    unsigned n=!strcmp(action,"list") ? seen:0,f=frames,b=beacons;
+    wlan_bss copy[WLAN_BSS_MAX];
+    memcpy(copy,nearby,n*sizeof *copy);
+    __sync_lock_release(&busy);
+    kprintf("RTL8852BE  %s, %u frames, %u beacons. Offline.\n",msg,f,b);
+    for (unsigned i=0;i<n;i++)
+        kprintf("  ch %u  %s  %s\n",copy[i].channel,
+            copy[i].secure==1 ? "WPA2":copy[i].secure ? "protected":"open",copy[i].ssid);
+}
+
 bool wifi_ring_test(void) {
     u32 regs[0x1110/4]={0};
     receiver r={.reg=regs,.mem=kcalloc(sizeof(rxmem))};
@@ -287,6 +372,17 @@ bool wifi_ring_test(void) {
     page[0]=56; page[1]=0xc0; page[4]=36; page[20]=0x80;
     ok=ok && consume(&r) && !page[20] && r.received==2 && r.frames==1 &&
         r.beacons==1 && regs[INDEX]==0x10001 && consume(&r) && r.received==2;
+    wlan_bss entry;
+    r.table=&entry;
+    for (unsigned i=0;i<SLOTS*3 && ok;i++) {
+        page=r.mem->page[r.next];
+        page[0]=62; page[1]=0xc0; page[4]=42; page[20]=0x80;
+        page[57]=1; page[58]='A'; page[59]=3; page[60]=1; page[61]=6;
+        regs[INDEX]=(((r.next+1)%SLOTS)<<16)|r.next;
+        ok=consume(&r) && !page[20] && r.count==1 && entry.channel==6 &&
+           !strcmp(entry.ssid,"A");
+    }
+    ok=ok && r.next==1 && r.beacons==1+3*SLOTS;
     regs[INDEX]=(SLOTS<<16)|1;
     ok=ok && !consume(&r);
     regs[INDEX]=2;

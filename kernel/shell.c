@@ -104,7 +104,7 @@ static void cmd_help(void) {
             "  dhcp            ask the network for an address\n"
             "  bt scan | list | info | name N | keyboard N | audio N | pair N | confirm CODE | cancel | disconnect\n"
             "  wifi start | prepare | station | baseband | match | calibrate | rx-test   experimental radio tests\n"
-            "  wifi listen   count beacons for 30 seconds after wifi station\n"
+            "  wifi listen [start|status|list|stop]   passive, default 30s\n"
             "  wifi tune CHANNEL   receive only, 2.4 GHz channels 1 to 11\n"
             "  wifi trims | load-trusted PATH   experimental RTL8852BE only\n"
             "  wifi wake | inspect PATH   RTL8852BE power and firmware checks\n"
@@ -396,6 +396,7 @@ static void cmd_wifi(u32 argc, char **argv) {
         return;
     }
     if (argc==2 && !strcmp(argv[1],"match")) { wifi_radio(WIFI_MATCH); return; }
+    if (argc==3 && !strcmp(argv[1],"listen")) { wifi_listen(argv[2]); return; }
     if (argc==2 && !strcmp(argv[1],"listen")) { wifi_rx_probe(true); return; }
     if (argc==2 && !strcmp(argv[1],"rx-test")) { wifi_rx_probe(false); return; }
     if (argc==2 && !strcmp(argv[1],"station")) { wifi_radio(WIFI_STATION); return; }

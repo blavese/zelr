@@ -566,6 +566,9 @@ is supported. Examples below assume the first result.
   partial frame when the controller returns buffer credits.
 - After `bt scan`, use `bt info` for the controller version, manufacturer
   number, LMP subversion and buffer capacity. This command omits addresses.
+  Scanning enables Classic Secure Connections when the controller advertises
+  support. For a P-256 link the keyboard and audio profiles wait for AES-CCM
+  and a controller-confirmed 16-byte encryption key.
 - `bt pair 1` opens a link only. When two devices show comparison codes,
   enter `bt confirm NNNNNN` only if the six digits agree. Use `bt cancel`
   at the confirmation prompt to decline.
@@ -658,7 +661,7 @@ sequence can leave the chip partially powered. Power off before retrying.
   interface and selects PHY register timing. It requires an idle powered
   MAC with the firmware processor stopped. It does not program board
   parameters, select a channel or set transmit power.
-- `wifi match` matches the baseband band selection and clock compensation
+- `wifi match` sets the baseband width, receive modes and clock compensation
   to an existing 20 MHz RF channel. Both paths must agree on a supported
   2.4 or 5 GHz channel. This does not tune a synthesizer, scan or grant
   permission to transmit.
@@ -678,7 +681,9 @@ sequence can leave the chip partially powered. Power off before retrying.
 
 - `wifi prepare` is a separate cold MAC experiment. It checks for empty
   queues, stops the PCIe channels, partitions the firmware packet memory
-  and enables channel 12 flow control. It leaves PCI memory decoding on
+  and enables channel 12 flow control. It allocates the internal PCIe
+  descriptor RAM and waits for reset to finish before enabling the TX
+  engine with channels stopped. It leaves PCI memory decoding on
   for a subsequent trusted load and keeps bus mastering off. A failure
   may require a power cycle. This partition is for firmware commands only.
 - `wifi trims` temporarily powers the factory trim read path on a supported
@@ -708,6 +713,16 @@ sequence can leave the chip partially powered. Power off before retrying.
   and restores the previous filters on normal exit. It prints counts only.
   It shares a once-per-boot receive queue with `wifi rx-test`. Choose one.
   A failed shutdown may require powering off.
+- For continuous reception use `wifi listen start` instead of the timed
+  command. Check `wifi listen status` for startup errors and frame counts.
+  `wifi listen list` prints up to 16 named networks advertising channels
+  1 through 11 on the current tuning. Names appear on the console only
+  on explicit request. `wifi listen stop` requests shutdown. Check status
+  again for completion. Entries are cleared on exit. The receiver never
+  joins a network or changes channels, and cannot restart until reboot.
+  Host transmit descriptors and release batches are tested in simulation.
+  Board-specific RF initialization and power limits remain unresolved.
+  Physical station transmission stays disabled.
 - `wifi rx-test` opens the hardware receive queue once per boot after a
   successful trusted firmware load on the same idle PCI function. It
   enables bus mastering with transmit and report queues stopped. It counts

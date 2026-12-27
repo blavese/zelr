@@ -48,6 +48,17 @@ def main():
             '-device', 'usb-storage,bus=xhci.0,drive=stick'])
         try:
             assert guest.wait_boot()
+            for attempt in range(2):
+                output = guest.fresh('wifi listen start')
+                assert 'starting' in output, output
+                for _ in range(10):
+                    output = guest.fresh('wifi listen status')
+                    if 'no RTL8852BE' in output:
+                        break
+                assert 'no RTL8852BE' in output and '0 beacons' in output, output
+                assert 'Offline.' in guest.fresh('wifi listen list')
+                assert 'Offline.' in guest.fresh('wifi listen stop')
+                print('PASS no-radio receiver cleanup', attempt+1)
             for name, (_, expected) in cases.items():
                 output = guest.fresh('wifi inspect /usb/'+name+'.bin')
                 assert expected in output, output

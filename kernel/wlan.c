@@ -208,8 +208,8 @@ static int rsn_ours(const u8 *ie, u32 len) {
 
 /* A beacon or a probe response: the network it speaks for, kept or brought
    up to date. */
-static void heard_bss(const u8 *f, u32 len, int signal) {
-    if (len < 36) return;
+bool wlan_decode_bss(const u8 *f, u32 len, int signal, int fallback, wlan_bss *out) {
+    if (!f || !out || len < 36) return false;
     wlan_bss b;
     memset(&b, 0, sizeof(b));
     memcpy(b.bssid, f + 16, 6);
@@ -219,17 +219,17 @@ static void heard_bss(const u8 *f, u32 len, int signal) {
     int primary=0;
     bool named=false;
     for (u32 at=36;at<len;) {
-        if (len-at<2 || f[at+1]>len-at-2) return;
+        if (len-at<2 || f[at+1]>len-at-2) return false;
         int id = f[at], n = f[at + 1];
         const u8 *v = f + at + 2;
         at+=2+n;
         if (id==0) {
-            if (named || n>WLAN_SSID_MAX) return;
+            if (named || n>WLAN_SSID_MAX) return false;
             named=true;
             /* The shell and /sys/wifi represent a network on one line.
                Never turn a truncated or control-containing name into a
                different selectable network. */
-            for (int j = 0; j < n; j++) if (v[j] < 32 || v[j] == 127) return;
+            for (int j = 0; j < n; j++) if (v[j] < 32 || v[j] == 127) return false;
             memcpy(b.ssid, v, (u32)n);
             b.ssid[n] = 0;
         }
@@ -240,11 +240,19 @@ static void heard_bss(const u8 *f, u32 len, int signal) {
             b.rsn_len = n + 2;
         }
     }
-    if (b.channel && primary && b.channel!=primary) return;
-    if (!b.channel) b.channel=primary ? primary : state==WLAN_SCANNING ? scan_ch : 0;
-    if (!b.channel || !permitted(b.channel)) return;
-    if (!b.ssid[0]) return;                    /* a hidden network: not offered */
+    if (b.channel && primary && b.channel!=primary) return false;
+    if (!b.channel) b.channel=primary ? primary : fallback;
+    if (!b.channel) return false;
+    if (!b.ssid[0]) return false;                    /* a hidden network: not offered */
     b.secure = !privacy ? 0 : b.rsn_len && rsn_ours(b.rsn, (u32)b.rsn_len) ? 1 : -1;
+    *out=b;
+    return true;
+}
+
+static void heard_bss(const u8 *f, u32 len, int signal) {
+    wlan_bss b;
+    if (!wlan_decode_bss(f,len,signal,state==WLAN_SCANNING ? scan_ch : 0,&b) ||
+        !permitted(b.channel)) return;
     for (int i = 0; i < nbss; i++)
         if (!memcmp(bss[i].bssid, b.bssid, 6)) { bss[i] = b; return; }
     if (nbss < WLAN_BSS_MAX) bss[nbss++] = b;

@@ -23,6 +23,7 @@ static void set(chip *c,unsigned offset,u32 v) {
     c->io[offset/4]=v;
     model *m=c->test;
     if (!m) return;
+    if (offset==0x1000 && !m->timeout) c->io[offset/4]=v&~8u;
     if (offset==POWER) c->io[POWER/4]=(v|0x20000)&~0x100u;
     if (offset==XTAL && ++m->commands!=m->stall) c->io[XTAL/4]=v&0xffffff;
     if (offset==READ) c->io[STATUS/4]=DONE|m->rf[(v>>8)&1][v&255];
@@ -208,22 +209,23 @@ static const char *match_channel(chip *c,unsigned *matched) {
         return "requires idle released baseband";
     unsigned ch=current_channel(c);
     if (!ch) return "RF paths disagree or unsupported band or width";
-    const unsigned regs[]={0x14738,0x14aa4,0x149c0};
-    const u32 mask[]={1<<17,1<<17,127};
+    const unsigned regs[]={0x14738,0x14aa4,0x149c0,0x149c4,0x112ac,0x132ac};
+    enum { NREG=sizeof regs/sizeof *regs };
+    const u32 mask[]={1<<17,1<<17,0xc000007f,0x3f00,0xfff000,0xfff000};
     u32 band=ch<=13 ? 1<<17:0;
-    u32 value[]={band,band,compensation(ch)},old[3];
-    for (unsigned i=0;i<3;i++) {
+    u32 value[]={band,band,compensation(ch),0,0x333000,0x333000},old[NREG];
+    for (unsigned i=0;i<NREG;i++) {
         old[i]=get(c,regs[i]);
         if (old[i]==~0u) return "channel registers unavailable";
     }
     unsigned count=0;
-    while (count<3) {
+    while (count<NREG) {
         unsigned i=count;
         if (!change(c,regs[i],mask[i],value[i])) break;
         count++;
         if ((get(c,regs[i])&mask[i])!=value[i]) goto undo;
     }
-    if (count==3 && current_channel(c)==ch) {
+    if (count==NREG && current_channel(c)==ch) {
         *matched=ch;
         return 0;
     }
@@ -322,14 +324,36 @@ bool wifi_tune_test(void) {
     bool ok=tune(&c,6,&ch) && !ch;
     m.rf[0][LOCK]=0x8000;
     m.rf[0][LDO_SELECT]=0x145;
+    set(&c,0x149c0,0xc0000000);
+    set(&c,0x149c4,0x3f03);
+    set(&c,0x112ac,0x80000008);
     ok=ok && tune(&c,12,&ch) && !tune(&c,6,&ch) && ch==6 &&
        m.rf[0][LDO_SELECT]==0x145 && m.rf[1][CHANNEL]==0x1c06 &&
        get(&c,mirror(0))==0x1c06 && get(&c,mirror(1))==0x1c06 &&
-       get(&c,0x149c0)==108;
+       get(&c,0x149c0)==108 && get(&c,0x149c4)==3 &&
+       get(&c,0x112ac)==0x80333008 && get(&c,0x132ac)==0x333000;
     m.rf[1][0]=0x20000;
     ok=ok && tune(&c,11,&ch) && current_channel(&c)==6;
     kfree(mem);
     return ok;
+}
+
+/* Split 32 internal descriptor slots between four access categories,
+   management, high priority and commands. Only run on isolated cold DMA. */
+static bool descriptor_ram(chip *c) {
+    if ((get(c,0x1010)&0xf0f03)!=0xf0f03 || (get(c,0x101c)&0x7f0f03) ||
+        (get(c,0x1000)&0x2808)) return false;
+    /* Command channel 12 follows channel 9 in this register bank. */
+    static const unsigned regs[]={0x1200,0x1204,0x1208,0x120c,0x1220,0x1224,0x1228};
+    unsigned start=0;
+    for (unsigned i=0;i<7;i++) {
+        unsigned reg=regs[i],slots=i<4 ? 5:4;
+        u32 allocation=start|(slots<<8)|((i<4 ? 2u:1u)<<16);
+        if (!change(c,reg,0xffffff,allocation) ||
+            (get(c,reg)&0xffffff)!=allocation) return false;
+        start+=slots;
+    }
+    return change(c,0x1000,0,8) && wait_bits(c,0x1000,8,0,2000);
 }
 
 /* Prepare the download partition, not the larger station allocation.
@@ -376,6 +400,7 @@ static const char *prepare_download(chip *c) {
     set(c,0x8a04,40<<16);
     if (!change(c,FLOW,0xc09,8) || (get(c,FLOW)&0xc09)!=8 ||
         get(c,0x8a04)!=(40<<16)) return "command page allocation failed";
+    if (!descriptor_ram(c)) return "PCIe descriptor RAM failed, power cycle required";
     if (!change(c,CFG,0,0x820) || !change(c,STOP,1<<20,0) ||
         (get(c,CFG)&0x2828)!=0x820 || (get(c,STOP)&0x1f0f03)!=ALL ||
         (get(c,DMA)&0x7f0f03)) return "PCIe TX engine unavailable";
@@ -485,7 +510,13 @@ bool wifi_buffer_test(void) {
     ok=ok && !prepare_download(&c) && get(&c,0x9008)==0x400801 &&
         get(&c,0x9048)==0x100010 && get(&c,0x904c)==0x300030 &&
         get(&c,0x8a00)==8 && get(&c,0x1010)==0xf0f03 &&
-        get(&c,0x1000)==0x820 && prepare_download(&c);
+        get(&c,0x1000)==0x820 && prepare_download(&c) &&
+        get(&c,0x1200)==0x20500 && get(&c,0x120c)==0x2050f &&
+        get(&c,0x1220)==0x10414 && get(&c,0x1224)==0x10418 &&
+        get(&c,0x1228)==0x1041c && !get(&c,0x1230) && !descriptor_ram(&c);
+    set(&c,0x1000,0);
+    m.timeout=true;
+    ok=ok && !descriptor_ram(&c) && get(&c,0x1000)==8;
     kfree(mem);
     return ok;
 }
