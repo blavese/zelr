@@ -568,6 +568,9 @@ is supported. Examples below assume the first result.
 - `bt pair 1` opens a link only. When two devices show comparison codes,
   enter `bt confirm NNNNNN` only if the six digits agree. Use `bt cancel`
   at the confirmation prompt to decline.
+- When a sleeping device fails to answer the first connection request,
+  Zelr retries one page without relying on the clock offset from discovery.
+  An authentication failure is final.
 - Caps Lock applies to letters on USB and Bluetooth boot keyboards.
   Shift reverses the case while pressed.
 - A keyboard can open its input channel while control configuration is
@@ -655,15 +658,25 @@ sequence can leave the chip partially powered. Power off before retrying.
   to an existing 20 MHz RF channel. Both paths must agree on a supported
   2.4 or 5 GHz channel. This does not tune a synthesizer, scan or grant
   permission to transmit.
+- `wifi tune N` requests a receive-only channel change on channels 1 to
+  11 before firmware startup. It requires a locked 20 MHz 2.4 GHz receiver
+  on both paths and matching channel registers. It cannot establish that
+  initial RF state. It checks synthesizer lock and attempts to restore the
+  original channel after a failure. Power off if restoration fails.
 - `wifi calibrate` is a separate receive RC experiment requiring an
   already released baseband, idle firmware and responsive RF paths.
   The early power sequence alone cannot satisfy these requirements.
   It saves both paths, triggers a measurement on each and tries to
   restore the previous codes if either fails. This does not perform
-  transmitter calibration or enable association. All four temporarily
+  transmitter calibration or enable association. All five temporarily
   disable PCI memory decoding to check BAR2 size and refuse active bus
   mastering. Use a dedicated test system with no active Bluetooth session.
 
+- `wifi prepare` is a separate cold MAC experiment. It checks for empty
+  queues, stops the PCIe channels, partitions the firmware packet memory
+  and enables channel 12 flow control. It leaves PCI memory decoding on
+  for a subsequent trusted load and keeps bus mastering off. A failure
+  may require a power cycle. This partition is for firmware commands only.
 - `wifi trims` temporarily powers the factory trim read path on a supported
   idle device. It requests the power marker, thermal trim and PA bias for
   each path and restores the previous power settings. It does not program
@@ -692,9 +705,12 @@ sequence can leave the chip partially powered. Power off before retrying.
 The AX receive decoder validates completed single-buffer PCIe packets
 and passes raw frames to the station. Kernel tests drive simulated access
 point replies through both the descriptor boundary and station logic.
-Continuous reception, data transmit queues, packet buffer initialization,
-RF tuning and physical association are still missing. No simulated network is advertised
-as a real interface.
+In the same tests, management and data frames go through separate
+memory-backed AX transmit queues before the simulated access point sees
+them. These queues do not transmit over the air. A usable hardware station
+still needs board-specific RF and power tables, firmware validation on
+the card, station packet memory, live transmit completions and continuous
+reception. No simulated network is advertised as a real interface.
 
 Hardware references include the [firmware processor](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/mac.c.html),
 [baseband controls](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b_common.c.html),

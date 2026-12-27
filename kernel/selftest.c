@@ -755,6 +755,9 @@ static void test_disk(void) {
 }
 
 static void test_net(void) {
+    ok("RTL8852BE TX descriptors, queue wrap, backpressure and bounds",wifi_tx_test());
+    ok("RTL8852BE packet partitions, ownership and timeout",wifi_buffer_test());
+    ok("RTL8852BE receiver tuning, path agreement and lock guards",wifi_tune_test());
     ok("RTL8852BE cold MAC, crystal timeout and two-path RC rollback",wifi_radio_test());
     ok("RTL8852BE receive queue ownership, wrap and stale cursor rejection",wifi_ring_test());
     ok("RTL8852BE channel 12 isolation, descriptor ownership and readiness",wifi_queue_test());
@@ -5981,7 +5984,7 @@ static void test_wlan(void) {
     ok("ignore off-plan and incomplete beacons",wlan_networks(list,3)==2);
     static const u8 mac[6] = { 0x02, 0x00, 0x00, 0x5A, 0x45, 0x4C };
     ok("AX PCIe receive bounds, descriptor offsets and error flags",wifi_rx_test());
-    wlansim_ax_receive(true);
+    wlansim_ax_transport(true);
     wlan_attach(wlansim_reset(mac));
     wlan_on_eth(wlan_take);
     wlan_scan();
@@ -6097,7 +6100,7 @@ static void test_wlan(void) {
        !wlan_send_eth(arp, 42));
     wlan_on_eth(0);
     wlan_attach(0);
-    wlansim_ax_receive(false);
+    wlansim_ax_transport(false);
 }
 
 static void test_wpa(void) {

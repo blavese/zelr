@@ -34,7 +34,7 @@ static const u8 AP_RSN[22] = { 0x30, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 
 
 static wlan_radio sim_radio;
 static bool ax_test;
-void wlansim_ax_receive(bool enabled) { ax_test=enabled; }
+void wlansim_ax_transport(bool enabled) { ax_test=enabled; }
 static int sta_channel;
 static u8 sta[6];
 static u8 sta_rsn[64];
@@ -360,8 +360,13 @@ static void sim_poll(void) {
     wlansim_pump();
 }
 
+static void send_to_ap(const u8 *frame,u32 size) {
+    if (ax_test) wifi_tx_loopback(frame,size,from_sta);
+    else from_sta(frame,size);
+}
+
 const wlan_radio *wlansim_reset(const u8 mac[6]) {
-    sim_radio.tx = from_sta;
+    sim_radio.tx = send_to_ap;
     sim_radio.channel = sim_channel;
     sim_radio.poll = sim_poll;
     sim_radio.name = "simulated wireless";

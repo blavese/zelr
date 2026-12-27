@@ -27,7 +27,7 @@ typedef struct {
         u8 index;
     } patch;
     int role;
-    bool keyboard, no_display, passkey, consent;
+    bool keyboard, no_display, passkey, consent, retried_page;
     u32 number;
     bool comparable, authenticated;
     u64 deadline;
@@ -193,6 +193,20 @@ static void request_name(client *c,unsigned i) {
     step(c,NAMING,8);
     issue(c,0x0419,a,10);
 }
+/* A sleeping peer may have drifted since inquiry. Retry a page timeout
+   once without the cached clock hint. Never retry authentication. */
+static void page_peer(client *c,bool retry) {
+    u8 args[13]={0};
+    unsigned i=c->selected;
+    memcpy(args,c->peer[i],6);
+    args[6]=0x18; args[7]=0xcc;
+    args[8]=retry ? 2:c->repetition[i];
+    if (!retry) memcpy(args+10,c->clock[i],2);
+    args[12]=1;
+    c->retried_page=retry;
+    step(c,CONNECT,15);
+    issue(c,0x0405,args,sizeof args);
+}
 static void event(client *c,const u8 *e,unsigned size) {
     if (size<2 || e[1]+2u!=size) return;
     unsigned n=e[1];
@@ -275,6 +289,11 @@ static void event(client *c,const u8 *e,unsigned size) {
         break;
     case 3: /* ACL connection */
         if (n!=11 || c->state!=CONNECT || !same(c,p+3)) return;
+        if (p[0]==4) {
+            if (!c->retried_page) page_peer(c,true);
+            else fail(c,"Device did not answer. Wake it and scan again");
+            return;
+        }
         if (p[0] || p[9]!=1) { fail(c,"Connection failed"); return; }
         c->handle=word(p+1);
         step(c,AUTH,30); issue(c,0x0411,p+1,2);
@@ -360,11 +379,7 @@ static void pair(client *c,unsigned i) {
     if (c->state!=READY || i>=c->count) return;
     c->keyboard=c->passkey=c->no_display=c->consent=false;
     c->selected=i; c->authenticated=c->comparable=false;
-    u8 a[13]={0};
-    address_args(c,a,i);
-    memmove(a+8,a+6,4);
-    a[6]=0x18; a[7]=0xcc; a[12]=1;
-    step(c,CONNECT,15); issue(c,0x0405,a,sizeof a);
+    page_peer(c,false);
 }
 static void confirm(client *c,const char *code) {
     if (c->state!=CHECK) return;
@@ -560,8 +575,13 @@ void bt_command(u32 argc,char **argv) {
 }
 
 static u8 last_index,last_len;
-static u16 last_op;
+static u16 last_op,last_clock;
+static u8 last_repetition;
 static bool trace(u16 op,const u8 *p,u8 n) {
+    if (op==0x0405 && n==13) {
+        last_clock=word(p+10);
+        last_repetition=p[8];
+    }
     last_len=n; last_index=n ? p[0]:0; last_op=op; return true;
 }
 bool bt_patch_test(void) {
@@ -635,7 +655,15 @@ bool bt_test(void) {
     EV(7,10,0,1,2,3,4,5,6,'K',10,'B');
     if (c.state!=READY || strcmp(c.name[0],"K?B")) return false;
     pair(&c,0);
-    if (last_op!=0x0405) return false;
+    if (last_op!=0x0405 || last_clock!=0x8000 || last_repetition!=1) return false;
+    EV(3,11,4,0,0,1,2,3,4,5,7,1,0);
+    if (c.retried_page) return false;
+    EV(3,11,4,0,0,1,2,3,4,5,6,1,0);
+    if (!c.retried_page || last_clock || last_repetition!=2 || c.state!=CONNECT) return false;
+    client retry=c;
+    EV(3,11,4,0,0,1,2,3,4,5,6,1,0);
+    if (c.state!=FAILED) return false;
+    c=retry;
     EV(3,11,0,7,0,1,2,3,4,5,6,1,0);
     client initial=c;
     c.role=KEYS;

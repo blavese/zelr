@@ -36,4 +36,4 @@ void wlansim_deauth(int code);
 void wlansim_misbehave(int how);
 void wlansim_plain(void);
 
-void wlansim_ax_receive(bool enabled);
+void wlansim_ax_transport(bool enabled);

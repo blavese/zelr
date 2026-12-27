@@ -10,9 +10,9 @@
 
 enum { POWER=4, PAD=0x18, LDO=0x20, PLATFORM=0x88, GATE=0xcc,
        XTAL=0x270, WRITE=0x10370, READ=0x10378, STATUS=0x1174c,
-       BUSY=3<<24, DONE=1<<26, RF_MASK=0xfffff, SPAN=0x15000 };
+       BUSY=3<<24, DONE=1<<26, RF_MASK=0xfffff, SPAN=0x20000 };
 typedef struct {
-    u32 rf[2][32];
+    u32 rf[2][256];
     unsigned commands,stall;
     bool timeout;
 } model;
@@ -25,9 +25,9 @@ static void set(chip *c,unsigned offset,u32 v) {
     if (!m) return;
     if (offset==POWER) c->io[POWER/4]=(v|0x20000)&~0x100u;
     if (offset==XTAL && ++m->commands!=m->stall) c->io[XTAL/4]=v&0xffffff;
-    if (offset==READ) c->io[STATUS/4]=DONE|m->rf[(v>>8)&1][v&31];
+    if (offset==READ) c->io[STATUS/4]=DONE|m->rf[(v>>8)&1][v&255];
     if (offset==WRITE) {
-        unsigned path=(v>>28)&1,reg=(v>>20)&31;
+        unsigned path=(v>>28)&1,reg=(v>>20)&255;
         m->rf[path][reg]=v&RF_MASK;
         if (reg==27 && (v&RF_MASK)==0x240 && !m->timeout) {
             m->rf[path][28]=8;
@@ -235,9 +235,180 @@ undo:
     return "channel unstable, power cycle required";
 }
 
+/* Receive-only intra-band retune. Both serial and direct views of
+   each path must already be configured for 20 MHz in the 2.4 GHz band.
+   Do not force synthesizer reset or adjust power if lock fails. */
+enum { CHANNEL=0x18, LDO_SELECT=0xb1, FILTER=0xb7, LOCK=0xc5, LATCH=0xcf };
+static unsigned mirror(unsigned path) { return 0x1e060+path*4096; }
+
+static bool latch(chip *c,unsigned path) {
+    u32 value;
+    return fetch(c,path,LATCH,&value) && send(c,path,LATCH,value&~1u) &&
+           send(c,path,LATCH,value|1);
+}
+static bool synth(chip *c,u32 setting) {
+    u32 saved,filter,lock;
+    if (!fetch(c,0,LDO_SELECT,&saved)) return false;
+    bool ok=send(c,0,LDO_SELECT,(saved&~0x1c0u)|64) && send(c,0,CHANNEL,setting);
+    spin_deadline_t d;
+    spin_deadline_start_us(&d,1000);
+    while (ok) {
+        if (!fetch(c,0,FILTER,&filter)) { ok=false; break; }
+        if (!(filter&256)) break;
+        if (spin_deadline_passed(&d)) ok=false;
+    }
+    if (!send(c,0,LDO_SELECT,saved) || !ok) return false;
+    spin_deadline_start_us(&d,1000);
+    do {
+        if (!fetch(c,0,LOCK,&lock)) return false;
+        if (lock&0x8000) return true;
+    } while (!spin_deadline_passed(&d));
+    return false;
+}
+static bool program_channel(chip *c,const u32 words[4]) {
+    if (!synth(c,words[0]) || !latch(c,0) ||
+        !send(c,1,CHANNEL,words[1]) || !latch(c,1)) return false;
+    for (unsigned p=0;p<2;p++) {
+        unsigned off=mirror(p);
+        if (!change(c,off,RF_MASK,words[2+p])) return false;
+        spin_deadline_t d;
+        spin_deadline_start_us(&d,1);
+        while (!spin_deadline_passed(&d)) {}
+        if ((get(c,off)&RF_MASK)!=words[2+p] || !latch(c,p)) return false;
+    }
+    return true;
+}
+static const char *tune(chip *c,unsigned target,unsigned *matched) {
+    if (!target || target>11) return "expected channel 1 through 11";
+    if ((get(c,POWER)&0x30300)!=0x30000 || (get(c,0)&0x3c100)!=0x30100 ||
+        (get(c,PLATFORM)&3)!=1 || (get(c,0x1e0)&255) ||
+        (get(c,0x101c)&0x7f0f03) || (get(c,0x1000)&0x2808))
+        return "requires idle MAC and released baseband before firmware";
+    unsigned original=current_channel(c);
+    if (!original || original>13) return "requires existing 2.4 GHz 20 MHz channel";
+    u32 before[4],after[4],mode,lock;
+    for (unsigned p=0;p<2;p++) {
+        if (!fetch(c,p,0,&mode) || (mode>>16)!=3 ||
+            !fetch(c,p,CHANNEL,&before[p])) return "both paths must be receiving";
+        before[p+2]=get(c,mirror(p))&RF_MASK;
+    }
+    if (!fetch(c,0,LOCK,&lock) || !(lock&0x8000)) return "synthesizer unlocked";
+    for (unsigned i=0;i<4;i++) {
+        if ((before[i]&0x3ffff)!=(0x1c00|original)) return "channel views disagree";
+        after[i]=(before[i]&~255u)|target;
+    }
+    if (original==target) return match_channel(c,matched);
+    if (program_channel(c,after) && current_channel(c)==target &&
+        !match_channel(c,matched) && *matched==target) return 0;
+    if (!program_channel(c,before) || current_channel(c)!=original ||
+        match_channel(c,matched)) return "RF restore failed, power cycle required";
+    return "retune failed, original channel restored";
+}
+
+bool wifi_tune_test(void) {
+    void *mem=kcalloc(SPAN);
+    if (!mem) return false;
+    model m={0};
+    chip c={mem,&m};
+    set(&c,POWER,0x10000);
+    set(&c,PLATFORM,1);
+    set(&c,0,0x30100);
+    for (unsigned p=0;p<2;p++) {
+        m.rf[p][0]=0x30001;
+        m.rf[p][CHANNEL]=0x1c01;
+        set(&c,mirror(p),0x1c01);
+    }
+    unsigned ch=0;
+    bool ok=tune(&c,6,&ch) && !ch;
+    m.rf[0][LOCK]=0x8000;
+    m.rf[0][LDO_SELECT]=0x145;
+    ok=ok && tune(&c,12,&ch) && !tune(&c,6,&ch) && ch==6 &&
+       m.rf[0][LDO_SELECT]==0x145 && m.rf[1][CHANNEL]==0x1c06 &&
+       get(&c,mirror(0))==0x1c06 && get(&c,mirror(1))==0x1c06 &&
+       get(&c,0x149c0)==108;
+    m.rf[1][0]=0x20000;
+    ok=ok && tune(&c,11,&ch) && current_channel(&c)==6;
+    kfree(mem);
+    return ok;
+}
+
+/* Prepare the download partition, not the larger station allocation.
+   The 192 KiB FIFO begins with 1024 64-byte WDE pages. The PLE starts
+   at 8 * 8 KiB and has 64 linked 128-byte pages for command traffic.
+   Bus mastering stays off and every queue stays stopped here. */
+static const char *prepare_download(chip *c) {
+    enum { CFG=0x1000, STOP=0x1010, ALL=0xf0f03, DMA=0x101c,
+           FUNC=0x8400, CLOCK=0x8404, ENGINES=(1<<26)|(1<<23),
+           HOST=(3<<29)|(1<<22)|(1<<18), FLOW=0x8a00 };
+    if ((get(c,POWER)&0x30300)!=0x30000 || (get(c,PLATFORM)&3)!=1 ||
+        (get(c,0x1e0)&255) || (get(c,8)&0x4000) || (get(c,DMA)&0x7f0f03) ||
+        (get(c,CFG)&0x2808) || get(c,0x10f0) || get(c,0x10f4) ||
+        get(c,FUNC) || get(c,CLOCK) || (get(c,FLOW)&9))
+        return "requires cold, idle MAC without firmware";
+    static const u8 queues[]={0,1,2,3,4,5,10,11,12};
+    for (unsigned i=0;i<sizeof queues;i++) {
+        unsigned n=queues[i];
+        if (get(c,0x1050+4*n) || get(c,0x1100+8*n) || get(c,0x1104+8*n))
+            return "PCIe ring already owned";
+    }
+    if (!change(c,STOP,0,ALL) || (get(c,STOP)&ALL)!=ALL ||
+        (get(c,DMA)&0x7f0f03)) return "PCIe isolation failed";
+    set(c,FUNC,HOST);
+    set(c,CLOCK,(1<<18)|ENGINES);
+    if ((get(c,FUNC)&HOST)!=HOST || (get(c,CLOCK)&ENGINES)!=ENGINES)
+        return "packet clocks unavailable";
+    if (!change(c,0x8c08,0x1fff3f03,0) ||
+        !change(c,0x9008,0x1fff3f03,(64<<16)|(8<<8)|1))
+        return "FIFO partition unavailable";
+    set(c,0x8c40,0);
+    set(c,0x8c44,48); /* reserve the station WCPU minimum */
+    set(c,0x8c4c,0);
+    set(c,0x8c50,0);
+    for (unsigned i=0;i<=10;i++) {
+        unsigned pages=i==2 ? 16 : i==3 ? 48:0;
+        set(c,0x9040+4*i,pages*0x10001u);
+    }
+    set(c,FUNC,HOST|ENGINES);
+    if (!wait_bits(c,0x8d00,3,3,2000) || !wait_bits(c,0x9100,3,3,2000)) {
+        set(c,FUNC,HOST);
+        return "packet memory timeout, power cycle before retry";
+    }
+    set(c,0x8a04,40<<16);
+    if (!change(c,FLOW,0xc09,8) || (get(c,FLOW)&0xc09)!=8 ||
+        get(c,0x8a04)!=(40<<16)) return "command page allocation failed";
+    if (!change(c,CFG,0,0x820) || !change(c,STOP,1<<20,0) ||
+        (get(c,CFG)&0x2828)!=0x820 || (get(c,STOP)&0x1f0f03)!=ALL ||
+        (get(c,DMA)&0x7f0f03)) return "PCIe TX engine unavailable";
+    return 0;
+}
+
+bool wifi_buffer_test(void) {
+    u32 *mem=kcalloc(SPAN);
+    if (!mem) return false;
+    model m={0};
+    chip c={mem,&m};
+    set(&c,POWER,0x10000);
+    set(&c,PLATFORM,1);
+    set(&c,0x1150,4096);
+    bool ok=prepare_download(&c) && !get(&c,0x1010);
+    set(&c,0x1150,0);
+    set(&c,0x8d00,3);
+    ok=ok && prepare_download(&c) && !(get(&c,0x1000)&0x800) &&
+        !get(&c,0x8a00);
+    set(&c,0x8400,0);
+    set(&c,0x8404,0);
+    set(&c,0x9100,3);
+    ok=ok && !prepare_download(&c) && get(&c,0x9008)==0x400801 &&
+        get(&c,0x9048)==0x100010 && get(&c,0x904c)==0x300030 &&
+        get(&c,0x8a00)==8 && get(&c,0x1010)==0xf0f03 &&
+        get(&c,0x1000)==0x820 && prepare_download(&c);
+    kfree(mem);
+    return ok;
+}
+
 /* With decoding disabled, size the low BAR before reaching into the
    extended PHY window. Preserve both address and command on exit. */
-void wifi_radio(enum wifi_action action) {
+static void run_radio(enum wifi_action action,unsigned channel) {
     pci_dev_t d;
     if (!pci_find(0x10ec,0xb852,&d)) { kprintf("No RTL8852BE\n"); return; }
     u8 b=d.bus,s=d.slot,f=d.func;
@@ -272,6 +443,8 @@ void wifi_radio(enum wifi_action action) {
                 unsigned cut=(get(&c,0xf0)>>12)&15;
                 error="unsupported chip revision";
                 if (cut==2 || cut==3) {
+                    if (action==WIFI_TUNE) error=tune(&c,channel,&matched);
+                    if (action==WIFI_PREPARE) error=prepare_download(&c);
                     if (action==WIFI_START) error=cold(&c);
                     if (action==WIFI_BASEBAND) error=baseband(&c);
                     if (action==WIFI_MATCH) error=match_channel(&c,&matched);
@@ -280,9 +453,14 @@ void wifi_radio(enum wifi_action action) {
             }
         }
     }
+    /* Keep BAR decoding on only for an explicit successful handoff.
+       The loader still requires a separate trusted file selection. */
+    if (!error && action==WIFI_PREPARE) cmd|=2;
     pci_write16(b,s,f,4,cmd);
     if (pci_read16(b,s,f,4)!=cmd) error="PCI restore failed";
     if (error) kprintf("RTL8852BE  %s\n",error);
+    else if (action==WIFI_PREPARE) kprintf("Firmware packet memory ready, bus mastering off\n");
+    else if (action==WIFI_TUNE) kprintf("RF locked to channel %u, receive only, offline\n",matched);
     else if (action==WIFI_MATCH) kprintf("Baseband matched RF channel %u (20 MHz), offline\n",matched);
     else if (action==WIFI_BASEBAND) kprintf("Baseband resets released, PHY tables still required\n");
     else if (action==WIFI_CALIBRATE) kprintf("Receive RC codes A %u B %u, offline\n",paths[0].result,paths[1].result);
@@ -335,3 +513,6 @@ bool wifi_radio_test(void) {
     kfree(mem);
     return ok;
 }
+
+void wifi_radio(enum wifi_action action) { run_radio(action,0); }
+void wifi_tune(unsigned channel) { run_radio(WIFI_TUNE,channel); }

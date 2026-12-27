@@ -1,0 +1,93 @@
+/* AX PCIe station TX. Construct the host-owned descriptors separately
+   from the radio enable path. No device doorbells in the loopback test. */
+#include "wifi.h"
+#include "string.h"
+#include "heap.h"
+
+enum { TX_SLOTS=8, MAX_FRAME=2352 };
+typedef struct { u16 size,flags; u32 addr; } buffer;
+typedef struct {
+    u32 body[6],info[5];
+    u16 sequence[4];
+    buffer payload;
+} work;
+_Static_assert(sizeof(work)==60,"AX single-buffer TX work descriptor");
+typedef struct {
+    buffer ring[TX_SLOTS];
+    work wd[TX_SLOTS];
+    u8 bytes[TX_SLOTS][MAX_FRAME];
+    unsigned write,read,channel;
+} txqueue;
+
+/* The station supplies complete non-QoS frames with sequence numbers,
+   including any software encryption. Never enable a second encryption. */
+static bool submit(txqueue *q,u32 dma,const u8 *mac,u32 n) {
+    if (!mac || n<24 || n>MAX_FRAME || (mac[0]&7) || (mac[1]&3)==3 ||
+        ((mac[0]&8) && (mac[0]&128)) || (mac[22]&15) ||
+        !dma || dma>0xffffffffu-sizeof(*q)) return false;
+    bool data=mac[0]&8;
+    if (q->channel!=(data ? 0u:8u)) return false;
+    unsigned i=q->write,next=(i+1)%TX_SLOTS;
+    if (next==q->read) return false;
+    work *w=q->wd+i;
+    memset(w,0,sizeof *w);
+    memcpy(q->bytes[i],mac,n);
+    w->body[0]=(1u<<22)|(q->channel<<16)|(12<<11);
+    w->body[2]=n|((data ? 0u:0x12u)<<17);
+    w->body[3]=(mac[22]>>4)|(mac[23]<<4);
+    w->info[0]=1u<<30; /* fixed 1 Mbps, 2.4 GHz only */
+    w->info[4]=1u<<31;
+    w->sequence[0]=0x8000|i;
+    w->payload=(buffer){n,0x8001,dma+(u32)((u8 *)q->bytes[i]-(u8 *)q)};
+    q->ring[i]=(buffer){sizeof *w,0x4000,dma+(u32)((u8 *)w-(u8 *)q)};
+    __sync_synchronize();
+    q->write=next;
+    return true;
+}
+
+/* Software device side: resolve both DMA offsets independently, validate
+   ownership and deliver only the described payload to the simulated AP. */
+static bool deliver(txqueue *q,u32 dma,void (*sink)(const u8 *,u32)) {
+    unsigned i=q->read;
+    if (i==q->write) return false;
+    buffer bd=q->ring[i];
+    if (bd.size!=sizeof(work) || bd.flags!=0x4000 ||
+        bd.addr-dma!=(u32)((u8 *)&q->wd[i]-(u8 *)q)) return false;
+    work *w=&q->wd[i];
+    buffer b=w->payload;
+    if (w->sequence[0]!=(0x8000|i) || b.size<24 || b.size>MAX_FRAME ||
+        b.flags!=0x8001 || (w->body[2]&0x3fff)!=b.size ||
+        b.addr-dma!=(u32)(q->bytes[i]-(u8 *)q)) return false;
+    if (sink) sink(q->bytes[i],b.size);
+    memset(q->bytes[i],0,b.size);
+    q->read=(i+1)%TX_SLOTS;
+    return true;
+}
+
+void wifi_tx_loopback(const u8 *mac,u32 size,void (*sink)(const u8 *,u32)) {
+    if (!mac || !size) return;
+    static txqueue management={.channel=8},data;
+    txqueue *q=(mac[0]&8) ? &data:&management;
+    u32 dma=q==&data ? 0x100000:0x200000;
+    if (submit(q,dma,mac,size)) deliver(q,dma,sink);
+}
+
+bool wifi_tx_test(void) {
+    txqueue *q=kcalloc(sizeof *q);
+    if (!q) return false;
+    u8 frame[26]={0x40,[22]=0x30,[23]=0x12};
+    u32 base=0x100000;
+    bool ok=!submit(q,base,frame,sizeof frame);
+    q->channel=8;
+    ok=ok && !submit(q,base,frame,23) && !submit(q,0xfffffff0,frame,26);
+    for (int i=0;i<TX_SLOTS-1;i++) ok=ok && submit(q,base,frame,26);
+    ok=ok && !submit(q,base,frame,26) && q->wd[0].body[3]==0x123 &&
+        q->wd[0].body[2]==0x24001a;
+    q->wd[0].payload.addr++;
+    ok=ok && !deliver(q,base,0);
+    q->wd[0].payload.addr--;
+    for (int i=0;i<TX_SLOTS-1;i++) ok=ok && deliver(q,base,0);
+    ok=ok && submit(q,base,frame,26) && deliver(q,base,0) && !q->read && !q->write;
+    kfree(q);
+    return ok;
+}
