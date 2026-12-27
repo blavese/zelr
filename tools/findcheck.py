@@ -83,10 +83,21 @@ def main():
             time.sleep(1.5)
 
             w, h, px, shot = mon.screen("fn-before")
-            middle_quiet = spread(region(px, w, MIDDLE))
-            c.add("the middle of the dock is bare", middle_quiet <= 6, shot)
-            if middle_quiet > 6:
-                print("      %d colours where the bar used to be" % middle_quiet)
+            # Glass shows many colours even in an empty region. Check
+            # for sharp label edges and a real hit target independently.
+            x0,y0,x1,y1 = MIDDLE
+            edges = sum(abs(sum(px[j:j+3])-sum(px[j-3:j])) > 165
+                        for y in range(y0,y1)
+                        for j in range((y*w+x0)*3,(y*w+x1)*3,3))
+            c.add("the middle of the dock has no field label", edges == 0, shot)
+            old_area = (30, 465, 275, DOCK_Y-8)
+            before = region(px, w, old_area)
+            mon.click(w//2, DOCK_Y+DOCK_H//2)
+            mon.move_to(20,20)
+            time.sleep(1)
+            w,h,px,shot=mon.screen("fn-middle")
+            c.add("clicking the middle leaves the launcher closed",
+                  region(px,w,old_area)==before,shot)
 
             before_above = spread(region(px, w, ABOVE))
             PAGE = (200, 120, 900, 600)
@@ -152,6 +163,15 @@ def main():
                 if closed:
                     break
             c.add("escape puts it away", closed, shot)
+
+            # On the default dock the magnifier sits one 32 px button
+            # to the left of Bluetooth. Exercise the pointer path too.
+            mon.click(w-214, DOCK_Y+DOCK_H//2)
+            mon.move_to(20,20)
+            vm.type("connection", gap=0.18)
+            _, _, _, shot, hit = mon.wait_screen(
+                "fn-tray", lambda sw,sh,p: lit_pixels(p,sw,PAGE)>60,timeout=12)
+            c.add("the tray magnifier searches the current page",hit,shot)
         finally:
             vm.stop()
             try:
