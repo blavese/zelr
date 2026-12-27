@@ -16,6 +16,7 @@ def magnitude(samples, period):
 
 def check(generator, decoder, frame, pool, mode):
     subprocess.run([generator, str(pool), str(mode), frame], check=True)
+    assert frame.read_bytes()[1] >> 6 == (2 if mode & 2 else 3)
     pcm = subprocess.check_output([
         decoder, '-nostdin', '-loglevel', 'error', '-xerror', '-f', 'sbc',
         '-i', frame, '-f', 's16le', 'pipe:1'])
@@ -38,9 +39,9 @@ def main():
         subprocess.run(['zig', 'cc', '-O2', '-Iinclude', 'tools/sbcvector.c',
                         'kernel/sbc.c', '-o', generator], cwd=root, check=True)
         for pool in range(12, 33):
-            for mode in (0, 1):
+            for mode in range(4):
                 check(generator, decoder, Path(tmp)/'sample.sbc', pool, mode)
-    print('PASS 42 stereo SBC configurations, 160 frames each')
+    print('PASS 84 stereo SBC configurations, 160 frames each')
 
 
 if __name__ == '__main__':

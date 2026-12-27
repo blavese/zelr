@@ -76,7 +76,7 @@ static bool snd_start(void *buf, u32 bytes, u32 rate) {
 #define BT_FRAMES 16384
 static i16 wireless[BT_FRAMES*2];
 static u32 produced, consumed;
-static bool remote;
+static u32 remote; /* negotiated sample rate, zero for local sound */
 static bool  ready;
 static i16  *ring;
 static u32   ring_bytes;
@@ -129,13 +129,14 @@ static void copy_at(i16 *dst, const i16 *src, u32 frames) {
         sound_pair(dst + 2*i, src + 2*i, mix);
 }
 
-void sound_bt_route(bool enabled) {
-    if (remote==enabled) return;
+void sound_bt_route(u32 rate) {
+    if (rate && rate!=48000 && rate!=44100) return;
+    if (remote==rate) return;
     if (ready) memset(ring,0,ring_bytes);
-    if (!enabled) sound_set_volume(0); /* user unmutes local speakers */
+    if (!rate) sound_set_volume(0); /* user unmutes local speakers */
     produced=consumed=0;
     memset(wireless,0,sizeof wireless);
-    remote=enabled;
+    remote=rate;
 }
 
 void sound_bt_pull(i16 *frames) {
@@ -149,7 +150,7 @@ void sound_bt_pull(i16 *frames) {
 }
 
 bool sound_present(void)  { return remote || ready; }
-u32  sound_rate(void)     { return remote ? 48000 : snd_rate(); }
+u32  sound_rate(void)     { return remote ? remote : snd_rate(); }
 u32  sound_channels(void) { return remote ? 2 : snd_channels(); }
 
 const char *sound_describe(void) {

@@ -123,6 +123,12 @@ static bool send_frame(void *ctx,unsigned section,const u8 *packet,u32 n) {
 /* A stopped but owned queue is left alone too. Never enable other
    channels or try to recover a failed transfer by resetting the chip. */
 static unsigned claimed;
+static u64 loaded_bar;
+static pci_dev_t loaded_card;
+bool wifi_loaded(const pci_dev_t *d,u64 bar) {
+    return bar && loaded_bar==bar && d->bus==loaded_card.bus &&
+        d->slot==loaded_card.slot && d->func==loaded_card.func;
+}
 const char *wifi_submit(const u8 *image,u32 size,unsigned cut) {
     rtl_layout layout;
     if (!rtl_layout_for(image,size,cut,&layout) || !(image[30]&1))
@@ -182,6 +188,11 @@ const char *wifi_submit(const u8 *image,u32 size,unsigned cut) {
     pci_write16(b,s,f,4,cmd);
     if (pci_read16(b,s,f,4)!=cmd) return "PCI shutdown not confirmed";
     if (q.error) return q.error;
+    if (ok) {
+        loaded_card=card;
+        __sync_synchronize();
+        loaded_bar=addr;
+    }
     return ok ? "firmware initialized, RF offline" : "firmware startup not confirmed";
 }
 

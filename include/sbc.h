@@ -1,6 +1,6 @@
 #pragma once
 #include "types.h"
-typedef struct { i16 delay[2][40]; u8 pool; bool loudness; } sbc_state;
+typedef struct { i16 delay[2][40]; u8 pool; bool loudness,rate44; } sbc_state;
 static inline unsigned sbc_pool(const sbc_state *s) {
     return s->pool>=2 && s->pool<=32 ? s->pool : 32;
 }

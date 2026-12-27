@@ -103,7 +103,7 @@ static void cmd_help(void) {
             "  net             network status\n"
             "  dhcp            ask the network for an address\n"
             "  bt scan | list | info | name N | keyboard N | audio N | pair N | confirm CODE | cancel | disconnect\n"
-            "  wifi start | baseband | calibrate   experimental radio tests\n"
+            "  wifi start | baseband | match | calibrate | rx-test   experimental radio tests\n"
             "  wifi trims | load-trusted PATH   experimental RTL8852BE only\n"
             "  wifi wake | inspect PATH   RTL8852BE power and firmware checks\n"
             "  wifi [scan | join NETWORK [PASSWORD] | leave]   wireless networks\n"
@@ -386,6 +386,8 @@ static void wifi_list(void) {
 
 static void cmd_wifi(u32 argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],"start")) { wifi_radio(WIFI_START); return; }
+    if (argc==2 && !strcmp(argv[1],"match")) { wifi_radio(WIFI_MATCH); return; }
+    if (argc==2 && !strcmp(argv[1],"rx-test")) { wifi_rx_probe(); return; }
     if (argc==2 && !strcmp(argv[1],"baseband")) { wifi_radio(WIFI_BASEBAND); return; }
     if (argc==2 && !strcmp(argv[1],"calibrate")) { wifi_radio(WIFI_CALIBRATE); return; }
     if (argc==2 && !strcmp(argv[1],"trims")) { wifi_trim(); return; }

@@ -1,4 +1,4 @@
-/* A2DP 1.4.1 Annex B. 48 kHz stereo, four bands, 16 blocks.
+/* A2DP 1.4.1 Annex B. 44.1 or 48 kHz stereo, four bands, 16 blocks.
    Each frame holds 64 stereo samples and uses 8 + 2 * bitpool bytes. */
 #include "sbc.h"
 #include "string.h"
@@ -77,7 +77,7 @@ void sbc_frame(sbc_state *s,const i16 *stereo,u8 *out) {
     }
     distribute(scale,bits,sbc_pool(s),s->loudness);
     memset(out,0,sbc_bytes(s));
-    out[0]=0x9c; out[1]=s->loudness ? 0xf8:0xfa; out[2]=sbc_pool(s);
+    out[0]=0x9c; out[1]=(s->rate44 ? 0xb8:0xf8) | (s->loudness ? 0:2); out[2]=sbc_pool(s);
     for (int i=0;i<8;i++) out[4+i/2]|=scale[i]<<(i%2 ? 0:4);
     u8 crc=15;
     for (int i=1;i<8;i++) if (i!=3) {

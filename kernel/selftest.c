@@ -756,6 +756,7 @@ static void test_disk(void) {
 
 static void test_net(void) {
     ok("RTL8852BE cold MAC, crystal timeout and two-path RC rollback",wifi_radio_test());
+    ok("RTL8852BE receive queue ownership, wrap and stale cursor rejection",wifi_ring_test());
     ok("RTL8852BE channel 12 isolation, descriptor ownership and readiness",wifi_queue_test());
     ok("RTL8852BE PCI resume guards and power status preservation",wifi_power_test());
     ok("RTL8852BE staging rejects bad destinations, wrong cuts and partial writes",wifi_stage_test());

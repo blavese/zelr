@@ -141,6 +141,16 @@ def main():
         c.add("the controller delivered reports while that happened",
               after > before >= 0)
 
+        # Bluetooth boot keyboards share this report translator.
+        marks = vm.prompts()
+        start = len(vm.serial())
+        keys(mon, "echo ", settle=0.18)
+        for key in ("caps_lock", "a", "shift-b", "1", "caps_lock", "c", "ret"):
+            mon.send("sendkey " + key, settle=0.25)
+        c.add("Caps Lock reverses Shift for letters only",
+              vm.wait_prompt(marks + 1, timeout=30) and
+              "Ab1c" in vm.serial()[start:].splitlines())
+
         # --- and the mouse ----------------------------------------------------
         #
         # The desktop is what draws a pointer, so it has to be running before

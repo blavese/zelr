@@ -5,7 +5,7 @@
 
 int main(int argc,char **argv) {
     if (argc!=4 || !sbc_test()) return 1;
-    sbc_state s={.pool=atoi(argv[1]),.loudness=atoi(argv[2])};
+    sbc_state s={.pool=atoi(argv[1]),.loudness=atoi(argv[2])&1,.rate44=atoi(argv[2])&2};
     FILE *f=fopen(argv[3],"wb");
     if (!f) return 2;
     for (int j=0;j<160;j++) {

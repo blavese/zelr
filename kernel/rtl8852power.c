@@ -10,7 +10,7 @@
 
 enum { POWER=4, PAD=0x18, LDO=0x20, PLATFORM=0x88, GATE=0xcc,
        XTAL=0x270, WRITE=0x10370, READ=0x10378, STATUS=0x1174c,
-       BUSY=3<<24, DONE=1<<26, RF_MASK=0xfffff, SPAN=0x12000 };
+       BUSY=3<<24, DONE=1<<26, RF_MASK=0xfffff, SPAN=0x15000 };
 typedef struct {
     u32 rf[2][32];
     unsigned commands,stall;
@@ -183,6 +183,58 @@ static const char *calibrate(chip *c,saved_rf *r) {
     return 0;
 }
 
+/* Match the baseband to a stable 20 MHz channel already selected on
+   both synthesizers. Do not guess a regulatory plan or retune an LO. */
+static unsigned compensation(unsigned ch) {
+    if (ch>=1 && ch<=13)
+        return ch==1 ? 109 : ch<=6 ? 108 : ch<=10 ? 107 : 106;
+    if (ch>=36 && ch<=64 && !(ch%4))
+        return ch==36 ? 51 : ch<=56 ? 50:49;
+    if (ch>=100 && ch<=144 && !(ch%4))
+        return ch==100 ? 48 : ch<=124 ? 47:46;
+    if (ch>=149 && ch<=177 && ch%4==1) return ch==149 ? 46:45;
+    return 0;
+}
+static unsigned current_channel(chip *c) {
+    u32 a,b;
+    if (!fetch(c,0,24,&a) || !fetch(c,1,24,&b) || ((a^b)&0x31fff)) return 0;
+    unsigned ch=a&255;
+    if ((a&0x31f00)!=(ch<=13 ? 0x1c00u:0x11d00u)) return 0;
+    return compensation(ch) ? ch:0;
+}
+static const char *match_channel(chip *c,unsigned *matched) {
+    if ((get(c,POWER)&0x30300)!=0x30000 || (get(c,0)&0x3c100)!=0x30100 ||
+        (get(c,0x1e0)&255) || (get(c,0x101c)&0x7f0f03))
+        return "requires idle released baseband";
+    unsigned ch=current_channel(c);
+    if (!ch) return "RF paths disagree or unsupported band or width";
+    const unsigned regs[]={0x14738,0x14aa4,0x149c0};
+    const u32 mask[]={1<<17,1<<17,127};
+    u32 band=ch<=13 ? 1<<17:0;
+    u32 value[]={band,band,compensation(ch)},old[3];
+    for (unsigned i=0;i<3;i++) {
+        old[i]=get(c,regs[i]);
+        if (old[i]==~0u) return "channel registers unavailable";
+    }
+    unsigned count=0;
+    while (count<3) {
+        unsigned i=count;
+        if (!change(c,regs[i],mask[i],value[i])) break;
+        count++;
+        if ((get(c,regs[i])&mask[i])!=value[i]) goto undo;
+    }
+    if (count==3 && current_channel(c)==ch) {
+        *matched=ch;
+        return 0;
+    }
+undo:
+    while (count) {
+        unsigned i=--count;
+        change(c,regs[i],mask[i],old[i]&mask[i]);
+    }
+    return "channel unstable, power cycle required";
+}
+
 /* With decoding disabled, size the low BAR before reaching into the
    extended PHY window. Preserve both address and command on exit. */
 void wifi_radio(enum wifi_action action) {
@@ -203,6 +255,7 @@ void wifi_radio(enum wifi_action action) {
     }
     const char *error="BAR2 unavailable";
     saved_rf paths[2]={0};
+    unsigned matched=0;
     u32 size=action==WIFI_START ? 4096 : SPAN;
     pci_write16(b,s,f,4,cmd&~2);
     if (pci_read16(b,s,f,4)==(cmd&~2)) {
@@ -221,6 +274,7 @@ void wifi_radio(enum wifi_action action) {
                 if (cut==2 || cut==3) {
                     if (action==WIFI_START) error=cold(&c);
                     if (action==WIFI_BASEBAND) error=baseband(&c);
+                    if (action==WIFI_MATCH) error=match_channel(&c,&matched);
                     if (action==WIFI_CALIBRATE) error=calibrate(&c,paths);
                 }
             }
@@ -229,6 +283,7 @@ void wifi_radio(enum wifi_action action) {
     pci_write16(b,s,f,4,cmd);
     if (pci_read16(b,s,f,4)!=cmd) error="PCI restore failed";
     if (error) kprintf("RTL8852BE  %s\n",error);
+    else if (action==WIFI_MATCH) kprintf("Baseband matched RF channel %u (20 MHz), offline\n",matched);
     else if (action==WIFI_BASEBAND) kprintf("Baseband resets released, PHY tables still required\n");
     else if (action==WIFI_CALIBRATE) kprintf("Receive RC codes A %u B %u, offline\n",paths[0].result,paths[1].result);
     else kprintf("MAC power sequence complete, firmware and baseband still required\n");
@@ -252,6 +307,16 @@ bool wifi_radio_test(void) {
     }
     ok=ok && !calibrate(&c,r) && m.rf[0][27]==12 && m.rf[1][27]==13 &&
         m.rf[0][5]==7 && m.rf[1][0]==0x10001;
+    unsigned matched=0;
+    m.rf[0][24]=0x1c06;
+    m.rf[1][24]=0x1c01;
+    ok=ok && match_channel(&c,&matched) && !get(&c,0x149c0);
+    m.rf[1][24]=0x1c06;
+    ok=ok && !match_channel(&c,&matched) && matched==6 &&
+        get(&c,0x149c0)==108 && get(&c,0x14738)==(1<<17);
+    m.rf[0][24]=m.rf[1][24]=0x11d24;
+    ok=ok && !match_channel(&c,&matched) && matched==36 &&
+        get(&c,0x149c0)==51 && !get(&c,0x14aa4);
     m.timeout=true;
     m.rf[1][28]=0;
     m.rf[0][27]=6;

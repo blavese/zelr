@@ -55,7 +55,7 @@ static void transition(session *s,int state) {
     s->deadline=timer_ticks()+10ull*timer_hz();
 }
 static void stop_output(session *s) {
-    if (!s->test && (s->state==PLAY || s->state==PAUSED)) sound_bt_route(false);
+    if (!s->test && (s->state==PLAY || s->state==PAUSED)) sound_bt_route(0);
     if (!s->test && s->state==KEYS_READY) usb_bt_keys(0);
 }
 static void abort_link(session *s) {
@@ -127,6 +127,7 @@ static void connect(session *s,int i) {
 }
 static void command(session *s,int state,u8 code) {
     u8 b[]={0,code,s->sink,4,1,0,7,6,0,0,0x12,0x1a,32,32};
+    b[10]=s->encoder.rate44 ? 0x22:0x12;
     b[11]=s->encoder.loudness ? 0x19:0x1a;
     b[12]=b[13]=sbc_pool(&s->encoder);
     s->label=(s->label+1)&15;
@@ -259,7 +260,7 @@ static void next_sink(session *s) {
 /* Single-packet requests from the sink have their own transaction labels.
    Keep the audio route reserved during suspend. */
 static void sink_request(session *s,const u8 *p,unsigned n) {
-    u8 reply[12]={p[0]|2,p[1],1,0,7,6,0,0,0x12,0x1b,12,32};
+    u8 reply[12]={p[0]|2,p[1],1,0,7,6,0,0,0x32,0x1b,12,32};
     unsigned bytes=2;
     bool active=s->state==PLAY || s->state==PAUSED;
     if (p[1]==1 && n==2) {
@@ -276,6 +277,7 @@ static void sink_request(session *s,const u8 *p,unsigned n) {
             reply[2]=n!=3 ? 0x11 : p[2]!=4 ? 0x12 : 0x31;
             bytes=3;
         } else {
+            reply[8]=s->encoder.rate44 ? 0x22:0x12;
             reply[9]=s->encoder.loudness ? 0x19:0x1a;
             reply[10]=reply[11]=sbc_pool(&s->encoder);
             bytes=sizeof reply;
@@ -353,8 +355,9 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
         for (unsigned j=2;j+2<=n;) {
             if (p[j+1]>n-j-2) break;
             if (p[j]==7 && p[j+1]>=6 && p[j+2]==0 && p[j+3]==0 &&
-                (p[j+4]&0x12)==0x12 && (p[j+5]&0x18)==0x18 && (p[j+5]&3) &&
+                (p[j+4]&0x30) && (p[j+4]&2) && (p[j+5]&0x18)==0x18 && (p[j+5]&3) &&
                 p[j+6]>=2 && p[j+6]<=32 && p[j+7]>=12 && p[j+7]>=p[j+6]) {
+                s->encoder.rate44=!(p[j+4]&0x10);
                 s->encoder.pool=p[j+7]<32 ? p[j+7]:32;
                 s->encoder.loudness=!(p[j+5]&2);
                 command(s,SET,3);
@@ -368,7 +371,7 @@ static void avdtp(session *s,const u8 *p,unsigned n) {
     else if (s->state==START && p[1]==7) {
         if (s->ch[1].mtu<13+sbc_bytes(&s->encoder)) { abort_link(s); return; }
         transition(s,PLAY); s->epoch=timer_ticks();
-        if (!s->test) sound_bt_route(true);
+        if (!s->test) sound_bt_route(s->encoder.rate44 ? 44100:48000);
     }
 }
 
@@ -499,8 +502,9 @@ static void stream(session *s) {
     if (!per) { abort_link(s); return; }
     if (per>15) per=15; /* RTP frame count is a four-bit field. */
     u64 elapsed=timer_ticks()-s->epoch;
-    u32 due=(u32)(elapsed*48000/timer_hz())-(s->timestamp-s->epoch_sample);
-    if (due>48000) { s->epoch=timer_ticks(); s->epoch_sample=s->timestamp; return; }
+    unsigned rate=s->encoder.rate44 ? 44100:48000;
+    u32 due=(u32)(elapsed*rate/timer_hz())-(s->timestamp-s->epoch_sample);
+    if (due>rate) { s->epoch=timer_ticks(); s->epoch_sample=s->timestamp; return; }
     for (int j=0;j<16 && due>=64 && s->credits;j++) {
         unsigned count=due/64;
         if (count>per) count=per;
@@ -678,14 +682,14 @@ bool profile_test(void) {
     if (s.sink!=8 || s.label!=0) return false;
     avdtp(&s,reject,sizeof reject);
     if (s.sink!=12 || s.state!=CAPS) return false;
-    const u8 low[]={0x12,2,1,0,7,6,0,0,0x12,0x19,2,21};
+    const u8 low[]={0x12,2,1,0,7,6,0,0,0x22,0x19,2,21};
     avdtp(&s,low,sizeof low);
     if (s.state!=SET || !s.encoder.loudness || sbc_bytes(&s.encoder)!=50) return false;
     const u8 *config=s.tx[(s.in-1)%QUEUE].data;
-    if (config[19]!=0x19 || config[20]!=21 || config[21]!=21) return false;
+    if (config[18]!=0x22 || config[19]!=0x19 || config[20]!=21 || config[21]!=21) return false;
     u8 short_packet[122]={0};
     media_packet(&s,short_packet,2);
-    if (get(short_packet+4)!=113 || short_packet[22]!=0xf8 || short_packet[23]!=21 ||
+    if (get(short_packet+4)!=113 || short_packet[22]!=0xb8 || short_packet[23]!=21 ||
         short_packet[71]!=0x9c || short_packet[121]) return false;
     s=(session){.test=true,.role=AUDIO,.mtu=1024,.handle=1};
     connect(&s,0); test_open(&s,0);

@@ -75,3 +75,6 @@ bool kbd_shift(void);
  * the scheduler runs it halts as it always did. */
 void input_wait(u32 timeout_ms);
 void input_wake(void);
+
+bool keyboard_caps(void);
+void keyboard_toggle_caps(void);

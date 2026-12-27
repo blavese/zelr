@@ -3,6 +3,12 @@
    Do not feed reports, split DMA buffers or partial aggregates to WLAN. */
 #include "wifi.h"
 #include "wlan.h"
+#include "pci.h"
+#include "heap.h"
+#include "paging.h"
+#include "printf.h"
+#include "timer.h"
+#include "string.h"
 
 static u32 little(const u8 *p) {
     return p[0] | (p[1]<<8) | (p[2]<<16) | ((u32)p[3]<<24);
@@ -50,4 +56,162 @@ bool wifi_rx_test(void) {
     packet[17]=0;
     packet[0]=49;
     return !unpack(packet,sizeof packet,&n);
+}
+
+/* RXQ only, one bounded session after the trusted firmware handoff.
+   Keep all TX channels, write pointers and the report queue stopped.
+   A diagnostic must never inject another device's frames into wlan_rx. */
+enum { SLOTS=128, PAGE_BYTES=4096, CONFIG=0x1000/4, STOP=0x1010/4,
+       BUSY=0x101c/4, COUNT=0x1020/4, INDEX=0x1050/4,
+       HIGH=0x10f4/4, BASE=0x1100/4, BLOCKED=0xf0f03,
+       RX_ENABLE=1<<13, RX_PACKET_SEPARATE=1<<18, RX_TRUNC=16 };
+typedef struct { u16 capacity,options; u32 address; } rxbd;
+_Static_assert(sizeof(rxbd)==8,"AX RX descriptor");
+typedef struct {
+    rxbd ring[SLOTS];
+    u8 pad[PAGE_BYTES-SLOTS*sizeof(rxbd)];
+    u8 page[SLOTS][PAGE_BYTES];
+} rxmem;
+typedef struct {
+    volatile u32 *reg;
+    rxmem *mem;
+    unsigned next,received,frames,beacons;
+} receiver;
+
+static bool idle(receiver *r) {
+    volatile u32 *m=r->reg;
+    return (m[STOP]&(BLOCKED|(1<<20)))==BLOCKED && !(m[BUSY]&0x7f0f03) &&
+        !(m[CONFIG]&(RX_ENABLE|8)) && !m[HIGH] && !m[INDEX] &&
+        !m[BASE] && !m[BASE+1] && (m[0x1e0/4]&0xe1)==0xe0;
+}
+static bool prepare(receiver *r) {
+    if (!idle(r)) return false;
+    for (unsigned i=0;i<SLOTS;i++)
+        r->mem->ring[i]=(rxbd){PAGE_BYTES,0,(u32)(u64)r->mem->page[i]};
+    __sync_synchronize();
+    volatile u32 *m=r->reg;
+    m[CONFIG]=(m[CONFIG]&~RX_PACKET_SEPARATE)|RX_TRUNC;
+    *(volatile u16 *)&m[COUNT]=SLOTS;
+    m[BASE+1]=0;
+    m[BASE]=(u32)(u64)r->mem;
+    return m[BASE]==(u32)(u64)r->mem && !m[BASE+1] &&
+        (m[COUNT]&65535)==SLOTS && !m[INDEX] &&
+        (m[CONFIG]&(RX_PACKET_SEPARATE|RX_TRUNC|RX_ENABLE))==RX_TRUNC;
+}
+static bool consume(receiver *r) {
+    u32 cursors=r->reg[INDEX];
+    unsigned head=(cursors>>16)&0xfff;
+    if (head>=SLOTS || (cursors&0xfff)!=r->next) return false;
+    __sync_synchronize();
+    while (r->next!=head) {
+        u8 *page=r->mem->page[r->next];
+        u32 n;
+        const u8 *mac=unpack(page,PAGE_BYTES,&n);
+        if (mac) {
+            r->frames++;
+            if (mac[0]==0x80 && n>=36) r->beacons++;
+        }
+        r->received++;
+        memset(page,0,PAGE_BYTES);
+        r->next=(r->next+1)%SLOTS;
+    }
+    __sync_synchronize();
+    *(volatile u16 *)&r->reg[INDEX]=r->next;
+    return true;
+}
+
+static unsigned pinned;
+bool wifi_loaded(const pci_dev_t *d,u64 bar);
+static const char *listen_rx(receiver *r) {
+    pci_dev_t d;
+    if (!pci_find(0x10ec,0xb852,&d)) return "no RTL8852BE";
+    u8 b=d.bus,s=d.slot,f=d.func;
+    u16 pm=pci_find_cap(&d,1),cmd=pci_read16(b,s,f,4);
+    if ((cmd&6)!=2 || pm>0xf8 || (pm && (pci_read16(b,s,f,pm+4)&3)))
+        return "requires idle PCI D0 with memory decoding";
+    u32 low=pci_read32(b,s,f,0x18);
+    u64 addr=low&~15u;
+    if ((low&7)==4) addr|=(u64)pci_read32(b,s,f,0x1c)<<32;
+    else if (low&7) return "invalid BAR2";
+    if (!wifi_loaded(&d,addr)) return "requires successful trusted firmware load";
+    r->reg=paging_map_device(addr,8192);
+    if (!r->reg || !idle(r)) return "RXQ unavailable or DMA not isolated";
+    if (__sync_lock_test_and_set(&pinned,1)) return "RXQ already used this boot";
+    void *pool=kmalloc(sizeof(rxmem)+4095);
+    u64 base=((u64)pool+4095)&~4095ull;
+    bool safe=pool && base<=0x100000000ull-sizeof(rxmem);
+    for (u64 p=base;safe && p<base+sizeof(rxmem);p+=4096)
+        safe=virt_to_phys(p)==p;
+    if (!safe || pci_read16(b,s,f,4)!=cmd || !idle(r)) {
+        if (pool) kfree(pool);
+        __sync_lock_release(&pinned);
+        return "RX mapping or ownership failed";
+    }
+    r->mem=(rxmem *)base;
+    memset(r->mem,0,sizeof(rxmem));
+    volatile u32 *m=r->reg;
+    u32 config=m[CONFIG],stop=m[STOP];
+    /* Never free memory once a DMA address has been published. */
+    if (!prepare(r) || m[STOP]!=stop || pci_read16(b,s,f,4)!=cmd)
+        return "RXQ preparation failed";
+    u32 active=(config&~RX_PACKET_SEPARATE)|RX_TRUNC|RX_ENABLE;
+    m[CONFIG]=active;
+    bool ok=m[CONFIG]==active && m[STOP]==stop;
+    if (ok) {
+        pci_write16(b,s,f,4,cmd|4);
+        ok=pci_read16(b,s,f,4)==(cmd|4);
+    }
+    if (ok) {
+        m[STOP]=stop&~1u;
+        spin_deadline_t end;
+        spin_deadline_start(&end,250);
+        do {
+            ok=m[STOP]==(stop&~1u) && m[CONFIG]==active && consume(r);
+        } while (ok && r->received<512 && !spin_deadline_passed(&end));
+    }
+    m[STOP]=stop;
+    spin_deadline_t end;
+    spin_deadline_start(&end,100);
+    while (m[BUSY]&0x7f0f03)
+        if (spin_deadline_passed(&end)) { ok=false; break; }
+    pci_write16(b,s,f,4,cmd);
+    if (pci_read16(b,s,f,4)!=cmd || m[STOP]!=stop || (m[BUSY]&0x7f0f03))
+        return "RX shutdown unconfirmed, power cycle required";
+    m[CONFIG]=config;
+    memset(r->mem->page,0,sizeof r->mem->page);
+    return ok && m[CONFIG]==config ? 0:"RX session failed";
+}
+void wifi_rx_probe(void) {
+    receiver r={0};
+    const char *why=listen_rx(&r);
+    if (why) kprintf("RTL8852BE  %s\n",why);
+    else kprintf("RXQ %u completions, %u frames, %u beacons. Offline.\n",
+                 r.received,r.frames,r.beacons);
+}
+
+bool wifi_ring_test(void) {
+    u32 regs[0x1110/4]={0};
+    receiver r={.reg=regs,.mem=kcalloc(sizeof(rxmem))};
+    if (!r.mem) return false;
+    regs[STOP]=BLOCKED;
+    bool ok=!prepare(&r);
+    regs[0x1e0/4]=0xe0;
+    regs[BUSY]=1;
+    ok=ok && !prepare(&r);
+    regs[BUSY]=0;
+    regs[COUNT]=0x87650000;
+    ok=ok && prepare(&r) && regs[COUNT]==0x87650080 &&
+       r.mem->ring[127].address==(u32)(u64)r.mem->page[127];
+    r.next=127;
+    regs[INDEX]=(1<<16)|127;
+    u8 *page=r.mem->page[127];
+    page[0]=56; page[1]=0xc0; page[4]=36; page[20]=0x80;
+    ok=ok && consume(&r) && !page[20] && r.received==2 && r.frames==1 &&
+        r.beacons==1 && regs[INDEX]==0x10001 && consume(&r) && r.received==2;
+    regs[INDEX]=(SLOTS<<16)|1;
+    ok=ok && !consume(&r);
+    regs[INDEX]=2;
+    ok=ok && !consume(&r);
+    kfree(r.mem);
+    return ok;
 }

@@ -173,6 +173,9 @@ static void on_irq(registers_t *r) {
     ps2_poll();
 }
 
+bool keyboard_caps(void) { return caps; }
+void keyboard_toggle_caps(void) { caps=!caps; }
+
 void keyboard_init(void) {
     register_interrupt_handler(33, on_irq);
     pic_unmask(1);

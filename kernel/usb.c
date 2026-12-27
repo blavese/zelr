@@ -240,7 +240,9 @@ static void on_keyboard(device_t *d, u32 len) {
             if (d->last[j] == usage) { was_held = true; break; }
         if (was_held) continue;
 
-        int key = translate(usage, shift);
+        if (usage==0x39) { keyboard_toggle_caps(); continue; }
+        bool letter=usage>=4 && usage<=29;
+        int key = translate(usage, shift != (letter && keyboard_caps()));
         if (!key) continue;
         /* Control folds a letter to the character it names, the same way the
            PS/2 driver does it, because that is what a program comparing a

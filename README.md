@@ -548,7 +548,9 @@ is supported. Examples below assume the first result.
   with no display, `bt confirm audio-only` explicitly allows an encrypted
   audio link without identity verification. This can send your audio to
   an impostor. Use it only if you trust the device and surroundings.
-  It never permits keyboard input. Playback uses 48 kHz stereo SBC.
+  It never permits keyboard input. Playback prefers 48 kHz stereo SBC and
+  negotiates 44.1 kHz when the headphones only offer that rate. The sound
+  device reports the negotiated rate to applications.
   Zelr negotiates SNR or loudness allocation with a bitpool of 12 to 32.
   It skips lower maxima to preserve stereo channel separation.
   The driver checks other advertised sinks if one rejects the format.
@@ -566,6 +568,8 @@ is supported. Examples below assume the first result.
 - `bt pair 1` opens a link only. When two devices show comparison codes,
   enter `bt confirm NNNNNN` only if the six digits agree. Use `bt cancel`
   at the confirmation prompt to decline.
+- Caps Lock applies to letters on USB and Bluetooth boot keyboards.
+  Shift reverses the case while pressed.
 - A keyboard can open its input channel while control configuration is
   still pending. Both channels must be ready before boot protocol starts.
 - If a keyboard sends Virtual Cable Unplug on its control channel,
@@ -577,7 +581,7 @@ is supported. Examples below assume the first result.
 Synthetic tests cover HCI events, channel setup, keyboard reports,
 stereo packet framing and encoder arithmetic. The optional host test
 `python tools/sbcinterop.py /path/to/ffmpeg` checks decoded channel
-separation across all 42 configurations using an existing local decoder.
+separation across all 84 configurations using an existing local decoder.
 The decoder is not part of Zelr. Real devices remain
 unverified. Persistent bonds, LE, headset microphones and volume remote
 control remain unsupported.
@@ -647,12 +651,16 @@ sequence can leave the chip partially powered. Power off before retrying.
   interface and selects PHY register timing. It requires an idle powered
   MAC with the firmware processor stopped. It does not program board
   parameters, select a channel or set transmit power.
+- `wifi match` matches the baseband band selection and clock compensation
+  to an existing 20 MHz RF channel. Both paths must agree on a supported
+  2.4 or 5 GHz channel. This does not tune a synthesizer, scan or grant
+  permission to transmit.
 - `wifi calibrate` is a separate receive RC experiment requiring an
   already released baseband, idle firmware and responsive RF paths.
   The early power sequence alone cannot satisfy these requirements.
   It saves both paths, triggers a measurement on each and tries to
   restore the previous codes if either fails. This does not perform
-  transmitter calibration or enable association. All three temporarily
+  transmitter calibration or enable association. All four temporarily
   disable PCI memory decoding to check BAR2 size and refuse active bus
   mastering. Use a dedicated test system with no active Bluetooth session.
 
@@ -672,11 +680,20 @@ sequence can leave the chip partially powered. Power off before retrying.
   After claiming the queue it retains the DMA buffers until reboot, even
   on failure. The firmware queue alone cannot connect to an access point.
 
+- `wifi rx-test` opens the hardware receive queue once per boot after a
+  successful trusted firmware load on the same idle PCI function. It
+  enables bus mastering with transmit and report queues stopped. It counts
+  completions, valid frames and beacons for about 250 ms or until a batch
+  brings the count to 512 or more. It never forwards captured traffic to
+  the connected network. DMA pages stay reserved until reboot. A timeout
+  or failed shutdown may require powering off. This test cannot confirm
+  association or replace a board-specific RF configuration.
+
 The AX receive decoder validates completed single-buffer PCIe packets
 and passes raw frames to the station. Kernel tests drive simulated access
 point replies through both the descriptor boundary and station logic.
-Live receive ring ownership, data transmit queues, channel tables and
-physical association are still missing. No simulated network is advertised
+Continuous reception, data transmit queues, packet buffer initialization,
+RF tuning and physical association are still missing. No simulated network is advertised
 as a real interface.
 
 Hardware references include the [firmware processor](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/mac.c.html),
