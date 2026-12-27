@@ -4,6 +4,7 @@
  * page's canvas (jscanvas.h), which draws and measures text in the same
  * faces the page's own words are in. */
 #include "facetext.h"
+#include "webtype.h"
 
 /* --- picking a face ------------------------------------------------------
  *
@@ -43,10 +44,16 @@ static inline int tface_h(int which) { return tface_of(which)->size; }
 static inline int tface_wn(const char *s, int n, int which) {
     const face_t *f = tface_of(which);
     int w = 0;
-    for (int i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < FACE_FIRST || c > FACE_LAST) c = ' ';
-        w += f->glyphs[c - FACE_FIRST].advance;
+    for (int i = 0; i < n;) {
+        unsigned cp = (u8)s[i];
+        if (cp < 128) {
+            if (cp < FACE_FIRST || cp > FACE_LAST) cp = ' ';
+            w += f->glyphs[cp-FACE_FIRST].advance;
+            i++;
+        } else {
+            i += wt_next(s+i, n-i, &cp);
+            w += wt_advance(f, cp);
+        }
     }
     return w;
 }

@@ -598,9 +598,8 @@ static inline void dp_pop_to_name(dparse *z, const char *name, int len) {
     }
 }
 
-/* Text, with entities and utf-8 turned into something this machine can
-   draw. Undecoded for a script or a style sheet, where an ampersand is an
-   operator rather than the start of an entity. */
+/* Preserve UTF-8 and expand character references in text and attributes.
+   Raw script and style elements keep their literal ampersands. */
 static inline int dp_text(dparse *z, const char *p, int len, int decode) {
     ddoc *d = z->d;
     int at = d->used;
@@ -608,7 +607,7 @@ static inline int dp_text(dparse *z, const char *p, int len, int decode) {
         if (!decode) { dom_put(d, p[i]); i++; continue; }
         char out[8];
         int used = 1;
-        int n = html_char(p + i, len - i, &used, out);
+        int n = html_read_char(p + i, len - i, &used, out, 1);
         for (int k = 0; k < n; k++) dom_put(d, out[k]);
         i += used;
     }

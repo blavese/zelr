@@ -150,6 +150,18 @@ static const litem *word(const char *w) {
 
 int main(void) {
     puts("where things end up\n");
+    {
+        lay("<html class=dark><style>.dark{background:#101530;color:rgb(242 246 250/var(--alpha,1))}"
+            "main{width:160px;text-wrap:balance;text-align:center;font-size:16px;font-family:monospace}"
+            "aside{color:#bb3366;text-wrap:nowrap;width:80px}</style>"
+            "<body><main>aaaaa bbbbb ccccc ddddd</main><aside>unbroken content</aside></body></html>",600);
+        const litem *a=word("aaaaa"), *b=word("bbbbb"), *c=word("ccccc"), *d=word("ddddd");
+        ok("body inherits light text on a dark root",a && a->color==0xf2f6fa && page.canvas==0x101530);
+        ok("balanced headings keep their full alignment width",a && b && c && d && a->y==b->y &&
+           b->y<c->y && c->y==d->y && a->x==c->x && a->x>12);
+        a=word("unbroken"); b=word("content");
+        ok("a local colour and text-wrap nowrap override inheritance",a && b && a->color==0xbb3366 && a->y==b->y);
+    }
 
     {
         lay("<style>.tile{background-image:url(/photo.webp);background-size:cover}</style>"
@@ -173,7 +185,7 @@ int main(void) {
         ok("real overlays stay visible", image_of(by_id("a")) && image_of(by_id("b")));
         nfake = 0;
         lay("<p>cafe\xcc\x81 \xef\xbc\xa1\xef\xbc\xa2</p>", 600);
-        ok("combining accents keep the base letter and fullwidth Latin stays readable", word("cafe") && word("AB"));
+        ok("combining accents keep the base letter and fullwidth Latin stays readable", word("caf\xc3\xa9") && word("AB"));
     }
 
     {
@@ -222,10 +234,7 @@ int main(void) {
 
     /* --- text a script put in --------------------------------------------
      *
-     * textContent puts a script's text in the tree as it was given, so the
-     * layout meets what the parser never lets through: UTF-8 past ASCII.
-     * Folded as the parser folds a page's own text, or each curly
-     * apostrophe, dash and accented letter is a gap. */
+     * Script text and markup share the same rendering path. */
     {
         lay("<body><p id=s>x</p><pre id=p>x</pre></body>", 600);
         static const char said[] = "you\xe2\x80\x99ll \xe2\x80\x9cquote\xe2\x80\x9d caf\xc3\xa9 dash\xe2\x80\xa6"
@@ -234,10 +243,11 @@ int main(void) {
         dom_set_text(&doc, by_id("s"), said, (int)sizeof(said) - 1);
         dom_set_text(&doc, by_id("p"), pre, (int)sizeof(pre) - 1);
         lay_again(600);
-        ok("a script's curly apostrophe is drawn as one the face has", word("you'll") != 0);
-        ok("and its quotes, accents and ellipsis", word("\"quote\"") && word("cafe") && word("dash..."));
+        ok("a script's curly apostrophe is drawn as one the face has", word("you\xe2\x80\x99ll") != 0);
+        ok("and its quotes, accents and ellipsis", word("\xe2\x80\x9cquote\xe2\x80\x9d") &&
+           word("caf\xc3\xa9") && word("dash\xe2\x80\xa6"));
         ok("and an emoji is left out, keeping the word after it", word("smile") != 0);
-        ok("and the same in preformatted text", word("a--b") != 0);
+        ok("and the same in preformatted text", word("a\xe2\x80\x94" "b") != 0);
     }
 
     /* --- a row -------------------------------------------------------------
@@ -802,9 +812,53 @@ int main(void) {
         int t = by_id("t");
         int c = t >= 0 ? doc.nodes[t].first : -1;
         const char *s = c >= 0 && doc.nodes[c].text >= 0 ? doc.arena + doc.nodes[c].text : "";
-        ok("pictures and the marks that join them are left out of the text, other letters are not",
-           s[0] == 'a' && s[1] == 'b' && s[2] == 'c' && s[3] == 'd' && s[4] == 'e' && s[5] == '?'
-           && s[6] == 0);
+        ok("symbols stay in the DOM even when the face lacks the glyph",
+           w_same(s,"a\xf0\x9f\x98\x80" "b\xe2\x98\x95\xef\xb8\x8f" "c\xe2\x80\x8d" "d\xf0\x9f\x98\x80" "e\xe4\xb8\x80")
+           && word("abcde?"));
+        lay("<body><em>caf&eacute;</em> <b>&#x1d589;&#x1d586;&#x1d591;</b> <span>cost&nbsp;&euro;</span></body>",500);
+        const litem *coffee = word("caf\xc3\xa9");
+        ok("italic accents use one advance and decorative letters have readable alternatives",
+           coffee && coffee->italic && coffee->w == tface_w("cafe",coffee->face) &&
+           word("dal") && word("cost\xc2\xa0\xe2\x82\xac"));
+        int greek = 0, empty = 0;
+        for (unsigned cp = 0x386; cp <= 0x3ce; cp++) {
+            if (!wt_greek_width(cp)) continue;
+            const u8 *pixels;
+            const face_glyph *g = wt_glyph(tface_of(face_pick(16,0,0)),cp,&pixels);
+            int ink = 0;
+            for (int i=0;i<g->w*g->h;i++) if (pixels[i]) ink++;
+            if (!ink) empty++;
+            greek++;
+        }
+        okn("modern Greek letters and accents all have ink",greek == 69 && empty == 0,greek);
+        int painted = 1;
+        for (int face = 0; face < TFACE_SIZES; face++) {
+            const face_t *f = tface_of(face);
+            for (int j = 0; j < WT_LETTERS; j++) {
+                const u8 *pixels;
+                const face_glyph *g = wt_glyph(f,wt_letters[j].cp,&pixels);
+                if (!g || g->advance != wt_advance(f,wt_letters[j].base)) { painted = 0; break; }
+                if (wt_letters[j].cp == 0xe9) {
+                    int ink = 0;
+                    for (int i = 0; i < g->w*(g->top-(f->size+1)/2); i++) if (pixels[i]) ink++;
+                    if (!ink) painted = 0;
+                }
+            }
+        }
+        ok("accent strokes appear above the base letter at every size and weight",painted);
+        lay("<style>p{width:22px;overflow-wrap:anywhere;font-size:18px}</style>"
+            "<p>&eacute;&eacute;&eacute;&eacute;&eacute;&eacute;</p>",130);
+        int letters = 0, runs = 0;
+        for (int k=0;k<page.nitems;k++) if (page.items[k].kind == LK_TEXT && page.items[k].at >= 0) {
+            const char *part = page.text + page.items[k].at;
+            runs++;
+            for (int j=0;part[j];) {
+                unsigned cp;
+                j+=wt_next(part+j,w_len(part+j),&cp);
+                letters += cp == 0xe9 ? 1 : -50;
+            }
+        }
+        ok("line breaks never split a multibyte letter",letters == 6 && runs >= 3);
     }
 
     /* --- a flex item's width is where it starts --------------------------------

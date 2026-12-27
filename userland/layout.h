@@ -84,7 +84,7 @@ typedef struct {
     unsigned short zc;            /* its stacking context, in zctx (lay_z_enter) */
     unsigned char zl;             /* and its layer there: ZL_BG, ZL_FLOW or ZL_POS */
     signed char ls;               /* LK_TEXT: letter-spacing, pixels after each letter */
-    unsigned char bgt;            /* LK_BOX: how see-through bg is, 0 not at all (cstyle.bg_a) */
+    union { unsigned char bgt, italic; }; /* LK_BOX background transparency or LK_TEXT slant */
 } litem;
 
 /* A stacking context: a positioned box with a z-index (or an item of a row
@@ -695,30 +695,18 @@ static inline int lay_space(char c) {
 
 static unsigned lay_utf8(const char **p);
 
-/* Text past ASCII, as the face can draw it: each character folded to the
- * ASCII it stands for (html.h, html_fold_cp: a curly apostrophe to ', a
- * dash to --, é to e, an emoji to nothing), as the parser folds what a page
- * is written with. Text a script puts in reaches the tree as it was given --
- * the script reading it back must get what it wrote -- and was measured and
- * drawn as it was, so every curly apostrophe, dash and accented letter on a
- * page drawn by React or Vue came out as a gap (Imgur's "you'll"). The
- * length of what was written to out; 0 when s is all ASCII and was left. */
+/* Fold only in the display copy. The page keeps its original Unicode.
+   A long run or an expansion that exceeds the scratch space stays intact. */
 static inline int lay_fold(const char *s, int n, char *out, int cap) {
-    int wide = 0;
-    for (int i = 0; i < n; i++) if ((unsigned char)s[i] >= 0x80) { wide = 1; break; }
-    if (!wide) return 0;
-    int w = 0;
-    for (int i = 0; i < n && w < cap - 8; ) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < 0x80) { out[w++] = (char)c; i++; continue; }
-        const char *p = s + i;
-        unsigned cp = lay_utf8(&p);
-        i = (int)(p - s);
-        char tmp[8];
-        int k = html_fold_cp(cp, tmp);
-        for (int m = 0; m < k; m++) out[w++] = tmp[m];
+    int extra = 0, wide = 0;
+    for (int i = 0; i < n; i++) {
+        if ((u8)s[i] >= 128) wide = 1;
+        if ((u8)s[i] == 0xc2) extra += 2;
+        if ((u8)s[i] == 0xe2) extra++;
     }
-    return w;
+    if (!wide || n+extra > cap-8) return 0;
+    int painted = wt_prepare(s,n,out,cap);
+    return painted ? painted : -1;
 }
 
 /* A word's width with its letter-spacing: the face's, and the spacing after
@@ -739,6 +727,7 @@ static inline int lay_word_w(const char *s, int n, int face, int ls) {
 static inline void lay_gradient(lbg *b, const char *g, const cstyle *st, int root_px);
 
 static inline void lay_ink(lctx *L, litem *it, const cstyle *st, const char *s, int n) {
+    it->italic = st->italic;
     it->color = css_ink(st);
     it->text_rgba = st->color | ((u32)st->ink_alpha << 24);
     if (st->text_gradient) {
@@ -807,19 +796,29 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
     if (!L->measuring && L->pen == L->line_left && w > L->line_width && L->line_width > 0 && n > 1
         && st->white != WS_NOWRAP && st->white != WS_PRE
         && (st->wbreak || (css_view_w > 0 && L->pen + w > css_view_w))) {
-        int k = n;
-        while (k > 1 && lay_word_w(s, k, face, st->lspace) > L->line_width) {
-            k--;
-            while (k > 1 && ((unsigned char)s[k] & 0xC0) == 0x80) k--;   /* not inside a letter */
+        /* Consume complete characters in one pass. Recursing on the rest
+           of a long URL used to remeasure each suffix and exhaust the stack. */
+        int start = 0, used = 0;
+        for (int k = 0; k < n;) {
+            unsigned cp;
+            int bytes = wt_next(s+k,n-k,&cp);
+            int step = wt_advance(tface_of(face),cp) + st->lspace;
+            if (k > start && used + step > L->line_width) {
+                lay_word(L, s+start, k-start, st, y, face);
+                int left = L->cont_left, width = L->cont_width, al = L->align;
+                lay_line_end(L, y);
+                lay_line_start(L, *y, left, width, al);
+                L->pending_space = 0;
+                start = k;
+                used = 0;
+            }
+            used += step;
+            k += bytes;
         }
-        if (k < n) {
-            lay_word(L, s, k, st, y, face);
-            int left = L->cont_left, width = L->cont_width, al = L->align;
-            lay_line_end(L, y);
-            lay_line_start(L, *y, left, width, al);
-            L->pending_space = 0;
-            lay_word(L, s + k, n - k, st, y, face);
-            return;
+        if (start) {
+            s += start;
+            n -= start;
+            w = lay_word_w(s,n,face,st->lspace);
         }
     }
     /* A line that may not break and runs past its room is something made
@@ -846,6 +845,57 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
     L->pending_space = 0;
 }
 
+/* Find the narrowest measure with the original line count. Only rebalance
+   short, uniform runs with normal word gaps. Preserve explicit breaks,
+   floats, replaced content and the full block width for alignment. */
+static void lay_balance(ldoc *o, int first, int left, int width, int align) {
+    int n = o->nitems-first;
+    if (n < 3 || n > 128 || width <= 0) return;
+    litem *words = o->items+first;
+    int lines = 0, top[6], lo = 1, hi = width;
+    int gap = tface_wn(" ",1,words->face)+words->ls;
+    if (gap < 0) return;
+    for (int i = 0; i < n; i++) {
+        const litem *it = words+i;
+        if (it->kind != LK_TEXT || it->face != words->face || it->ls != words->ls ||
+            it->w <= 0 || it->x < left || it->x+it->w > left+width) return;
+        if (!i || it->y != words[i-1].y) {
+            if (lines == 6 || (lines && it->y <= top[lines-1])) return;
+            top[lines++] = it->y;
+        } else if (it->x != words[i-1].x+words[i-1].w+gap) return;
+        if (lo < it->w) lo = it->w;
+    }
+    if (lines < 2) return;
+    while (lo < hi) {
+        int mid = lo+(hi-lo)/2, used = 0, count = 1;
+        for (int i = 0; i < n; i++) {
+            if (used && used+gap+words[i].w > mid) { count++; used=0; }
+            used += (used ? gap : 0)+words[i].w;
+        }
+        if (count > lines) lo = mid+1;
+        else hi = mid;
+    }
+    int starts[7], taken[6], count=0;
+    for (int i=0;i<n;) {
+        if (count == lines) return;
+        starts[count]=i;
+        int used=words[i++].w;
+        while (i<n && used+gap+words[i].w <= lo) used+=gap+words[i++].w;
+        taken[count++]=used;
+    }
+    if (count != lines) return;
+    starts[count]=n;
+    for (int row=0;row<lines;row++) {
+        int spare = width-taken[row];
+        int x = left + (align==A_CENTER ? spare/2 : align==A_RIGHT ? spare : 0);
+        for (int i=starts[row];i<starts[row+1];i++) {
+            words[i].x=x;
+            words[i].y=top[row];
+            x+=words[i].w+gap;
+        }
+    }
+}
+
 static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                                 int *y) {
     if (st->font_px <= 0) return;                 /* font-size: 0 */
@@ -861,7 +911,7 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 int ln = i - start;
                 char folded[512];
                 int nf = ln < (int)sizeof(folded) - 8 ? lay_fold(ls, ln, folded, (int)sizeof(folded)) : 0;
-                if (nf) { ls = folded; ln = nf; }
+                if (nf) { ls = folded; ln = nf > 0 ? nf : 0; }
                 int w = tface_wn(ls, ln, face);
                 litem *it = lay_item(L);
                 if (!it) return;
@@ -904,7 +954,7 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 int cn = i - start;
                 char folded[512];
                 int nf = cn < (int)sizeof(folded) - 8 ? lay_fold(cs, cn, folded, (int)sizeof(folded)) : 0;
-                if (nf) { cs = folded; cn = nf; }
+                if (nf) { cs = folded; cn = nf > 0 ? nf : 0; }
                 int w = tface_wn(cs, cn, face);
                 if (L->pen + w > L->line_left + L->line_width && L->pen > L->line_left) {
                     int left = L->cont_left, width = L->cont_width, al = L->align;
@@ -6064,6 +6114,10 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
         child = next;
     }
     if (inline_open) lay_line_end(L, y);
+    if (st.balance && !L->measuring && st.white == WS_NORMAL && !L->fl_seq && ncol <= 1 &&
+        (st.indent == CSS_AUTO_OFF || st.indent == 0) && d->nodes[node].first >= 0 &&
+        d->nodes[d->nodes[node].first].next < 0 && d->nodes[d->nodes[node].first].kind == DN_TEXT)
+        lay_balance(L->out,inside_at,cx,cw,st.align);
     }
     if (L->nrel > rel_at) lay_rel_apply(L, rel_at);
     if (ncol > 1) lay_columns(L, inside_at, ncol, cw, colgap, col_top, y);
@@ -6251,10 +6305,12 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
             if (lt && lt->at >= 0) {
                 char word[96];
                 int n = 0;
-                for (const char *q = L->out->text + lt->at; *q && n < 92; q++) word[n++] = *q;
+                const char *q = L->out->text + lt->at;
+                while (n < 92 && q[n]) { word[n] = q[n]; n++; }
+                while (n && ((u8)q[n] & 192) == 128) n--;
                 word[n++] = '.'; word[n++] = '.'; word[n++] = '.';
                 lt->at = lay_put(L, word, n);
-                lt->w += tface_wn("...", 3, lt->face);
+                lt->w = lay_word_w(word, n, lt->face, lt->ls);
             }
             int keep_h = cut - box_top + st.pb + st.bb;
             int least = want_h > floor_h ? want_h : floor_h;
@@ -6347,15 +6403,16 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
                 if (!lastw) continue;
                 const char *t = L->out->text + lastw->at;
                 int n = 0;
-                while (t[n] && n < 92) n++;
+                while (n < 92 && t[n]) n++;
+                while (n && ((u8)t[n] & 192) == 128) n--;
                 if (n >= 3 && t[n - 1] == '.' && t[n - 2] == '.' && t[n - 3] == '.') continue;
                 int dw = tface_wn("...", 3, lastw->face);
-                while (n > 1 && lastw->x + tface_wn(t, n, lastw->face) + dw > right) n--;
+                while (n && lastw->x + lay_word_w(t, n, lastw->face, lastw->ls) + dw > right) n = wt_prev(t,n);
                 char word[96];
                 for (int c = 0; c < n; c++) word[c] = t[c];
                 word[n] = '.'; word[n + 1] = '.'; word[n + 2] = '.';
                 lastw->at = lay_put(L, word, n + 3);
-                lastw->w = tface_wn(word, n + 3, lastw->face);
+                lastw->w = lay_word_w(word, n + 3, lastw->face, lastw->ls);
             }
         }
     }
@@ -6426,8 +6483,8 @@ static void lay_content_put(char *out, int *w, int cap, unsigned cp) {
        a wrong letter. */
     if (!cp || (cp >= 0xE000 && cp <= 0xF8FF) || cp >= 0xF0000) return;
     char tmp[8];
-    int n = html_fold_cp(cp, tmp);
-    for (int k = 0; k < n && *w < cap - 1; k++) out[(*w)++] = tmp[k];
+    int n = html_utf8(cp, tmp);
+    if (*w+n < cap) for (int k = 0; k < n; k++) out[(*w)++] = tmp[k];
 }
 
 static unsigned lay_utf8(const char **p) {

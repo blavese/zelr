@@ -61,7 +61,7 @@ enum {
     P_MARGIN_T, P_MARGIN_R, P_MARGIN_B, P_MARGIN_L,
     P_PADDING_T, P_PADDING_R, P_PADDING_B, P_PADDING_L,
     P_BORDER_T, P_BORDER_R, P_BORDER_B, P_BORDER_L, P_BORDER_COLOR,
-    P_WIDTH, P_MAX_WIDTH, P_HEIGHT, P_LINE_HEIGHT, P_WHITE_SPACE,
+    P_WIDTH, P_MAX_WIDTH, P_HEIGHT, P_LINE_HEIGHT, P_WHITE_SPACE, P_TEXT_WRAP, P_WRAP_STYLE, P_WRAP_MODE,
     P_LIST_STYLE, P_RADIUS, P_TEXT_INDENT, P_VISIBILITY, P_OPACITY,
     P_FLEX_DIR, P_JUSTIFY, P_ALIGN_ITEMS, P_FLEX_WRAP, P_GAP, P_FLEX_GROW,
     P_MIN_WIDTH, P_MIN_HEIGHT, P_MAX_HEIGHT, P_BOX_SIZING,
@@ -186,7 +186,7 @@ typedef struct {
     unsigned char op_hidden;             /* an opacity near nothing (lay_style makes it hidden) */
     unsigned char bold, italic, mono;
     unsigned char underline, strike;
-    unsigned char display, align, white, list, visible;
+    unsigned char display, align, white, list, visible, balance;
     unsigned char has_bg;
     /* A background partly see-through: its own colour and how much of it
        (255 all). `background` is that laid over the parent's, for what is
@@ -1152,6 +1152,7 @@ static const cprop CSS_PROPS[] = {
     { "min-block-size", P_MIN_HEIGHT },      { "max-block-size", P_MAX_HEIGHT },
     { "line-height", P_LINE_HEIGHT },
     { "white-space", P_WHITE_SPACE },
+    { "text-wrap", P_TEXT_WRAP }, { "text-wrap-style", P_WRAP_STYLE }, { "text-wrap-mode", P_WRAP_MODE },
     { "list-style-type", P_LIST_STYLE },
     { "border-radius", P_RADIUS },
     { "text-indent", P_TEXT_INDENT },
@@ -3617,6 +3618,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->grow = 0;
     st->align = A_LEFT;
     st->white = WS_NORMAL;
+    st->balance = 0;
     st->list = LS_DISC;
     st->visible = 1;
     st->has_bg = 0;
@@ -3701,6 +3703,7 @@ static inline void css_inherit(cstyle *child, const cstyle *parent) {
     child->mono = parent->mono;
     child->align = parent->align;
     child->white = parent->white;
+    child->balance = parent->balance;
     child->wbreak = parent->wbreak;
     child->lspace = parent->lspace;
     child->text_shadow[0] = parent->text_shadow[0];
@@ -4559,6 +4562,18 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             st->strike = (unsigned char)(w_starts_fold(v, "line-through") != 0);
             if (w_starts_fold(v, "none")) { st->underline = 0; st->strike = 0; }
             break;
+        case P_TEXT_WRAP: case P_WRAP_STYLE: case P_WRAP_MODE: {
+            int balance = w_same_fold(v,"balance") || w_same_fold(v,"wrap balance") || w_same_fold(v,"balance wrap");
+            int nowrap = w_same_fold(v,"nowrap");
+            if (!balance && !nowrap && !w_same_fold(v,"wrap") && !w_same_fold(v,"auto") && !w_same_fold(v,"initial")) break;
+            if (prop != P_WRAP_MODE) st->balance = balance;
+            if (prop != P_WRAP_STYLE) {
+                if (nowrap) st->white = st->white == WS_PRE_WRAP ? WS_PRE : WS_NOWRAP;
+                else if (st->white == WS_NOWRAP) st->white = WS_NORMAL;
+                else if (st->white == WS_PRE) st->white = WS_PRE_WRAP;
+            }
+            break;
+        }
         case P_WHITE_SPACE:
             /* A value this does not know is dropped, as a browser drops it,
                leaving what was there: python.org follows pre-wrap with
@@ -5294,7 +5309,7 @@ static const char CSS_UA_PLAIN[] =
  * parsed first, which is exactly right: a page that says its headings are
  * small means it. */
 static const char CSS_UA[] =
-    "html,body{display:block;margin:0;padding:0;color:#1a1a1a}"
+    "html,body{display:block;margin:0;padding:0}"
     "body{padding:0 2px}"
     "div,section,article,main,aside,nav,header,footer,figure,figcaption,"
     "hgroup,form,dl,dt,fieldset,address{display:block}"

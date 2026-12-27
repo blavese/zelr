@@ -855,26 +855,13 @@ static void jc_stroke_shapes(jcpath *out, const jcpath *in, const jcstate *s) {
 
 /* --- text ------------------------------------------------------------------------------------ */
 
-/* A script's text as the faces can draw it: each character as html.h writes
-   it in ASCII, the way the page's own words are. */
-static int jc_ascii(const jstr *s, char *out, int cap) {
-    int w = 0;
-    for (u32 i = 0; s && i < s->len && w < cap - 8; ) {
-        unsigned c = (u8)s->s[i];
-        unsigned cp = c;
-        int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
-        if (extra) {
-            cp = c & (0x3F >> extra);
-            for (int k = 1; k <= extra && i + (u32)k < s->len; k++) cp = (cp << 6) | ((u8)s->s[i + (u32)k] & 0x3F);
-        }
-        i += (u32)extra + 1;
-        if (cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f') cp = ' ';
-        char tmp[8];
-        int n = html_fold_cp(cp, tmp);
-        for (int k = 0; k < n && w < cap - 1; k++) out[w++] = tmp[k];
-    }
-    out[w] = 0;
-    return w;
+/* Measure and draw the same prepared string that page text uses. */
+static int jc_text_prepare(const jstr *s, char *out, int cap) {
+    int n = s ? wt_prepare(s->s, (int)s->len, out, cap) : 0;
+    for (int i = 0; i < n; i++)
+        if (out[i] == '\t' || out[i] == '\n' || out[i] == '\r' || out[i] == '\f') out[i] = ' ';
+    out[n] = 0;
+    return n;
 }
 
 /* The face for text px tall on the canvas, and how much its letters are
@@ -904,11 +891,11 @@ static void jc_text_measure(const jcstate *s, const char *txt, int n, jctext *m)
 static void jc_text_draw(jcdraw *dw, const char *txt, int n, double x, double y, const jctext *m) {
     const face_t *f = tface_of(m->face);
     double sc = m->scale, pen = x;
-    for (int i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)txt[i];
-        if (c < FACE_FIRST || c > FACE_LAST) c = ' ';
-        const face_glyph *g = &f->glyphs[c - FACE_FIRST];
-        const unsigned char *px = f->pixels + g->at;
+    for (int i = 0; i < n;) {
+        unsigned cp;
+        i += wt_next(txt+i,n-i,&cp);
+        const unsigned char *px;
+        const face_glyph *g = wt_glyph(f,cp,&px);
         if (sc == 1) {
             int ox = (int)js_floor(pen + 0.5) + g->left, oy = (int)js_floor(y + 0.5) - g->top;
             for (int gy = 0; gy < g->h; gy++)
@@ -1902,7 +1889,7 @@ static jval jc_text(jctx *J, jval t, jval *a, int n, int which) {
     double x = jc_num(J, a, n, 1), y = jc_num(J, a, n, 2);
     if (!cv->px || !str || !jc_finite(x) || !jc_finite(y)) return js_undef();
     char txt[1024];
-    int len = jc_ascii(str, txt, sizeof(txt));
+    int len = jc_text_prepare(str, txt, sizeof(txt));
     jctext m;
     jc_text_measure(s, txt, len, &m);
     /* maxWidth undefined is maxWidth not given (Chart.js passes it so). */
@@ -1947,7 +1934,7 @@ static jval nat_jc_measure(jctx *J, jval t, jval *a, int n) {
     jcstate *s = jc_st(cv);
     jstr *str = js_to_str(J, js_arg(a, n, 0));
     char txt[1024];
-    int len = jc_ascii(str, txt, sizeof(txt));
+    int len = jc_text_prepare(str, txt, sizeof(txt));
     jctext m;
     jc_text_measure(s, txt, len, &m);
     jobj *o = js_object_with(J, JO_PLAIN, jd_p_metrics);

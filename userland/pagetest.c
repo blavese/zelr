@@ -4523,6 +4523,46 @@ int main(void) {
         jsdom_at("");
     }
 
+    oks("Unicode survives markup, attributes and script changes",
+        titled("<body><p title='caf&eacute;' id=p>&#x1f600;&mdash;&#x03a9;</p><textarea></textarea><script>"
+               "var tag=document.querySelector('p'),area=document.querySelector('textarea');area.innerHTML='&eacute;';"
+               "document.title=[tag.textContent==='\\ud83d\\ude00\\u2014\\u03a9',"
+               "tag.getAttribute('title')==='caf\\u00e9',area.textContent==='\\u00e9'].join(' ');</script>"),
+        "true true true");
+    oks("markup tracks keep live labels, cue identity and order beside programmatic tracks",
+        titled("<body><video id=film><track id=cap kind=captions srclang=en label=English></video><script>"
+               "var media=document.querySelector('video'),el=document.querySelector('track'),t=el.track;"
+               "var cue=new VTTCue(0,3,'test');t.mode='hidden';t.addCue(cue);t.addCue(cue);"
+               "var extra=media.addTextTrack('metadata');el.label='New';"
+               "var r=[t===el.track,t===media.textTracks[0],t.label,t.language,t.kind,t.cues.length,"
+               "media.textTracks.getTrackById('cap')===t,el.readyState===HTMLTrackElement.NONE];"
+               "el.remove();r.push(media.textTracks.length,media.textTracks[0]===extra);"
+               "media.appendChild(el);r.push(media.textTracks[0].cues[0]===cue);document.title=r.join(' ');</script>"),
+        "true true New en captions 1 true true 1 true true");
+    oks("DOM iterators find the first matching node and stop there",
+        titled("<body><b>A</b><b>B</b><b>C</b><script>"
+               "var seen=0,iter=document.querySelectorAll('b').values();"
+               "var match=iter.find(function(el,i){seen++;return i===1 && el.textContent==='B'});"
+               "document.title=[match.textContent,seen,iter instanceof Iterator].join(' ');</script>"),
+        "B 2 true");
+    oks("iterators stay lazy and close an infinite source on early return",
+        titled("<script>var pulls=0,numReturns=0;"
+               "var src=Iterator.from({next(){return {value:++pulls,done:false}},"
+               "return(){numReturns++;return {done:true}}});"
+               "var chain=src.drop(1).map((v,i)=>v+i).filter(x=>x>3).take(2);"
+               "var before=pulls,vals=chain.toArray();"
+               "document.title=[before,vals.join(','),pulls,numReturns,chain.next().done].join(' ');</script>"),
+        "0 4,6 4 1 true");
+    oks("iterator reduction, short circuits, flattening and cleanup after a throw",
+        titled("<script>var numReturns=0, caught='';"
+               "try {Iterator.from({next(){return {value:1}},return(){numReturns++;return {done:true}}})"
+               ".map(function(){throw 'stop'}).next()}catch(e){caught=e}"
+               "var sum=Iterator.from([1,2]).flatMap(v=>[v,v+1]).reduce((a,b)=>a+b);"
+               "var list=[];Iterator.from('ab').forEach((x,i)=>list.push(x+i));"
+               "document.title=[sum,numReturns,caught,list.join(','),[1,2].values().some(v=>v===2),"
+               "new Set([3,4]).values().every(x=>x>2)].join(' ');</script>"),
+        "8 1 stop a0,b1 true true");
+
     /* --- named characters ---------------------------------------------------
      *
      * Thirty-six names were known, and MSN's weather read "&lrm;72". Every
@@ -4531,7 +4571,7 @@ int main(void) {
     oks("every named character is read, as written, and only the old names without a semicolon",
         titled("<body><p id=e>a&lrm;b &Eacute;&eacute; &amp &copy2 &notit; &AMP; &Notequaltilde; &bogus; &DoubleRightArrow;"
                "&mdash x</p><script>document.title = document.getElementById('e').textContent;</script></body>"),
-        "ab Ee & (c)2 ?it; & &Notequaltilde; &bogus; ?&mdash x");
+        "a\xe2\x80\x8e" "b \xc3\x89\xc3\xa9 & \xc2\xa9" "2 \xc2\xacit; & &Notequaltilde; &bogus; \xe2\x87\x92&mdash x");
 
     /* --- the collector (jsgc.h) -----------------------------------------------
      *

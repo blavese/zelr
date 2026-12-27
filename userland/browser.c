@@ -1212,7 +1212,11 @@ static int field_key(u32 raw, int shift) {
     if (!ctrl && (raw == KEY_LEFT || raw == KEY_RIGHT || raw == KEY_HOME || raw == KEY_END)) {
         if (!shift && lo < hi && (raw == KEY_LEFT || raw == KEY_RIGHT))
             f->cursor = raw == KEY_LEFT ? lo : hi;
-        else ui_field_key(f, raw);
+        else if (raw == KEY_LEFT) f->cursor = wt_prev(f->buf,f->cursor);
+        else if (raw == KEY_RIGHT && f->cursor < f->len) {
+            unsigned cp;
+            f->cursor += wt_next(f->buf+pos,f->len-pos,&cp);
+        } else ui_field_key(f, raw);
         if (!shift) field_anchor = -1;
         else if (field_anchor < 0) field_anchor = pos;
         return 0;
@@ -1225,6 +1229,13 @@ static int field_key(u32 raw, int shift) {
                (raw < 32 || KEY_IS_SPECIAL(raw))) return 0;
     if (locked) return 0;
     int erase = letter == 'x' || raw == '\b' || raw == KEY_DELETE;
+    if (erase && lo == hi) {
+        if (raw == '\b') lo = wt_prev(f->buf,pos);
+        else if (raw == KEY_DELETE && pos < f->len) {
+            unsigned cp;
+            hi += wt_next(f->buf+pos,f->len-pos,&cp);
+        }
+    }
     int limit = field_limit(focus_node);
     if (!erase && f->len - (hi-lo) >= limit) return 0;
     char old[sizeof(focus_buf)];
@@ -1238,6 +1249,20 @@ static int field_key(u32 raw, int shift) {
         f->cap = limit + 1;
         ui_field_key(f, raw);
         f->cap = sizeof(focus_buf);
+        /* A clipboard value can reach the field limit partway through a
+           UTF-8 sequence. Drop the incomplete tail before the old suffix. */
+        if (letter == 'v' && f->cursor > lo) {
+            int start = wt_prev(f->buf,f->cursor);
+            if ((u8)f->buf[start] >= 128) {
+                unsigned cp;
+                if (wt_next(f->buf+start,f->cursor-start,&cp) == 1) {
+                    int cut = f->cursor-start;
+                    for (int k=f->cursor; k<=f->len; k++) f->buf[k-cut] = f->buf[k];
+                    f->len -= cut;
+                    f->cursor -= cut;
+                }
+            }
+        }
         if (letter == 'v' && f->cursor == lo && hi > lo) {
             w_copy(focus_buf, sizeof(focus_buf), old, sizeof(old));
             f->len = w_len(old);
@@ -1254,14 +1279,15 @@ static void field_click(int el, int x, int shift) {
         const litem *it = &page.items[i];
         if (it->kind != LK_FIELD || it->node != el) continue;
         int offset = x-it->x-5, used = 0;
-        int j = field_first;
-        for (; j < focus_field.len; j++) {
-            char c = focus_buf[j];
-            if (focus_field.secret) c = '*';
-            else if (c == '\n' || c == '\r') c = ' ';
-            int advance = tface_wn(&c, 1, it->face);
+        int j = field_first < focus_field.len ? field_first : focus_field.len;
+        while (j > 0 && j < focus_field.len && ((u8)focus_buf[j] & 192) == 128) j--;
+        while (j < focus_field.len) {
+            unsigned cp;
+            int step = wt_next(focus_buf+j,focus_field.len-j,&cp);
+            int advance = focus_field.secret ? step*tface_wn("*",1,it->face) : wt_advance(tface_of(it->face),cp);
             if (used + advance > it->w-10 || offset < used + (advance+1)/2) break;
             used += advance;
+            j += step;
         }
         if (!shift) field_anchor = -1;
         else if (field_anchor < 0) field_anchor = focus_field.cursor;
@@ -3270,18 +3296,22 @@ static int pic_in_page(int el);
 static void pictures_follow(void);
 static void sprites_follow(void);
 
-/* The page's title, as the status line and the console show it: folded as
-   a word is (layout.h, lay_fold), since a script's title arrives as it
-   wrote it and "Café — news" was shown as "Caf   news". The tree keeps
-   what the page said. */
+/* The DOM keeps the complete title. Use the page typeface for its
+   display copy, including in background tabs and the tab switcher. */
 static void title_take(void) {
     if (doc.title < 0) { title[0] = 0; return; }
     const char *t = doc.arena + doc.title;
     int n = w_len(t);
     char folded[sizeof(title) * 4];
     int nf = n < (int)sizeof(folded) - 8 ? lay_fold(t, n, folded, (int)sizeof(folded)) : 0;
-    if (nf) { folded[nf] = 0; t = folded; }
+    if (nf) { folded[nf > 0 ? nf : 0] = 0; t = folded; }
     dom_collapse(t, title, (int)sizeof(title));
+    int end = w_len(title);
+    if (end) {
+        int last = wt_prev(title,end);
+        unsigned cp;
+        if ((u8)title[last] >= 128 && wt_next(title+last,end-last,&cp) == 1) title[last]=0;
+    }
 }
 
 static unsigned page_loads;      /* moved on by every page built (build) */
@@ -5932,7 +5962,7 @@ static void glyph_blur(u8 *mask, int w, int h, int r) {
 }
 
 static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int which, int spacing,
-                      int blur, const litem *gradient_text) {
+                      int blur, const litem *gradient_text, int italic) {
     const lbg *gradient = gradient_text ? &page.bgs[gradient_text->bgi] : 0;
     gradient_box box;
     int left = x;
@@ -5943,15 +5973,16 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
     const face_t *f = tface_of(which);
     int baseline = y + (f->size * 4) / 5;
     int r = blur > 18 ? 6 : (blur+2)/3;
-    for (; *str; str++) {
-        unsigned char c = (unsigned char)*str;
-        if (c < FACE_FIRST || c > FACE_LAST) c = ' ';
-        const face_glyph *g = &f->glyphs[c - FACE_FIRST];
+    int length = w_len(str);
+    for (int at = 0; at < length;) {
+        unsigned cp;
+        at += wt_next(str+at,length-at,&cp);
+        const u8 *px;
+        const face_glyph *g = wt_glyph(f,cp,&px);
         int gx = x+g->left, gy = baseline-g->top;
         int gw = g->w, gh = g->h;
         x += g->advance+spacing;
         if (!gw || !gh || gx+gw+2*r <= 0 || gx-2*r >= s->w || gy+gh+2*r <= 0 || gy-2*r >= s->h) continue;
-        const u8 *px = f->pixels+g->at;
         if (r && gw+4*r <= 96 && gh+4*r <= 96) {
             static u8 mask[96*96];
             int stride = gw+4*r;
@@ -5966,8 +5997,9 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
         for (int j = 0; j < gh; j++) {
             int sy = gy+j;
             if (sy < 0 || sy >= s->h) continue;
+            int shift = italic ? (baseline-sy+2)/5 : 0;
             for (int i = 0; i < gw; i++) {
-                int a = px[j*gw+i], sx = gx+i;
+                int a = px[j*gw+i], sx = gx+i+shift;
                 if (!a || sx < 0 || sx >= s->w) continue;
                 if (alpha != 255) a = (a*alpha+127)/255;
                 u32 *slot = &s->px[(u32)sy*s->w+sx];
@@ -5979,7 +6011,42 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
 }
 
 static void tface_draw_sp(surface *s, int x, int y, const char *str, u32 fg, int which, int spacing) {
-    glyph_run(s, x, y, str, fg | 0xff000000u, which, spacing, 0, 0);
+    glyph_run(s, x, y, str, fg | 0xff000000u, which, spacing, 0, 0, 0);
+}
+
+/* Fit by whole glyphs. The desktop status bar and its metrics are
+   shared with applications whose chrome only needs the ASCII face. */
+static int web_label(surface *s, const char *text, int x, int y, int room, u32 ink, int right) {
+    int face = face_pick(15,0,0), len = w_len(text), used = 0, end = 0;
+    int full = tface_wn(text,len,face);
+    char fit[256];
+    int dots = full > room || len >= (int)sizeof(fit) ? tface_w("...",face) : 0;
+    while (end < len) {
+        unsigned cp;
+        int step = wt_next(text+end,len-end,&cp), advance = wt_advance(tface_of(face),cp);
+        if (used+advance+dots > room || end+step > (int)sizeof(fit)-1-(dots ? 3 : 0)) break;
+        for (int i=0;i<step;i++) { fit[end] = text[end]; end++; }
+        used += advance;
+    }
+    if (dots && dots <= room) { fit[end++]='.'; fit[end++]='.'; fit[end++]='.'; used += dots; }
+    fit[end] = 0;
+    if (s) tface_draw(s,right ? x-used : x,y,fit,ink,face);
+    return used;
+}
+
+static void browser_status(surface *s, const ui_theme *theme, int w, int h, const char *left) {
+    if (!*title) { ui_statusbar(s,theme,w,h,left,"zelr"); return; }
+    int room = w-44, max = theme->modern ? room - face_w(left,UI_FACE_BODY) : UI_STATUS_RIGHT_W;
+    if (theme->modern && max < room/3) max = room/3;
+    int width = web_label(0,title,0,0,max,0,0);
+    char shortened[512];
+    if (theme->modern && face_w(left,UI_FACE_BODY) > room-width) {
+        ui_fit_text(left,room-width,UI_FACE_BODY,shortened,sizeof(shortened));
+        left = shortened;
+    }
+    ui_statusbar(s,theme,w,h,left,"");
+    web_label(s,title,w-(theme->modern ? 10 : 6),h-UI_ROW+(UI_ROW-15)/2,
+              max,theme->modern ? theme->dim : theme->fg,1);
 }
 
 /* A player from another site, where the frame would be: dark, a play mark,
@@ -6438,34 +6505,41 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             if (room <= 0) continue;
             int caret = focused && !hint && ck != CTL_BUTTON ? focus_field.cursor : 0;
             if (caret > n) caret = n;
+            while (caret && caret < n && ((u8)shown[caret] & 192) == 128) caret--;
             int from = caret, end = caret, before = 0;
             while (from > 0) {
-                int advance = tface_wn(shown+from-1, 1, it->face);
+                int prev = wt_prev(shown,from);
+                int advance = tface_wn(shown+prev, from-prev, it->face);
                 if (before+advance > room) break;
                 before += advance;
-                from--;
+                from = prev;
             }
             /* Preserve the viewport when moving left inside a long value. */
             if (focused && field_first > from && field_first <= caret) {
                 while (from < field_first) {
-                    before -= tface_wn(shown+from, 1, it->face);
-                    from++;
+                    unsigned cp;
+                    int step = wt_next(shown+from,caret-from,&cp);
+                    before -= wt_advance(tface_of(it->face),cp);
+                    from += step;
                 }
             }
             int used = before;
             while (end < n) {
-                int advance = tface_wn(shown+end, 1, it->face);
+                unsigned cp;
+                int step = wt_next(shown+end,n-end,&cp);
+                int advance = wt_advance(tface_of(it->face),cp);
                 if (used+advance > room) break;
                 used += advance;
-                end++;
+                end += step;
             }
             if (focused) {
                 while (end == n && from > 0) {
-                    int advance = tface_wn(shown+from-1, 1, it->face);
+                    int prev = wt_prev(shown,from);
+                    int advance = tface_wn(shown+prev, from-prev, it->face);
                     if (used+advance > room) break;
                     used += advance;
                     before += advance;
-                    from--;
+                    from = prev;
                 }
                 field_first = from;
             }
@@ -6529,14 +6603,12 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         if (it->link >= 0 && it->link == over_link) col = 0x0842A0;
 
         cshadow back = it->second_shadow, front = it->shadow;
-        if (back.rgba >> 24) glyph_run(s, x+back.x, sy+back.y, str, back.rgba, it->face, it->ls, back.blur, 0);
-        if (front.rgba >> 24) glyph_run(s, x+front.x, sy+front.y, str, front.rgba, it->face, it->ls, front.blur, 0);
+        if (back.rgba >> 24) glyph_run(s, x+back.x, sy+back.y, str, back.rgba, it->face, it->ls, back.blur, 0, it->italic);
+        if (front.rgba >> 24) glyph_run(s, x+front.x, sy+front.y, str, front.rgba, it->face, it->ls, front.blur, 0, it->italic);
         if (!(it->text_rgba >> 24)) continue;
-        if (it->kind == LK_TEXT && it->bgi >= 0 && col == it->color)
-            glyph_run(s, x, sy, str, it->text_rgba, it->face, it->ls, 0, it);
-        else if ((it->text_rgba >> 24) == 255 || col != it->color)
-            tface_draw_sp(s, x, sy, str, col, it->face, it->ls);
-        else glyph_run(s, x, sy, str, it->text_rgba, it->face, it->ls, 0, 0);
+        const litem *gradient = it->kind == LK_TEXT && it->bgi >= 0 && col == it->color ? it : 0;
+        u32 rgba = col == it->color ? it->text_rgba : col | 0xff000000u;
+        glyph_run(s, x, sy, str, rgba, it->face, it->ls, 0, gradient, it->italic);
 
         if (it->under || (it->link >= 0 && it->link == over_link)) {
             /* Carried across the space to the next word when that word is
@@ -8022,8 +8094,7 @@ static void tab_strip(surface *s, ui_input *in, ui_theme *t, int w) {
         if (priv && width >= 14) rect(s, x+6, y+7, 3, 15, 0x966be0);
         else if (tabs[i].pending && width >= 24) ui_round(s, x+5, y+12, 5, 5, 2, t->accent, 255);
         if (active && width >= 38) rect(s, x+12, y+TAB_H-5, width-27, 2, priv ? 0x966be0 : t->accent);
-        if (width >= 58) face_draw_clip(s, x+13, y+6, x+12, x+width-(close ? 28 : 8),
-                                        priv ? "Private" : label, t->fg, UI_FACE_BODY);
+        if (width >= 58) web_label(s,priv ? "Private" : label,x+13,y+6,width-(close ? 41 : 21),t->fg,0);
         else if (width >= 22) {
             char digit[2] = {(char)('1'+i), 0};
             face_centred(s, x+4, y, width-5, 28, digit, t->fg, UI_FACE_BODY);
@@ -8128,7 +8199,7 @@ static void switch_panel(surface *s, ui_input *in, const ui_theme *t) {
         char number[2] = {(char)('1'+i), 0};
         face_centred(s, x+10, ry, 28, SWITCH_ROW, number, fg, UI_FACE_BOLD);
         const char *name = i == tab_index ? title : tabs[i].name;
-        face_draw_clip(s, x+42, ry+4, x+42, x+w-14, *name ? name : "Untitled", fg, UI_FACE_BODY);
+        web_label(s,*name ? name : "Untitled",x+42,ry+4,w-56,fg,0);
         face_draw_clip(s, x+42, ry+23, x+42, x+w-14, switch_address(i),
                        chosen ? fg : t->dim, UI_FACE_SMALL);
         if (i == tab_index) rect(s, x+10, ry+12, 3, 18, fg);
@@ -10082,7 +10153,7 @@ int main(int argc, char **argv) {
                              "Enter next  /  Up previous  /  Esc close");
             else if (player >= 0) {
                 if (player_bar(&s, &in, &t, w, h)) dirty = 1;
-            } else ui_statusbar(&s, &t, w, h, left, title[0] ? title : "zelr");
+            } else browser_status(&s, &t, w, h, left);
         }
 
         /* --- and the page under it ------------------------------------------ */

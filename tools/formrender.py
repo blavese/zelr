@@ -23,7 +23,7 @@ def main():
                         "<input maxlength=3 placeholder='Find a word'><p><input type=password "
                         "placeholder='Enter a password'></p>"
                         "<p><input readonly value='mmmm'></p>"
-                        "<p><input disabled value='mm'></p><input value='"+"i"*240+"MMMMMMMM'>",
+                        "<p><input disabled value='mm'></p><input value='m&Omega;&eacute;"+"i"*240+"MMMMMMMM'>",
                         encoding="ascii")
         subprocess.run([sys.executable, os.path.join(ROOT, "tools", "mkfat.py"),
                         disk, "32768", str(page)+":home/input.htm"], check=True,
@@ -152,6 +152,27 @@ def main():
             if count_in(end, w, last, INK) <= count_in(start, w, last, INK):
                 raise SystemExit("FAIL field did not scroll to the wide suffix")
             print("PASS Home and End position the caret and scroll across a long value")
+            # Copy the m, Greek omega and accented e from the long value.
+            send("home")
+            for _ in range(3):
+                send("shift-right")
+            send("ctrl-c")
+            send("ctrl-a")
+            mixed = pixels(sample("ctrl-v"), last)
+            send("backspace")
+            erased = pixels(sample("backspace"), last)
+            send("ctrl-a")
+            just_m = pixels(sample("m"), last)
+            if erased != just_m or mixed == just_m:
+                raise SystemExit("FAIL Unicode selection or backspace")
+            send("ctrl-a")
+            send("ctrl-v")
+            send("home")
+            send("right")
+            send("delete")
+            if pixels(sample("delete"), last) != just_m:
+                raise SystemExit("FAIL Unicode delete")
+            print("PASS multibyte caret, selection, clipboard, Backspace and Delete")
         finally:
             vm.stop()
 

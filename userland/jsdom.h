@@ -926,7 +926,7 @@ static void jd_set_inner(int el, const char *html, int len) {
             int w = 0;
             for (int i = 0; i < len; ) {
                 char one[8];
-                int used = 1, n = html_char(html + i, len - i, &used, one);
+                int used = 1, n = html_read_char(html + i, len - i, &used, one, 1);
                 for (int k = 0; k < n && w < cap; k++) out[w++] = one[k];
                 i += used;
             }

@@ -186,9 +186,23 @@ static inline int html_named(const char *name, int n) {
     return -1;
 }
 
+/* Keep scalar values in the DOM. The plain text reader still asks for
+   ASCII, but a script must see the same string in markup and textContent. */
+static inline int html_utf8(unsigned cp, char *out) {
+    if (!cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
+    if (cp < 128) { out[0] = (char)cp; return 1; }
+    int n = cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    for (int i = n-1; i; i--) {
+        out[i] = (char)(128 | (cp & 63));
+        cp >>= 6;
+    }
+    out[0] = (char)((n == 2 ? 192 : n == 3 ? 224 : 240) | cp);
+    return n;
+}
+
 /* One character out of the source, whatever it is written as. `used` comes
    back as how many bytes it took. */
-static inline int html_char(const char *p, int left, int *used, char *out) {
+static inline int html_read_char(const char *p, int left, int *used, char *out, int utf8) {
     unsigned char c = (unsigned char)p[0];
 
     /* --- a numbered or named entity --------------------------------------- */
@@ -235,13 +249,14 @@ static inline int html_char(const char *p, int left, int *used, char *out) {
             }
             if (at < 0) { *used = 1; out[0] = '&'; return 1; }
             *used = 1 + took;
-            return html_fold_cp(HTML_ENTITY[at].cp, out);
+            cp = HTML_ENTITY[at].cp;
+            return utf8 ? html_utf8(cp, out) : html_fold_cp(cp, out);
         }
         /* The semicolon is optional in practice and required in the spec, so
            it is taken when it is there and not insisted on. */
         if (i < left && p[i] == ';') i++;
         *used = i;
-        return html_fold_cp(cp, out);
+        return utf8 ? html_utf8(cp, out) : html_fold_cp(cp, out);
     }
 
     /* --- a character written as utf-8 ------------------------------------- */
@@ -260,12 +275,17 @@ static inline int html_char(const char *p, int left, int *used, char *out) {
             cp = (cp << 6) | (k & 0x3Fu);
         }
         *used = n;
-        return html_fold_cp(cp, out);
+        if ((n == 2 && cp < 128) || (n == 3 && cp < 2048) || (n == 4 && cp < 65536)) cp = 0xfffd;
+        return utf8 ? html_utf8(cp, out) : html_fold_cp(cp, out);
     }
 
     *used = 1;
     out[0] = (char)c;
     return 1;
+}
+
+static inline int html_char(const char *p, int left, int *used, char *out) {
+    return html_read_char(p, left, used, out, 0);
 }
 
 /* --- the arena ----------------------------------------------------------- */
