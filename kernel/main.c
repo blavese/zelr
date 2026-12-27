@@ -566,6 +566,7 @@ void kmain(handoff_t *h) {
        this, which is every emulated machine not given one on purpose, and
        almost no real one. */
     usb_init();
+    wifi_check_media();
     if (usb_present()) kprintf("  usb     %s\n", usb_describe());
 
     bb_mark("sound");

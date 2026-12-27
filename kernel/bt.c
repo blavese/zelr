@@ -1,5 +1,6 @@
 /* USB Bluetooth Classic HCI. Outgoing, non-bonding Numeric Comparison.
- * No keys leave the event handler. Profiles and LE use different protocols. */
+ * Session keys are not persisted. Profiles start only after encryption. */
+#include "btprofile.h"
 #include "bt.h"
 #include "xhci.h"
 #include "heap.h"
@@ -13,7 +14,9 @@ enum { PEERS=8, EVENTS=16 };
 typedef struct {
     enum phase state;
     u8 peer[PEERS][6], count, selected;
-    u16 handle;
+    u16 handle, mtu, credits;
+    int role;
+    bool keyboard, no_display, passkey, consent;
     u32 number;
     bool comparable, authenticated;
     u64 deadline;
@@ -83,6 +86,9 @@ static void event(client *c,const u8 *e,unsigned size) {
         } else if (c->state==MASK && op==0x0c01) {
             step(c,SIMPLE,4); args[0]=1; issue(c,0x0c56,args,1);
         } else if (c->state==SIMPLE && op==0x0c56) {
+            issue(c,0x1005,0,0);
+        } else if (c->state==SIMPLE && op==0x1005 && n>=11) {
+            c->mtu=word(p+4); c->credits=word(p+7);
             const u8 inquiry[]={0x33,0x8b,0x9e,6,PEERS};
             step(c,SCAN,12); issue(c,0x0401,inquiry,5);
         }
@@ -118,6 +124,10 @@ static void event(client *c,const u8 *e,unsigned size) {
             step(c,READY,0);
         }
         break;
+    case 0x13: /* completed ACL packets */
+        if (c==&radio && c->state==ONLINE && n && n==1u+4u*p[0])
+            for (unsigned i=1;i<n;i+=4) profile_credit(word(p+i),word(p+i+2));
+        break;
     case 0x16: /* no legacy PIN */
     case 0x17: /* no stored link key */
         if (n==6) issue(c,e[0]==0x16 ? 0x040e : 0x040c,p,6);
@@ -126,16 +136,28 @@ static void event(client *c,const u8 *e,unsigned size) {
         if (n!=6 || !same(c,p) || c->state!=AUTH) return;
         memcpy(args,p,6);
         args[6]=1; /* DisplayYesNo */
-        args[8]=1; /* MITM required, no bonding */
+        /* Audio-only sessions may request standard no-display pairing.
+           They cannot open an input channel. */
+        args[8]=c->role==AUDIO ? 0:1;
         issue(c,0x042b,args,9);
         break;
     case 0x32:
-        if (n==9 && same(c,p) && c->state==AUTH)
+        if (n==9 && same(c,p) && c->state==AUTH) {
             c->comparable=(p[6]==1 || p[6]==4);
+            c->keyboard=c->role==KEYS && p[6]==2;
+            c->no_display=c->role==AUDIO && p[6]==3;
+        }
+        break;
+    case 0x3b: /* Passkey Notification: type on the selected keyboard. */
+        if (n!=10 || !same(c,p) || c->state!=AUTH || !c->keyboard) return;
+        c->number=word(p+6) | ((u32)word(p+8)<<16);
+        if (c->number>999999) { fail(c,"Invalid passkey"); return; }
+        c->passkey=true;
+        step(c,APPROVED,30);
         break;
     case 0x33:
         if (n!=10) return;
-        if (!same(c,p) || c->state!=AUTH || !c->comparable) {
+        if (!same(c,p) || c->state!=AUTH || (!c->comparable && !c->no_display)) {
             issue(c,0x042d,p,6);
             if (same(c,p)) fail(c,"Numeric comparison unavailable");
             return;
@@ -149,7 +171,8 @@ static void event(client *c,const u8 *e,unsigned size) {
         break;
     case 0x18:
         if (n==23 && c->state==APPROVED && same(c,p))
-            c->authenticated=(p[22]==5 || p[22]==8);
+            c->authenticated=(p[22]==5 || p[22]==8 ||
+                (c->role==AUDIO && c->no_display && c->consent && (p[22]==4 || p[22]==7)));
         break;
     case 6:
         if (n!=3 || word(p+1)!=c->handle) return;
@@ -173,6 +196,7 @@ static void scan(client *c) {
 }
 static void pair(client *c,unsigned i) {
     if (c->state!=READY || i>=c->count) return;
+    c->keyboard=c->passkey=c->no_display=c->consent=false;
     c->selected=i; c->authenticated=c->comparable=false;
     u8 a[13]={0};
     memcpy(a,c->peer[i],6);
@@ -183,11 +207,14 @@ static void confirm(client *c,const char *code) {
     if (c->state!=CHECK) return;
     char expected[7];
     kformat(expected,sizeof expected,"%06u",c->number);
-    if (strcmp(expected,code) || timer_ticks()>=c->deadline) {
+    bool accepted=c->no_display ? c->role==AUDIO && !strcmp(code,"audio-only")
+                                : !strcmp(expected,code);
+    if (!accepted || timer_ticks()>=c->deadline) {
         issue(c,0x042d,c->peer[c->selected],6);
         fail(c,"Comparison rejected");
         return;
     }
+    c->consent=true;
     step(c,APPROVED,20);
     issue(c,0x042c,c->peer[c->selected],6);
 }
@@ -220,6 +247,7 @@ void bt_attach(u8 id,const u8 *cfg,u32 len,bool full) {
             slot=id;
             radio=(client){.send=send_usb,.state=IDLE,.handle=0xffff};
             if (!xhci_listen(slot,endpoint,dma,packet_size)) bt_detach(id);
+            else profile_attach(id,cfg,len);
             return;
         }
         i+=r[0];
@@ -227,6 +255,7 @@ void bt_attach(u8 id,const u8 *cfg,u32 len,bool full) {
 }
 void bt_detach(u8 id) {
     if (id!=slot) return;
+    profile_detach();
     slot=0; partial=head=tail=0; overflow=false;
     wipe(queue,sizeof queue); wipe(&radio,sizeof radio);
 }
@@ -250,9 +279,14 @@ bool bt_report(u8 id,u8 ep,u32 residual) {
     if (!xhci_listen(slot,endpoint,dma,packet_size)) overflow=true;
     return true;
 }
+bool bt_busy(void) {
+    return slot && radio.state!=IDLE && radio.state!=FAILED && radio.state!=READY;
+}
+
 void bt_service(void) {
     if (!slot) return;
     if (overflow) {
+        profile_stop();
         if (radio.state!=FAILED) fail(&radio,"USB events lost, reconnect radio");
         return;
     }
@@ -260,10 +294,13 @@ void bt_service(void) {
         __sync_synchronize();
         u8 *p=queue[tail%EVENTS].data;
         if (radio.state!=IDLE && radio.state!=FAILED) event(&radio,p,2u+p[1]);
+        if (radio.state!=ONLINE) profile_stop();
         wipe(p,257);
         __sync_synchronize();
         tail++;
     }
+    if (radio.state==ONLINE) profile_run(radio.handle,radio.role,radio.mtu,radio.credits);
+    else profile_stop();
     if (radio.deadline && timer_ticks()>=radio.deadline) {
         if (radio.state==CHECK) confirm(&radio,"");
         else fail(&radio,"Bluetooth operation timed out");
@@ -275,7 +312,10 @@ const char *bt_status(void) {
         "No compatible USB radio","Classic radio ready, use bt scan","Resetting","Configuring",
         "Starting pairing mode","Discovering Classic devices","Scan complete, use bt list",
         "Connecting","Authenticating","Compare numbers with bt list","Waiting for peer",
-        "Enabling encryption","Encrypted link, no profiles","Disconnecting","Failed"};
+        "Enabling encryption","Encrypted link","Disconnecting","Failed"};
+    if (radio.state==ONLINE) return profile_status();
+    if (radio.state==APPROVED && radio.passkey) return "Keyboard passkey, use bt list";
+    if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
     return radio.state==FAILED && radio.error ? radio.error : names[radio.state];
 }
 void bt_command(u32 argc,char **argv) {
@@ -284,25 +324,33 @@ void bt_command(u32 argc,char **argv) {
     if (slot && argc>=2) {
         if (!strcmp(argv[1],"scan") && !overflow &&
             (c->state==IDLE || c->state==READY || c->state==FAILED)) scan(c);
-        else if (!strcmp(argv[1],"pair") && argc==3 && argv[2][0] && !argv[2][1])
+        else if (c->state==READY && argc==3 && argv[2][0] && !argv[2][1] &&
+                 (!strcmp(argv[1],"pair") || !strcmp(argv[1],"keyboard") || !strcmp(argv[1],"audio"))) {
+            c->role=!strcmp(argv[1],"keyboard") ? KEYS : !strcmp(argv[1],"audio") ? AUDIO : LINK;
             pair(c,(unsigned)(argv[2][0]-'1'));
+        }
         else if (!strcmp(argv[1],"confirm") && argc==3) confirm(c,argv[2]);
         else if (!strcmp(argv[1],"cancel") && c->state==CHECK) confirm(c,"");
         else if (!strcmp(argv[1],"disconnect") && c->handle!=0xffff) {
             u8 p[]={c->handle,c->handle>>8,0x13};
+            profile_stop();
             step(c,CLOSING,6); issue(c,0x0406,p,3);
         }
     }
     kprintf("Bluetooth  %s\n",bt_status());
+    if (c->state==APPROVED && c->passkey && argc==2 && !strcmp(argv[1],"list"))
+        kprintf("Type %06u on the selected Bluetooth keyboard and press Enter.\n",c->number);
     if (c->state==READY || c->state==CHECK) {
         for (int i=0;i<c->count;i++) {
             if (c->state==CHECK && i!=c->selected) continue;
             const u8 *a=c->peer[i];
             kprintf("%d  %02x:%02x:%02x:%02x:%02x:%02x\n",i+1,a[5],a[4],a[3],a[2],a[1],a[0]);
         }
-        if (c->state==CHECK)
+        if (c->state==CHECK && c->no_display)
+            kprintf("No identity check. Only for trusted headphones. bt confirm audio-only or bt cancel.\n");
+        else if (c->state==CHECK)
             kprintf("Compare %06u on BOTH screens. Only if identical enter bt confirm %06u, otherwise bt cancel.\n",c->number,c->number);
-        else kprintf("Use bt pair NUMBER then bt list to compare numbers.\n");
+        else kprintf("Use bt keyboard N, bt audio N or bt pair N, then bt list.\n");
     }
 }
 
@@ -315,7 +363,8 @@ bool bt_test(void) {
 #define EV(...) do { const u8 e[]={__VA_ARGS__}; event(&c,e,sizeof e); } while (0)
     scan(&c);
     EV(14,4,1,3,12,0); EV(14,4,1,1,12,0); EV(14,4,1,0x56,12,0);
-    if (c.state!=SCAN || last_op!=0x0401) return false;
+    EV(14,11,1,5,16,0,0,4,0,8,0,0,0);
+    if (c.mtu!=1024 || c.credits!=8 || c.state!=SCAN || last_op!=0x0401) return false;
     EV(2,15,1,1,2); /* truncated */
     if (c.count) return false;
     EV(2,15,1,1,2,3,4,5,6,1,0,0,0,0,0,0,0);
@@ -323,6 +372,22 @@ bool bt_test(void) {
     pair(&c,0);
     if (last_op!=0x0405) return false;
     EV(3,11,0,7,0,1,2,3,4,5,6,1,0);
+    client initial=c;
+    c.role=KEYS;
+    EV(0x32,9,1,2,3,4,5,6,2,0,1);
+    EV(0x3b,10,1,2,3,4,5,6,46,0,0,0);
+    if (!c.passkey || c.number!=46 || c.state!=APPROVED) return false;
+    c=initial; c.role=KEYS;
+    EV(0x32,9,1,2,3,4,5,6,3,0,0);
+    EV(0x33,10,1,2,3,4,5,6,42,0,0,0);
+    if (c.state!=FAILED) return false;
+    c=initial; c.role=AUDIO;
+    EV(0x32,9,1,2,3,4,5,6,3,0,0);
+    EV(0x33,10,1,2,3,4,5,6,42,0,0,0);
+    if (c.state!=CHECK || c.consent) return false;
+    confirm(&c,"audio-only");
+    if (!c.consent || c.state!=APPROVED) return false;
+    c=initial;
     EV(0x31,6,1,2,3,4,5,6);
     EV(0x32,9,1,2,3,4,5,6,1,0,1);
     EV(0x33,10,1,2,3,4,5,6,42,0,0,0);

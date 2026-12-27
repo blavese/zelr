@@ -47,3 +47,5 @@ const char *usb_describe(void);
 bool usb_pcm_available(void);
 bool usb_pcm_start(void *ring, u32 bytes);
 u32 usb_pcm_position(void);
+
+void usb_bt_keys(const u8 *report);

@@ -620,10 +620,22 @@ static void net_follow_carrier(void) {
     static bool joined, wanted;
     if (!gbe_up() && !wlan_is_network()) return;
     bool now = gbe_up() ? gbe_link() : wlan_state() == WLAN_CONNECTED;
-    if (now && !joined) wanted = true;
+    static u64 retry;
+    static unsigned delay;
+    if (now && !joined) {
+        wanted=true;
+        delay=10;
+        retry=timer_ticks();
+    }
+    /* Allow a switch to finish forwarding after link negotiation. */
+    if (gbe_up() && now && !my_ip && timer_ticks()>=retry) wanted=true;
     if (wanted && now && !net_dhcp_busy()) {
         wanted = false;
-        if (!my_ip) net_dhcp_start();
+        if (!my_ip) {
+            net_dhcp_start();
+            retry=timer_ticks()+(u64)delay*timer_hz();
+            if (delay<60) delay=delay>30 ? 60 : delay*2;
+        }
     }
     if (!now && joined) {
         wanted = false;

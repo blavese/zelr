@@ -8,3 +8,5 @@ void bt_service(void);
 const char *bt_status(void);
 void bt_command(u32 argc,char **argv);
 bool bt_test(void);
+
+bool bt_busy(void);

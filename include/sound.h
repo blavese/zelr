@@ -81,3 +81,6 @@ void sound_poll(void);
 const void *sound_ring_address(void);
 
 void sound_usb_detached(void);
+
+void sound_bt_route(bool enabled);
+void sound_bt_pull(i16 *frames);

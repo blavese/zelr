@@ -71,6 +71,12 @@ static bool snd_start(void *buf, u32 bytes, u32 rate) {
          : device == SND_AC97 && ac97_start(buf, bytes);
 }
 
+/* A wireless output must never mirror private playback to the local
+   speakers. Drain and silence both paths when the user changes routes. */
+#define BT_FRAMES 16384
+static i16 wireless[BT_FRAMES*2];
+static u32 produced, consumed;
+static bool remote;
 static bool  ready;
 static i16  *ring;
 static u32   ring_bytes;
@@ -105,6 +111,7 @@ void sound_set_volume(u32 percent) {
     volume = percent;
     /* Silence already queued samples without discarding the playback
        time that a browser uses to synchronise its video. */
+    if (!percent && remote) memset(wireless,0,sizeof wireless);
     if (!percent && ready) memset(ring, 0, ring_bytes);
 }
 
@@ -122,11 +129,31 @@ static void copy_at(i16 *dst, const i16 *src, u32 frames) {
         sound_pair(dst + 2*i, src + 2*i, mix);
 }
 
-bool sound_present(void)  { return ready; }
-u32  sound_rate(void)     { return snd_rate(); }
-u32  sound_channels(void) { return snd_channels(); }
+void sound_bt_route(bool enabled) {
+    if (remote==enabled) return;
+    if (ready) memset(ring,0,ring_bytes);
+    if (!enabled) sound_set_volume(0); /* user unmutes local speakers */
+    produced=consumed=0;
+    memset(wireless,0,sizeof wireless);
+    remote=enabled;
+}
+
+void sound_bt_pull(i16 *frames) {
+    for (int i=0;i<64;i++) {
+        u32 at=(consumed%BT_FRAMES)*2;
+        bool data=remote && produced!=consumed;
+        frames[i*2]=data ? wireless[at] : 0;
+        frames[i*2+1]=data ? wireless[at+1] : 0;
+        if (data) consumed++;
+    }
+}
+
+bool sound_present(void)  { return remote || ready; }
+u32  sound_rate(void)     { return remote ? 48000 : snd_rate(); }
+u32  sound_channels(void) { return remote ? 2 : snd_channels(); }
 
 const char *sound_describe(void) {
+    if (remote) return "Bluetooth SBC stereo";
     return ready ? snd_name() : "none";
 }
 
@@ -275,6 +302,7 @@ void sound_poll(void) {
    queued nor too close to what is being read. A program that must not stop
    (the browser's player, between fetches) writes no more than this. */
 u32 sound_room(void) {
+    if (remote) return BT_FRAMES-(produced-consumed);
     if (!ready) return 0;
     advance();
     i64 room = (i64)ring_bytes - (i64)(written - played) - (i64)GUARD_FRAMES * frame_bytes;
@@ -285,6 +313,7 @@ u32 sound_room(void) {
    wants to be heard to stop (music's Stop) keeps short, now the ring holds
    more than a second. */
 u32 sound_queued(void) {
+    if (remote) return produced-consumed;
     if (!ready) return 0;
     advance();
     return (u32)((written - played) / frame_bytes);
@@ -317,7 +346,27 @@ void sound_peaks(u32 *left, u32 *right) {
 }
 
 u32 sound_write(const i16 *frames, u32 count) {
-    if (!ready || !frames || !count || count > 0xffffffffu / frame_bytes) return 0;
+    if (!frames || !count || count>0x3fffffffu) return 0;
+    if (remote) {
+        u32 n=0, waits=0;
+        while (remote && n<count) {
+            u32 room=sound_room();
+            if (!room) {
+                if (++waits>50) break;
+                sleep_ms(10);
+                continue;
+            }
+            waits=0;
+            u32 at=produced%BT_FRAMES;
+            if (room>BT_FRAMES-at) room=BT_FRAMES-at;
+            if (room>count-n) room=count-n;
+            copy_at(wireless+2*at,frames+2*n,room);
+            produced+=room;
+            n+=room;
+        }
+        return n;
+    }
+    if (!ready) return 0;
 
     const u8 *src = (const u8 *)frames;
     u32 want = count * frame_bytes;
@@ -375,10 +424,10 @@ u32 sound_write(const i16 *frames, u32 count) {
 }
 
 void sound_tone(u32 hz, u32 ms) {
-    if (!ready || !hz || !ms) return;
+    if (!sound_present() || !hz || !ms) return;
 
-    u32 chans = snd_channels();
-    u32 rate = snd_rate();
+    u32 chans = sound_channels();
+    u32 rate = sound_rate();
     u32 total = (rate * ms) / 1000;
     if (!total) return;
 
@@ -432,6 +481,7 @@ void sound_tone(u32 hz, u32 ms) {
 }
 
 void sound_silence(void) {
+    if (remote) { consumed=produced; memset(wireless,0,sizeof wireless); }
     if (!ready) return;
     memset(ring, 0, ring_bytes);
     advance();

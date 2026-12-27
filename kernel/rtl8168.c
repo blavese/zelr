@@ -102,7 +102,7 @@ static u64 memory_bar(const pci_dev_t *d) {
             if (++i >= 6) return 0;
             base |= (u64)pci_read32(d->bus,d->slot,d->func,0x10+i*4)<<32;
         } else if (v&6) continue;
-        if (base >= 0x100000 && !(base & 255)) return base;
+        if (base >= 0x100000 && base<USER_SPACE_BASE && !(base & 255)) return base;
     }
     return 0;
 }
@@ -127,6 +127,12 @@ bool gbe_init(void) {
     u16 cmd = pci_read16(d.bus,d.slot,d.func,4);
     /* Keep bus mastering off until all DMA pointers have been replaced. */
     pci_write16(d.bus,d.slot,d.func,4,(cmd|2)&~4u);
+    if ((pci_read16(d.bus,d.slot,d.func,4)&6)!=2) {
+        state="could not isolate DMA";
+        pci_write16(d.bus,d.slot,d.func,4,cmd);
+        kfree(mem);
+        return false;
+    }
     *reg16(0x3c) = 0;
     bar[0x37] = 0x10;
     spin_deadline_t limit;
@@ -155,6 +161,8 @@ bool gbe_init(void) {
         *reg32(0xe4) != (u32)(u64)r->rx || *reg32(0x24) != (u64)r->tx>>32 ||
         *reg32(0xe8) != (u64)r->rx>>32) goto fail;
     pci_write16(d.bus,d.slot,d.func,4,cmd|6);
+    state="bus mastering unavailable";
+    if ((pci_read16(d.bus,d.slot,d.func,4)&6)!=6) goto fail;
     queues = r;
     state = "MAC ready";
     return true;

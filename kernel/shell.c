@@ -102,7 +102,7 @@ static void cmd_help(void) {
             "  format          erase the disk and start clean\n"
             "  net             network status\n"
             "  dhcp            ask the network for an address\n"
-            "  bt scan | list | pair N | confirm CODE | cancel | disconnect\n"
+            "  bt scan | list | keyboard N | audio N | pair N | confirm CODE | cancel | disconnect\n"
             "  wifi [scan | join NETWORK [PASSWORD] | leave]   wireless networks\n"
             "  ping ADDRESS    ping a host by ip or name\n"
             "  resolve HOST    look up a hostname\n"
@@ -383,6 +383,7 @@ static void wifi_list(void) {
 
 static void cmd_wifi(u32 argc, char **argv) {
     if (!wlan_is_network()) {
+        wifi_check_media();
         kprintf("%s\n", wifi_describe());
         if (wifi_state() != WIFI_NONE) kprintf("no driver yet runs it as a network\n");
         return;

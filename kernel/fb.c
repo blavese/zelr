@@ -491,7 +491,9 @@ void fb_frame(u32 x, u32 y, u32 w, u32 h, u32 rgb) {
 #define BAND_ROWS 16
 #define MAX_BANDS 512
 
-static u8  band_dirty[MAX_BANDS];
+/* Byte spans, each rounded to cache lines. Kept per band so helpers
+   never update a shared counter while copying. */
+static u32 band_begin[MAX_BANDS], band_end[MAX_BANDS];
 static u32 band_count;
 
 /* The half given away, and the flag the other processor sets when it has
@@ -550,13 +552,22 @@ static void bands_copy(u32 first, u32 last) {
         u64 off = (u64)y * pitch;
         u64 n   = (u64)rows * pitch;
 
-        if (sent_valid && memcmp(sent + off, back + off, n) == 0) {
-            band_dirty[i] = 0;
-            continue;
+        u32 begin=0, end=(u32)n;
+        if (sent_valid) {
+            const u8 *a=sent+off, *b=back+off;
+            while (end-begin>=1024 && !memcmp(a+begin,b+begin,1024)) begin+=1024;
+            while (end-begin>=64 && !memcmp(a+begin,b+begin,64)) begin+=64;
+            while (end-begin>=1024 && !memcmp(a+end-1024,b+end-1024,1024)) end-=1024;
+            while (end-begin>=64 && !memcmp(a+end-64,b+end-64,64)) end-=64;
+            if (end>begin && end-begin<64 && !memcmp(a+begin,b+begin,end-begin))
+                begin=end;
         }
-        to_card(lfb + off, back + off, n);
-        memcpy(sent + off, back + off, n);
-        band_dirty[i] = 1;
+        band_begin[i]=begin;
+        band_end[i]=end;
+        if (begin==end) continue;
+        off+=begin;
+        to_card(lfb+off,back+off,end-begin);
+        memcpy(sent+off,back+off,end-begin);
     }
 }
 
@@ -644,12 +655,7 @@ void fb_flush(void) {
     flushing = false;
 
     last_sent = 0;
-    for (u32 i = 0; i < band_count; i++) {
-        if (!band_dirty[i]) continue;
-        u32 y = i * BAND_ROWS;
-        u32 rows = (height - y) < BAND_ROWS ? (height - y) : BAND_ROWS;
-        last_sent += (u64)rows * pitch;
-    }
+    for (u32 i=0;i<band_count;i++) last_sent+=band_end[i]-band_begin[i];
     total_sent += last_sent;
 
     if (via_svga) {
@@ -658,11 +664,11 @@ void fb_flush(void) {
            halves of one thing costs more than telling it once. */
         u32 i = 0;
         while (i < band_count) {
-            if (!band_dirty[i]) { i++; continue; }
+            if (band_begin[i]==band_end[i]) { i++; continue; }
             u32 j = i;
-            while (j + 1 < band_count && band_dirty[j + 1]) j++;
-            u32 y  = i * BAND_ROWS;
-            u32 y2 = (j + 1) * BAND_ROWS;
+            while (j + 1 < band_count && band_begin[j+1]!=band_end[j+1]) j++;
+            u32 y  = i * BAND_ROWS + band_begin[i]/pitch;
+            u32 y2 = j * BAND_ROWS + (band_end[j]+pitch-1)/pitch;
             if (y2 > height) y2 = height;
             svga_update(0, y, width, y2 - y);
             i = j + 1;

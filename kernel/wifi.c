@@ -23,7 +23,7 @@ static const char *maker_of(u16 v) {
     }
 }
 
-/* RTL8852BE read-only preflight. Never enable DMA, run a blob from
+/* RTL8852BE PCI preflight. Never enable DMA, run a blob from
    writable media or claim the station until the radio can send frames. */
 static char report[128];
 static u32 le32(const u8 *p) {
@@ -33,13 +33,17 @@ static u32 le32(const u8 *p) {
 /* Multi-image directory only. This is a bounds and cut check, not a
    signature check or permission to execute the image. */
 static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
-    if (n<16 || p[0]!=255 || !p[1]) return -1;
+    if (n<16 || p[0]!=255 || !p[1] || bytes>16u*1024*1024) return -1;
     u32 end=16u+16u*p[1];
     if (end>n || n>bytes) return -1;
     int match=0;
     for (u32 i=16;i<end;i+=16) {
         u32 at=le32(p+i+4), size=le32(p+i+8);
-        if (at<end || at>bytes || !size || size>bytes-at) return -1;
+        if (at<end || at>bytes || size<32 || size>bytes-at) return -1;
+        for (u32 j=16;j<i;j+=16) {
+            u32 start=le32(p+j+4), stop=start+le32(p+j+8);
+            if (start<at+size && at<stop) return -1;
+        }
         if (p[i]==cut && !p[i+2]) match++;
     }
     return match;
@@ -49,25 +53,43 @@ bool wifi_directory_test(void) {
     u8 dir[32]={255,1,[16]=2,[20]=32,[24]=64};
     if (directory(dir,32,96,2)!=1 || directory(dir,32,96,1)!=0 ||
         directory(dir,31,96,2)>=0 || directory(dir,32,95,2)>=0) return false;
+    u8 pair[48]={255,2,[16]=2,[20]=48,[24]=64,[32]=2,[36]=112,[40]=64};
+    if (directory(pair,48,176,2)!=2) return false;
+    pair[34]=1;
+    if (directory(pair,48,176,2)!=1) return false;
+    pair[36]=111;
+    if (directory(pair,48,176,2)>=0) return false;
     dir[23]=255;
     return directory(dir,32,96,2)<0;
 }
 
+static int silicon=-1;
+
 static const char *local_image(unsigned cut) {
-    static const char *paths[]={"/firmware/rtw8852b_fw-1.bin","/firmware/rtw8852b_fw.bin"};
+    static const char *paths[]={
+        "/firmware/rtw8852b_fw-1.bin", "/firmware/rtw8852b_fw.bin",
+        "/usb/firmware/rtw8852b_fw-1.bin", "/usb/firmware/rtw8852b_fw.bin"
+    };
     static u8 data[4096];
-    for (int i=0;i<2;i++) {
+    const char *result="firmware missing";
+    for (unsigned i=0;i<sizeof(paths)/sizeof(paths[0]);i++) {
         u32 bytes;
         bool dir;
         if (!vfs_stat(paths[i],&bytes,&dir)) continue;
-        if (dir || bytes>16u*1024*1024) return "bad image size";
+        if (dir || bytes>16u*1024*1024) { result="bad image size"; continue; }
         int n=vfs_read(paths[i],data,sizeof data);
-        if (n<0) return "image read failed";
+        if (n<0) { result="image read failed"; continue; }
         int hits=directory(data,n,bytes,cut);
-        if (hits<0) return "bad firmware table";
-        return hits ? "image found, driver incomplete" : "no matching image";
+        if (hits<0) { result="bad firmware table"; continue; }
+        if (hits) return i<2 ? "disk image, radio offline" : "USB image, radio offline";
+        result="no matching image";
     }
-    return "firmware missing";
+    return result;
+}
+
+void wifi_check_media(void) {
+    if (silicon>=0)
+        kformat(report,sizeof report,"RTL8852BE cut %d, %s",silicon,local_image(silicon));
 }
 
 static void probe_8852(const pci_dev_t *d) {
@@ -75,7 +97,7 @@ static void probe_8852(const pci_dev_t *d) {
     u16 pm=pci_find_cap(d,1);
     const char *why="memory decoding disabled";
     if (pm && (pci_read16(b,s,f,pm+4)&3)) why="PCI low power";
-    else if (pci_read16(b,s,f,4)&2) {
+    else {
         u32 lo=pci_read32(b,s,f,0x18);
         u64 base=lo&~15u;
         if ((lo&7)==4) base|=(u64)pci_read32(b,s,f,0x1c)<<32;
@@ -83,12 +105,23 @@ static void probe_8852(const pci_dev_t *d) {
         if (((lo&7)==0 || (lo&7)==4) && base>=0x100000 && !(base&4095) &&
             base<USER_SPACE_BASE) {
             const volatile u32 *mmio=paging_map_device(base,256);
-            u32 id=mmio ? mmio[0xf0/4] : 0xffffffffu;
-            why="no register response";
-            if (id!=0xffffffffu && id) {
-                unsigned cut=(id>>12)&15;
-                kformat(report,sizeof report,"RTL8852BE cut %d, %s",cut,local_image(cut));
-                return;
+            u16 saved=pci_read16(b,s,f,4);
+            if (mmio && saved!=0xffff) {
+                /* Some BIOSes assign BAR2 but leave memory decoding off.
+                   Enable reads only with bus mastering already disabled.
+                   Restore the command word before accessing storage. */
+                bool temporary=(saved&6)==0;
+                if (temporary) pci_write16(b,s,f,4,saved|2);
+                u16 active=pci_read16(b,s,f,4);
+                bool readable=active!=0xffff && (active&2);
+                u32 id=readable ? mmio[0xf0/4] : 0xffffffffu;
+                if (temporary) pci_write16(b,s,f,4,saved);
+                if (readable) why="no register response";
+                if (id!=0xffffffffu && id) {
+                    silicon=(id>>12)&15;
+                    wifi_check_media();
+                    return;
+                }
             }
         }
     }
@@ -96,6 +129,7 @@ static void probe_8852(const pci_dev_t *d) {
 }
 
 void wifi_init(void) {
+    silicon=-1;
     report[0]=0;
     state = WIFI_NONE;
     vendor = device = 0;
@@ -113,6 +147,9 @@ void wifi_init(void) {
     for (u32 i = 0; i < n; i++)
         if (found[i].vendor == VENDOR_ATHEROS) { pick = i; break; }
 
+    /* Probe a supported PCI ID even on systems with two radio cards. */
+    pci_dev_t rtl;
+    if (pci_find(0x10ec,0xb852,&rtl)) found[pick]=rtl;
     vendor = found[pick].vendor;
     device = found[pick].device;
     if (vendor==0x10ec && device==0xb852) probe_8852(&found[pick]);

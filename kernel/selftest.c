@@ -1,3 +1,5 @@
+#include "sbc.h"
+#include "btprofile.h"
 #include "wifi.h"
 #include "bt.h"
 #include "rtl8168.h"
@@ -753,6 +755,8 @@ static void test_disk(void) {
 
 static void test_net(void) {
     ok("RTL8852BE firmware directory bounds and cut matching",wifi_directory_test());
+    ok("Bluetooth SBC allocation, silent frame CRC and channel separation",sbc_test());
+    ok("Bluetooth HID and AVDTP negotiation and fragmented input",profile_test());
     ok("Bluetooth Classic inquiry, comparison, rejection and encrypted link events",bt_test());
     ok("RTL8168 ring wrap, ownership, padding and receive bounds", gbe_ring_test());
     /* Before the skip, because the interesting case for this one is the
@@ -967,6 +971,15 @@ static void test_video(void) {
     /* Write a pixel and read it back out of the back buffer. */
     u32 probe = RGB(0x12, 0x34, 0x56);
     u32 keep = fb_get(900, 700);
+    if (fb_double_buffered()) {
+        fb_flush();
+        fb_put(900,700,keep^0xffffff);
+        fb_flush();
+        u64 changed=fb_last_sent();
+        fb_flush();
+        ok("one changed pixel costs one cache line then no transfer",
+           changed==64 && !fb_last_sent());
+    }
     fb_put(900, 700, probe);
     ok("pixel round trips", fb_get(900, 700) == probe);
 

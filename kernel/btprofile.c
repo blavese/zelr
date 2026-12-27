@@ -1,0 +1,370 @@
+/* Outgoing Classic HID boot keyboard and stereo AVDTP source.
+   One encrypted link and two dynamic L2CAP channels per session. */
+#include "btprofile.h"
+#include "usb.h"
+#include "xhci.h"
+#include "sound.h"
+#include "sbc.h"
+#include "string.h"
+#include "heap.h"
+#include "timer.h"
+
+enum { LIMIT=1024, SIGNAL=1, LOCAL=0x40, QUEUE=12 };
+typedef struct {
+    u16 remote, mtu;
+    u8 req, config;
+    bool ours, theirs, open;
+} channel;
+enum stage { DOWN, OPENING, BOOT, KEYS_READY, DISCOVER, CAPS, SET, OPEN, START, PLAY, ERROR };
+typedef struct {
+    int role, state;
+    u16 handle, mtu, credits, max_credits;
+    channel ch[2];
+    u8 serial, label, sink;
+    struct { u16 size; u8 data[96]; } tx[QUEUE];
+    unsigned in,out;
+    u8 packet[LIMIT+4];
+    unsigned used;
+    u64 deadline, epoch;
+    u32 timestamp;
+    u16 sequence;
+    sbc_state encoder;
+    bool test;
+    u32 reports;
+} session;
+static session link;
+static u8 slot, input, output;
+static u8 *rx,*tx;
+static u32 mark;
+static bool reading;
+static u16 get(const u8 *p) { return p[0]|(p[1]<<8); }
+static void put(u8 *p,u16 v) { p[0]=v; p[1]=v>>8; }
+
+static void transition(session *s,int state) {
+    s->state=state;
+    s->deadline=timer_ticks()+10ull*timer_hz();
+}
+static void stop_output(session *s) {
+    if (!s->test && s->state==PLAY) sound_bt_route(false);
+    if (!s->test && s->state==KEYS_READY) usb_bt_keys(0);
+}
+static void abort_link(session *s) {
+    stop_output(s);
+    s->state=ERROR;
+}
+void profile_stop(void) {
+    if (link.state==DOWN) return;
+    stop_output(&link);
+    memset(&link,0,sizeof link);
+}
+void profile_detach(void) {
+    profile_stop();
+    slot=input=output=0;
+    reading=false;
+}
+void profile_attach(u8 id,const u8 *cfg,u32 len) {
+    bool hci=false;
+    u8 ep[2]={0};
+    u16 size[2]={0};
+    for (u32 i=0;i+2<=len;) {
+        const u8 *d=cfg+i;
+        if (d[0]<2 || d[0]>len-i) return;
+        if (d[1]==4) {
+            if (hci) break;
+            hci=d[0]>=9 && !d[3] && d[5]==0xe0 && d[6]==1 && d[7]==1;
+        } else if (hci && d[1]==5 && d[0]>=7 && (d[3]&3)==2 && (d[2]&15)) {
+            int j=d[2]>>7;
+            ep[j]=2*(d[2]&15)+j;
+            size[j]=get(d+4);
+            if (!size[j] || size[j]>1024) return;
+        }
+        i+=d[0];
+    }
+    if (!ep[0] || !ep[1]) return;
+    if (!rx) {
+        void *mem=kmalloc(8191);
+        if (!mem) return;
+        rx=(u8 *)(((u64)mem+4095)&~4095ull);
+        tx=rx+2048;
+    }
+    if (!xhci_open_endpoint(id,ep[0],XHCI_EP_BULK_OUT,size[0],0) ||
+        !xhci_open_endpoint(id,ep[1],XHCI_EP_BULK_IN,size[1],0)) return;
+    slot=id; input=ep[1]; output=ep[0];
+}
+
+static void queue(session *s,u16 cid,const u8 *p,unsigned n) {
+    if (!cid || n>88 || n+4>s->mtu || s->in-s->out>=QUEUE) { abort_link(s); return; }
+    unsigned at=s->in++%QUEUE;
+    u8 *b=s->tx[at].data;
+    put(b,s->handle|0x2000); put(b+2,n+4);
+    put(b+4,n); put(b+6,cid);
+    memcpy(b+8,p,n);
+    s->tx[at].size=n+8;
+}
+static void signal(session *s,u8 code,u8 id,const u8 *data,u32 n) {
+    u8 buf[88]={code,id};
+    if (n>84) { abort_link(s); return; }
+    put(buf+2,n); memcpy(buf+4,data,n);
+    queue(s,SIGNAL,buf,n+4);
+}
+static void connect(session *s,int i) {
+    u8 req[4];
+    put(req,s->role==KEYS ? (i ? 0x13:0x11) : 0x19);
+    put(req+2,LOCAL+i);
+    transition(s,OPENING);
+    signal(s,2,s->ch[i].req=++s->serial,req,4);
+}
+static void command(session *s,int state,u8 code) {
+    u8 b[]={0,code,s->sink,4,1,0,7,6,0,0,0x12,0x1a,32,32};
+    b[0]=(++s->label&15)<<4;
+    transition(s,state);
+    queue(s,s->ch[0].remote,b,code==1 ? 2 : code==3 ? sizeof b : 3);
+}
+static void opened(session *s,int i) {
+    channel *ch=&s->ch[i];
+    if (ch->open || !ch->ours || !ch->theirs || !ch->remote) return;
+    ch->open=true;
+    if (s->role==KEYS) {
+        if (i) transition(s,KEYS_READY);
+        else {
+            const u8 boot=0x70;
+            transition(s,BOOT); queue(s,ch->remote,&boot,1);
+        }
+    } else if (!i) command(s,DISCOVER,1);
+    else command(s,START,7);
+}
+
+static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
+    u8 reply[12]={0};
+    if (!id) return;
+    if (code==2 && n==4) { /* decline unsolicited channels */
+        put(reply+2,get(p+2)); put(reply+4,2); signal(s,3,id,reply,8); return;
+    }
+    if (code==10 && n==2) {
+        u16 type=get(p);
+        put(reply,type); put(reply+2,type==2 ? 0:1);
+        signal(s,11,id,reply,type==2 ? 8:4); return;
+    }
+    if (code==8 && n<=84) { signal(s,9,id,p,n); return; }
+    if (n<2) return;
+    u16 local=code==3 && n>=4 ? get(p+2):get(p);
+    if (local<LOCAL || local>LOCAL+1) return;
+    int i=local-LOCAL;
+    channel *ch=&s->ch[i];
+    if (!ch->req) return;
+    if (code==3 && n==8 && id==ch->req && !ch->remote) {
+        if (get(p+4)==1) return;
+        if (get(p+4) || get(p)<64 || get(p)==s->ch[1-i].remote) { abort_link(s); return; }
+        ch->remote=get(p); ch->mtu=672;
+        put(reply,ch->remote); reply[4]=1; reply[5]=2; put(reply+6,LIMIT);
+        signal(s,4,ch->config=++s->serial,reply,8);
+    } else if (ch->remote && code==4 && n>=4 && !get(p+2)) {
+        for (unsigned j=4;j<n;) {
+            if (n-j<2 || p[j+1]>n-j-2) { abort_link(s); return; }
+            if (p[j]==1 && p[j+1]==2) ch->mtu=get(p+j+2);
+            j+=2+p[j+1];
+        }
+        if (ch->mtu<48) { abort_link(s); return; }
+        put(reply,ch->remote); signal(s,5,id,reply,6);
+        ch->theirs=true;
+    } else if (code==5 && n>=6 && ch->remote && id==ch->config) {
+        if (get(p+4)==4) return;
+        if (get(p+4) || get(p+2)) { abort_link(s); return; }
+        ch->ours=true;
+    } else if (code==6 && n==4 && get(p+2)==ch->remote) {
+        signal(s,7,id,p,4); abort_link(s); return;
+    }
+    if (s->state!=ERROR) opened(s,i);
+}
+
+static void avdtp(session *s,const u8 *p,unsigned n) {
+    if (n<2 || (p[0]>>4)!=s->label || (p[0]&15)!=2) return;
+    if (s->state==DISCOVER && p[1]==1) {
+        for (unsigned j=2;j+1<n;j+=2) {
+            if ((p[j]&2) || (p[j+1]&0xf8)!=8 || !(p[j]>>2)) continue;
+            s->sink=p[j]&0xfc;
+            command(s,CAPS,2); return;
+        }
+        abort_link(s);
+    } else if (s->state==CAPS && p[1]==2) {
+        for (unsigned j=2;j+2<=n;) {
+            if (p[j+1]>n-j-2) break;
+            if (p[j]==7 && p[j+1]>=6 && p[j+2]==0 && p[j+3]==0 &&
+                (p[j+4]&0x12)==0x12 && (p[j+5]&0x1a)==0x1a &&
+                p[j+6]<=32 && p[j+7]>=32) { command(s,SET,3); return; }
+            j+=2+p[j+1];
+        }
+        abort_link(s);
+    } else if (s->state==SET && p[1]==3) command(s,OPEN,6);
+    else if (s->state==OPEN && p[1]==6) connect(s,1);
+    else if (s->state==START && p[1]==7) {
+        if (s->ch[1].mtu<85 || s->mtu<89) { abort_link(s); return; }
+        transition(s,PLAY); s->epoch=timer_ticks();
+        if (!s->test) sound_bt_route(true);
+    }
+}
+
+static void data(session *s,u16 cid,const u8 *p,unsigned n) {
+    if (cid==SIGNAL) {
+        while (n>=4 && s->state!=ERROR) {
+            unsigned size=get(p+2);
+            if (size>n-4) return;
+            control(s,p[0],p[1],p+4,size);
+            p+=size+4; n-=size+4;
+        }
+    } else if (cid==LOCAL && s->ch[0].open) {
+        if (s->role==AUDIO) avdtp(s,p,n);
+        else if (s->state==BOOT && n==1 && !p[0]) connect(s,1);
+    } else if (cid==LOCAL+1 && s->state==KEYS_READY && s->role==KEYS &&
+               n==10 && p[0]==0xa1 && p[1]==1 && !p[3]) {
+        for (int i=4;i<10;i++) if (p[i] && p[i]<4) return;
+        if (!s->test) usb_bt_keys(p+2);
+        s->reports++;
+    }
+}
+
+/* HCI fragmentation is independent of USB packet size. */
+static void acl(session *s,const u8 *p,unsigned n) {
+    if (n<4 || get(p+2)!=n-4 || (get(p)&0xfff)!=s->handle || (p[1]&0xc0)) return;
+    int boundary=(p[1]>>4)&3;
+    if (boundary==1) { if (!s->used) return; }
+    else s->used=0;
+    n-=4;
+    if (n>sizeof s->packet-s->used) { s->used=0; return; }
+    memcpy(s->packet+s->used,p+4,n); s->used+=n;
+    if (s->used<4) return;
+    unsigned size=get(s->packet);
+    if (size<=LIMIT && size+4>s->used) return;
+    if (size+4==s->used) data(s,get(s->packet+2),s->packet+4,size);
+    s->used=0;
+}
+
+static bool send_packet(session *s,const u8 *p,u32 len) {
+    memcpy(tx,p,len);
+    if (xhci_bulk(slot,output,tx,len,false)!=(int)len) { abort_link(s); return false; }
+    s->credits--;
+    return true;
+}
+static void media_packet(session *s,u8 *dst,unsigned count) {
+    unsigned n=13+count*72;
+    put(dst,s->handle|0x2000); put(dst+2,n+4);
+    put(dst+4,n); put(dst+6,s->ch[1].remote);
+    u8 *rtp=dst+8;
+    rtp[0]=0x80; rtp[1]=96;
+    rtp[2]=s->sequence>>8; rtp[3]=s->sequence++;
+    for (int k=0;k<4;k++) rtp[4+k]=s->timestamp>>(24-k*8);
+    rtp[8]='Z'; rtp[9]='e'; rtp[10]='l'; rtp[11]='r'; rtp[12]=count;
+    for (unsigned k=0;k<count;k++) {
+        i16 pcm[128];
+        if (s->test) memset(pcm,0,sizeof pcm);
+        else sound_bt_pull(pcm);
+        sbc_frame(&s->encoder,pcm,rtp+13+k*72);
+    }
+}
+
+static void stream(session *s) {
+    u32 cap=s->mtu-4;
+    if (cap>s->ch[1].mtu) cap=s->ch[1].mtu;
+    if (cap>LIMIT) cap=LIMIT;
+    u32 per=(cap-13)/72;
+    u64 elapsed=timer_ticks()-s->epoch;
+    u32 due=(u32)(elapsed*48000/timer_hz())-s->timestamp;
+    if (due>48000) { s->epoch=timer_ticks(); s->timestamp=0; return; }
+    for (int j=0;j<6 && due>=64 && s->credits;j++) {
+        unsigned count=due/64;
+        if (count>per) count=per;
+        unsigned n=13+count*72;
+        media_packet(s,tx,count);
+        if (xhci_bulk(slot,output,tx,n+8,false)!=(int)n+8) { abort_link(s); return; }
+        s->credits--; s->timestamp+=count*64; due-=count*64;
+    }
+}
+void profile_credit(u16 handle,u16 count) {
+    if (link.handle!=handle) return;
+    u32 available=link.credits+count;
+    link.credits=available>link.max_credits ? link.max_credits:available;
+}
+void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
+    session *s=&link;
+    if (role==LINK || s->state==ERROR) return;
+    if (s->state==DOWN) {
+        /* A completion left by the previous handle cannot be input for
+           the newly selected peer, even if the controller reused its ID. */
+        if (reading && xhci_bulk_finished(slot,input,2048,mark)!=XHCI_NOT_YET)
+            reading=false;
+        if (!slot || mtu<48 || !credits) { abort_link(s); return; }
+        s->handle=handle; s->role=role; s->mtu=mtu;
+        s->credits=s->max_credits=credits;
+        connect(s,0);
+    }
+    if (s->handle!=handle || s->role!=role) { abort_link(s); return; }
+    if (reading) {
+        int bytes=xhci_bulk_finished(slot,input,2048,mark);
+        if (bytes!=XHCI_NOT_YET) {
+            reading=false;
+            if (bytes<0) { abort_link(s); return; }
+            if (bytes) acl(s,rx,bytes);
+        }
+    }
+    if (!reading) {
+        reading=xhci_bulk_queue(slot,input,rx,2048,&mark);
+        if (!reading) { abort_link(s); return; }
+    }
+    while (s->out!=s->in && s->credits) {
+        unsigned i=s->out++%QUEUE;
+        if (!send_packet(s,s->tx[i].data,s->tx[i].size)) return;
+    }
+    if (s->state==PLAY) stream(s);
+    else if (s->state!=KEYS_READY && timer_ticks()>=s->deadline) abort_link(s);
+}
+const char *profile_status(void) {
+    switch (link.state) {
+    case DOWN: return "Encrypted link";
+    case PLAY: return "SBC stereo streaming";
+    case KEYS_READY: return "Classic keyboard ready";
+    case ERROR: return "Profile failed, disconnect";
+    default: return "Opening profile";
+    }
+}
+
+/* Exercise both directions of channel configuration without a radio. */
+static void test_open(session *s,int i) {
+    u8 peer[]={80+i,0,LOCAL+i,0,0,0,0,0};
+    control(s,3,s->ch[i].req,peer,8);
+    control(s,4,9,peer+2,4);
+    control(s,5,s->ch[i].config,peer+2,6);
+}
+bool profile_test(void) {
+    static session s;
+    s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
+    connect(&s,0); test_open(&s,0);
+    if (s.state!=BOOT) return false;
+    const u8 ok=0;
+    data(&s,LOCAL,&ok,1); test_open(&s,1);
+    if (s.state!=KEYS_READY) return false;
+    u8 first[]={1,32,6,0,10,0,65,0,0xa1,1};
+    u8 end[]={1,16,8,0,2,0,4,0,0,0,0,0};
+    acl(&s,end,sizeof end);
+    acl(&s,first,sizeof first);
+    end[0]=3; acl(&s,end,sizeof end);
+    if (s.reports) return false;
+    end[0]=1; acl(&s,end,sizeof end);
+    if (s.reports!=1) return false;
+    s=(session){.test=true,.role=AUDIO,.mtu=1024,.handle=1};
+    connect(&s,0); test_open(&s,0);
+    const u8 sinks[]={0x12,1,4,8};
+    const u8 caps[]={0x22,2,1,0,7,6,0,0,0xff,0xff,2,53};
+    avdtp(&s,sinks,sizeof sinks);
+    avdtp(&s,caps,sizeof caps);
+    if (s.state!=SET || s.tx[5].data[18]!=0x12) return false;
+    const u8 set[]={0x32,3},opened_ok[]={0x42,6},started[]={0x52,7};
+    avdtp(&s,set,2); avdtp(&s,opened_ok,2); test_open(&s,1);
+    avdtp(&s,started,2);
+    if (s.state!=PLAY) return false;
+    u8 payload[166]={0};
+    media_packet(&s,payload,2);
+    /* Two silent frames, stereo, sequence zero, no write past end. */
+    return get(payload)==0x2001 && get(payload+2)==161 && get(payload+4)==157 &&
+           get(payload+6)==81 && payload[8]==0x80 && payload[20]==2 &&
+           payload[21]==0x9c && payload[93]==0x9c && !payload[165] && s.sequence==1;
+}

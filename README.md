@@ -523,24 +523,41 @@ BIOS and UEFI ISO starts normally with storage enabled. Use disposable media
 when testing it. Run `python tools/storageisolation.py` to check both virtual
 disks remain byte-for-byte unchanged in live mode.
 
-**Bluetooth Classic (experimental).** With a standard USB HCI radio, use
-the kernel console (Escape from the desktop). Put the other device into
-discoverable mode, type `bt scan`, wait about eight seconds, then `bt list`.
-Check the hardware address before choosing `bt pair 1` or another result.
-Run `bt list` again. Compare all six digits on both displays and enter
-`bt confirm NNNNNN` only if they agree. Otherwise enter `bt cancel`.
-Check `bt list` for the encrypted link and use `bt disconnect` to end it.
-The link is session-only. Controller events are tested synthetically.
-Physical pairing remains unverified. The driver does not load vendor patches,
-save bonds, support LE, or provide headset, file transfer or keyboard profiles.
+**Bluetooth Classic (experimental).** Use a standard USB HCI radio and
+the kernel console (Escape from the desktop). Make a device discoverable,
+enter `bt scan`, wait about eight seconds, then enter `bt list`. Check
+the device address before selecting its number. Only one session at a time
+is supported. Examples below assume the first result.
 
-**RTL8852BE (experimental probe).** The driver checks PCI power, BAR2 and
-the silicon version when memory decoding is already enabled. It can inspect
-the directory of an existing `/firmware/rtw8852b_fw-1.bin` or
-`/firmware/rtw8852b_fw.bin` for image bounds and cut matches. This check
-does not authenticate or execute the file. The ISO contains no vendor
-firmware. Radio startup, calibration and frame transport are still needed
-before this adapter can join an access point.
+- For a Classic boot keyboard use `bt keyboard 1`, then `bt list`. If
+  prompted, type all six digits on the new keyboard and press Enter.
+  Input is accepted only after authenticated pairing and encryption.
+- For stereo headphones use `bt audio 1`, then `bt list`. On devices
+  with no display, `bt confirm audio-only` explicitly allows an encrypted
+  audio link without identity verification. This can send your audio to
+  an impostor. Use it only if you trust the device and surroundings.
+  It never permits keyboard input. Playback uses 48 kHz stereo SBC.
+- `bt pair 1` opens a link only. When two devices show comparison codes,
+  enter `bt confirm NNNNNN` only if the six digits agree. Use `bt cancel`
+  at the confirmation prompt to decline.
+- Check `bt list` for status. Use `bt disconnect` to end the session.
+  After a streaming session the local output is muted to avoid playing
+  private audio through speakers. Unmute in Settings when ready.
+
+Synthetic tests cover HCI events, channel setup, keyboard reports,
+stereo packet framing and encoder arithmetic. Real devices remain
+unverified. No persistent bonds, LE, headset microphones, volume remote
+control or vendor-specific Bluetooth firmware loading are provided.
+
+**RTL8852BE (experimental probe).** Zelr checks PCI power, BAR2 and chip
+version. If PCI memory decoding is off and bus mastering is disabled,
+it temporarily enables memory decoding for the register read, then
+restores the original command word. The `wifi` console command rechecks
+existing firmware directories under `/firmware` and `/usb/firmware` for
+`rtw8852b_fw-1.bin` or `rtw8852b_fw.bin`. It checks table bounds, overlapping
+images and matching chip revisions. No vendor image is included or executed.
+Physical Wi-Fi requires additional radio initialization, firmware transfer,
+calibration and a packet transport.
 
 **Device Manager.** Open Settings > System or run `settings devices` to
 see hardware, driver status, and unsupported formats. Performance and
@@ -933,7 +950,8 @@ the card is told to go and read. A Realtek RTL8139 driver covers QEMU's older
 default with a circular receive buffer and four transmit descriptors.
 An experimental polling driver for RTL8168/8111 (PCI 10ec:8168) uses
 descriptor rings and relies on firmware for PHY setup. DHCP follows cable
-changes. Device Manager reports negotiated speed. Ring logic has
+changes and retries when a network takes time to respond. Device Manager
+reports negotiated speed. Ring logic has
 synthetic tests. Physical link and traffic still need hardware validation.
 If none
 of them matches, the machine says which controller it found and that there is

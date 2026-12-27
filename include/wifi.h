@@ -41,3 +41,5 @@ const char *wifi_maker(void);
 /* One line about the situation, for the panel and the boot log. Always
    something sayable, whatever the state. */
 const char *wifi_describe(void);
+
+void wifi_check_media(void);

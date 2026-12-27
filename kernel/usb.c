@@ -259,6 +259,15 @@ static void on_keyboard(device_t *d, u32 len) {
     memcpy(d->last, d->buf, len < REPORT_MAX ? len : REPORT_MAX);
 }
 
+void usb_bt_keys(const u8 *report) {
+    static device_t keyboard;
+    u8 bytes[8]={0};
+    if (report) memcpy(bytes,report,8);
+    keyboard.buf=bytes;
+    on_keyboard(&keyboard,8);
+    keyboard.buf=0;
+}
+
 static void on_mouse(device_t *d, u32 len) {
     if (len < 3) return;
     /* Buttons in the first byte, then two signed bytes of movement. The
@@ -855,7 +864,7 @@ static void rescan(void) {
 
 static void service(void) {
     for (;;) {
-        task_sleep(300);
+        task_sleep(bt_busy() ? 10 : 300);
         if (xhci_took_port_change()) rescan();
         bt_service();
     }
