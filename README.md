@@ -570,8 +570,19 @@ stereo packet framing and encoder arithmetic. The optional host test
 `python tools/sbcinterop.py /path/to/ffmpeg` checks decoded channel
 separation across all 42 configurations using an existing local decoder.
 The decoder is not part of Zelr. Real devices remain
-unverified. No persistent bonds, LE, headset microphones, volume remote
-control or vendor-specific Bluetooth firmware loading are provided.
+unverified. Persistent bonds, LE, headset microphones and volume remote
+control remain unsupported.
+
+**Optional RTL8852B USB patch.** Only use a firmware file you trust.
+After a completed scan, if `bt info` identifies RTL8852B ROM, the console
+accepts `bt load-trusted /usb/rtl8852bu_fw.bin`. This sends executable
+firmware to the controller. The checks establish format and revision
+compatibility only. They do not authenticate the file. No firmware is
+included or loaded automatically. Windows BTNIC003 data and v2 patches
+are unsupported. For a supported Realtech v1 project 20 image the driver
+queries the ROM, selects one matching patch, checks each acknowledgement
+and reads the version again before restarting discovery. Hardware testing
+is pending. See [Realtek USB Bluetooth](https://codebrowser.dev/linux/linux/drivers/bluetooth/btrtl.c.html).
 
 **RTL8852BE (experimental probe).** Zelr checks PCI power, BAR2 and chip
 version. If PCI memory decoding is off and bus mastering is disabled,
@@ -594,7 +605,8 @@ point remains a test fixture.
 If `wifi` reports PCI low power, `wifi wake` requests D0 on a quiescent
 RTL8852BE and repeats the chip probe. It skips devices with bus mastering
 enabled and D3hot transitions that require a reset. This optional command
-can leave the PCI function powered on. It does not start the RF hardware.
+can leave the PCI function powered on. It reports the firmware processor
+state and command and download readiness. It does not start the RF hardware.
 
 To inspect an existing local Realtek 601 package, run
 `wifi inspect /usb/rtwlane601.sys` with the actual path on your own media.
@@ -604,7 +616,12 @@ package tables and filters by chip cut when available. These checks do
 not authenticate firmware or distinguish the correct operating mode.
 For the observed 601 layout, the guest checks section order, destination
 addresses and lengths before staging the payload one block at a time
-in RAM. Blocks stop at destination page boundaries. The staging counters
+in RAM. Zelr builds a channel 12 firmware command containing the static
+header, followed by section packets of at most 2,020 payload bytes.
+The packets stay in RAM. No PCIe transmit queue is armed.
+See the [firmware protocol](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/fw.c.html)
+and [PCIe transport](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/pci.c.html).
+The staging counters
 exclude the header and trailing data. All candidates remain untrusted.
 No Windows driver is executed and nothing is transferred to the radio.
 This build lacks the device-side transfer protocol and radio bring-up.

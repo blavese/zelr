@@ -10,3 +10,4 @@ void bt_command(u32 argc,char **argv);
 bool bt_test(void);
 
 bool bt_busy(void);
+bool bt_patch_test(void);

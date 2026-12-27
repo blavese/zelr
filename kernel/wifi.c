@@ -75,25 +75,38 @@ static const u8 *station_image(const u8 *p,u32 bytes,unsigned cut,u32 *length) {
     return p;
 }
 
-static bool sample_block(void *ctx,unsigned index,u32 dest,const u8 *src,u32 len) {
+static bool sample_block(void *ctx,unsigned index,const u8 *pkt,u32 len) {
     unsigned *calls=ctx;
-    if (index!=*calls || !src || len!=(index==2 ? 2048u:8u)) return false;
+    unsigned j=(*calls)++;
+    if (j==0) return index==RTL_HEADER && len==112 && le32(pkt)==0xc0000 &&
+        le32(pkt+8)==88 && le32(pkt+24)==13 && le32(pkt+28)==88 &&
+        (le32(pkt+60)&65535)==2020;
+    if (le32(pkt)!=0x1c0000 || le32(pkt+8)!=len-24) return false;
+    if (j<3) return index==j-1 && len==32;
+    return index==2 && (j==3 ? len==2044 : j==4 && len==52);
+}
+static bool stop_after_header(void *ctx,unsigned index,const u8 *pkt,u32 len) {
+    unsigned *calls=ctx;
     (*calls)++;
-    return index!=1;
+    return index==RTL_HEADER;
 }
 bool wifi_stage_test(void) {
     static u8 sample[144+16+3072]={2,1,0x52,0x88,[12]=32,16,144,0,[25]=3,0x50,
         [32]=0,0,0x97,0xb8,8,0,0,0x42,[48]=0,0x24,0xe1,0xb8,8,0,0,0x41,
         [64]=0x28,0x19,0xe1,0xb8,0,8,0,9,2,[80]=64};
+    static u8 packet[2048];
+    sample[30]=1;
     rtl_layout plan;
     unsigned calls=0;
     if (!rtl_layout_for(sample,sizeof sample,2,&plan) || plan.payload!=2064 ||
-        rtl_stage(sample,sizeof sample,3,sample_block,&calls) || calls ||
-        rtl_stage(sample,sizeof sample,2,sample_block,&calls) || calls!=2 ||
+        rtl_stage(sample,sizeof sample,3,packet,sample_block,&calls) || calls ||
+        rtl_stage(sample,sizeof sample,2,packet,stop_after_header,&calls) || calls!=2 ||
         rtl8852_raw_size(sample,sizeof sample-1) || rtl8852_raw_size(sample,143)) return false;
     calls=0;
+    if (!rtl_stage(sample,sizeof sample,2,packet,sample_block,&calls) || calls!=5) return false;
+    calls=0;
     sample[64]++;
-    bool rejected=!rtl_stage(sample,sizeof sample,2,sample_block,&calls) && !calls;
+    bool rejected=!rtl_stage(sample,sizeof sample,2,packet,sample_block,&calls) && !calls;
     sample[64]--;
     sample[72]=255;
     bool malformed=!rtl8852_raw_size(sample,sizeof sample);
@@ -127,19 +140,27 @@ bool wifi_directory_test(void) {
 }
 
 static int silicon=-1;
+static u8 fwctrl;
+static const char *fw_status(void) {
+    static const char *const states[]={"initial","loading","checksum error",
+        "security error","revision mismatch","reserved","download ready","initialized"};
+    return fwctrl==255 ? "unreadable" : states[fwctrl>>5];
+}
 
 typedef struct {
-    u8 *buffer;
+    const u8 *source;
     u32 blocks, bytes;
 } stage_check;
 
-static bool stage_block(void *ctx,unsigned index,u32 dest,const u8 *src,u32 len) {
+static bool stage_block(void *ctx,unsigned index,const u8 *pkt,u32 len) {
     stage_check *c=ctx;
-    if (!len || len>4096-(dest&4095) || index>=4) return false;
-    memcpy(c->buffer,src,len);
-    if (memcmp(c->buffer,src,len)) return false;
+    if (len<=RTL_DESC || len>2048 || le32(pkt+8)!=len-RTL_DESC) return false;
+    if (index==RTL_HEADER)
+        return le32(pkt)==0xc0000 && le32(pkt+24)==13 && le32(pkt+28)==len-24;
+    if (le32(pkt)!=0x1c0000 || index>=4 ||
+        memcmp(pkt+RTL_DESC,c->source+c->bytes,len-RTL_DESC)) return false;
     c->blocks++;
-    c->bytes+=len;
+    c->bytes+=len-RTL_DESC;
     return true;
 }
 
@@ -154,8 +175,8 @@ static const char *stage_station(const u8 *data,u32 bytes,unsigned cut,u8 *page)
     u32 len;
     const u8 *p=station_image(data,bytes,cut,&len);
     if (!p) return "unsupported NIC image or revision";
-    stage_check check={.buffer=page};
-    if (!rtl_stage(p,len,cut,stage_block,&check)) return "NIC staging failed";
+    stage_check check={.source=p+p[14]};
+    if (!rtl_stage(p,len,cut,page,stage_block,&check)) return "NIC staging failed";
     return staged_ok;
 }
 
@@ -181,8 +202,8 @@ void wifi_inspect(const char *path) {
         for (unsigned i=0;i<8;i++) {
             const u8 *p=data+set.at[i];
             if (silicon>=0 && p[0]!=silicon) continue;
-            stage_check check={.buffer=page};
-            if (!rtl_stage(p,set.size[i],p[0],stage_block,&check)) {
+            stage_check check={.source=p+p[14]};
+            if (!rtl_stage(p,set.size[i],p[0],page,stage_block,&check)) {
                 kprintf("Image %u failed staging checks\n",i);
                 continue;
             }
@@ -248,7 +269,7 @@ static void probe_8852(const pci_dev_t *d) {
         why="BAR2 unavailable";
         if (((lo&7)==0 || (lo&7)==4) && base>=0x100000 && !(base&4095) &&
             base<USER_SPACE_BASE) {
-            const volatile u32 *mmio=paging_map_device(base,256);
+            const volatile u32 *mmio=paging_map_device(base,512);
             u16 saved=pci_read16(b,s,f,4);
             if (mmio && saved!=0xffff) {
                 /* Some BIOSes assign BAR2 but leave memory decoding off.
@@ -259,6 +280,8 @@ static void probe_8852(const pci_dev_t *d) {
                 u16 active=pci_read16(b,s,f,4);
                 bool readable=active!=0xffff && (active&2);
                 u32 id=readable ? mmio[0xf0/4] : 0xffffffffu;
+                if (id && id!=0xffffffffu)
+                    fwctrl=((const volatile u8 *)mmio)[0x1e0];
                 if (temporary) pci_write16(b,s,f,4,saved);
                 if (readable) why="no register response";
                 if (id!=0xffffffffu && id) {
@@ -326,6 +349,11 @@ void wifi_wake(void) {
     probe_8852(&d);
     wifi_check_media();
     kprintf("%s\n",report);
+    if (silicon>=0) {
+        kprintf("WCPU %s, control %02x\n",fw_status(),fwctrl);
+        if (fwctrl!=255) kprintf("Command ready %u, download ready %u\n",
+                                (fwctrl>>1)&1,(fwctrl>>2)&1);
+    }
 }
 
 void wifi_init(void) {

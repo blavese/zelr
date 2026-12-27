@@ -21,6 +21,7 @@ def fixture():
         struct.pack_into('<4I', buf, start, 0x88520102 + j//4, 1, 0, 0x901020)
         buf[start+25] = 3
         buf[start+26] = 0x50
+        buf[start+30] = 1
         buf[start+80] = 64
         destinations = [0xb8970000, 0xb8e12400, 0xb8e11928 if j<4 else 0xb8e11920]
         for k, desc in enumerate([0x42000008, 0x41000008, 0x09000800]):

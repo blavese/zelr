@@ -36,20 +36,41 @@ static inline bool rtl_layout_for(const u8 *p,u32 size,unsigned cut,rtl_layout *
     return true;
 }
 
-/* Never split across a destination page or include container trailers.
-   The sink must consume each block synchronously. Stop on its first error. */
-typedef bool (*rtl_sink)(void *,unsigned,u32,const u8 *,u32);
-static inline bool rtl_stage(const u8 *p,u32 size,unsigned cut,rtl_sink sink,void *ctx) {
+/* AX channel 12 takes a command descriptor followed by the static
+   header, then separate data descriptors. Each packet fits in 2 KiB.
+   This transport boundary is synchronous: a consumer must finish using
+   the scratch packet before it returns. It confers no DMA ownership. */
+enum { RTL_PART=2020, RTL_DESC=24, RTL_HEADER=4 };
+typedef bool (*rtl_sink)(void *,unsigned,const u8 *,u32);
+
+static inline bool rtl_stage(const u8 *p,u32 size,unsigned cut,u8 *packet,
+                             rtl_sink sink,void *ctx) {
     rtl_layout plan;
-    if (!sink || !rtl_layout_for(p,size,cut,&plan)) return false;
+    if (!packet || !sink || !rtl_layout_for(p,size,cut,&plan)) return false;
+    unsigned fixed=32+16*plan.count;
+    if (!(p[30]&1) || fixed+64!=plan.header) return false;
+    memset(packet,0,RTL_DESC+8);
+    packet[2]=12;
+    packet[8]=8+fixed;
+    u8 *cmd=packet+RTL_DESC;
+    cmd[0]=1|(3<<2);
+    cmd[4]=8+fixed;
+    memcpy(cmd+8,p,fixed);
+    cmd[8+28]=RTL_PART&255;
+    cmd[8+29]=RTL_PART>>8;
+    if (!sink(ctx,RTL_HEADER,packet,RTL_DESC+8+fixed)) return false;
+
+    packet[2]=12|0x10;
     for (unsigned i=0;i<plan.count;i++) {
         const rtl_section *s=&plan.section[i];
         for (u32 j=0;j<s->size;) {
-            u32 dest=s->address+j;
-            u32 take=4096-(dest&4095);
-            if (take>s->size-j) take=s->size-j;
-            if (!sink(ctx,i,dest,p+s->offset+j,take)) return false;
-            j+=take;
+            u32 bytes=s->size-j;
+            if (bytes>RTL_PART) bytes=RTL_PART;
+            packet[8]=bytes;
+            packet[9]=bytes>>8;
+            memcpy(packet+RTL_DESC,p+s->offset+j,bytes);
+            if (!sink(ctx,i,packet,RTL_DESC+bytes)) return false;
+            j+=bytes;
         }
     }
     return true;

@@ -2,6 +2,7 @@
  * Session keys are not persisted. Profiles start only after encryption. */
 #include "btprofile.h"
 #include "bt.h"
+#include "vfs.h"
 #include "xhci.h"
 #include "heap.h"
 #include "timer.h"
@@ -9,7 +10,8 @@
 #include "printf.h"
 
 enum phase { OFF, IDLE, RESET, MASK, SIMPLE, SCAN, READY, CONNECT, AUTH,
-             CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING, VERSION, INQUIRY_MODE };
+             CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING, VERSION, INQUIRY_MODE,
+             ROM_QUERY, PATCH, VERIFY };
 enum { PEERS=8, EVENTS=16 };
 typedef struct {
     enum phase state;
@@ -19,6 +21,11 @@ typedef struct {
     u16 handle, mtu, credits;
     u16 maker, revision, subversion;
     u8 hci;
+    struct {
+        u8 *file, *image;
+        u32 size, length, sent;
+        u8 index;
+    } patch;
     int role;
     bool keyboard, no_display, passkey, consent;
     u32 number;
@@ -42,7 +49,7 @@ static void wipe(void *p, unsigned n) {
 }
 
 static bool send_usb(u16 op, const u8 *args, u8 n) {
-    if (!slot || n>60) return false;
+    if (!slot || n>253) return false;
     u8 *buf=dma+128;
     buf[0]=op; buf[1]=op>>8; buf[2]=n;
     if (n) memcpy(buf+3,args,n);
@@ -54,7 +61,12 @@ static void step(client *c, enum phase state, unsigned seconds) {
     c->state=state;
     c->deadline=seconds ? timer_ticks()+(u64)seconds*timer_hz() : 0;
 }
+static void drop_patch(client *c) {
+    if (c->patch.file) kfree(c->patch.file);
+    memset(&c->patch,0,sizeof c->patch);
+}
 static void fail(client *c, const char *why) {
+    drop_patch(c);
     c->error=why;
     step(c,FAILED,0);
     if (c->handle!=0xffff) {
@@ -65,6 +77,70 @@ static void fail(client *c, const char *why) {
 }
 static void issue(client *c,u16 op,const u8 *p,u8 n) {
     if (!c->send(op,p,n)) fail(c,"USB command failed");
+}
+/* Optional USB RTL8852B v1 epatch. This is structural validation, not
+   authentication. Never run automatically on discovery or media insertion. */
+static bool rtl_rom(const client *c) {
+    return c->maker==0x5d && c->hci==11 && c->revision==11 && c->subversion==0x8852;
+}
+static bool select_patch(client *c,u8 rom) {
+    u8 *p=c->patch.file;
+    u32 n=c->patch.size;
+    static const u8 tail[]={20,1,0,0x51,4,0xfd,0x77};
+    if (!p || n<29 || memcmp(p,"Realtech",8) || memcmp(p+n-7,tail,7)) return false;
+    u32 count=word(p+12), end=14+8*count;
+    if (!count || count>256 || end>n-7) return false;
+    u32 chosen=0,length=0,previous=end;
+    for (u32 i=0;i<count;i++) {
+        const u8 *a=p+14+4*count+4*i;
+        u32 offset=word(a)|((u32)word(a+2)<<16);
+        u32 bytes=word(p+14+2*count+2*i);
+        if (offset<previous || offset>n-7 || bytes<8 || bytes>n-7-offset) return false;
+        previous=offset+bytes;
+        if (word(p+14+2*i)==rom+1) {
+            if (chosen) return false;
+            chosen=offset; length=bytes;
+        }
+    }
+    if (!chosen) return false;
+    c->patch.image=p+chosen;
+    c->patch.length=length;
+    memcpy(p+chosen+length-4,p+8,4);
+    return true;
+}
+static void send_patch(client *c) {
+    u8 packet[253];
+    unsigned left=c->patch.length-c->patch.sent;
+    unsigned part=c->patch.sent/252;
+    u8 seq=part ? 1+(part-1)%127 : 0;
+    if (left<252) seq|=128;
+    unsigned bytes=left<252 ? left:252;
+    packet[0]=c->patch.index=seq;
+    memcpy(packet+1,c->patch.image+c->patch.sent,bytes);
+    c->patch.sent+=bytes;
+    step(c,PATCH,4);
+    issue(c,0xfc20,packet,1+bytes);
+}
+static void begin_patch(client *c,const char *path) {
+    u32 bytes;
+    bool dir;
+    if (c->state!=READY || !rtl_rom(c) || c->handle!=0xffff) {
+        kprintf("Run bt scan first. Requires idle RTL8852B USB ROM.\n");
+        return;
+    }
+    if (!vfs_stat(path,&bytes,&dir) || dir || bytes<29 || bytes>1024*1024) {
+        kprintf("Expected a trusted RTL8852BU v1 epatch up to 1 MiB\n");
+        return;
+    }
+    u8 *file=kmalloc(bytes);
+    if (!file || vfs_read(path,file,bytes)!=(int)bytes || memcmp(file,"Realtech",8)) {
+        if (file) kfree(file);
+        kprintf("Cannot read v1 epatch. Windows DAT files are unsupported.\n");
+        return;
+    }
+    c->patch.file=file; c->patch.size=bytes;
+    step(c,ROM_QUERY,4);
+    issue(c,0xfc6d,0,0);
 }
 static bool same(client *c,const u8 *addr) {
     return c->selected<c->count && !memcmp(addr,c->peer[c->selected],6);
@@ -131,12 +207,23 @@ static void event(client *c,const u8 *e,unsigned size) {
             return;
         }
         if (p[3]) { fail(c,"Controller rejected command"); return; }
-        if (c->state==RESET && op==0x0c03) {
+        if (c->state==ROM_QUERY && op==0xfc6d) {
+            if (n!=5 || !select_patch(c,p[4])) { fail(c,"No matching RTL8852B patch"); return; }
+            send_patch(c);
+        } else if (c->state==PATCH && op==0xfc20) {
+            if (n!=5 || p[4]!=c->patch.index) { fail(c,"Patch acknowledgement mismatch"); return; }
+            if (!(p[4]&128)) { send_patch(c); return; }
+            drop_patch(c);
+            step(c,VERIFY,4); issue(c,0x1001,0,0);
+        } else if (c->state==RESET && op==0x0c03) {
             step(c,VERSION,4); issue(c,0x1001,0,0);
-        } else if (c->state==VERSION && op==0x1001) {
+        } else if ((c->state==VERSION || c->state==VERIFY) && op==0x1001) {
             if (n!=12) { fail(c,"Invalid controller version"); return; }
             c->hci=p[4]; c->revision=word(p+5);
             c->maker=word(p+8); c->subversion=word(p+10);
+            if (c->state==VERIFY && (rtl_rom(c) || c->maker!=0x5d)) {
+                fail(c,"Patch not confirmed by controller"); return;
+            }
             /* Core events and Secure Simple Pairing notifications. */
             const u8 mask[]={0xff,0xff,0xfb,0xff,0x07,0xf8,0xbf,0x3d};
             step(c,MASK,4); issue(c,0x0c01,mask,8);
@@ -306,9 +393,9 @@ void bt_attach(u8 id,const u8 *cfg,u32 len,bool full) {
                 interval=r[6]-1;
             }
             if (!dma) {
-                void *mem=kmalloc(511);
+                void *mem=kmalloc(1023);
                 if (!mem) return;
-                dma=(u8 *)(((u64)mem+255)&~255ull);
+                dma=(u8 *)(((u64)mem+511)&~511ull);
             }
             packet_size=r[4]; endpoint=2*(r[2]&15)+1;
             if (!xhci_open_interrupt_in(id,endpoint,packet_size,interval)) return;
@@ -324,6 +411,7 @@ void bt_attach(u8 id,const u8 *cfg,u32 len,bool full) {
 void bt_detach(u8 id) {
     if (id!=slot) return;
     profile_detach();
+    drop_patch(&radio);
     slot=0; partial=head=tail=0; overflow=false;
     wipe(queue,sizeof queue); wipe(&radio,sizeof radio);
 }
@@ -393,7 +481,7 @@ const char *bt_status(void) {
         "Starting pairing mode","Discovering Classic devices","Scan complete, use bt list",
         "Connecting","Authenticating","Compare numbers with bt list","Waiting for peer",
         "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list","Reading radio version",
-        "Requesting device names"};
+        "Requesting device names","Reading RTL ROM","Loading RTL patch","Checking RTL patch"};
     if (radio.state==ONLINE) return profile_status();
     if (radio.state==APPROVED && radio.passkey) return "Keyboard passkey, use bt list";
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
@@ -403,7 +491,9 @@ static void run_command(u32 argc,char **argv) {
     client *c=&radio;
     service_events();
     if (slot && argc>=2) {
-        if (!strcmp(argv[1],"scan") && !overflow &&
+        if (argc==3 && !strcmp(argv[1],"load-trusted") && !overflow)
+            begin_patch(c,argv[2]);
+        else if (!strcmp(argv[1],"scan") && !overflow &&
             (c->state==IDLE || c->state==READY || c->state==FAILED)) scan(c);
         else if (argc==3 && !strcmp(argv[1],"name") && argv[2][0] && !argv[2][1])
             request_name(c,(unsigned)(argv[2][0]-'1'));
@@ -424,6 +514,7 @@ static void run_command(u32 argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"info")) {
         if (c->hci) kprintf("HCI %u revision %x manufacturer %x LMP subversion %x\n",
                             c->hci,c->revision,c->maker,c->subversion);
+        if (rtl_rom(c)) kprintf("RTL8852B ROM. Optional bt load-trusted PATH for v1 epatch.\n");
         if (c->mtu) kprintf("ACL %u bytes, %u controller buffers\n",c->mtu,c->credits);
         if (slot && !c->hci) kprintf("Use bt scan to query the controller\n");
         return;
@@ -455,9 +546,43 @@ void bt_command(u32 argc,char **argv) {
     __sync_lock_release(&servicing);
 }
 
+static u8 last_index,last_len;
 static u16 last_op;
 static bool trace(u16 op,const u8 *p,u8 n) {
-    (void)p; (void)n; last_op=op; return true;
+    last_len=n; last_index=n ? p[0]:0; last_op=op; return true;
+}
+bool bt_patch_test(void) {
+    client c={.send=trace,.state=ROM_QUERY,.handle=0xffff};
+    u8 *p=kmalloc(281);
+    if (!p) return false;
+    memset(p,0,281);
+    memcpy(p,"Realtech",8);
+    p[8]=7; p[12]=1; p[14]=3; p[16]=252; p[18]=22;
+    const u8 end[]={20,1,0,0x51,4,0xfd,0x77};
+    memcpy(p+274,end,7);
+    c.patch.file=p; c.patch.size=281;
+    if (select_patch(&c,1)) goto bad;
+    p[274]=18;
+    if (select_patch(&c,2)) goto bad;
+    p[274]=20;
+    const u8 rom[]={14,5,1,0x6d,0xfc,0,2};
+    event(&c,rom,sizeof rom);
+    if (c.state!=PATCH || last_op!=0xfc20 || last_len!=253 || last_index || p[270]!=7) goto bad;
+    u8 ack[]={14,5,1,0x20,0xfc,0,0};
+    event(&c,ack,sizeof ack);
+    if (last_index!=0x81 || last_len!=1 || c.state!=PATCH) goto bad;
+    ack[6]=0x81;
+    event(&c,ack,sizeof ack);
+    if (c.state!=VERIFY || c.patch.file || last_op!=0x1001) goto bad;
+    const u8 version[]={14,12,1,1,16,0,11,2,0,11,0x5d,0,0x34,0x12};
+    event(&c,version,sizeof version);
+    if (c.state!=MASK || last_op!=0x0c01) return false;
+    c.state=PATCH;
+    event(&c,ack,sizeof ack);
+    return c.state==FAILED;
+bad:
+    drop_patch(&c);
+    return false;
 }
 bool bt_test(void) {
     client c={.send=trace};
