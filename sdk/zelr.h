@@ -1054,6 +1054,16 @@ static inline u32 *win_surface(int handle) {
     return (u32 *)syscall(SYS_WIN_SURFACE, handle, 0, 0);
 }
 
+/* Once opted in, desktop resizes take effect only at this call. Call
+   once per frame, before polling events or using the surface. */
+static inline int win_begin_frame(int handle, int *w, int *h) {
+    int v = syscall(SYS_WIN_SIZE, handle, 1, 0);
+    if (v<0) return 0;
+    *w = v >> 16;
+    *h = v & 65535;
+    return 1;
+}
+
 static inline int win_width(int handle) {
     int v = syscall(SYS_WIN_SIZE, handle, 0, 0);
     return v < 0 ? -1 : ((v >> 16) & 0xFFFF);
@@ -1134,8 +1144,9 @@ static inline int display_trial(int handle, int width, int height) {
 
 /* Says this program can cope with its window changing size. Until it does,
    the desktop leaves the window alone: the edges do not drag, and maximise
-   and snapping are refused. After it, a WIN_EV_RESIZE says the surface has
-   been replaced, and everything drawn into the old one is gone.
+   and snapping are refused. With win_begin_frame, WIN_EV_RESIZE can
+   precede the actual swap. Use the size returned by win_begin_frame.
+   A successful swap clears the surface.
 
    The address from win_surface stays the same across a resize, so a program
    that keeps the pointer does not have to ask again, only redraw. */

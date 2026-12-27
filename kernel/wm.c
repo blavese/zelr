@@ -35,6 +35,7 @@
 #include "winsrv.h"
 #include "power.h"
 #include "sound.h"
+#include "bt.h"
 #include "diskfs.h"
 #include "fbcon.h"
 #include "sched.h"
@@ -137,7 +138,8 @@ static int findbar_w(void) {
 static int dock_x(void) { return DOCK_SIDE; }
 static int dock_w(void) { return (int)fb_width() - DOCK_SIDE * 2; }
 
-static int taskbar_find_x(void) { return taskbar_net_x() - FIND_W - 6; }
+static int taskbar_bt_x(void) { return taskbar_net_x()-32; }
+static int taskbar_find_x(void) { return taskbar_bt_x() - FIND_W - 6; }
 
 static int taskbar_chips_x(void) {
     if (!theme()->dock_brand) return dock_x() + 16;
@@ -154,7 +156,7 @@ static int taskbar_chips_x(void) {
  * this, so neither can be right about where a chip ends while the other is
  * wrong. */
 static int taskbar_chips_end(void) {
-    int end = taskbar_net_x() - 8;
+    int end = taskbar_bt_x() - 8;
     if (theme()->dock_search) {
         int before = taskbar_find_x() - 6;
         if (before < end) end = before;
@@ -396,7 +398,13 @@ static bool still_moving(u64 since, u32 ms) {
 
 /* The volume panel, open when someone clicks the speaker. */
 static bool volume_open;
-static bool net_open;
+static bool net_open, bt_open;
+static unsigned bt_index;
+static bt_view bt_seen;
+static void bt_hide(void) {
+    bt_open=false;
+    memset(&bt_seen,0,sizeof bt_seen);
+}
 static bool notices_open;              /* alt+N: the notices given, newest first */
 static bool volume_drag;
 static int  volume_before_mute = 70;
@@ -645,18 +653,23 @@ void wm_mark_dirty(window_t *w, int x, int y, int cw, int ch) {
 }
 
 window_t *wm_create(const char *title, int x, int y, int cw, int ch) {
+    return wm_create_on(title, x, y, cw, ch, 0);
+}
+
+window_t *wm_create_on(const char *title, int x, int y, int cw, int ch, u32 *canvas) {
     if (nwin >= WM_MAX_WINDOWS) return 0;
 
     window_t *w = (window_t *)kcalloc(sizeof(window_t));
     if (!w) return 0;
-    w->canvas = (u32 *)kmalloc((u32)(cw * ch) * 4);
+    w->canvas = canvas ? canvas : (u32 *)kmalloc((u32)(cw * ch) * 4);
     if (!w->canvas) { kfree(w); return 0; }
 
     w->x = x; w->y = y; w->cw = cw; w->ch = ch;
     strncpy(w->title, title, sizeof(w->title) - 1);
     w->open = true;
     w->dirty = true;
-    surf_clear(w->canvas, cw, ch, theme()->surface);
+    w->owned_by_user = canvas != 0;
+    if (!canvas) surf_clear(w->canvas, cw, ch, theme()->surface);
 
     stack[nwin++] = w;                    /* new windows open on top */
     need_frame();
@@ -690,10 +703,8 @@ void wm_close(window_t *w) {
     if (resizing == w) resizing = 0;
     if (!dragging && !mouse_capture && !resizing && !volume_drag) held_button = 0;
     cycle_forget(w);
-    /* A surface the window server handed out is not ours to release: it was
-       carved page aligned out of a larger allocation, so this pointer is not
-       one kmalloc returned, and the server frees the real one when the owning
-       program drops its handle. */
+    /* The window server owns its display buffers and retires them at
+       the next frame boundary. Only free manager-owned surfaces here. */
     if (w->canvas && !w->owned_by_user) kfree(w->canvas);
     /* Anything asleep on this window finds it gone and hears a close, rather
        than sleeping on a record that is about to be somebody else's. */
@@ -3242,6 +3253,7 @@ static void lock_screen(void) {
     ctx_open = false;
     volume_open = false;
     net_open = false;
+    bt_hide();
     notices_open = false;
     find_close();
     cycle_end();
@@ -3641,6 +3653,95 @@ static bool on_net_button(int mx, int my) {
     return mx >= x && mx < x + NET_W;
 }
 
+static bool on_bt_button(int x,int y) {
+    return tray_hit((tray_rect){taskbar_bt_x(),taskbar_y()+5,26,TASKBAR_H-10},x,y);
+}
+static void bt_icon(int x,int y,u32 fg) {
+    fb_rect(x+7,y,2,16,fg);
+    for (int i=0;i<5;i++) {
+        fb_rect(x+7+i,y+i,2,1,fg);
+        fb_rect(x+7+i,y+15-i,2,1,fg);
+    }
+    for (int i=0;i<9;i++) {
+        fb_rect(x+3+i,y+4+i,2,1,fg);
+        fb_rect(x+3+i,y+11-i,2,1,fg);
+    }
+}
+static tray_rect bt_panel(void) {
+    int x=taskbar_bt_x()-158;
+    if (x+346>(int)fb_width()) x=(int)fb_width()-346;
+    if (x<6) x=6;
+    return (tray_rect){x,taskbar_y()-222,336,214};
+}
+static tray_rect bt_button(int id) {
+    tray_rect p=bt_panel();
+    if (id==4) return (tray_rect){p.x+222,p.y+10,102,28};
+    if (id>=2) return (tray_rect){p.x+220+52*(id-2),p.y+79,46,28};
+    return (tray_rect){p.x+12+160*id,p.y+171,152,31};
+}
+static void bt_line(tray_rect p,int y,const char *msg,int max,u32 col) {
+    char copy[80]={0};
+    strncpy(copy,msg,sizeof copy-1);
+    int n=strlen(copy);
+    while (n && face_width(copy,FACE_BODY)>max) copy[--n]=0;
+    face_text(p.x+14,p.y+y,copy,col,FACE_BODY);
+}
+static void draw_bt_panel(void) {
+    if (!bt_open) return;
+    const theme_t *t=theme();
+    tray_rect p=bt_panel();
+    if (t->look!=LOOK_BUILT) {
+        if (t->shadows) fb_shadow(p.x,p.y,p.w,p.h,10,7);
+        draw_panel(p.x,p.y,p.w,p.h,10,248,true);
+    } else {
+        fb_rect(p.x,p.y,p.w,p.h,t->surface);
+        raised(p.x,p.y,p.w,p.h);
+    }
+    bt_icon(p.x+14,p.y+16,t->accent);
+    face_text(p.x+40,p.y+11,"Bluetooth",t->text,FACE_HEAD);
+    bt_view *v=&bt_seen;
+    if (!bt_snapshot(v,bt_index)) {
+        memset(v,0,sizeof *v);
+        bt_line(p,51,"Checking Bluetooth...",304,t->text_dim);
+        return;
+    }
+    bt_index=v->index;
+    bt_line(p,46,v->status,308,t->text);
+    if (v->count) {
+        char label[80];
+        kformat(label,sizeof label,"%u/%u   %s",v->index+1,v->count,v->name[0] ? v->name : "Unnamed device");
+        bt_line(p,83,label,v->ready ? 200 : 308,t->text);
+        const u8 *a=v->address;
+        kformat(label,sizeof label,"%02x:%02x:%02x:%02x:%02x:%02x",a[5],a[4],a[3],a[2],a[1],a[0]);
+        bt_line(p,108,label,306,t->text_dim);
+        if (v->ready && v->count>1) {
+            tray_action(bt_button(2),"<",true);
+            tray_action(bt_button(3),">",true);
+        }
+        if (v->passkey || v->check) {
+            kformat(label,sizeof label,v->passkey ? "Type %06u and press Enter" :
+                    v->audio_only ? "No code. Only trust known audio." :
+                    "Check both screens for %06u",v->number);
+            bt_line(p,136,label,308,t->text);
+        }
+    } else {
+        bt_line(p,82,v->present ? "Put your device in pairing mode." :
+                "Connect a supported USB adapter.",308,t->text);
+        bt_line(p,108,"Classic keyboards and headphones",308,t->text_dim);
+    }
+    if (v->check) {
+        tray_action(bt_button(0),"Cancel",true);
+        tray_action(bt_button(1),v->audio_only ? "Trust audio" : "Codes match",true);
+    } else if (v->ready && v->count) {
+        tray_action(bt_button(0),"Pair keyboard",true);
+        tray_action(bt_button(1),"Pair audio",true);
+        tray_action(bt_button(4),"Rescan",v->scan);
+    } else {
+        tray_action(bt_button(0),v->connected ? "Disconnect" : "Scan",v->scan || v->connected);
+        tray_action(bt_button(1),"Devices",true);
+    }
+}
+
 /* Wireless status glyph. */
 static const char G_SIGNAL[] =
     "                "
@@ -4033,7 +4134,7 @@ static void draw_taskbar(void) {
         }
     }
 
-    int tray_x = taskbar_net_x() - 6;
+    int tray_x = taskbar_bt_x() - 6;
     int tray_w = W - tray_x - 2;
     if (t->look == LOOK_BUILT) {
         fb_rect((u32)tray_x, (u32)by, (u32)tray_w, (u32)bh, t->surface);
@@ -4076,6 +4177,12 @@ static void draw_taskbar(void) {
                      t->volume ? t->text : t->text_dim, t->volume);
     }
 
+    {
+        int bx=taskbar_bt_x();
+        if (bt_open || on_bt_button(last_mx,last_my))
+            fb_round_rect_aa(bx-3,by,32,bh,bh/2,t->text,bt_open ? 34 : 22);
+        bt_icon(bx+5,gy,bt_open ? t->accent : t->text);
+    }
     {
         int nx = taskbar_net_x();
         bool nhot = net_open || on_net_button(last_mx, last_my);
@@ -4206,7 +4313,7 @@ static bool include_pane(int *l, int *top, int *right, int *bottom,
 static void glass_bounds(int *l, int *top, int *right, int *bottom) {
     if (theme()->look != LOOK_GLASS || *l >= *right || *top >= *bottom) return;
     int W = (int)fb_width(), H = (int)fb_height();
-    if (menu_open || ctx_open || volume_open || net_open || notices_open || find_open) {
+    if (menu_open || ctx_open || volume_open || bt_open || net_open || notices_open || find_open) {
         *l = *top = 0; *right = W; *bottom = H;
         return;
     }
@@ -4294,6 +4401,7 @@ static void draw_scene(void) {
     draw_find_bar();
     draw_notice();
     draw_net_panel();
+    draw_bt_panel();
     draw_notices();
     draw_menu();
     draw_ctx();
@@ -5143,6 +5251,31 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         notices_toggle();
     }
 
+    if (bt_open && (pressed_now || right_now)) {
+        if (tray_hit(bt_panel(),mx,my)) {
+            if (!pressed_now) return;
+            bt_view *v=&bt_seen;
+            bool first=tray_hit(bt_button(0),mx,my), second=tray_hit(bt_button(1),mx,my);
+            if (v->check) {
+                if (first || second) bt_action(first ? BT_CANCEL : BT_ACCEPT,v);
+            } else if (v->ready && v->count) {
+                if (first || second) bt_action(first ? BT_KEYS : BT_AUDIO,v);
+                else if (tray_hit(bt_button(4),mx,my)) bt_action(BT_SCAN,v);
+                else if (tray_hit(bt_button(2),mx,my)) bt_index=(v->index+v->count-1)%v->count;
+                else if (tray_hit(bt_button(3),mx,my)) bt_index=(v->index+1)%v->count;
+            } else if (second) {
+                bt_hide();
+                launch_with("/bin/settings","devices");
+            } else if (first) bt_action(v->connected ? BT_DROP : BT_SCAN,v);
+            need_frame();
+            return;
+        }
+        if (!on_bt_button(mx,my)) {
+            bt_hide();
+            need_frame();
+            if (!on_net_button(mx,my) && !on_volume_button(mx,my)) return;
+        }
+    }
     if (net_open && (pressed_now || right_now)) {
         int px, py;
         net_panel_rect(&px, &py);
@@ -5162,7 +5295,7 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         if (!on_net_button(mx, my)) {
             net_open = false;
             need_frame();
-            return;
+            if (!on_bt_button(mx,my)) return;
         }
     }
 
@@ -5189,7 +5322,7 @@ static void handle_mouse(int mx, int my, u8 buttons) {
                anything that opened over the top of something. */
             volume_open = false;
             need_frame();
-            return;
+            if (!on_bt_button(mx,my)) return;
         }
     }
 
@@ -5378,6 +5511,16 @@ static void handle_mouse(int mx, int my, u8 buttons) {
             return;
         }
 
+        if (on_bt_button(mx,my)) {
+            if (bt_open) bt_hide();
+            else {
+                bt_open=true;
+                bt_index=0;
+                volume_open=net_open=false;
+            }
+            need_frame();
+            return;
+        }
         if (on_net_button(mx, my)) {
             net_open = !net_open;
             volume_open = false;      /* one thing open over the panel */
@@ -5756,6 +5899,7 @@ static bool wm_key(int c) {
         if (find_open)   { find_close(); return true; }
         if (menu_open)   { menu_open = false; need_frame(); return true; }
         if (ctx_open)    { ctx_open = false; need_frame(); return true; }
+        if (bt_open) { bt_hide(); need_frame(); return true; }
         if (volume_open) { volume_open = false; volume_drag = false; need_frame(); return true; }
         if (net_open)    { net_open = false; need_frame(); return true; }
         if (notices_open) { notices_toggle(); return true; }
@@ -5837,7 +5981,7 @@ bool wm_test_holds(const window_t *w) {
 static void update_hover(int mx, int my, u8 buttons) {
     if (buttons || mouse_capture || dragging || resizing) return;
     window_t *target = focused_window();
-    if (locked || menu_open || ctx_open || net_open || volume_open ||
+    if (locked || menu_open || ctx_open || bt_open || net_open || volume_open ||
         notices_open || session_open || find_open || ncyc || !target ||
         !target->owned_by_user || !target->wants_hover) target = 0;
     int lx = -1, ly = -1;
@@ -6048,7 +6192,7 @@ static bool pointer_is_quiet_at(int mx, int my) {
 
 static bool desktop_is_still(void) {
     return under_kept && desk_drag < 0 && !needs_composite && !dragging && !resizing && !mouse_capture
-        && !band_on && !menu_open && !ctx_open && !volume_open && !net_open
+        && !band_on && !menu_open && !ctx_open && !volume_open && !bt_open && !net_open
         && !notices_open && !find_open && cyc_at < 0;
 }
 
@@ -6056,7 +6200,7 @@ static bool desktop_is_still(void) {
    menu (hover_zone_at). The panels with a hover of their own still are not. */
 static bool desktop_is_steady(void) {
     return under_kept && desk_drag < 0 && !needs_composite && !dragging && !resizing && !mouse_capture
-        && !band_on && !volume_open && !net_open && !notices_open && !find_open && cyc_at < 0;
+        && !band_on && !volume_open && !bt_open && !net_open && !notices_open && !find_open && cyc_at < 0;
 }
 
 /* What a pointer at mx, my draws for being there, as a rectangle holding all
@@ -6149,7 +6293,7 @@ static void move_pointer_only(void) {
 static u32 idle_ms(void) {
     bool moving = wallpaper_moves(theme()->wallpaper) && covering_index() < 0;
     if (moving || still_moving(panel_since, PANEL_MS) || menu_open || ctx_open
-        || volume_open || net_open || notices_open || find_open || cyc_at >= 0 || dragging
+        || volume_open || bt_open || net_open || notices_open || find_open || cyc_at >= 0 || dragging
         || resizing || mouse_capture || band_on || volume_drag || held_button)
         return 1;
     u64 hz = timer_hz(), now = timer_ticks();
@@ -6256,6 +6400,7 @@ void wm_run(void) {
         /* Consume wheel events on the lock screen and over tray panels
            before they can scroll an application behind the overlay. */
         if (locked) wheel = 0;
+        if (wheel && bt_open && tray_hit(bt_panel(),last_mx,last_my)) wheel=0;
         if (wheel && net_open) {
             int x, y;
             net_panel_rect(&x, &y);
@@ -6363,7 +6508,9 @@ void wm_run(void) {
         if (!every) every = 1;
         if (timer_ticks() - last_dock_look >= every) {
             last_dock_look = timer_ticks();
-            if (moving || net_open || dock_changed()) need_frame();
+            bt_view current;
+            bool changed=bt_open && bt_snapshot(&current,bt_index) && memcmp(&current,&bt_seen,sizeof current);
+            if (moving || changed || net_open || dock_changed()) need_frame();
             day_note();
             alarms_look();
         }
@@ -6416,6 +6563,7 @@ void wm_run(void) {
        back on the next `desktop` as if nothing had happened. */
     if (find_open) find_close();
     net_open = false;
+    bt_hide();
     notices_open = false;
     cyc_at = -1;
     ncyc = 0;

@@ -2960,6 +2960,25 @@ static void test_window_lifetimes(void) {
     if (scratch) paging_free_directory(scratch);
     if (raw) kfree(raw);
 
+    ok("UHD, portrait and ultrawide surfaces fit separate mapping slots",
+       winsrv_valid_size(3840,2160) && winsrv_valid_size(2160,3840) &&
+       winsrv_valid_size(3440,1440) && !winsrv_valid_size(4096,4096) &&
+       !winsrv_valid_size(5000,300) && !winsrv_valid_size(-1,200));
+    int frame=winsrv_create(PID,"stable",320,240);
+    window_t *fw=frame<0 ? 0 : winsrv_window(PID,frame);
+    wm_event_t event;
+    ok("a shrink during drawing waits for the next frame",
+       fw && winsrv_begin_frame(PID,frame)==((320<<16)|240) &&
+       winsrv_resize_window(fw,160,120) && winsrv_poll(PID,frame,&event) &&
+       winsrv_commit(PID,frame) && winsrv_size(PID,frame)==((320<<16)|240) &&
+       winsrv_begin_frame(PID,frame)==((160<<16)|120));
+    bool burst=fw!=0;
+    for (int k=0;k<16 && burst;k++)
+        burst=winsrv_resize(PID,frame,80+k,64) && winsrv_commit(PID,frame);
+    ok("rapid resizes keep the display alive until a frame boundary",burst);
+    winsrv_release(PID);
+    winsrv_reap_retired();
+
     /* Maximising a program's window on a screen wider than 1600. Only where
        the mode can be set, which is every machine this runs on but a UEFI
        one; the machine goes back to its own mode afterwards. */

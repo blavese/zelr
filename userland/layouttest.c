@@ -1113,9 +1113,20 @@ int main(void) {
             "@supports (display:flex){#f{color:#0000ff}}</style>"
             "<p id=g>grid</p><p id=n>nogrid</p><p id=f>flex</p>", 600);
         const litem *g = word("grid"), *n = word("nogrid"), *f = word("flex");
-        ok("@supports for grid is refused, since grid is laid out as blocks", g && g->color != 0xFF0000);
-        ok("and @supports not (grid) is taken", n && n->color == 0x00FF00);
+        ok("@supports recognises the grid layout engine", g && g->color == 0xFF0000);
+        ok("and @supports not (grid) leaves the fallback inactive", n && n->color != 0x00FF00);
         ok("and @supports for anything read is taken", f && f->color == 0x0000FF);
+
+        int old_h=css_view_h;
+        css_view_h=800;
+        lay("<style>@media ( orientation: portrait) and (min-height:700px){#t{color:#223344}}"
+            "@media (450px < width < 550px){#x{color:#678901}}"
+            "@supports (grid-template-columns:subgrid){#y{color:#123456}}</style>"
+            "<p id=t>tall</p><p id=x>range</p><p id=y>sub</p>",600);
+        ok("portrait and height media conditions",word("tall") && word("tall")->color==0x223344);
+        ok("upper bound on chained width",word("range") && word("range")->color!=0x678901);
+        ok("subgrid still uses fallback",word("sub") && word("sub")->color!=0x123456);
+        css_view_h=old_h;
 
         lay("<style>.shelf{display:flex;overflow-x:auto}.shelf div{width:150px;flex-shrink:0;"
             "background:#eeeeee}</style>"

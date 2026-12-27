@@ -2828,7 +2828,7 @@ int main(void) {
     oks("CSS.supports says what @supports would, and CSS.escape writes an identifier",
         titled("<script>document.title = [CSS.supports('display', 'flex'), CSS.supports('display: grid'),"
                " CSS.escape('1a b')].join(' ');</script>"),
-        "true false \\31 a\\ b");
+        "true true \\31 a\\ b");
     oks("there are no dialogs and one window, and each says so the standard's way",
         titled("<script>document.title = [alert('x'), confirm('y'), prompt('z'), open('/w'),"
                " window.top === window, window.parent === window, opener].join(' ');</script>"),

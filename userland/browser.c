@@ -3194,7 +3194,7 @@ static void relayout(int width) {
     unsigned hp = 2166136261u;
     unsigned parts[] = { page_loads, jsdom_live() ? jsdom_dom_version() : 0, jsdom_live() ? jsdom_css_version() : 0,
                          styles_made, (unsigned)sheet.nrules, (unsigned)sheet.ndecls, (unsigned)d->count,
-                         (unsigned)(u64)d, (unsigned)width, (unsigned)match.hover, (unsigned)match.visited_links };
+                         (unsigned)(u64)d, (unsigned)width, (unsigned)css_view_h, (unsigned)match.hover, (unsigned)match.visited_links };
     for (unsigned k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) hp = (hp ^ parts[k]) * 16777619u;
     lay_hits_keep = hp == hit_print;
     hit_print = hp;
@@ -3405,7 +3405,9 @@ static int pic_take(int i, const u8 *body, int len) {
     int old = -1;
     for (int k = 0; k < npics; k++)
         if (pics[k].node == i) { old = k; break; }
-    if (npics >= PICS_MAX && old < 0) return 0;
+    if ((npics>=PICS_MAX || npic_sizes>=PICS_MAX) && old<0) return 0;
+    long long room=free_memory();
+    if (room>=0 && room<6LL*1024*1024 && len>65536) { pics_skipped++; return 0; }
     shown fresh = {0};
     shown *s = &fresh;
     s->key = 0;
@@ -3470,9 +3472,20 @@ static int pic_take(int i, const u8 *body, int len) {
     s->nat_w = s->pic.w;
     s->nat_h = s->pic.h;
     int side = s->pic.w > s->pic.h ? s->pic.w : s->pic.h;
-    if (side > PIC_KEEP) pic_shrink(&s->pic, &s->alpha, (side + PIC_KEEP - 1) / PIC_KEEP);
+    /* Keep intrinsic dimensions for layout. Under pressure reduce only
+       the backing bitmap, leaving space for scripts and the next image. */
+    long long available=free_memory();
+    int keep=PIC_KEEP;
+    if (available>=0 && available<48LL*1024*1024) keep=768;
+    if (available>=0 && available<20LL*1024*1024) keep=384;
+    if (side>keep) pic_shrink(&s->pic,&s->alpha,(side+keep-1)/keep);
 
     if (old >= 0) pic_drop(old);
+    if (npic_sizes>=PICS_MAX) {
+        picture_free(&s->pic);
+        if (s->alpha) free(s->alpha);
+        return 0;
+    }
     memcpy(&pics[npics], s, sizeof(*s));
     pic_sizes[npic_sizes].node = i;
     pic_sizes[npic_sizes].w = s->nat_w;
@@ -6548,7 +6561,7 @@ static int jump_error, jump_len;
 static char jump_text[16];
 
 static int watch_picture(void) {
-    if (!jd_open || player < 0 || youtube_reader || !yt_is_watch(&here)) return 0;
+    if (!jd_open || player < 0 || player>=JD_MEDIA || youtube_reader || !yt_is_watch(&here)) return 0;
     jdmedia *d = &jd_media[player];
     return d->el && d->ms && !d->error && d->pic && d->pic_w > 0 && d->pic_h > 0;
 }
@@ -6590,7 +6603,7 @@ static void theater_frame(surface *s, int x, int y, int w, int h) {
         int sy = j * d->pic_h / dh;
         u32 *out = s->px + (y + j) * s->w + x;
         if (sy == last) {
-            for (int i = 0; i < dw; i++) out[i] = (out - s->w)[i];
+            memcpy(out,out-s->w,(u64)dw*4);
             continue;
         }
         last = sy;
@@ -6648,6 +6661,8 @@ static void movie_poll(void *context) {
 }
 
 static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, int view_w, int view_h, u32 well) {
+    if (view_x < 0 || view_y < 0 || view_x+view_w+UI_SCROLL_W > win_s->w ||
+        view_y+view_h > win_s->h) return -1;
     if (theater && watch_picture()) {
         theater_frame(win_s, view_x, view_y, view_w + UI_SCROLL_W, view_h);
         win_commit_rect(win, view_x, view_y, view_w + UI_SCROLL_W, view_h);
@@ -6687,7 +6702,7 @@ static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, in
         scroll = keep;
         for (int y = 0; y < rh; y++) {
             u32 *d = win_s->px + (u32)(ry + y) * win_s->w + rx;
-            for (int x = 0; x < rw; x++) d[x] = frame_buf[y * rw + x];
+            memcpy(d,frame_buf+y*rw,(u64)rw*4);
         }
         win_commit_rect(win, rx, ry, rw, rh);
         drawn++;
@@ -7463,7 +7478,7 @@ static int watch_turn(int win, surface *s, int x, int y, int w, int h, int *fram
     int slot = jd_media_sound_owner;
     if (slot < 0 && theater && watch_picture() && jd_media[player].m.no_sound &&
         !jd_media_audible(&jd_media[player])) slot = player;
-    if (!jd_open || slot < 0 || youtube_reader || !site_is_youtube(&here)) return 0;
+    if (!jd_open || slot < 0 || slot>=JD_MEDIA || youtube_reader || !site_is_youtube(&here)) return 0;
     jdmedia *d = &jd_media[slot];
     media_t *m = &d->m;
     if (!d->ms || !d->pic || !m->playing || d->seeking || d->paused || d->error || m->ended) return 0;
@@ -7776,8 +7791,27 @@ static void player_speed_label(double speed, char *label) {
 }
 
 static int player_key(u32 raw) {
-    if (player < 0 || !KEY_CTRL(raw)) return 0;
+    if (player < 0 || player>=JD_MEDIA) return 0;
     int key = KEY_CODE(raw);
+    if (!KEY_CTRL(raw)) {
+        if (!theater || !watch_picture() || focus_node>=0 || menu_open || jump_slot>=0) return 0;
+        if (key>='0' && key<='9') {
+            double bounds[2];
+            if (!jd_seek_bounds(player,bounds)) return 0;
+            double at=bounds[0]+(bounds[1]-bounds[0])*(key-'0')/10;
+            if (!watch_hold_jump(at)) {
+                jval target=js_num(at);
+                nat_media_set_time(&jd_J,js_from_obj(jd_media[player].el),&target,1);
+            }
+            return 1;
+        }
+        int cmd=key==' ' || key=='k' ? JM_TOGGLE : key=='m' ? JM_MUTE :
+                key==KEY_LEFT || key=='j' ? JM_BACK : key==KEY_RIGHT || key=='l' ? JM_FORWARD :
+                key==KEY_UP ? JM_MORE : key==KEY_DOWN ? JM_LESS : -1;
+        if (cmd<0) return 0;
+        player_command(cmd);
+        return 1;
+    }
     if (key == '[' || key == ']') {
         player_speed(key == '[' ? -1 : 1);
         return 1;
@@ -7975,7 +8009,7 @@ int main(int argc, char **argv) {
     const char *arg = argc > 1 ? argv[1] : "";
     int have_arg = arg[0] != 0;
 
-    int laid_for = 0;
+    int laid_for = 0, laid_height = 0;
     int want_load = 1;
     css_view_h = 600;                    /* until the window has been drawn */
     css_mq_extra = UI_SCROLL_W;          /* the page's scroll bar, which a viewport counts */
@@ -8004,7 +8038,8 @@ int main(int argc, char **argv) {
     push_history(address);
 
     for (;;) {
-        int w = win_width(win), h = win_height(win);
+        int w,h;
+        if (!win_begin_frame(win,&w,&h)) break;
         u32 *px = win_surface(win);
         if (!px || w <= 0 || h <= 0) break;
         surface s = { px, w, h };
@@ -8013,19 +8048,27 @@ int main(int argc, char **argv) {
         int view_y = TOOLBAR_H + 3;
         int view_w = w - 6 - UI_SCROLL_W;
         int view_h = h - view_y - UI_ROW - 3;
-        if (view_w < 80) view_w = 80;
-        if (view_h < 40) view_h = 40;
+        if (view_w < 80 || view_h < 40) {
+            win_event small;
+            while (win_poll(win,&small)==1) if (small.type==WIN_EV_CLOSE) { win_close(win); exit(0); }
+            fill(&s,0x182639);
+            face_centred(&s,0,0,w,h,"Enlarge the window",0xffffff,UI_FACE_SMALL);
+            win_commit(win);
+            win_wait(win,500);
+            dirty=1;
+            continue;
+        }
         css_view_h = view_h;             /* what vh is a hundredth of */
 
         /* The page is laid out against the width it is shown at, so making
            the window wider reflows it rather than revealing more margin. */
-        if (view_w != laid_for && !want_load) want_width = 1;
+        if ((view_w != laid_for || view_h != laid_height) && !want_load) want_width = 1;
 
         ui_begin(&in);
         win_event ev;
         int closing = 0;
         int scrolled = 0;
-        while (win_poll(win, &ev)) {
+        while (win_poll(win, &ev)==1) {
             if (ev.type == WIN_EV_CLOSE) { closing = 1; break; }
             if (ev.type == WIN_EV_FIND) {
                 find_show(ev.y, view_h);
@@ -8142,10 +8185,16 @@ int main(int argc, char **argv) {
 
         /* A reflow costs a pass over the whole page, so it happens once the
            dragging has stopped rather than on every frame of it. */
+        if ((want_load || want_width) && frame_buf) {
+            free(frame_buf);
+            frame_buf=0;
+            frame_cap=0;
+        }
         if (want_width && !in.down) {
             relayout(view_w - UI_PAD * 2);
             if (!jsdom_live()) pictures_follow();
             laid_for = view_w;
+            laid_height = view_h;
             want_width = 0;
             publish_text();
             dirty = 1;
@@ -8772,6 +8821,7 @@ int main(int argc, char **argv) {
             announce_owed = 1;
             if (!npic_wait) announce_page();
             laid_for = view_w;
+            laid_height = view_h;
             want_width = 0;
         }
 

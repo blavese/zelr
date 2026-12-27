@@ -24,8 +24,15 @@
 #include "io.h"
 #include "fb.h"
 
+/* The displayed buffer stays in the kernel. Keep its retirement link
+   outside the pixel data so a pending compositor can still read it. */
+typedef struct display_buffer {
+    struct display_buffer *next;
+    u32 pixels[];
+} display_buffer;
+
 typedef struct {
-    bool      used;
+    bool      used, framed;
     u32       pid;             /* who owns it */
     window_t *win;
     u32      *raw;             /* what kmalloc returned, for kfree */
@@ -56,7 +63,7 @@ typedef struct {
      * one finished frame and part of another, which for two frames of the
      * same window is nothing at all, and is a different thing from catching
      * a frame that has been erased and not yet redrawn. */
-    u32      *shown_raw;
+    display_buffer *shown_raw;
     u32      *shown;
 
     u64       bytes;           /* rounded up to whole pages */
@@ -82,9 +89,7 @@ u64 winsrv_bytes(void)   { return published_bytes; }
  * desktop then draws that box and no more, whichever program it was and
  * however it drew.
  *
- * A row the same is one memcmp. The run is copied a word at a time through
- * volatile pointers, because at -O2 clang recognises a copy loop and would
- * make it a call. */
+ * A row the same is one memcmp. Only the changed span uses the bulk copy path. */
 static bool publish_diff(u32 *shown, const u32 *pixels, int cw,
                          int x0, int y0, int x1, int y1, int out[4]) {
     bool any = false;
@@ -95,11 +100,10 @@ static bool publish_diff(u32 *shown, const u32 *pixels, int cw,
         compared_bytes += (u64)(x1 - x0) * 4;
         if (memcmp(d + x0, b + x0, (u32)(x1 - x0) * 4) == 0) continue;
         int l = x0, r = x1 - 1;
-        while (d[l] == b[l]) l++;                 /* a difference stops both */
-        while (d[r] == b[r]) r--;
-        volatile u32 *vd = d;
-        const volatile u32 *vb = b;
-        for (int i = l; i <= r; i++) vd[i] = vb[i];
+        while (l<=r && d[l] == b[l]) l++;
+        if (l>r) continue;
+        while (r>l && d[r] == b[r]) r--;
+        memcpy(d+l,b+l,(u64)(r-l+1)*sizeof(u32));
         published_bytes += (u64)(r - l + 1) * 4;
         if (l < bx0) bx0 = l;
         if (r + 1 > bx1) bx1 = r + 1;
@@ -138,27 +142,35 @@ static slot_t slots[WINSRV_MAX];
  * buffer being replaced. Freeing it there and then would pull it out from
  * under that read, so it is parked here and released by the manager itself
  * at the top of a frame, where it is holding no pointer into one. */
-#define RETIRED_MAX 8
-static u32 *retired[RETIRED_MAX];
+static display_buffer *retired;
 
-static void retire(u32 *raw) {
-    if (!raw) return;
-    for (int i = 0; i < RETIRED_MAX; i++)
-        if (!retired[i]) { retired[i] = raw; return; }
-    /* Nowhere to park it. Freeing now risks a torn read of one frame;
-       leaking would be worse, and eight outstanding is already far more
-       than a single resize can produce. */
-    kfree(raw);
+/* A burst of resizes must never evict a buffer before the frame ends.
+   Linking the old allocation needs no extra memory under pressure. */
+static void retire(display_buffer *old) {
+    if (!old) return;
+    bool were_on = interrupts_enabled();
+    cli();
+    old->next = retired;
+    retired = old;
+    if (were_on) sti();
 }
 
 void winsrv_reap_retired(void) {
-    for (int i = 0; i < RETIRED_MAX; i++)
-        if (retired[i]) { kfree(retired[i]); retired[i] = 0; }
+    bool were_on = interrupts_enabled();
+    cli();
+    display_buffer *chain = retired;
+    retired = 0;
+    if (were_on) sti();
+    while (chain) {
+        display_buffer *next = chain->next;
+        kfree(chain);
+        chain = next;
+    }
 }
 
 void winsrv_init(void) {
     memset(slots, 0, sizeof(slots));
-    memset(retired, 0, sizeof(retired));
+    retired = 0;
 }
 
 /* Defined below, but every door into the server calls it first. */
@@ -191,12 +203,12 @@ static void free_slot(slot_t *s) {
     }
     if (s->win) { s->win->on_close = 0; wm_close(s->win); }
     if (s->raw) kfree(s->raw);
-    if (s->shown_raw) kfree(s->shown_raw);
+    retire(s->shown_raw);
     memset(s, 0, sizeof(*s));
 }
 
 int winsrv_create(u32 pid, const char *title, int cw, int ch) {
-    if (cw < 32 || ch < 32 || cw > WINSRV_MAX_W || ch > WINSRV_MAX_H) return -1;
+    if (!winsrv_valid_size(cw,ch)) return -1;
 
     int handle = -1;
     for (int i = 0; i < WINSRV_MAX; i++)
@@ -214,12 +226,9 @@ int winsrv_create(u32 pid, const char *title, int cw, int ch) {
     u32 *pixels = (u32 *)(((u64)raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
     memset(pixels, 0, bytes);
 
-    /* And the one the desktop reads. Not page aligned for any reason of
-       its own -- nothing maps it -- but allocated the same way so the two
-       are the same size and the copy between them is one loop. */
-    u32 *shown_raw = (u32 *)kmalloc(bytes + PAGE_SIZE);
+    display_buffer *shown_raw = kmalloc(bytes + sizeof(*shown_raw));
     if (!shown_raw) { kfree(raw); return -1; }
-    u32 *shown = (u32 *)(((u64)shown_raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+    u32 *shown = shown_raw->pixels;
     memset(shown, 0, bytes);
 
     /* Cascade windows so two programs do not open on top of each other. The
@@ -251,7 +260,7 @@ int winsrv_create(u32 pid, const char *title, int cw, int ch) {
         x = x > 48 ? x - 48 : 0;
         y = y > 38 ? y - 38 : 0;
     }
-    window_t *w = wm_create(title, x, y, cw, ch);
+    window_t *w = wm_create_on(title, x, y, cw, ch, shown);
     if (!w) { kfree(raw); kfree(shown_raw); return -1; }
 
     /* Which program this is. The task was named after the path it was
@@ -262,14 +271,10 @@ int winsrv_create(u32 pid, const char *title, int cw, int ch) {
         w->app[sizeof(w->app) - 1] = 0;
     }
 
-    /* Point the window at the pages the program will get, and let the one
-       the manager allocated go. */
-    kfree(w->canvas);
-    w->canvas = shown;            /* what the desktop reads, not what is drawn into */
-    w->owned_by_user = true;
     w->on_close = on_wm_close;
 
     s->used = true;
+    s->framed = false;
     s->pid = pid;
     s->win = w;
     s->raw = raw;                 /* kfree wants the address kmalloc returned */
@@ -285,7 +290,7 @@ int winsrv_create(u32 pid, const char *title, int cw, int ch) {
 u64 winsrv_surface(u32 pid, int handle, u64 dir) {
     slot_t *s = lookup(pid, handle);
     if (!s) return 0;
-    apply_pending(s);
+    if (!s->framed) apply_pending(s);
     if (s->user_addr) return s->user_addr;
 
     u64 base = WINSRV_SURFACE_BASE + (u64)handle * WINSRV_SURFACE_STEP;
@@ -302,17 +307,27 @@ u64 winsrv_surface(u32 pid, int handle, u64 dir) {
     return base;
 }
 
+/* Opt-in frame boundary. A callback, event poll or partial commit may
+   happen halfway through painting. Never remap the surface there. */
+int winsrv_begin_frame(u32 pid, int handle) {
+    slot_t *s = lookup(pid, handle);
+    if (!s || !s->win) return -1;
+    s->framed = true;
+    apply_pending(s);
+    return (s->win->cw << 16) | s->win->ch;
+}
+
 int winsrv_size(u32 pid, int handle) {
     slot_t *s = lookup(pid, handle);
     if (!s || !s->win) return -1;
-    apply_pending(s);
+    if (!s->framed) apply_pending(s);
     return (s->win->cw << 16) | (s->win->ch & 0xFFFF);
 }
 
 bool winsrv_poll(u32 pid, int handle, wm_event_t *out) {
     slot_t *s = lookup(pid, handle);
     if (!s) return false;
-    apply_pending(s);
+    if (!s->framed) apply_pending(s);
     if (!s->win) {
         /* The window is gone but the program has not noticed yet. */
         out->type = WM_EV_CLOSE;
@@ -320,15 +335,20 @@ bool winsrv_poll(u32 pid, int handle, wm_event_t *out) {
         out->buttons = out->key = 0;
         return true;
     }
-    return wm_pop_event(s->win, out);
+    if (!wm_pop_event(s->win, out)) return false;
+    if (out->type==WM_EV_RESIZE && !s->framed) {
+        out->x=s->win->cw;
+        out->y=s->win->ch;
+    }
+    return true;
 }
 
 int winsrv_pending(u32 pid, int handle) {
     slot_t *s = lookup(pid, handle);
     if (!s) return -1;
-    apply_pending(s);
+    if (!s->framed) apply_pending(s);
     if (!s->win) return 1;
-    return wm_has_event(s->win) ? 1 : 0;
+    return s->win->want_cw || wm_has_event(s->win) ? 1 : 0;
 }
 
 /* Swaps a window's pixels for a new block of a different size.
@@ -339,7 +359,7 @@ int winsrv_pending(u32 pid, int handle) {
  * which is only safe because nothing else can run in that address space
  * while this is happening. */
 static bool resize_slot(slot_t *s, int cw, int ch) {
-    if (cw < 32 || ch < 32 || cw > WINSRV_MAX_W || ch > WINSRV_MAX_H) return false;
+    if (!winsrv_valid_size(cw,ch)) return false;
     if (!s->win) return false;
     if (s->win->cw == cw && s->win->ch == ch) return true;
 
@@ -357,9 +377,9 @@ static bool resize_slot(slot_t *s, int cw, int ch) {
     u32 *pixels = (u32 *)(((u64)raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
     memset(pixels, 0, bytes);
 
-    u32 *shown_raw = (u32 *)kmalloc(bytes + PAGE_SIZE);
+    display_buffer *shown_raw = kmalloc(bytes + sizeof(*shown_raw));
     if (!shown_raw) { kfree(raw); return false; }
-    u32 *shown = (u32 *)(((u64)shown_raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+    u32 *shown = shown_raw->pixels;
     memset(shown, 0, bytes);
 
     /* Remap in the owner's address space, which is almost never the live
@@ -393,7 +413,7 @@ static bool resize_slot(slot_t *s, int cw, int ch) {
        the program draws into is not read by anything else, and the program
        is the caller here, so it can go now. */
     if (s->raw) kfree(s->raw);
-    retire(s->shown_raw);
+    display_buffer *old = s->shown_raw;
     s->raw = raw;
     s->pixels = pixels;
     s->shown_raw = shown_raw;
@@ -408,9 +428,8 @@ static bool resize_slot(slot_t *s, int cw, int ch) {
     s->win->canvas = shown;
     s->win->cw = cw;
     s->win->ch = ch;
-    s->win->want_cw = 0;
-    s->win->want_ch = 0;
     if (were_on) sti();
+    retire(old);
 
     s->win->dirty = true;
     wm_invalidate(s->win);
@@ -424,12 +443,18 @@ static void apply_pending(slot_t *s) {
     if (!s->win || !s->win->want_cw || !s->win->want_ch) return;
     int cw = s->win->want_cw, ch = s->win->want_ch;
     s->win->want_cw = s->win->want_ch = 0;
-    resize_slot(s, cw, ch);
+    if (!resize_slot(s, cw, ch) && s->win) {
+        /* A failed allocation must leave the existing surface usable. */
+        s->win->snap_zone=SNAP_NONE;
+        wm_invalidate(s->win);
+    }
 }
 
 bool winsrv_resize(u32 pid, int handle, int cw, int ch) {
     slot_t *s = lookup(pid, handle);
-    return s ? resize_slot(s, cw, ch) : false;   /* the owner is asking */
+    if (!s || !s->win || !winsrv_valid_size(cw,ch)) return false;
+    s->win->want_cw = s->win->want_ch = 0;
+    return resize_slot(s, cw, ch);
 }
 
 int winsrv_display_trial(u32 pid, int handle, int width, int height) {
@@ -463,7 +488,7 @@ bool winsrv_want_escape(u32 pid, int handle) {
    exactly as it is until the program next calls in. */
 bool winsrv_resize_window(window_t *w, int cw, int ch) {
     if (!w) return false;
-    if (cw < 32 || ch < 32 || cw > WINSRV_MAX_W || ch > WINSRV_MAX_H) return false;
+    if (!winsrv_valid_size(cw,ch)) return false;
     if (w->want_cw == cw && w->want_ch == ch) return true;
     /* Returning to the current size also cancels an unapplied resize.
        Tell the owner the final size even when no swap is needed. */
@@ -486,7 +511,7 @@ bool winsrv_resize_window(window_t *w, int cw, int ch) {
 bool winsrv_commit(u32 pid, int handle) {
     slot_t *s = lookup(pid, handle);
     if (!s || !s->win) return false;
-    apply_pending(s);
+    if (!s->framed) apply_pending(s);
     /* Only marked, and only where it changed: the desktop's next pass, a
        tick away at most, draws that and nothing else, or nothing at all
        while the window is put away. wm_invalidate asks for the whole screen,

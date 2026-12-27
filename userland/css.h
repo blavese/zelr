@@ -399,6 +399,8 @@ typedef struct {
     /* The window widths the rule is for, from the media queries round it:
        at least mq_lo and at most mq_hi pixels, -1 for no bound. */
     short mq_lo, mq_hi;
+    short mq_shortest, mq_tallest;
+    unsigned char mq_orientation;
     short layer;              /* its @layer's rank (css_layer), or CSS_UNLAYERED */
     short pe;                 /* 0 for the element, or the ::before (1) or ::after (2) it styles */
 } crule;
@@ -2210,7 +2212,8 @@ static inline int css_mq_word(const char *p, int n, const char *w) {
 }
 
 /* One comma-separated part: whether it can apply at all, and its bounds. */
-static inline int css_mq_part(const char *p, int n, int *lo, int *hi) {
+typedef struct { short min_h,max_h; unsigned char orientation; } css_view_filter;
+static inline int css_mq_part(const char *p, int n, int *lo, int *hi, css_view_filter *view) {
     *lo = -1; *hi = -1;
     int never = 0, negate = 0, first = 1, foreign = 0;
     int i = 0;
@@ -2228,6 +2231,7 @@ static inline int css_mq_part(const char *p, int n, int *lo, int *hi) {
                 if (f[k] == ':' && colon < 0) colon = k;
                 if ((f[k] == '<' || f[k] == '>') && cmp < 0) cmp = k;
             }
+            while (fl>0 && css_space(*f)) { f++; fl--; if (colon>=0) colon--; if (cmp>=0) cmp--; }
             if (colon >= 0) {
                 const char *v = f + colon + 1;
                 int vl = fl - colon - 1;
@@ -2250,13 +2254,13 @@ static inline int css_mq_part(const char *p, int n, int *lo, int *hi) {
                 } else if (css_mq_word(f, colon, "max-width") || css_mq_word(f, colon, "max-device-width")) {
                     if (px >= 0 && (*hi < 0 || px < *hi)) *hi = px;
                 } else if (css_mq_word(f, colon, "min-height")) {
-                    /* The window's height as it is when the query is read:
-                       a sheet is read again with each page, not on each
-                       change of the window. Apple's pictures have a source
-                       for windows shorter than 734 and one for taller. */
-                    if (css_view_h > 0 && px >= 0 && css_view_h < px) never = 1;
+                    if (view && px>=0) {
+                        if (px>view->min_h) view->min_h=px>32767 ? 32767 : px;
+                    } else if (css_view_h>0 && px>=0 && css_view_h<px) never=1;
                 } else if (css_mq_word(f, colon, "max-height")) {
-                    if (css_view_h > 0 && px >= 0 && css_view_h > px) never = 1;
+                    if (view && px>=0) {
+                        if (px<view->max_h) view->max_h=px;
+                    } else if (css_view_h>0 && px>=0 && css_view_h>px) never=1;
                 } else if (css_mq_word(f, colon, "prefers-color-scheme")) {
                     if (css_mq_word(v, vl, "dark")) never = 1;
                 } else if (css_mq_word(f, colon, "hover") || css_mq_word(f, colon, "any-hover")) {
@@ -2264,7 +2268,9 @@ static inline int css_mq_part(const char *p, int n, int *lo, int *hi) {
                 } else if (css_mq_word(f, colon, "pointer") || css_mq_word(f, colon, "any-pointer")) {
                     if (css_mq_word(v, vl, "coarse") || css_mq_word(v, vl, "none")) never = 1;
                 } else if (css_mq_word(f, colon, "orientation")) {
-                    if (css_mq_word(v, vl, "portrait")) never = 1;
+                    int portrait=css_mq_word(v,vl,"portrait");
+                    if (view) view->orientation |= portrait ? 1 : 2;
+                    else if (css_view_w>0 && css_view_h>0 && portrait!=(css_view_w<=css_view_h)) never=1;
                 } else if (css_mq_word(f, colon, "min-resolution")
                            || css_mq_word(f, colon, "-webkit-min-device-pixel-ratio")
                            || css_mq_word(f, colon, "min--moz-device-pixel-ratio")) {
@@ -2303,6 +2309,21 @@ static inline int css_mq_part(const char *p, int n, int *lo, int *hi) {
                     int vl = left ? fl - (cmp + 1 + eq) : cmp;
                     int px = css_mq_px(v, vl);
                     if (px >= 0) {
+                        /* A chained range has a second bound after width. */
+                        if (!left) {
+                            int j=wat+5;
+                            while (j<fl && css_space(f[j])) j++;
+                            if (j<fl && (f[j]=='<' || f[j]=='>')) {
+                                int lower=f[j++]=='>', equal=j<fl && f[j]=='=';
+                                j+=equal;
+                                int second=css_mq_px(f+j,fl-j);
+                                if (second>=0) {
+                                    int b=second+(equal ? 0 : lower ? 1 : -1);
+                                    if (lower && b>*lo) *lo=b;
+                                    if (!lower && (*hi<0 || b<*hi)) *hi=b;
+                                }
+                            }
+                        }
                         /* width > v is a floor; v > width is a ceiling. */
                         int floor = left ? gt : !gt;
                         if (floor) { int b = px + (eq ? 0 : 1); if (b > *lo) *lo = b; }
@@ -2348,7 +2369,7 @@ static inline int css_mq(const char *p, int n, int *lo, int *hi) {
             i++;
         }
         int plo, phi;
-        if (css_mq_part(p + st, i - st, &plo, &phi)) {
+        if (css_mq_part(p + st, i - st, &plo, &phi, 0)) {
             any = 1;
             if (plo < 0 && phi < 0) unbounded = 1;
             if ((plo < 0 ? 0 : plo) < ulo) ulo = plo < 0 ? 0 : plo;
@@ -2363,21 +2384,15 @@ static inline int css_mq(const char *p, int n, int *lo, int *hi) {
     return 1;
 }
 
-/* Whether @supports would say yes here. Nearly everything a page asks
-   about is read or harmlessly ignored, so the answer is yes -- except what
-   this browser lays out differently or not at all: grid (and subgrid),
-   container queries and :has(). A page asks precisely so
-   that it can do something else where the answer is no, and opening the
-   block anyway gave an encyclopaedia's grid layout, whose columns are never
-   made, instead of the one it writes for a browser without grid. A leading
-   `not` turns the answer round; `and` and `or` are taken as a whole. */
+/* Grid tracks and auto-placement are implemented. Subgrid and container
+   queries still need the page's fallback layout. */
 static inline int css_supports(const char *p, int n) {
     int i = 0;
     while (i < n && css_space(p[i])) i++;
     int negate = i + 3 < n && css_named(p + i, 3, "not") && (css_space(p[i + 3]) || p[i + 3] == '(');
     int no = 0;
     for (int k = 0; k < n; k++) {
-        if (css_named(p + k, (k + 4 <= n ? 4 : n - k), "grid")) no = 1;
+        if (k+7<=n && css_named(p+k,7,"subgrid")) no=1;
         if (k + 10 <= n && css_named(p + k, 9, "color-mix") && p[k + 9] == '(') {
             int end = k + 10, nesting = 1;
             while (end < n && end - k < 511 && nesting) {
@@ -2405,7 +2420,7 @@ static inline int css_supports(const char *p, int n) {
    can apply to this screen, and the widths they are for are handed back
    (css_mq); @supports is opened when it would say yes (css_supports). */
 static inline int css_at_rule(const char *p, int len, int i, int *open_body,
-                              int *lo, int *hi) {
+                              int *lo, int *hi,css_view_filter *view) {
     int start = i;
     i++;
     int nstart = i;
@@ -2420,7 +2435,18 @@ static inline int css_at_rule(const char *p, int len, int i, int *open_body,
 
     *lo = *hi = -1;
     if (supports && css_supports(p + qstart, i - qstart)) { *open_body = 1; return i + 1; }
-    if (media && css_mq(p + qstart, i - qstart, lo, hi)) { *open_body = 1; return i + 1; }
+    if (media) {
+        /* Retain simple height and orientation conditions with the rule,
+           so a resize can switch layouts without fetching CSS again. */
+        int simple=1;
+        for (int j=qstart;j<i;j++)
+            if (p[j]==',' || (j+3<=i && css_mq_word(p+j,3,"not"))) simple=0;
+        if (simple ? css_mq_part(p+qstart,i-qstart,lo,hi,view)
+                   : css_mq(p+qstart,i-qstart,lo,hi)) {
+            *open_body=1;
+            return i+1;
+        }
+    }
 
     /* Everything else with a body is skipped whole: keyframes, font faces,
        and the rest, none of which this draws. */
@@ -2874,6 +2900,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
     /* The widths each open query allows, the outer ones included, and the
        layer each is in. */
     short mlo[17], mhi[17], mlayer[17];
+    css_view_filter views[17]={{0,32767,0}};
     mlo[0] = (short)lo;
     mhi[0] = (short)hi;
     mlayer[0] = CSS_UNLAYERED;
@@ -2901,6 +2928,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
                 int at = nested < 16 ? nested : 16;
                 mlo[at] = mlo[up];
                 mhi[at] = mhi[up];
+                views[at]=views[up];
                 mlayer[at] = (short)rank;
                 i = j + 1;
             } else {
@@ -2911,7 +2939,8 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
         }
         if (p[i] == '@') {
             int open_body = 0, lo = -1, hi = -1;
-            i = css_at_rule(p, len, i, &open_body, &lo, &hi);
+            css_view_filter view=views[nested<16 ? nested : 16];
+            i = css_at_rule(p, len, i, &open_body, &lo, &hi,&view);
             if (open_body) {
                 int up = nested < 16 ? nested : 16;
                 nested++;
@@ -2921,6 +2950,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
                 if (hi >= 0 && (phi < 0 || hi < phi)) phi = (short)hi;
                 mlo[at] = plo;
                 mhi[at] = phi;
+                views[at]=view;
                 mlayer[at] = mlayer[up];
             }
             continue;
@@ -2981,6 +3011,10 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
             r->decl_n = decl_n;
             r->spec = specs[k];
             r->order = s->nrules;
+            css_view_filter view=views[nested<16 ? nested : 16];
+            r->mq_shortest=view.min_h;
+            r->mq_tallest=view.max_h;
+            r->mq_orientation=view.orientation;
             r->mq_lo = mlo[nested < 16 ? nested : 16];
             r->mq_hi = mhi[nested < 16 ? nested : 16];
             r->layer = mlayer[nested < 16 ? nested : 16];
@@ -4838,6 +4872,10 @@ static inline void css_collect_chain(const csheet *s, const cindex *x,
         if (anc && css_bloom_lacks(&x->need[r], anc))
             continue;                          /* wants an ancestor there is not */
         const crule *rule = &s->rules[r];
+        if (css_view_h>0) {
+            if (css_view_h<rule->mq_shortest || css_view_h>rule->mq_tallest) continue;
+            if (rule->mq_orientation & (css_view_w+css_mq_extra>css_view_h ? 1 : 2)) continue;
+        }
         if (rule->mq_lo >= 0 && css_view_w > 0 && css_view_w + css_mq_extra < rule->mq_lo) continue;
         if (rule->mq_hi >= 0 && css_view_w > 0 && css_view_w + css_mq_extra > rule->mq_hi) continue;
         css_tries++;

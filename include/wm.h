@@ -162,6 +162,7 @@ void wm_set_text(window_t *w, const char *s, int len);
 /* And what is being looked for, for a program that has just been told. */
 int  wm_find_query(char *out, int cap);
 
+window_t *wm_create_on(const char *title, int x, int y, int cw, int ch, u32 *canvas);
 window_t *wm_create(const char *title, int x, int y, int cw, int ch);
 void wm_close(window_t *w);
 int wm_display_trial(window_t *owner, int width, int height);

@@ -1,13 +1,6 @@
-"""Takes the pictures the readme uses.
+"""Capture additional app views in build/shots for local inspection.
 
-Screenshots in a readme go stale silently. The one that was there had been
-taken before the desktop had a design, a taskbar that floats, a typeface with
-weights, or any of the windows it now shows, and nothing anywhere would ever
-have said so.
-
-So they are made the same way the tests are: boot the thing, drive it, and
-photograph what it actually does. Run this after any change to how the desktop
-looks and commit what comes out.
+Use tools/glasscheck.py for the current README screenshots.
 
   python tools/shots.py
 
@@ -27,7 +20,7 @@ from harness import (Guest, build_once, count_near,
 from webserver import Server                               # noqa: E402
 
 DISK = os.path.join(ROOT, "shots.%d.img" % os.getpid())
-OUT = os.path.join(ROOT, "docs")
+OUT = os.path.join(ROOT, "build", "shots")
 
 SCREEN_W, SCREEN_H = 1024, 768
 
@@ -151,7 +144,7 @@ def open_launcher(mon):
     This used to click and sleep. A click that misses and a click that
     lands look exactly alike from here, so when one missed the entry click
     after it went to the wallpaper, nothing was launched, and what got
-    written to docs/ was a photograph of an empty desktop with the right
+    written to build/shots/ was a photograph of an empty desktop with the right
     filename on it. Two of them were committed that way before anybody
     looked. So the menu is waited for, and a run that cannot open it stops
     rather than carrying on taking pictures of nothing."""

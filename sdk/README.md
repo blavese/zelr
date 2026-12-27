@@ -4,7 +4,7 @@ Everything a program needs to be built somewhere else and run on zelr is in
 this directory: the header, the link script, a build line and an example.
 Nothing here includes anything from the rest of the repository, and
 `tools/sdkcheck.py` proves it by copying these files into a directory outside
-the tree, building there, and running the result on a real machine.
+the tree, building there, and running the result in a QEMU guest.
 
 ```bash
 bash build.sh hello.c
@@ -67,13 +67,48 @@ vector quietly cut short.
   0x0000008010000000   the heap grows up from here, a page at a time (sbrk)
   0x0000008038000000   and no further
   0x0000008040000000   the program image, which is where zelr.ld links it
-  0x0000008050000000   the top of the stack, sixteen pages of it
+  0x0000008050000000   the top of the stack, initially sixteen pages
+  0x0000008060000000   the first of eight window surface slots
+  0x0000008070000000   the end of the last slot, exclusive
 ```
 
-Nothing below the program image is mapped until it is asked for, and nothing
-above the stack exists. Running off either end is a page fault naming the
-program, which is the better of the two failures available and is still a
-failure.
+The stack grows on demand up to 8 MiB. Each window surface reserves 32 MiB
+of address space. Only the pages that hold the mapped surface need backing
+memory. Ask the window server for a pointer instead of calculating an address.
+
+## Drawing a resizable window
+
+Call `win_allow_resize` to enable desktop resizing. Calling `win_begin_frame`
+opts the window into applying pending desktop resizes at frame boundaries.
+Use the returned size for this entire draw, including after event polls and
+partial commits. Treat `WIN_EV_RESIZE` as a request to check the next frame.
+On a failed allocation the old size stays valid. Redraw the entire window
+when the size changes. An explicit `win_resize` still changes it immediately.
+
+```c
+int w, h;
+win_allow_resize(handle);
+while (win_begin_frame(handle, &w, &h)) {
+    win_event event;
+    while (win_poll(handle, &event) == 1) {
+        if (event.type == WIN_EV_CLOSE) {
+            win_close(handle);
+            return 0;
+        }
+    }
+    u32 *pixels = win_surface(handle);
+    if (!pixels) break;
+    for (int i = 0; i < w * h; i++) pixels[i] = RGB(25, 46, 62);
+    win_commit(handle);
+    win_wait(handle, 1000);
+}
+win_close(handle);
+```
+
+Use `win_commit_rect` for updates limited to one rectangle, such as a
+playback control bar. See [the stream player](../userland/play.c).
+
+## Allocating memory
 
 `sbrk` is the only call underneath an allocator. `userland/alloc.h` in this
 repository is one written over it and is yours to copy; it is not here,

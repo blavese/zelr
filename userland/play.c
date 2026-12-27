@@ -96,10 +96,20 @@ static void queue_put(const short *pcm, int frames, int chans) {
 }
 
 /* What the card has room for, from the queue, at the card's rate. */
+static int drain_tick = -1;
 static void feed(void) {
-    if (!have_sound) return;
     zelr_sound snd;
-    if (sound_info(&snd) != 0) return;
+    if (sound_info(&snd)!=0 || !snd.present || !snd.rate) {
+        if (have_sound) { have_sound=0; drain_tick=-1; dirty=1; }
+        return;
+    }
+    int channels=snd.channels==1 ? 1 : 2;
+    if (!have_sound || dev_rate!=(int)snd.rate || channels!=dev_chans) {
+        dev_rate=snd.rate;
+        dev_chans=channels;
+        have_sound=dirty=1;
+        step=(u32)(((u64)stream_rate<<16)/dev_rate);
+    }
     int room = (int)snd.room;
     /* Bound control latency without clearing another program's sound. */
     int limit = dev_rate / 3 - (int)snd.queued;
@@ -144,7 +154,6 @@ static void feed(void) {
 
 /* Without a sound card the queue is let go at the rate it would be heard,
    so the picture still has a clock to keep to. */
-static int drain_tick = -1;
 static void drain(void) {
     if (have_sound) return;
     int now = ticks();
@@ -173,7 +182,7 @@ static long long heard_now(void) {
 
 typedef struct au { struct au *next; long long pts; int n; u8 data[]; } au;
 static au *au_head, *au_tail;
-static int au_count;
+static int au_count,au_bytes;
 static h264_dec vdec;
 static int have_video, video_w, video_h;
 static int shown, dropped, decode_ticks;
@@ -184,7 +193,7 @@ static int video_failed;
 static void au_put(long long pts, const u8 *p, int n) {
     if (pts < 0) pts = last_au_pts < 0 ? 0 : last_au_pts + 3000;
     if (video_base < 0) { video_base = pts; video_tick = ticks(); }
-    if (au_count > 2000) return;                   /* a stream far ahead of what is shown */
+    if (n<=0 || n>32*1024*1024-au_bytes || au_count>=2000) return;                   /* a stream far ahead of what is shown */
     au *a = (au *)malloc(sizeof(au) + (u64)n);
     if (!a) return;
     a->next = 0;
@@ -194,12 +203,13 @@ static void au_put(long long pts, const u8 *p, int n) {
     if (au_tail) au_tail->next = a; else au_head = a;
     au_tail = a;
     au_count++;
+    au_bytes+=n;
 }
 
 static void au_clear(void) {
     while (au_head) { au *a = au_head; au_head = a->next; free(a); }
     au_tail = 0;
-    au_count = 0;
+    au_count = au_bytes = 0;
 }
 
 /* Whether the YUV is BT.709 (HD) or BT.601, as the stream says or its size
@@ -235,8 +245,15 @@ static void blit(int win, const h264_picture *p) {
     colour_terms(p, &cy, &yo, &rv, &gu, &gv, &bu);
     static int xmap[4096];
     for (int x = 0; x < dw && x < 4096; x++) xmap[x] = (int)((long long)x * p->width / dw);
+    int previous=-1;
     for (int y = 0; y < dh; y++) {
         int sy = (int)((long long)y * p->height / dh);
+        if (sy==previous) {
+            u32 *line=px+(oy+y)*w+ox;
+            memcpy(line,line-w,(u64)dw*4);
+            continue;
+        }
+        previous=sy;
         const u8 *ly = p->y + sy * p->stride_y;
         const u8 *lu = p->cb + (sy >> 1) * p->stride_c, *lv = p->cr + (sy >> 1) * p->stride_c;
         u32 *out = px + (oy + y) * w + ox;
@@ -263,6 +280,7 @@ static int video_step(int win) {
             au_head = a->next;
             if (!au_head) au_tail = 0;
             au_count--;
+            au_bytes-=a->n;
             int t0 = ticks();
             if (h264_decode_au(&vdec, a->data, a->n, a->pts) < 0 && vdec.errors > 50 && !vdec.frames_decoded) {
                 video_failed = 1;
@@ -357,12 +375,12 @@ static void on_sample(void *ctx, const mp4_track *t, long long dts, long long pt
         if (key && t->params_n && t->params_n < ANNEXB_MAX)
             for (int i = 0; i < t->params_n; i++) annexb[n++] = t->params[i];
         while (at + nl <= len) {
-            int ul = 0;
+            u32 ul = 0;
             for (int i = 0; i < nl; i++) ul = (ul << 8) | data[at + i];
             at += nl;
-            if (ul <= 0 || at + ul > len || n + 4 + ul > ANNEXB_MAX) break;
+            if (!ul || ul>(u32)(len-at) || n>ANNEXB_MAX-4 || ul>(u32)(ANNEXB_MAX-n-4)) return;
             annexb[n++] = 0; annexb[n++] = 0; annexb[n++] = 0; annexb[n++] = 1;
-            for (int i = 0; i < ul; i++) annexb[n++] = data[at + i];
+            for (u32 i = 0; i < ul; i++) annexb[n++] = data[at + i];
             at += ul;
         }
         if (n) { have_video = 1; au_put(p90, annexb, n); }
@@ -505,6 +523,12 @@ static int seekable(void) {
     return list.ended && list.count && list.duration_ms > 0;
 }
 
+/* Seek only within the playlist we hold. End still refetches the
+   current signed playlist to return to live after a long pause. */
+static int timeline(void) {
+    return list.count && list.duration_ms>0 && (list.ended || (playing && list.count>1));
+}
+
 static void reset_pipeline(void) {
     au_clear();
     h264_close(&vdec);
@@ -550,7 +574,7 @@ static void control(int key) {
         muted = 0;
     } else if (key == KEY_END && playing && !list.ended) {
         live_request = 1;
-    } else if (seekable()) {
+    } else if (timeline()) {
         int at = requested >= 0 ? requested : hls_at(&list, position_ms);
         if (key == KEY_RIGHT && at+1 < list.count) requested = at+1;
         else if (key == KEY_LEFT) requested = at > 0 ? at-1 : 0;
@@ -570,8 +594,11 @@ static void click_bar(int x, int width) {
     else if (x >= 198 && x < 230) control('+');
     else if (width >= TRACK_X+96 && !list.ended && x >= TRACK_X && x < TRACK_X+80)
         control(KEY_END);
-    else if (width >= TRACK_X+96 && x >= TRACK_X && x < width-8 && seekable())
-        requested = hls_at(&list, (long long)(x-TRACK_X)*list.duration_ms/(width-8-TRACK_X));
+    else {
+        int start=list.ended ? TRACK_X : TRACK_X+88;
+        if (width>=start+96 && x>=start && x<width-8 && timeline())
+            requested=hls_at(&list,(long long)(x-start)*list.duration_ms/(width-8-start));
+    }
 }
 
 static void button(surface *s, const ui_theme *t, int x, int w, const char *label) {
@@ -624,6 +651,14 @@ static void draw_bar(int win) {
     } else if (!list.ended) {
         button(&s, &t, TRACK_X, 80, "Go live");
         if (w < TRACK_X+152) return;
+        if (timeline() && w>=TRACK_X+184) {
+            int start=TRACK_X+88, span=w-start-8;
+            int at=position_ms>list.duration_ms ? list.duration_ms : position_ms;
+            rect(&s,start,h-10,span,5,t.stroke);
+            rect(&s,start,h-10,(int)((long long)span*at/list.duration_ms),5,t.accent);
+            n=wh_add(line,sizeof line,n,"Live  -");
+            n=clock_label(line,n,list.duration_ms-at);
+        }
     }
     if (w >= 560) {
         n = wh_add(line, sizeof(line), n, "   ");
@@ -712,7 +747,13 @@ int main(int argc, char **argv) {
     playing = media[0] != 0;
     for (;;) {
         win_event ev;
-        while (win >= 0 && win_poll(win, &ev)) {
+        int viewport_w, viewport_h;
+        if (win>=0 && !win_begin_frame(win,&viewport_w,&viewport_h)) { hls_drop_all(); return 0; }
+        static int old_w,old_h;
+        if (win>=0 && (viewport_w!=old_w || viewport_h!=old_h)) {
+            old_w=viewport_w; old_h=viewport_h; dirty=1;
+        }
+        while (win >= 0 && win_poll(win, &ev)==1) {
             if (ev.type == WIN_EV_CLOSE) { hls_drop_all(); exit(0); }
             if (ev.type == WIN_EV_RESIZE) { boxed_w = -1; dirty = 1; }
             if (ev.type == WIN_EV_KEY) control(KEY_CODE(ev.key));
@@ -729,7 +770,7 @@ int main(int argc, char **argv) {
             last_list = -1000;
             say("returning to live");
         }
-        if (requested >= 0 && seekable()) {
+        if (requested >= 0 && timeline()) {
             restart_at(requested);
             requested = -1;
             retry_at = fails = 0;
@@ -751,7 +792,7 @@ int main(int argc, char **argv) {
                 long long gap = au_tail->pts - heard_now();
                 if (gap > 0 && gap < 90000LL*3600) ahead_ms = (int)(gap/90);
             }
-            if (seekable() && next_seq >= list.first) {
+            if (timeline() && next_seq >= list.first) {
                 long long index = next_seq-list.first;
                 int end_ms = index < list.count ? list.segs[index].start_ms : list.duration_ms;
                 position_ms = end_ms > ahead_ms ? end_ms-ahead_ms : 0;
@@ -856,7 +897,8 @@ int main(int argc, char **argv) {
         if (win < 0) { if (!playing) exit(1); sleep_ms(10); continue; }
         if (dirty || ticks() - last_draw >= 50) {
             draw_bar(win);
-            win_commit(win);
+            if (shown && win_height(win)>=BAR) win_commit_rect(win,0,win_height(win)-BAR,win_width(win),BAR);
+            else win_commit(win);
             dirty = 0;
             last_draw = ticks();
         }

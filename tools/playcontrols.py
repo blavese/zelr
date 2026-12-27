@@ -125,6 +125,8 @@ def main():
                         "/window/%d/index.m3u8" % edge in pc.ASKED for edge in (4, 18, 50)))
                     expect("live playback resumed twice",
                            lambda: vm.serial().count("play: returning to live") == 2)
+                    seek("home", 0)
+                    expect("rewind in moving window", lambda: "/live/seg46.m4s" in pc.ASKED)
                 else:
                     mon.send("sendkey spc", settle=0.8)
                     expect("resume", lambda: vm.serial().count("play: playing") >= 2)

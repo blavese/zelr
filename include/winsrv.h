@@ -12,17 +12,17 @@
 /* Where a program's first surface appears in its own address space. Inside
    user space, well clear of where a program's own code and stack go.
 
-   The step has to be at least as large as the biggest surface, or one
-   window's pages would run into the next window's base. The largest this
-   accepts is 2560x1600, 15.6 MiB, so sixteen covers it; eight windows take
-   128 MiB of a program's address space, above everything else in it.
-
-   It was 1600x1200 in 8 MiB, which is smaller than the 1920x1080 screen
-   Settings offers: maximising a program's window there was refused. */
-#define WINSRV_MAX_W 2560
-#define WINSRV_MAX_H 1600
+   Display modes include portrait, ultrawide and UHD. Each slot reserves
+   32 MiB of virtual address space. Only actual surface pages are backed. */
+#define WINSRV_MAX_W 4096
+#define WINSRV_MAX_H 4096
 #define WINSRV_SURFACE_BASE (USER_SPACE_BASE + 0x60000000ull)
-#define WINSRV_SURFACE_STEP 0x01000000ull
+#define WINSRV_SURFACE_STEP 0x02000000ull
+
+static inline bool winsrv_valid_size(int w, int h) {
+    return w>=32 && h>=32 && w<=WINSRV_MAX_W && h<=WINSRV_MAX_H &&
+           w*h<=3840*2160 && (u64)w*h*4<=WINSRV_SURFACE_STEP;
+}
 
 void winsrv_init(void);
 
@@ -51,6 +51,7 @@ bool winsrv_resize_window(window_t *w, int cw, int ch);
    point where it is holding no pointer into one. */
 void winsrv_reap_retired(void);
 u64  winsrv_surface(u32 pid, int handle, u64 dir);   /* user address, or 0 */
+int  winsrv_begin_frame(u32 pid, int handle);
 int  winsrv_size(u32 pid, int handle);               /* cw << 16 | ch, or -1 */
 bool winsrv_poll(u32 pid, int handle, wm_event_t *out);
 

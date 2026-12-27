@@ -639,6 +639,64 @@ const char *bt_status(void) {
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
     return radio.state==FAILED && radio.error ? radio.error : names[radio.state];
 }
+bool bt_snapshot(bt_view *v,unsigned index) {
+    if (__sync_lock_test_and_set(&servicing,1)) return false;
+    client *c=&radio;
+    memset(v,0,sizeof *v);
+    v->present=slot!=0;
+    v->ready=slot && c->state==READY;
+    v->scan=slot && !overflow && (v->ready || c->state==IDLE || c->state==FAILED);
+    v->check=slot && c->state==CHECK;
+    v->audio_only=v->check && c->no_display;
+    v->passkey=slot && c->state==APPROVED && c->passkey;
+    v->connected=slot && c->state==ONLINE;
+    if (v->check || v->passkey) v->number=c->number;
+    if (v->ready || v->check || v->passkey || v->connected) {
+        if (!v->ready) index=c->selected;
+        v->count=c->count;
+        if (index>=c->count) index=0;
+        if (c->count) {
+            v->index=index;
+            memcpy(v->address,c->peer[index],6);
+            memcpy(v->name,c->name[index],sizeof v->name);
+        }
+    }
+    const char *msg=!slot ? "No compatible USB radio" :
+        v->ready ? (v->count ? "Choose a device" : "No devices found") :
+        v->check ? "Confirm pairing" : v->passkey ? "Keyboard verification" :
+        c->state==IDLE ? "Ready to scan" : bt_status();
+    strncpy(v->status,msg,sizeof v->status-1);
+    __sync_lock_release(&servicing);
+    return true;
+}
+
+static bool same_view(client *c,const bt_view *v) {
+    return v->count && v->index<c->count && !memcmp(v->address,c->peer[v->index],6);
+}
+
+void bt_action(enum bt_action act,const bt_view *v) {
+    if (__sync_lock_test_and_set(&servicing,1)) return;
+    client *c=&radio;
+    if (slot && act==BT_SCAN && v->scan && !overflow &&
+        (c->state==IDLE || c->state==READY || c->state==FAILED)) scan(c);
+    else if (slot && same_view(c,v)) {
+        if (v->ready && c->state==READY && (act==BT_KEYS || act==BT_AUDIO)) {
+            c->role=act==BT_KEYS ? KEYS : AUDIO;
+            pair(c,v->index);
+        } else if (v->index==c->selected) {
+            if (act==BT_DROP && v->connected && c->state==ONLINE) close_peer(c);
+            else if (v->check && c->state==CHECK && v->number==c->number &&
+                     v->audio_only==c->no_display && (act==BT_CANCEL || act==BT_ACCEPT)) {
+                char code[8];
+                kformat(code,sizeof code,"%06u",v->number);
+                confirm(c,act==BT_CANCEL ? "" : v->audio_only ? "audio-only" : code);
+                wipe(code,sizeof code);
+            }
+        }
+    }
+    __sync_lock_release(&servicing);
+}
+
 static bool replay_patch(u8 *file,u32 bytes);
 static void inspect_patch(const char *path) {
     u32 size;

@@ -1214,6 +1214,7 @@ static i64 sys_win_surface(registers_t *r) {
 }
 
 static i64 sys_win_size(registers_t *r) {
+    if (r->rcx == 1) return winsrv_begin_frame(caller_pid(), (int)r->rbx);
     return winsrv_size(caller_pid(), (int)r->rbx);
 }
 
