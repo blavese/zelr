@@ -15,7 +15,7 @@ typedef struct {
     u8 req, config;
     bool ours, theirs, open;
 } channel;
-enum stage { DOWN, OPENING, BOOT, KEYS_READY, DISCOVER, CAPS, SET, OPEN, START, PLAY, ERROR };
+enum stage { DOWN, OPENING, BOOT, KEYS_READY, DISCOVER, CAPS, SET, OPEN, START, PLAY, PAUSED, ERROR };
 typedef struct {
     int role, state;
     u16 handle, mtu, credits, max_credits;
@@ -30,7 +30,7 @@ typedef struct {
     u8 usb[LIMIT+8];
     unsigned received;
     u64 deadline, epoch;
-    u32 timestamp;
+    u32 timestamp, epoch_sample;
     u16 sequence;
     sbc_state encoder;
     bool test;
@@ -49,7 +49,7 @@ static void transition(session *s,int state) {
     s->deadline=timer_ticks()+10ull*timer_hz();
 }
 static void stop_output(session *s) {
-    if (!s->test && s->state==PLAY) sound_bt_route(false);
+    if (!s->test && (s->state==PLAY || s->state==PAUSED)) sound_bt_route(false);
     if (!s->test && s->state==KEYS_READY) usb_bt_keys(0);
 }
 static void abort_link(session *s) {
@@ -131,7 +131,8 @@ static void opened(session *s,int i) {
     if (ch->open || !ch->ours || !ch->theirs || !ch->remote) return;
     ch->open=true;
     if (s->role==KEYS) {
-        if (i) transition(s,KEYS_READY);
+        /* Some keyboards wait for both channels before answering SET_PROTOCOL. */
+        if (!i) connect(s,1);
         else {
             const u8 boot=0x70;
             transition(s,BOOT); queue(s,ch->remote,&boot,1);
@@ -197,7 +198,38 @@ static void next_sink(session *s) {
     abort_link(s);
 }
 
+/* Single-packet requests from the sink have their own transaction labels.
+   Keep the audio route reserved during suspend. */
+static void sink_request(session *s,const u8 *p,unsigned n) {
+    u8 reply[12]={p[0]|2,p[1],1,0,7,6,0,0,0x12,0x1a,32,32};
+    unsigned bytes=2;
+    bool active=s->state==PLAY || s->state==PAUSED;
+    if (p[1]==1 && n==2) {
+        reply[2]=(active || s->state==OPEN || s->state==START || s->ch[1].req) ? 6:4;
+        reply[3]=0;
+        bytes=4;
+    } else if ((p[1]==2 || p[1]==12) && n==3 && p[2]==4) {
+        bytes=sizeof reply;
+    } else if (p[1]==7 || p[1]==9) {
+        if (n!=3 || p[2]!=4 || (p[1]==7 ? s->state!=PAUSED : s->state!=PLAY)) {
+            reply[0]|=1;
+            reply[2]=n>2 ? p[2]&0xfc : 0;
+            reply[3]=n!=3 ? 0x11 : p[2]!=4 ? 0x12 : 0x31;
+            bytes=4;
+        } else if (p[1]==9) transition(s,PAUSED);
+        else {
+            s->epoch=timer_ticks();
+            s->epoch_sample=s->timestamp;
+            transition(s,PLAY);
+        }
+    } else {
+        reply[0]=p[0]|1;
+    }
+    queue(s,s->ch[0].remote,reply,bytes);
+}
+
 static void avdtp(session *s,const u8 *p,unsigned n) {
+    if (n>=2 && !(p[0]&15)) { sink_request(s,p,n); return; }
     if (n<2 || (p[0]>>4)!=s->label || p[1]!=s->pending_signal || !s->pending_signal) return;
     if ((p[0]&15)==3 || (p[0]&15)==1) {
         if (s->state==CAPS || s->state==SET) next_sink(s);
@@ -241,7 +273,7 @@ static void data(session *s,u16 cid,const u8 *p,unsigned n) {
     } else if (cid==LOCAL && s->ch[0].open) {
         if (s->role==AUDIO) avdtp(s,p,n);
         else if (s->state==BOOT && n==1) {
-            if (!p[0]) connect(s,1);
+            if (!p[0]) transition(s,KEYS_READY);
             else abort_link(s);
         }
     } else if (cid==LOCAL+1 && s->state==KEYS_READY && s->role==KEYS &&
@@ -324,8 +356,8 @@ static void stream(session *s) {
     if (cap>LIMIT) cap=LIMIT;
     u32 per=(cap-13)/72;
     u64 elapsed=timer_ticks()-s->epoch;
-    u32 due=(u32)(elapsed*48000/timer_hz())-s->timestamp;
-    if (due>48000) { s->epoch=timer_ticks(); s->timestamp=0; return; }
+    u32 due=(u32)(elapsed*48000/timer_hz())-(s->timestamp-s->epoch_sample);
+    if (due>48000) { s->epoch=timer_ticks(); s->epoch_sample=s->timestamp; return; }
     for (int j=0;j<6 && due>=64 && s->credits;j++) {
         unsigned count=due/64;
         if (count>per) count=per;
@@ -371,11 +403,12 @@ void profile_run(u16 handle,int role,u16 mtu,u16 credits) {
         if (!send_packet(s,s->tx[i].data,s->tx[i].size)) return;
     }
     if (s->state==PLAY) stream(s);
-    else if (s->state!=KEYS_READY && timer_ticks()>=s->deadline) abort_link(s);
+    else if (s->state!=PAUSED && s->state!=KEYS_READY && timer_ticks()>=s->deadline) abort_link(s);
 }
 const char *profile_status(void) {
     switch (link.state) {
     case DOWN: return "Encrypted link";
+    case PAUSED: return "SBC stereo suspended";
     case PLAY: return "SBC stereo streaming";
     case KEYS_READY: return "Classic keyboard ready";
     case ERROR: return "Profile failed, disconnect";
@@ -394,9 +427,11 @@ bool profile_test(void) {
     static session s;
     s=(session){.test=true,.role=KEYS,.mtu=1024,.handle=1};
     connect(&s,0); test_open(&s,0);
+    if (s.state!=OPENING || !s.ch[1].req) return false;
+    test_open(&s,1);
     if (s.state!=BOOT) return false;
     const u8 ok=0;
-    data(&s,LOCAL,&ok,1); test_open(&s,1);
+    data(&s,LOCAL,&ok,1);
     if (s.state!=KEYS_READY) return false;
     u8 first[]={1,32,6,0,10,0,65,0,0xa1,1};
     u8 end[]={1,16,8,0,2,0,4,0,0,0,0,0};
@@ -441,6 +476,15 @@ bool profile_test(void) {
     avdtp(&s,set,2); avdtp(&s,opened_ok,2); test_open(&s,1);
     avdtp(&s,started,2);
     if (s.state!=PLAY) return false;
+    s.out=s.in;
+    const u8 suspend[]={0x90,9,4},resume[]={0xa0,7,4},wrong[]={0xb0,7,8};
+    avdtp(&s,suspend,3);
+    if (s.state!=PAUSED || s.tx[s.out%QUEUE].data[8]!=0x92) return false;
+    avdtp(&s,wrong,3);
+    if (s.state!=PAUSED || s.tx[(s.out+1)%QUEUE].data[11]!=0x12) return false;
+    s.timestamp=128;
+    avdtp(&s,resume,3);
+    if (s.state!=PLAY || s.epoch_sample!=128 || s.timestamp!=128) return false;
     u8 payload[166]={0};
     media_packet(&s,payload,2);
     /* Two silent frames, stereo, sequence zero, no write past end. */

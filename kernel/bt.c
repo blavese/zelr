@@ -9,7 +9,7 @@
 #include "printf.h"
 
 enum phase { OFF, IDLE, RESET, MASK, SIMPLE, SCAN, READY, CONNECT, AUTH,
-             CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING };
+             CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING, VERSION };
 enum { PEERS=8, EVENTS=16 };
 typedef struct {
     enum phase state;
@@ -17,6 +17,8 @@ typedef struct {
     u8 repetition[PEERS], clock[PEERS][2], major[PEERS];
     char name[PEERS][40];
     u16 handle, mtu, credits;
+    u16 maker, revision, subversion;
+    u8 hci;
     int role;
     bool keyboard, no_display, passkey, consent;
     u32 number;
@@ -123,6 +125,11 @@ static void event(client *c,const u8 *e,unsigned size) {
         u16 op=word(p+1);
         if (p[3]) { fail(c,"Controller rejected command"); return; }
         if (c->state==RESET && op==0x0c03) {
+            step(c,VERSION,4); issue(c,0x1001,0,0);
+        } else if (c->state==VERSION && op==0x1001) {
+            if (n!=12) { fail(c,"Invalid controller version"); return; }
+            c->hci=p[4]; c->revision=word(p+5);
+            c->maker=word(p+8); c->subversion=word(p+10);
             /* Core events and Secure Simple Pairing notifications. */
             const u8 mask[]={0xff,0xff,0xfb,0xff,0x07,0xf8,0xbf,0x3d};
             step(c,MASK,4); issue(c,0x0c01,mask,8);
@@ -243,6 +250,7 @@ static void event(client *c,const u8 *e,unsigned size) {
 }
 
 static void scan(client *c) {
+    c->hci=0; c->mtu=c->credits=0;
     c->count=0; c->error=0; c->handle=0xffff;
     step(c,RESET,5); issue(c,0x0c03,0,0);
 }
@@ -368,7 +376,7 @@ const char *bt_status(void) {
         "No compatible USB radio","Classic radio ready, use bt scan","Resetting","Configuring",
         "Starting pairing mode","Discovering Classic devices","Scan complete, use bt list",
         "Connecting","Authenticating","Compare numbers with bt list","Waiting for peer",
-        "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list"};
+        "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list","Reading radio version"};
     if (radio.state==ONLINE) return profile_status();
     if (radio.state==APPROVED && radio.passkey) return "Keyboard passkey, use bt list";
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
@@ -396,6 +404,13 @@ void bt_command(u32 argc,char **argv) {
         }
     }
     kprintf("Bluetooth  %s\n",bt_status());
+    if (argc==2 && !strcmp(argv[1],"info")) {
+        if (c->hci) kprintf("HCI %u revision %x manufacturer %x LMP subversion %x\n",
+                            c->hci,c->revision,c->maker,c->subversion);
+        if (c->mtu) kprintf("ACL %u bytes, %u controller buffers\n",c->mtu,c->credits);
+        if (slot && !c->hci) kprintf("Use bt scan to query the controller\n");
+        return;
+    }
     if (c->state==APPROVED && c->passkey && argc==2 && !strcmp(argv[1],"list"))
         kprintf("Type %06u on the selected Bluetooth keyboard and press Enter.\n",c->number);
     if (c->state==READY || c->state==CHECK) {
@@ -422,7 +437,11 @@ bool bt_test(void) {
     client c={.send=trace};
 #define EV(...) do { const u8 e[]={__VA_ARGS__}; event(&c,e,sizeof e); } while (0)
     scan(&c);
-    EV(14,4,1,3,12,0); EV(14,4,1,1,12,0); EV(14,4,1,0x56,12,0);
+    EV(14,4,1,3,12,0);
+    if (last_op!=0x1001 || c.state!=VERSION) return false;
+    EV(14,12,1,1,16,0,11,2,0,11,0x5d,0,0x52,0x88);
+    if (c.maker!=0x5d || c.subversion!=0x8852 || last_op!=0x0c01) return false;
+    EV(14,4,1,1,12,0); EV(14,4,1,0x56,12,0);
     EV(14,11,1,5,16,0,0,4,0,8,0,0,0);
     if (c.mtu!=1024 || c.credits!=8 || c.state!=SCAN || last_op!=0x0401) return false;
     EV(2,15,1,1,2); /* truncated */

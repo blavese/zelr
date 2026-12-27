@@ -4,6 +4,9 @@
 #include "paging.h"
 #include "vfs.h"
 #include "printf.h"
+#include "heap.h"
+#include "string.h"
+#include "rtl8852fw.h"
 
 #define VENDOR_ATHEROS 0x168C
 
@@ -50,6 +53,16 @@ static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
 }
 
 bool wifi_directory_test(void) {
+    u8 raw[144]={2,1,0x52,0x88,[12]=32,16,144,0,[25]=3,
+        [35]=0xb8,1,0,0,0x42,[51]=0xb8,1,0,0,0x41,
+        [67]=0xb8,0,8,0,9,2,[80]=64};
+    /* The parser only touches the header. */
+    static u8 sample[144+2+3072];
+    memcpy(sample,raw,sizeof raw);
+    if (rtl8852_raw_size(sample,sizeof sample)!=sizeof sample ||
+        rtl8852_raw_size(sample,sizeof sample-1) || rtl8852_raw_size(sample,143)) return false;
+    sample[72]=255;
+    if (rtl8852_raw_size(sample,sizeof sample)) return false;
     u8 dir[32]={255,1,[16]=2,[20]=32,[24]=64};
     if (directory(dir,32,96,2)!=1 || directory(dir,32,96,1)!=0 ||
         directory(dir,31,96,2)>=0 || directory(dir,32,95,2)>=0) return false;
@@ -64,6 +77,37 @@ bool wifi_directory_test(void) {
 }
 
 static int silicon=-1;
+
+/* Explicit diagnostic only. No PE loader or DMA and no retained blob. */
+void wifi_inspect(const char *path) {
+    u32 bytes;
+    bool dir;
+    if (!vfs_stat(path,&bytes,&dir) || dir || !bytes || bytes>16u*1024*1024) {
+        kprintf("Expected a readable file of at most 16 MiB\n");
+        return;
+    }
+    u8 *data=kmalloc(bytes);
+    if (!data || vfs_read(path,data,bytes)!=(int)bytes) {
+        if (data) kfree(data);
+        kprintf("Could not read package\n");
+        return;
+    }
+    rtl_set_t set;
+    if (rtl8852_package(data,bytes,&set)) {
+        int matches=0;
+        for (unsigned i=0;i<8;i++) {
+            const u8 *p=data+set.at[i];
+            if (silicon>=0 && p[0]!=silicon) continue;
+            matches++;
+            kprintf("cut %u v%u.%u.%u.%u flags %x sections %u offset %x bytes %u\n",
+                    p[0],p[4],p[5],p[6],p[7],p[26],p[25],set.at[i],set.size[i]);
+        }
+        if (silicon<0) kprintf("Chip revision unavailable, showing all candidates\n");
+        else kprintf("%d candidates for chip revision %d\n",matches,silicon);
+    } else kprintf("No complete supported RTL8852B package\n");
+    kfree(data);
+    kprintf("Inspection only. No firmware loaded.\n");
+}
 
 static const char *local_image(unsigned cut) {
     static const char *paths[]={

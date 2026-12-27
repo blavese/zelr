@@ -536,6 +536,7 @@ is supported. Examples below assume the first result.
 - For a Classic boot keyboard use `bt keyboard 1`, then `bt list`. If
   prompted, type all six digits on the new keyboard and press Enter.
   Input is accepted only after authenticated pairing and encryption.
+  The driver opens both HID channels before requesting boot mode.
   Boot keyboards with and without a keyboard report ID are supported.
 - For stereo headphones use `bt audio 1`, then `bt list`. On devices
   with no display, `bt confirm audio-only` explicitly allows an encrypted
@@ -543,6 +544,10 @@ is supported. Examples below assume the first result.
   an impostor. Use it only if you trust the device and surroundings.
   It never permits keyboard input. Playback uses 48 kHz stereo SBC.
   The driver checks other advertised sinks if one rejects the format.
+  A connected sink can suspend and restart the stream over AVDTP.
+  The Bluetooth route stays reserved while suspended.
+- After `bt scan`, use `bt info` for the controller version, manufacturer
+  number, LMP subversion and buffer capacity. This command omits addresses.
 - `bt pair 1` opens a link only. When two devices show comparison codes,
   enter `bt confirm NNNNNN` only if the six digits agree. Use `bt cancel`
   at the confirmation prompt to decline.
@@ -567,6 +572,19 @@ calibration and a packet transport. The common wireless station accepts a
 driver-provided channel list for active and passive scanning, with separate
 5 GHz rates. This is covered by synthetic beacons. The simulated access
 point remains a test fixture.
+
+To inspect an existing local Realtek 601 package, run
+`wifi inspect /usb/rtwlane601.sys` with the actual path on your own media.
+This reads up to 16 MiB as data. The supported layout contains four
+candidates each for cuts 2 and 3. Zelr compares section lengths with the
+package tables and filters by chip cut when available. These checks do
+not authenticate firmware or distinguish the correct operating mode.
+No Windows driver is executed and nothing is transferred to the radio.
+
+The optional host checker uses the same parser. Build it with
+`zig cc -O2 tools/rtl8852inspect.c -o build/rtl8852inspect.exe` and pass
+the path to the local driver as its sole argument. To test with synthetic
+data run `python tools/rtl8852check.py build/rtl8852inspect.exe`.
 
 **Device Manager.** Open Settings > System or run `settings devices` to
 see hardware, driver status, and unsupported formats. Performance and

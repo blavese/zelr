@@ -382,6 +382,11 @@ static void wifi_list(void) {
 }
 
 static void cmd_wifi(u32 argc, char **argv) {
+    if (argc>=2 && !strcmp(argv[1],"inspect")) {
+        if (argc==3) wifi_inspect(argv[2]);
+        else kprintf("usage: wifi inspect /usb/rtwlane601.sys\n");
+        return;
+    }
     if (!wlan_is_network()) {
         wifi_check_media();
         kprintf("%s\n", wifi_describe());
