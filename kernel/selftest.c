@@ -2750,6 +2750,39 @@ static void winsrv_checks(void) {
            winsrv_want_escape(PID, h) && win && win->wants_escape);
     }
 
+    {
+        window_t *win = winsrv_window(PID, h);
+        ok("only the owner can request passive pointer events",
+           win && !win->wants_hover && !winsrv_want_hover(OTHER, h) &&
+           !win->wants_hover && winsrv_want_hover(PID, h) && win->wants_hover);
+        if (win && fb_active()) {
+            wm_raise(win);
+            int x = win->x + WM_BORDER + 15, y = win->y + WM_TOP + 16;
+            wm_event_t ev;
+            while (wm_pop_event(win, &ev)) {}
+            wm_test_pointer(x, y, 0);
+            wm_test_pointer(x+1, y, 0);
+            ok("hover coalesces in content coordinates",
+               wm_pop_event(win, &ev) && ev.type == WM_EV_HOVER &&
+               ev.x == 16 && ev.y == 16 && !wm_has_event(win));
+            wm_test_pointer(x+1, y, 0);
+            ok("stationary hover does not wake a client", !wm_has_event(win));
+            window_t *other = wm_create("cover", 10, 10, 80, 60);
+            if (other) {
+                wm_raise(other);
+                wm_test_pointer(x+1, y, 0);
+                wm_test_pointer(x+3, y, 0);
+                ok("loss of focus yields one leave without outside coordinates",
+                   wm_pop_event(win, &ev) && ev.type == WM_EV_HOVER &&
+                   ev.x == -1 && ev.y == -1 && !wm_has_event(win));
+                wm_close(other);
+                wm_test_pointer(x+3, y, 0);
+                ok("a window uncovered under the cursor sees the pointer again",
+                   wm_pop_event(win, &ev) && ev.type == WM_EV_HOVER && ev.x == 18);
+            }
+        }
+    }
+
     /* Closing goes through wm_close, which must not release a surface the
        server carved out of a larger allocation: that pointer is not one
        kmalloc returned, and the server frees the real one itself. A heap

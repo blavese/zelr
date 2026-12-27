@@ -7959,14 +7959,15 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (ev.type == WIN_EV_HOVER) {
-                if (!in.released && !in.middle_released && !in.right_pressed) {
-                    in.mx = ev.x;
-                    in.my = ev.y;
-                }
+                in.mx = ev.x;
+                in.my = ev.y;
                 continue;
             }
             if (ev.type == WIN_EV_SCROLL) scrolled += ev.y;
             ui_feed(&in, &ev);
+            /* Commit a click with its own coordinates. A hover arriving
+               in the same batch can then update the next frame. */
+            if (in.released || in.middle_released || in.right_pressed) break;
 
             /* One frame holds sixteen keys and this loop drains the whole
                queue, so everything past the sixteenth used to be read out

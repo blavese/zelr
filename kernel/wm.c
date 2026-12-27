@@ -5320,24 +5320,7 @@ static void handle_mouse(int mx, int my, u8 buttons) {
         return;
     }
 
-    /* Passive motion has its own event. It cannot move a queued release,
-       raise a window, or expose coordinates over other applications. */
-    if (!pressed_now && !right_now) {
-        window_t *top = focused_window();
-        if (!buttons && !menu_open && !ctx_open && top && top->wants_hover && top->owned_by_user) {
-            int lx = mx - top->x - WM_BORDER, ly = my - top->y - WM_TOP;
-            bool title;
-            button_t b;
-            bool inside = lx >= 0 && ly >= 0 && lx < top->cw && ly < top->ch &&
-                          window_at(mx, my, &title, &b) == top && !on_grip(top, mx, my);
-            if (inside || top->hover_inside) {
-                wm_event_t ev = { WM_EV_HOVER, inside ? lx : -1, inside ? ly : -1, 0, 0 };
-                wm_push_event(top, &ev);
-            }
-            top->hover_inside = inside;
-        }
-        return;
-    }
+    if (!pressed_now && !right_now) return;
 
     bool on_title = false;
     button_t button = BTN_NONE;
@@ -5810,9 +5793,46 @@ bool wm_test_holds(const window_t *w) {
     return dragging == w || resizing == w || mouse_capture == w;
 }
 
+/* Focus, overlays and geometry can change under a stationary pointer.
+   Only the focused client gets coordinates. A previous owner gets one
+   leave, even when its window was minimised without a mouse move. */
+static void update_hover(int mx, int my, u8 buttons) {
+    if (buttons || mouse_capture || dragging || resizing) return;
+    window_t *target = focused_window();
+    if (locked || menu_open || ctx_open || net_open || volume_open ||
+        notices_open || session_open || find_open || ncyc || !target ||
+        !target->owned_by_user || !target->wants_hover) target = 0;
+    int lx = -1, ly = -1;
+    if (target) {
+        bool title;
+        button_t b;
+        lx = mx - target->x - WM_BORDER;
+        ly = my - target->y - WM_TOP;
+        if (lx < 0 || ly < 0 || lx >= target->cw || ly >= target->ch ||
+            window_at(mx, my, &title, &b) != target || on_grip(target, mx, my))
+            target = 0;
+    }
+    for (int i = 0; i < nwin; i++) {
+        window_t *w = stack[i];
+        if (!w->wants_hover || !w->owned_by_user) continue;
+        bool inside = target == w;
+        if (inside == w->hover_inside &&
+            (!inside || (lx == w->hover_x && ly == w->hover_y))) continue;
+        /* Retry after the owner drains the queue. Leave room for clicks. */
+        if ((w->q_head + WM_EVENT_QUEUE - w->q_tail) % WM_EVENT_QUEUE >= WM_EVENT_QUEUE - 3)
+            continue;
+        w->hover_inside = inside;
+        w->hover_x = inside ? lx : -1;
+        w->hover_y = inside ? ly : -1;
+        wm_event_t ev = { WM_EV_HOVER, w->hover_x, w->hover_y, 0, 0 };
+        wm_push_event(w, &ev);
+    }
+}
+
 void wm_test_pointer(int mx, int my, u8 buttons) {
     handle_mouse(mx, my, buttons);
     last_buttons = buttons;
+    update_hover(mx, my, buttons);
 }
 
 void wm_test_begin_resize(window_t *w) {
@@ -6187,6 +6207,7 @@ void wm_run(void) {
            panel should be doing also changes when a window is maximised,
            closed or put away, and none of those touch the pointer. */
         panel_update(last_my);
+        update_hover(mx, my, buttons);
 
         /* The wheel goes to whatever is under the pointer rather than to
            whatever has focus. Pointing at a list and turning the wheel is

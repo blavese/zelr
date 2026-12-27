@@ -13,7 +13,25 @@ the certificate at the other end against its
 own root store, takes input from PS/2 and USB, and runs a desktop whose
 programs are real ring 3 processes.
 
-When it fails it says why.
+### First steps on the Glass desktop
+
+| To do this | Try this |
+| --- | --- |
+| Resize or tile a window | Drag a border or corner. Alt+Left and Alt+Right tile halves. Alt+1 through Alt+4 tile corners. Alt+Down restores. |
+| Personalize your workspace | Drag shortcuts across the wallpaper or onto the dock. Drag a pin to reorder it. Alt+D shows or restores the desktop. |
+| Adjust the display | Open Settings > Screen. Choose Auto fit on supported adapters. A manual preview reverts after 15 seconds unless you keep it. |
+| Change the appearance | In Settings > Colours, switch from Glass to Modern or Built. Ctrl+G searches Settings. |
+| Check sound | Open Settings > Sound. Test each speaker, use M to mute and the Left and Right arrows to adjust volume. |
+| Get online in a VM | Connect the host to your network and use a virtual Ethernet adapter with NAT. Check the guest address in Settings > Network. |
+| Browse | Ctrl+L focuses the address bar. Ctrl+T opens a tab. Ctrl+Shift+A searches tabs. Ctrl+G finds text on the page. |
+| Browse privately | Ctrl+Shift+P opens a private tab. Ctrl+, opens browser settings. Private visits stay out of history. Bookmarks and saved files remain. |
+| Watch local video | Open an MP4 in Files. Hover over the timeline to preview a time. Ctrl+J accepts 1:12, 80% or +30. Ctrl+K pauses and Ctrl+M mutes. |
+
+**Current limits.** Switching tabs can reload a page. Some sites require
+browser features Zelr lacks, and YouTube verification can stop playback
+after about a minute. Wi-Fi joining has been tested with the simulated
+radio. Physical wireless cards still need drivers. Display auto-fit
+depends on the adapter and the host sending a supported mode.
 
 ![the zelr desktop](docs/desktop.png)
 
@@ -235,15 +253,10 @@ traffic counters on the clipboard.
 Drag across the wallpaper to select icons. Right-click the wallpaper for
 the desktop menu. The launcher includes the power controls.
 
-Everything the desktop is drawn from is a setting. Not the colours and the
-wallpaper alone: the dock's height, the gap it floats clear of the edge by,
-whether the name and the find button and the clock are on it at all, a window's
-title bar and frame and corner, the size of the icons, how long a fade
-takes, how close two clicks have to be. Thirty three of them, each a line in
-`/zelr.cfg`, and the settings window's Everything page is generated from the
-kernel's own list of them rather than written by hand -- so there is nothing
-in the file that the window cannot set, and nothing the window sets that the
-file does not hold.
+**Advanced settings.** Settings > Everything reads the kernel's list of
+controls. Search for a setting with Ctrl+G to change the dock height, icon
+size, window borders, animation timing or double-click interval. The
+desktop stores these preferences in `/zelr.cfg`.
 
 **Personalize the desktop.** Drag shortcuts across the wallpaper. Draw a
 box around several or Ctrl+click them to select a group, then drag any
@@ -1369,6 +1382,13 @@ On VMware Workstation with SVGA II, leave **Auto fit** selected and enable
 single-display resizing requests from the host. The guest checks each
 request against its memory budget and supported dimensions. Manual modes
 override host requests. Other adapters still use startup sizing.
+
+**Pointer hover.** Browser updates link highlights and shows destinations
+as you move the pointer. Changing focus or opening a desktop panel clears
+the highlight. Closing the panel restores it under a stationary pointer.
+Programs can call `win_want_hover(handle)` and handle `WIN_EV_HOVER`.
+Coordinates are relative to the window content. A leave event carries
+(-1, -1). The server combines consecutive moves and keeps clicks separate.
 
 **The window server.** A program in ring 3 cannot touch the framebuffer and
 cannot be handed a kernel pointer, so a window's pixels are allocated on a page

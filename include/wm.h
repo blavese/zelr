@@ -133,6 +133,7 @@ struct window {
        out of the desktop. alt+Escape leaves either way. */
     bool wants_escape;
     bool wants_hover, hover_inside;
+    int hover_x, hover_y;
 
     /* A size the desktop has asked for but the program has not taken up.
        The swap cannot happen when the desktop decides it, because the
