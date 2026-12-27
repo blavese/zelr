@@ -95,6 +95,35 @@ int main(void) {
         h264_close(&dec);
     }
 
+    /* Simulate the last block missing from the first reference. The
+       next dependent picture must stay out of both output and prediction.
+       Restart the same clip at its first IDR and check the actual pixels. */
+    {
+        const h264_case *c = &H264_CASES[0];
+        int at = 0, s, n, skipped = 0;
+        h264_open(&dec);
+        while (h264_next_nal(c->data, c->len, &at, &s, &n)) {
+            if ((c->data[s] & 31) == 1 && dec.cur && dec.mbs) {
+                dec.mb_slice[dec.mbs - 1] = -1;
+                h264_nal(&dec, c->data + s, n);
+                skipped = dec.need_idr && !dec.cur && !h264_waiting(&dec) && !dec.frames_decoded;
+                break;
+            }
+            h264_nal(&dec, c->data + s, n);
+        }
+        ok("an incomplete reference and its dependent picture stay off screen", skipped);
+        at = 0;
+        while (h264_next_nal(c->data, c->len, &at, &s, &n)) {
+            if ((c->data[s] & 31) == 1) break;
+            h264_nal(&dec, c->data + s, n);
+        }
+        h264_flush(&dec);
+        h264_picture p;
+        ok("the next IDR restores clean playback", !dec.need_idr && h264_frame(&dec, &p) &&
+           fnv(p.y, p.width, p.height, p.stride_y) == c->sums[0]);
+        h264_close(&dec);
+    }
+
     /* Damage. Every so many bytes after the parameter sets changed, at
        several spacings and starting points, in the streams that use each
        entropy coder; then each stream cut short at several places. */

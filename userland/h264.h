@@ -32,6 +32,7 @@
 #include "h264tab.h"
 
 #define H264_MAX_SPS 32
+#define H264_MAX_MBS 8704
 #define H264_MAX_PPS 256
 #define H264_MAX_LIST 32
 #define H264_DPB 18                    /* sixteen references, the current one and one waiting */
@@ -197,7 +198,7 @@ struct h264_dec {
 
     /* Output, in display order. */
     h264_pic *shown;                           /* handed out last; reusable when the next is asked for */
-    int flushing;
+    int flushing, need_idr;
 
     /* Counts, for tests and for saying what went wrong. */
     int frames_decoded, frames_out, mbs_decoded, errors;
@@ -550,7 +551,7 @@ static int h264_activate(h264_dec *d, const h264_pps *pp) {
     if (sp->chroma_format_idc != 1) { h264_say(d, "a chroma format other than 4:2:0"); return -1; }
     if (sp->bit_depth_luma != 8 || sp->bit_depth_chroma != 8) { h264_say(d, "samples of more than 8 bits"); return -1; }
     if (sp->bypass) { h264_say(d, "lossless coding, which this does not decode"); return -1; }
-    if (sp->mb_w * sp->mb_h > 8704) { h264_say(d, "a picture larger than 2048x1088"); return -1; }
+    if (sp->mb_w * sp->mb_h > H264_MAX_MBS) { h264_say(d, "a picture larger than 2048x1088"); return -1; }
     /* As many frames as the stream may keep, the one being decoded, the one
        handed out and one to spare: a 1080p stream at level 4.2 keeps four,
        so it needs seven, where a buffer of the most there could be would
@@ -1002,6 +1003,17 @@ static int h264_due(h264_dec *d) {
 
 static void h264_finish_picture(h264_dec *d) {
     if (!d->cur) return;
+    /* A lost slice leaves old pixels in a reused frame. Never show it
+       or use it to predict later pictures. An incomplete non-reference
+       picture can be skipped on its own. */
+    for (int i = 0; i < d->mbs; i++) {
+        if (d->mb_slice[i] >= 0) continue;
+        h264_say(d, "an incomplete picture");
+        if (d->sl.nal_ref_idc) d->need_idr = 1;
+        d->cur->in_use = 0;
+        d->cur = 0;
+        return;
+    }
     h264_deblock_picture(d);
     h264_mark(d);
     d->cur->wait_output = 1;
@@ -1079,8 +1091,12 @@ static int h264_slice_nal(h264_dec *d, h264_bits *b, int nal_type, int nal_ref_i
        still there to finish it with. */
     static h264_slice keep;
     for (int i = 0; i < (int)sizeof(keep); i++) ((volatile u8 *)&keep)[i] = ((u8 *)&d->sl)[i];
-    if (h264_slice_header(d, b, nal_type, nal_ref_idc) < 0) return -1;
-    if (d->sl.redundant_pic_cnt > 0) return 0;     /* the primary picture is enough */
+    int rc = h264_slice_header(d, b, nal_type, nal_ref_idc);
+    if (rc < 0 || d->sl.redundant_pic_cnt > 0) {
+        /* The previous picture may still need this header at flush. */
+        for (int i = 0; i < (int)sizeof(keep); i++) ((volatile u8 *)&d->sl)[i] = ((u8 *)&keep)[i];
+        return rc < 0 ? -1 : 0;
+    }
     int newpic = !d->cur || d->sl.first_mb == 0 || d->sl.frame_num != keep.frame_num ||
                  d->sl.pps_id != keep.pps_id || (d->sl.nal_ref_idc != 0) != (keep.nal_ref_idc != 0) ||
                  d->sl.idr != keep.idr || (d->sl.idr && d->sl.idr_pic_id != keep.idr_pic_id) ||
@@ -1093,7 +1109,11 @@ static int h264_slice_nal(h264_dec *d, h264_bits *b, int nal_type, int nal_ref_i
         h264_finish_picture(d);
         for (int i = 0; i < (int)sizeof(now); i++) ((volatile u8 *)&d->sl)[i] = ((u8 *)&now)[i];
     }
-    if (newpic && h264_start_picture(d) < 0) return -1;
+    if (newpic) {
+        if (d->need_idr && !d->sl.idr) return 0;
+        if (h264_start_picture(d) < 0) return -1;
+        if (d->sl.idr) d->need_idr = 0;
+    }
     if (d->pps[d->sl.pps_id].sps_id != d->pp->sps_id) { h264_say(d, "a slice changes sequence mid-picture"); return -1; }
     d->pp = &d->pps[d->sl.pps_id];
     d->sl.number = d->slices++;

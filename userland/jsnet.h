@@ -871,14 +871,20 @@ static jval nat_response_json_static(jctx *J, jval t, jval *a, int n) {
 
 static jval nat_response_clone(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
-    if (!js_is_obj(t)) return jd_illegal(J);
-    jval b = jd_kept(t.obj, jd_k_rbody);
-    jobj *r = jd_make_response(J, t.obj->proto, b.t == JS_STR ? b.str : 0,
-                               (int)js_to_num(J, js_get(J, t, js_str(J, "status"))),
-                               js_to_str(J, js_get(J, t, js_str(J, "statusText"))),
-                               js_get(J, t, js_str(J, "headers")).obj,
-                               js_to_str(J, js_get(J, t, js_str(J, "url"))),
-                               js_to_bool(js_get(J, t, js_str(J, "redirected"))));
+    if (!js_is_obj(t) || !js_find(t.obj, jd_k_resp[JRF_USED])) return jd_illegal(J);
+    if (js_to_bool(jd_kept(t.obj, jd_k_resp[JRF_USED])))
+        return js_throw(J, JS_ERR_TYPE, "cannot clone a consumed response", J->error_line);
+    /* Immutable bytes can be shared. A Headers list is mutable and needs
+       its own copy, including when a stored response is read twice. */
+    jobj *headers = jd_new_headers(J);
+    if (!headers) return js_undef();
+    jd_headers_fill(J, jd_hlist_of(J, js_from_obj(headers)), jd_kept(t.obj, jd_k_resp[JRF_HEADERS]));
+    if (J->sig != JS_OK) return js_undef();
+    jobj *r = jd_make_response(J, jd_p_response, jd_kept(t.obj, jd_k_rbody).str,
+                               (int)jd_kept(t.obj, jd_k_resp[JRF_STATUS]).num,
+                               jd_kept(t.obj, jd_k_resp[JRF_STEXT]).str, headers,
+                               jd_kept(t.obj, jd_k_resp[JRF_URL]).str,
+                               js_to_bool(jd_kept(t.obj, jd_k_resp[JRF_REDIR])));
     return js_from_obj(r);
 }
 
@@ -1240,6 +1246,7 @@ static void jd_xhr_done(jobj *o, const jd_reply *rp) {
 
 /* An answer handed to the request it is for. */
 static void jd_request_answered(jobj *o, int kind, const jd_reply *rp) {
+    if (kind == JQ_BEACON) return;   /* no result is exposed to the page */
     jd_begin_task();
     if (kind == JQ_FETCH) jd_fetch_done(o, rp);
     else jd_xhr_done(o, rp);
@@ -1323,18 +1330,28 @@ __attribute__((unused)) static int jsdom_requests(void) {
         told++;
         if (jd_spent()) return told;
     }
-    /* What waits goes in two rounds, the page's own site's first. Scripts a
-       page put in go before its requests, since most requests need what
-       those define. */
+    /* Scripts, same-site requests, other requests, then at most one
+       background report. A slow report cannot take every socket. */
     told += jd_scripts_pump();
     if (jd_spent() || jd_asks_full) return told;
-    int order[JD_REQUESTS], no = 0;
+    int order[JD_REQUESTS], no = 0, beacon = -1, sending = 0, queued = 0;
     for (int round = 0; round < 2; round++)
         for (int i = 0; i < jd_nreq; i++) {
+            if (jd_req[i].kind == JQ_BEACON) {
+                if (!round && jd_req[i].ask) sending = 1;
+                if (!round && jd_req[i].waiting) {
+                    queued++;
+                    if (beacon < 0) beacon = i;
+                }
+                continue;
+            }
             if (!jd_req[i].waiting) continue;
             const char *u = jd_req[i].self ? jd_kept_str(jd_req[i].self, jd_k_url, "") : "";
             if (jd_same_site(u) == !round) order[no++] = i;
         }
+    if (beacon >= 0 && !sending) order[no++] = beacon;
+    /* Preserve the one-tick sleep while a report waits its turn. */
+    if (queued > (sending ? 0 : 1)) jd_asks_full = 1;
     for (int oi = 0; oi < no; oi++) {
         int i = order[oi];
         if (!jd_req[i].waiting) continue;
@@ -1367,7 +1384,8 @@ __attribute__((unused)) static int jsdom_requests(void) {
         jd_reply rp = { 0, 0, 0, 0, 0, 0, 0 };
         char *data = 0, mime[96];
         if (url[0] && !jd_is_data_url(url) && !jd_is_blob_url(url) && jd_ask_start) {
-            int id = jd_ask_start(method, url, body, blen, body ? (type ? type : "") : 0, lines, JD_REPLY_MAX);
+            int max = kind == JQ_BEACON ? 16384 : JD_REPLY_MAX;
+            int id = jd_ask_start(method, url, body, blen, body ? (type ? type : "") : 0, lines, max);
             if (id == -1) { jd_asks_full = 1; break; }   /* every way out busy: a later pass */
             jd_req[i].waiting = 0;
             if (id >= 0) { jd_req[i].ask = id + 1; continue; }

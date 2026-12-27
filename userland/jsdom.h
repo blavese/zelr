@@ -5112,7 +5112,8 @@ typedef struct {
     int   due;                   /* in ticks */
     int   every;                 /* ticks between repeats, or 0 for once */
     int   id;
-    u8    used, frame;           /* frame: an animation frame, given the time */
+    u8    used, frame, idle;     /* idle callbacks run after ordinary timers */
+    int   idle_limit;            /* timeout in ticks, or zero for none */
 } jtimer;
 
 static jtimer *jd_timer;
@@ -5160,6 +5161,7 @@ static int jd_later_native(void (*fn)(jval arg), jval arg, int ticks_from_now) {
     t->fn = js_undef();
     t->args = 0;
     t->native = fn;
+    t->idle = 0;
     t->arg = arg;
     t->due = ticks() + (ticks_from_now < 1 ? 1 : ticks_from_now);
     t->every = 0;
@@ -5190,6 +5192,7 @@ static jval jd_add_timer(jctx *J, jval *a, int n, int repeat, int frame) {
     t->every = repeat ? ticks_wait : 0;
     t->id = ++jd_timer_id;
     t->used = 1;
+    t->idle = 0;
     t->frame = (u8)frame;
     return js_num(t->id);
 }
@@ -5202,7 +5205,7 @@ static jval nat_clear_timer(jctx *J, jval t, jval *a, int n) {
     if (n < 1) return js_undef();
     int id = (int)js_to_num(J, a[0]);
     for (int i = 0; i < jd_ntimer; i++)
-        if (jd_timer[i].used && jd_timer[i].id == id && !jd_timer[i].native)
+        if (jd_timer[i].used && jd_timer[i].id == id && !jd_timer[i].native && !jd_timer[i].idle)
             memset(&jd_timer[i], 0, sizeof(jtimer));
     return js_undef();
 }
@@ -5214,6 +5217,10 @@ static jval nat_clear_timer(jctx *J, jval t, jval *a, int n) {
 static int jd_requests_waiting(void);
 static int jd_requests_under_way(void);
 static int jd_asks_full;
+
+static int jd_idle_expired(jtimer *t, int now) {
+    return t->idle_limit && now - (t->due - 1) >= t->idle_limit;
+}
 
 static int jsdom_next_due(void) {
     if (!jd_open || jd_spent()) return -1;
@@ -5227,13 +5234,20 @@ static int jsdom_next_due(void) {
     for (int i = 0; i < jd_ntimer; i++) {
         if (!jd_timer[i].used) continue;
         int left = jd_timer[i].due - now;
+        /* An idle callback deferred by a full queue must not cause
+           the event loop to spin while the sockets are still busy. */
+        if (left <= 0 && jd_timer[i].idle && jd_asks_full && jd_requests_waiting() &&
+            !jd_idle_expired(&jd_timer[i], now)) left = 1;
         if (left < 0) left = 0;
         if (best < 0 || left < best) best = left;
     }
     return best;
 }
 
+static void jd_run_idle(jtimer *t); /* jswin.h */
+
 static void jd_run_timer(jtimer *t) {
+    if (t->idle) { jd_run_idle(t); return; }
     if (t->native) {
         jd_begin_task();
         void (*fn)(jval) = t->native;
@@ -5280,14 +5294,26 @@ static int jsdom_timers(void) {
     int now = ticks();
     int limit = jd_timer_id;             /* not the ones these set */
     for (;;) {
-        int pick = -1;
+        int pick = -1, idle = -1;
         for (int i = 0; i < jd_ntimer; i++) {
             jtimer *t = &jd_timer[i];
             if (!t->used || now - t->due < 0 || t->id > limit) continue;
+            if (t->idle && !jd_idle_expired(t, now)) {
+                if (idle < 0 || t->id < jd_timer[idle].id) idle = i;
+                continue;
+            }
             if (pick < 0 || t->due - jd_timer[pick].due < 0
                 || (t->due == jd_timer[pick].due && t->id < jd_timer[pick].id)) pick = i;
         }
-        if (pick < 0) break;
+        if (pick < 0) {
+            /* One idle callback at a time. Let media and input have a
+               turn before more background work, even if it requeues. */
+            if (idle >= 0 && !jd_requests_waiting() && jd_media_due() != 0) {
+                jd_run_idle(&jd_timer[idle]);
+                ran++;
+            }
+            break;
+        }
         /* A repeat is booked forward before it runs, past `now`, so it is
            not picked again in this pass. */
         jd_run_timer(&jd_timer[pick]);

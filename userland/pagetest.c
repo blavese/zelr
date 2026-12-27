@@ -2084,6 +2084,23 @@ int main(void) {
         }
         oks("and so are its requests", ask_order, "y w x z");
         oks("and every one is answered", page.title >= 0 ? page.arena + page.title : "", "ok ok ok ok");
+        ask_order[0] = 0;
+        ask_budget = 8;
+        load("<script>var a=navigator.sendBeacon('/report1','small');"
+             "var b=navigator.sendBeacon('/report2','x'.repeat(65531));"
+             "var c=navigator.sendBeacon('/extra','x');"
+             "fetch('https://cdn.other.test/segment').then(function(){document.title+=' done'});"
+             "document.title=[a,b,c].join(' ');</script>");
+        run_scripts(&page, err, sizeof(err), 0);
+        oks("beacons return immediately and share a 64 KiB quota",
+            page.title >= 0 ? page.arena + page.title : "", "true true false");
+        jsdom_requests();
+        oks("a cross-site video segment starts before a single background report", ask_order, "segment report1");
+        jsdom_requests();
+        oks("the next report waits for the previous one", ask_order, "segment report1 report2");
+        jsdom_requests();
+        ok("reports leave no orphaned requests", !jd_requests_waiting() && !jd_requests_under_way());
+        oks("ordinary fetch still delivers its promise", page.title >= 0 ? page.arena + page.title : "", "true true false done");
         jsdom_asks_with(0, 0, 0);
         jsdom_fetch_with(0);
         jsdom_at(was);
@@ -2118,6 +2135,27 @@ int main(void) {
         static char was_c[sizeof(jd_address)];
         w_copy(was_c, (int)sizeof(was_c), jd_address, (int)sizeof(was_c));
         jsdom_at("https://site.test/");
+        oks("a cached response is reusable with independent headers and Vary checks",
+            titled("<script>var q=new Request('/asset?a=1',{headers:{Accept:'one'}}), c, log=[];"
+                   "var r=new Response('abc',{headers:{Vary:'Accept','X-Key':'original'}});"
+                   "caches.open('a').then(function(cache){c=cache;return c.put(q,r)})"
+                   ".then(function(){r.headers.set('X-Key','changed');log.push(r.bodyUsed);"
+                   "try{r.clone()}catch(e){log.push(e.name)}return caches.match(q)})"
+                   ".then(function(m){log.push(m.headers.get('X-Key'));m.headers.delete('X-Key');return m.text()})"
+                   ".then(function(t){log.push(t);return Promise.all([c.match('/asset?a=1'),"
+                   " c.match('/asset?b=2',{ignoreVary:true,ignoreSearch:true}),c.keys()])})"
+                   ".then(function(a){log.push(!a[0],a[1].headers.get('X-Key'),a[2].length);return c.delete(q)})"
+                   ".then(function(ok){log.push(ok);return caches.delete('a')})"
+                   ".then(function(ok){log.push(ok);document.title=log.join(' ')})"
+                   ".catch(function(e){document.title='cache error '+e});</script>"),
+            "true TypeError original abc true original 1 true true");
+        oks("partial and uncacheable responses are refused without changing the cache",
+            titled("<script>var c;caches.open('b').then(function(x){c=x;return c.put('/p',new Response('p',{status:206}))})"
+                   ".catch(function(e){document.title=e.name;return c.put('/p',new Response('x',{headers:{Vary:'*'}}))})"
+                   ".catch(function(e){document.title+=' '+e.name;return c.matchAll()})"
+                   ".then(function(a){document.title+=' '+a.length});</script>"), "TypeError TypeError 0");
+        oks("the page cache is discarded on navigation",
+            titled("<script>caches.keys().then(function(a){document.title='keys '+a.length})</script>"), "keys 0");
         oks("crypto.subtle digests as FIPS 180 has it, and refuses what it does not do by name",
             titled("<script>var hex = function (b) { return Array.from(new Uint8Array(b)).map(function (x) {"
                    " return (x < 16 ? '0' : '') + x.toString(16); }).join(''); };"
@@ -2134,6 +2172,8 @@ int main(void) {
             " 32:9f4390f8d30c2dd9 32:b35439a4ac6f0948 64:fa9121c7b32b9e01 64:c01d080efd492776"
             " NotSupportedError NotSupportedError");
         jsdom_at("http://site.test/");
+        oks("a non-secure page has no CacheStorage",
+            titled("<script>document.title=typeof caches</script>"), "undefined");
         oks("and a page that did not come encrypted has no crypto.subtle",
             titled("<script>document.title = typeof crypto.subtle + ' ' + typeof crypto.getRandomValues;</script>"),
             "undefined function");
@@ -2291,6 +2331,42 @@ int main(void) {
      *
      * Exactly what it sends, and true of this browser: the BBC, Apple and
      * Google stopped at navigator. */
+    {
+        load("<script>var order=[];"
+             "var gone=requestIdleCallback(function(){order.push('wrong')});cancelIdleCallback(gone);"
+             "requestIdleCallback(function(d){var left=d.timeRemaining();"
+             "order.push(d instanceof IdleDeadline, d.didTimeout,left>=0 && left<=50);"
+             "document.title=order.join(' ')});"
+             "setTimeout(function(){order.push('timer')},0);</script>");
+        char err[128];
+        run_scripts(&page, err, sizeof(err), 0);
+        /* Both are ready on this pass, independently of host speed. */
+        for (int i=0; i<jd_ntimer; i++) if (jd_timer[i].used) jd_timer[i].due=ticks()-1;
+        jsdom_timers();
+        oks("idle callbacks follow ordinary timers, can be cancelled and have a bounded deadline",
+            page.title >= 0 ? page.arena + page.title : "", "timer true false true");
+        load("<script>requestIdleCallback(function(d){document.title=d.didTimeout+' '+d.timeRemaining()},"
+             "{timeout:10})</script>");
+        run_scripts(&page, err, sizeof(err), 0);
+        for (int i=0; i<jd_ntimer; i++) if (jd_timer[i].idle) jd_timer[i].due=ticks()-10;
+        jsdom_timers();
+        oks("an expired idle callback has no time remaining",
+            page.title >= 0 ? page.arena + page.title : "", "true 0");
+    }
+    oks("media capabilities check the codec, size, channels and the selected transport",
+        titled("<script>var m=navigator.mediaCapabilities;"
+               "function v(width,codec){return m.decodingInfo({type:'media-source',video:{"
+               "contentType:'video/mp4; codecs='+codec, width:width,height:720,bitrate:3200000,framerate:30}})}"
+               "function a(type,mime,c){return m.decodingInfo({type:type,audio:{contentType:mime,channels:c,samplerate:48000}})}"
+               "var aac='audio/mp4; codecs=mp4a.40.2';"
+               "Promise.all([v(1280,'avc1.4d401f'),v(4096,'avc1.4d401f'),v(640,'av01.0.04M.08'),"
+               "a('file',aac,2),a('file',aac,6),a('media-source','audio/wav',2),a('file','audio/wav',1)])"
+               ".then(function(all){document.title=all.map(function(r){return +r.supported}).join('')+' '+"
+               "all[0].powerEfficient+' '+(all[0].keySystemAccess===null)});</script>"),
+        "1001001 false true");
+    oks("malformed media configurations reject their promise",
+        titled("<script>navigator.mediaCapabilities.decodingInfo({type:'file',video:{contentType:'video/mp4'}})"
+               ".catch(function(e){document.title=e.name});</script>"), "TypeError");
     oks("navigator.userAgent is what every request says (web.h, WEB_USER_AGENT)",
         titled("<script>document.title = navigator.userAgent;</script>"), WEB_USER_AGENT);
     oks("and the rest of navigator is this browser's own",
@@ -2319,13 +2395,13 @@ int main(void) {
     {
         jsdom_request_with(fake_request);
         asked[0] = 0;
-        load("<script>document.title = navigator.sendBeacon('/log', 'left at 3');</script>");
+        load("<script>document.title = navigator.sendBeacon('https://site.test/log', 'left at 3');</script>");
         char err[128];
         run_scripts(&page, err, (int)sizeof(err), 0);
         oks("sendBeacon takes the request", page.title >= 0 ? page.arena + page.title : "", "true");
-        pump_until(1, 2000);
+        jsdom_requests();
         oks("and makes it on the next pass, as a POST of plain text",
-            asked, "POST /log left at 3 text/plain;charset=UTF-8");
+            asked, "POST https://site.test/log left at 3 text/plain;charset=UTF-8");
         jsdom_request_with(0);
     }
     {
@@ -4234,7 +4310,7 @@ int main(void) {
         load("<body><script>navigator.sendBeacon('/b', new Blob(['a=1'], { type: 'application/x-www-form-urlencoded' }));"
              "</script></body>");
         run_scripts(&page, err, (int)sizeof(err), 0);
-        pump_until(1, 1000);
+        jsdom_requests();
         oks("and sendBeacon sends a Blob as its bytes, with its type", asked,
             "POST https://site.test/b a=1 application/x-www-form-urlencoded");
         jsdom_request_with(0);

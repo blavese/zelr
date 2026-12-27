@@ -306,7 +306,7 @@ static jobj *jd_ms_lookup(const char *url) {
    them, 0 for anything else. */
 static int jd_type_space(char c) { return c == ' ' || c == '\t'; }
 
-static int jd_media_type(const char *t, int len) {
+static int jd_media_type_tracks(const char *t, int len, int tracks) {
     int i = 0;
     while (i < len && jd_type_space(t[i])) i++;
     int video = 0;
@@ -368,19 +368,118 @@ static int jd_media_type(const char *t, int len) {
             else if (cl == 9 && w_starts_fold(c, "mp4a.40.2")) good = 1;
             else if (cl == 4 && w_starts_fold(c, "mp4a")) good = 1;
             if (!good) return 0;
+            if (tracks && (codecs || (w_lower(c[0]) == 'a' ? MP4_VIDEO : MP4_AUDIO) != tracks))
+                return 0;
             codecs++;
         }
     }
     return codecs ? 2 : 1;
 }
 
+static int jd_media_type(const char *t, int len) {
+    return jd_media_type_tracks(t, len, 0);
+}
+
 static int jd_media_type_str(jstr *s) { return s ? jd_media_type(s->s, (int)s->len) : 0; }
 
 /* A WAVE file is playable by an element, not appendable to a SourceBuffer. */
+static int jd_wave_type(const char *type) {
+    return w_same_fold(type, "audio/wav") || w_same_fold(type, "audio/x-wav") ||
+           w_same_fold(type, "audio/wave");
+}
 static int jd_file_type(const char *type) {
-    if (w_same_fold(type, "audio/wav") || w_same_fold(type, "audio/x-wav") ||
-        w_same_fold(type, "audio/wave")) return 1;
+    if (jd_wave_type(type)) return 1;
     return jd_media_type(type, w_len(type));
+}
+
+/* MediaCapabilities covers the two paths that the element can play.
+   Reuse the actual codec parser and the decoder's macroblock limit.
+   Smoothness is a conservative software estimate, not a hardware claim. */
+static int jd_decode_track(jctx *J, jval track, int video, int file, int *smooth) {
+    if (!js_is_obj(track)) return -1;
+    jval content = js_get_str(J, track, "contentType");
+    if (J->sig != JS_OK || content.t != JS_STR) return -1;
+    const char *mime = content.str->s;
+    if (!w_starts_fold(mime, video ? "video/" : "audio/") ||
+        !mime[6] || w_len(mime) != (int)content.str->len) return -1;
+    int mp4 = jd_media_type_tracks(mime, (int)content.str->len, video ? MP4_VIDEO : MP4_AUDIO);
+    if (video) {
+        const char *names[] = {"width", "height", "bitrate", "framerate"};
+        double values[4];
+        for (int i = 0; i < 4; i++) {
+            jval field = js_get_str(J, track, names[i]);
+            if (J->sig != JS_OK || field.t == JS_UNDEF) return -1;
+            values[i] = js_to_num(J, field);
+            if (J->sig != JS_OK || !(values[i] > 0) || values[i]-values[i] != 0) return -1;
+        }
+        if (mp4 != 2 || values[0] > 4096 || values[1] > 4096 ||
+            values[0] < 1 || values[1] < 1) return 0;
+        int blocks = (((int)values[0]+15)/16) * (((int)values[1]+15)/16);
+        if (blocks > H264_MAX_MBS) return 0;
+        if (js_to_bool(js_get_str(J, track, "hasAlphaChannel")) || J->sig != JS_OK) return 0;
+        if (blocks*values[3] > 40*23*30 || values[3] > 60) *smooth = 0;
+        return 1;
+    }
+    int wave = file && jd_wave_type(mime);
+    if (mp4 != 2 && !wave) return 0;
+    jval channels = js_get_str(J, track, "channels");
+    if (J->sig != JS_OK) return -1;
+    if (channels.t != JS_UNDEF) {
+        double count = js_to_num(J, channels);
+        if (J->sig != JS_OK || (count != 1 && count != 2)) return 0;
+    }
+    jval sample = js_get_str(J, track, "samplerate");
+    if (J->sig != JS_OK) return -1;
+    if (sample.t != JS_UNDEF) {
+        double rate = js_to_num(J, sample);
+        if (J->sig != JS_OK) return -1;
+        if (wave) return rate >= 8000 && rate <= 48000;
+        for (int i = 0; i < 9; i++) if (rate == AAC_RATES[i].rate) return 1;
+        return 0;
+    }
+    return 1;
+}
+
+static jval nat_decode_info(jctx *J, jval t, jval *a, int n) {
+    (void)t;
+    jval config = js_arg(a, n, 0);
+    if (!js_is_obj(config)) goto invalid;
+    jval type = js_get_str(J, config, "type");
+    if (J->sig != JS_OK || type.t != JS_STR) goto invalid;
+    int file = js_str_is(type.str, "file"), mse = js_str_is(type.str, "media-source");
+    if (!file && !mse && !js_str_is(type.str, "webrtc")) goto invalid;
+    int supported = file || mse, smooth = 1, tracks = 0;
+    for (int video = 0; video < 2; video++) {
+        jval track = js_get_str(J, config, video ? "video" : "audio");
+        if (J->sig != JS_OK) goto invalid;
+        if (track.t == JS_UNDEF) continue;
+        tracks++;
+        int ok = jd_decode_track(J, track, video, file, &smooth);
+        if (J->sig != JS_OK || ok < 0) goto invalid;
+        if (!ok) supported = 0;
+    }
+    if (!tracks) goto invalid;
+    if (js_get_str(J, config, "keySystemConfiguration").t != JS_UNDEF) supported = 0;
+    if (J->sig != JS_OK) goto invalid;
+    jobj *result = js_object(J, JO_PLAIN);
+    if (!result) return js_undef();
+    js_set(J, result, "supported", js_bool(supported));
+    js_set(J, result, "smooth", js_bool(supported && smooth));
+    js_set(J, result, "powerEfficient", js_bool(0));
+    js_set(J, result, "keySystemAccess", js_null());
+    js_set(J, result, "configuration", config);
+    return jd_promise_from(J, js_from_obj(result));
+invalid:
+    if (J->sig == JS_OK) js_throw(J, JS_ERR_TYPE, "invalid media decoding configuration", J->error_line);
+    return jd_promise_from(J, js_undef());
+}
+
+static void jd_media_capabilities(jctx *J, jobj *nav) {
+    jobj *proto = jd_interface(J, "MediaCapabilities", 0, 0, 0);
+    if (!proto) return;
+    jd_method(J, proto, "decodingInfo", nat_decode_info, 1);
+    jobj *cap = js_object_with(J, JO_PLAIN, proto);
+    if (cap) js_const_prop(J, nav, "mediaCapabilities", js_from_obj(cap));
 }
 
 /* --- time ranges ---------------------------------------------------------------------------- */

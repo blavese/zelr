@@ -171,19 +171,8 @@ static jval nat_nav_mimetypes(jctx *J, jval t, jval *a, int n) {
     return jd_mimetypes ? js_from_obj(jd_mimetypes) : js_null();
 }
 
-/* sendBeacon: a small POST a page wants made whether or not it stays, made
-   on the browser's next pass through the same door a request goes through
-   (jd_do_request). True when it was taken, as the standard has it; this
-   takes every one it can hold. */
-static void jd_beacon_due(jval arg) {
-    if (!js_is_obj(arg) || arg.obj->kind != JO_ARRAY || arg.obj->len < 3 || !jd_do_request) return;
-    jval u = arg.obj->items[0], b = arg.obj->items[1], ty = arg.obj->items[2];
-    if (u.t != JS_STR) return;
-    jd_reply rp = { 0, 0, 0, 0, 0, 0, 0 };
-    jd_do_request("POST", u.str->s, b.t == JS_STR ? b.str->s : "", b.t == JS_STR ? (int)b.str->len : 0,
-                  ty.t == JS_STR ? ty.str->s : "", "", &rp);
-}
-
+/* Beacons share the page's request policy and lifetime. Keep one in
+   flight at most, and leave room in the queue for scripts and media. */
 static jval nat_nav_beacon(jctx *J, jval t, jval *a, int n) {
     (void)t;
     jstr *url = jd_arg_str(J, a, n, 0);
@@ -193,6 +182,8 @@ static jval nat_nav_beacon(jctx *J, jval t, jval *a, int n) {
         jstr *whole = jd_resolve_str(J, url->s);
         if (whole) url = whole;
     }
+    if (!w_starts_fold(url->s, "https://") && !w_starts_fold(url->s, "http://"))
+        return js_throw(J, JS_ERR_TYPE, "sendBeacon needs an HTTP address", J->error_line);
     jval data = js_arg(a, n, 1);
     jval body = jd_str(""), type = js_undef();
     if (data.t != JS_UNDEF && data.t != JS_NULL) {
@@ -204,13 +195,26 @@ static jval nat_nav_beacon(jctx *J, jval t, jval *a, int n) {
         body = js_from_str(s);
         if (ty) type = jd_str(ty);
     }
-    jobj *job = js_array(J);
+    if (J->sig != JS_OK || body.t != JS_STR || body.str->len > 65536) return js_bool(0);
+    u32 bytes = body.str->len;
+    int count = 0;
+    for (int i = 0; i < jd_nreq; i++) {
+        jxhr *r = &jd_req[i];
+        if (r->kind != JQ_BEACON || !r->self || (!r->waiting && !r->ask)) continue;
+        jval b = jd_kept(r->self, jd_k_body);
+        if (b.t == JS_STR) bytes += b.str->len;
+        if (++count >= 8 || bytes > 65536) return js_bool(0);
+    }
+    jobj *job = js_object(J, JO_PLAIN);
     if (!job) return js_bool(0);
-    js_arr_push(J, job, js_from_str(url));
-    js_arr_push(J, job, body);
-    js_arr_push(J, job, type);
-    return js_bool(jd_later_native(jd_beacon_due, js_from_obj(job), 1) != 0);
+    jd_keep(job, jd_k_url, js_from_str(url));
+    jd_keep(job, jd_k_method, jd_str("POST"));
+    jd_keep(job, jd_k_body, body);
+    if (type.t == JS_STR) jd_keep(job, jd_k_type, type);
+    return js_bool(J->sig == JS_OK && jd_queue(job, JQ_BEACON));
 }
+
+static void jd_media_capabilities(jctx *J, jobj *nav);  /* jsmedia.h */
 
 static void jd_setup_navigator(jctx *J) {
     jobj *np = jd_interface(J, "Navigator", 0, 0, 0);
@@ -238,6 +242,7 @@ static void jd_setup_navigator(jctx *J) {
     jd_plugins = jd_empty_list(J, "PluginArray");
     jd_mimetypes = jd_empty_list(J, "MimeTypeArray");
     jd_languages = 0;
+    jd_media_capabilities(J, np);
     jobj *nav = js_object_with(J, JO_PLAIN, np);
     if (nav) js_declare(J, J->global, js_str(J, "navigator"), js_from_obj(nav));
 }
@@ -1132,6 +1137,74 @@ static jval nat_raf(jctx *J, jval t, jval *a, int n) {
     (void)t;
     if (!js_callable(js_arg(a, n, 0))) return js_throw(J, JS_ERR_TYPE, "requestAnimationFrame needs a function", J->error_line);
     return jd_add_timer(J, a, n, 0, 1);
+}
+
+/* Idle work uses the existing timer table, so navigation cancels it
+   and the collector sees the callback. Deadlines are in the same
+   monotonic ticks as rendering, with at most 50 ms available. */
+static jobj *jd_idle_proto;
+static jstr *jd_idle_end;
+
+static jval nat_idle_remaining(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    jval end = js_is_obj(t) ? jd_kept(t.obj, jd_idle_end) : js_undef();
+    if (end.t != JS_NUM) return jd_illegal(J);
+    double left = end.num - jd_now_ms();
+    return js_num(left > 0 ? left : 0);
+}
+
+static void jd_run_idle(jtimer *t) {
+    int now = ticks(), expired = jd_idle_expired(t, now);
+    jval fn = t->fn;
+    memset(t, 0, sizeof(*t));
+    int room = expired ? 0 : jd_requests_under_way() || jd_media_due() >= 0 ? 1 : 5;
+    for (int i = 0; i < jd_ntimer && room; i++) {
+        jtimer *next = &jd_timer[i];
+        if (!next->used || next->idle) continue;
+        int delay = next->due - now;
+        if (delay < room) room = delay > 0 ? delay : 0;
+    }
+    jobj *deadline = js_object_with(&jd_J, JO_PLAIN, jd_idle_proto);
+    if (!deadline) return;
+    jd_keep(deadline, jd_idle_end, js_num(jd_now_ms() + room * (1000.0 / JD_HZ)));
+    js_const_prop(&jd_J, deadline, "didTimeout", js_bool(expired));
+    jval arg = js_from_obj(deadline);
+    jd_call(fn, js_undef(), &arg, 1);
+}
+
+static jval nat_idle_request(jctx *J, jval t, jval *a, int n) {
+    (void)t;
+    if (!js_callable(js_arg(a, n, 0)))
+        return js_throw(J, JS_ERR_TYPE, "requestIdleCallback needs a function", J->error_line);
+    int limit = 0;
+    if (n > 1 && js_is_obj(a[1])) {
+        jval timeout = js_get_str(J, a[1], "timeout");
+        if (J->sig != JS_OK) return js_undef();
+        if (timeout.t != JS_UNDEF) {
+            double ms = js_to_num(J, timeout);
+            if (J->sig != JS_OK) return js_undef();
+            if (ms > 0) limit = jd_ticks_for(ms);
+        }
+    }
+    jtimer *slot = jd_timer_slot();
+    if (!slot) return js_num(0);
+    memset(slot, 0, sizeof(*slot));
+    slot->fn = a[0];
+    slot->due = ticks() + 1;
+    slot->id = ++jd_timer_id;
+    slot->idle_limit = limit;
+    slot->used = slot->idle = 1;
+    return js_num(slot->id);
+}
+
+static jval nat_idle_cancel(jctx *J, jval t, jval *a, int n) {
+    (void)t;
+    double id = js_to_num(J, js_arg(a, n, 0));
+    if (J->sig != JS_OK) return js_undef();
+    for (int i = 0; i < jd_ntimer; i++)
+        if (jd_timer[i].used && jd_timer[i].idle && jd_timer[i].id == id)
+            memset(&jd_timer[i], 0, sizeof(jtimer));
+    return js_undef();
 }
 
 /* --- the window's size, scroll and screen -------------------------------------------------- */
@@ -2136,6 +2209,11 @@ static void jd_setup_window_more(jctx *J) {
     jd_setup_nav_timing(J, perf);
     jd_setup_fonts(J);
 
+    jd_idle_end = js_sym_new(J, "idleEnd", 7);
+    jd_idle_proto = jd_interface(J, "IdleDeadline", 0, 0, 0);
+    jd_method(J, jd_idle_proto, "timeRemaining", nat_idle_remaining, 0);
+    js_declare(J, g, js_str(J, "requestIdleCallback"), js_from_obj(js_native_n(J, "requestIdleCallback", nat_idle_request, 1)));
+    js_declare(J, g, js_str(J, "cancelIdleCallback"), js_from_obj(js_native_n(J, "cancelIdleCallback", nat_idle_cancel, 1)));
     js_declare(J, g, js_str(J, "requestAnimationFrame"), js_from_obj(js_native_n(J, "requestAnimationFrame", nat_raf, 1)));
     js_declare(J, g, js_str(J, "cancelAnimationFrame"), js_from_obj(js_native_n(J, "cancelAnimationFrame", nat_clear_timer, 1)));
 
