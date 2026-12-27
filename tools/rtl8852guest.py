@@ -30,7 +30,13 @@ def main():
     broken = (2, 1, bytes(len(raw)))
     manufacturing = package(ce)
     manufacturing[18] = 1
+    power = package(ce)
+    power.extend(bytes(-len(power)%16))
+    rows = b''.join(bytes([0,0,rate,0,0,ch,32]) for ch in range(11) for rate in range(3))
+    power.extend(struct.pack('<II18xBBI',10,len(rows),5,7,33)+rows)
     cases = {
+        'power': (power, '20 MHz power coverage 11/11'),
+        'partial': (power[:-1], 'Invalid or unsupported power table'),
         'raw': (raw, 'cut 2 NIC image staged in RAM'),
         'mixed': (package(other, nic), 'cut 2 NIC image staged in RAM'),
         'ce': (package(ce), 'cut 2 NIC image staged in RAM'),
@@ -76,7 +82,7 @@ def main():
             for name, (_, expected) in cases.items():
                 output = guest.fresh('wifi inspect /usb/'+name+'.bin')
                 assert expected in output, output
-                assert output.count('NIC image staged') == int('staged in RAM' in expected), output
+                assert output.count('NIC image staged') == int('staged in RAM' in expected or name in ('power','partial')), output
                 print('PASS', name)
         finally:
             guest.stop()

@@ -64,6 +64,97 @@ static int directory(const u8 *p,u32 n,u32 bytes,unsigned cut) {
     return select_entry(p,n,bytes,cut,0);
 }
 
+/* Firmware elements follow the last payload on a 16-byte boundary.
+   Only record worldwide rows for 20 MHz, one chain, no beamforming.
+   A table entry alone cannot establish country, antenna gain or SAR. */
+typedef struct {
+    int rfe;
+    unsigned tables;
+    u8 value[14][3],present[14];
+} power_map;
+static bool limits(const u8 *p,u32 size,int board,power_map *map) {
+    *map=(power_map){.rfe=-1};
+    if (directory(p,size,size,2)<0) return false;
+    u32 end=0;
+    for (unsigned i=0;i<p[1];i++) {
+        const u8 *e=p+16+16*i;
+        u32 stop=le32(e+4)+le32(e+8);
+        if (stop>end) end=stop;
+    }
+    bool seen[256]={0};
+    unsigned elements=0;
+    while (end<size) {
+        u32 at=(end+15)&~15u;
+        if (at>=size) break;
+        if (size-at<32 || ++elements>1024) return false;
+        const u8 *h=p+at;
+        u32 bytes=le32(h+4);
+        if (bytes>size-at-32) return false;
+        end=at+32+bytes;
+        if (le32(h)!=10) continue;
+        unsigned rfe=h[26],width=h[27];
+        u32 count=le32(h+28);
+        if (seen[rfe] || width!=7 || !count || bytes%7 || count!=bytes/7) return false;
+        seen[rfe]=true;
+        map->tables++;
+        if (board>=0 && board!=(int)rfe) continue;
+        if (board<0 && map->tables>1) { map->rfe=-1; continue; }
+        map->rfe=rfe;
+        for (u32 i=0;i<count;i++) {
+            const u8 *row=h+32+7*i;
+            if (row[0] || row[1] || row[3] || row[4]) continue;
+            unsigned rate=row[2],ch=row[5];
+            if (rate>=3 || ch>=14 || (map->present[ch]&(1u<<rate))) return false;
+            map->present[ch]|=1u<<rate;
+            map->value[ch][rate]=row[6];
+        }
+    }
+    return true;
+}
+
+static bool channel_cap(const power_map *map,unsigned channel,unsigned *half_db) {
+    if (map->rfe<0 || map->rfe==255 || !channel || channel>11 ||
+        map->present[channel-1]!=7) return false;
+    unsigned bound=127;
+    for (int i=0;i<3;i++) {
+        unsigned v=map->value[channel-1][i];
+        if (!v || v>=127) return false;
+        if (v<bound) bound=v;
+    }
+    /* RF values use quarter units, MAC values half units. Round down. */
+    *half_db=bound/2;
+    return *half_db!=0;
+}
+
+static void describe_limits(const u8 *p,u32 n) {
+    power_map map;
+    int rfe=wifi_inspected_rfe();
+    if (!limits(p,n,rfe,&map)) { kprintf("Invalid or unsupported power table\n"); return; }
+    if (map.rfe<0 || map.rfe==255) {
+        kprintf("%u power tables, no unique board match. TX disabled.\n",map.tables);
+        return;
+    }
+    unsigned count=0,cap;
+    for (unsigned ch=1;ch<=11;ch++) if (channel_cap(&map,ch,&cap)) count++;
+    kprintf("RFE %x (%s), 20 MHz power coverage %u/11. TX disabled.\n",
+            map.rfe,rfe<0 ? "file only":"last board read",count);
+}
+
+bool wifi_limits_test(void) {
+    u8 buf[64+32+21]={255,1,[16]=2,1,[20]=32,[24]=32,
+        [64]=10,0,0,0,21,[90]=5,7,3,
+        [96]=0,0,0,0,0,5,43, 0,0,1,0,0,5,41, 0,0,2,0,0,5,39};
+    power_map map;
+    unsigned cap=0;
+    if (!limits(buf,sizeof buf,5,&map) || !channel_cap(&map,6,&cap) || cap!=19 ||
+        channel_cap(&map,1,&cap) || limits(buf,sizeof buf-1,5,&map)) return false;
+    if (!limits(buf,sizeof buf,6,&map) || channel_cap(&map,6,&cap)) return false;
+    buf[116]=255;
+    if (!limits(buf,sizeof buf,5,&map) || channel_cap(&map,6,&cap)) return false;
+    buf[112]=1;
+    return !limits(buf,sizeof buf,5,&map);
+}
+
 /* Resolve against the same snapshot used for the payload. Only accept
    an exact-length raw image or one unique NIC entry with matching cut. */
 static const u8 *station_image(const u8 *p,u32 bytes,unsigned cut,u32 *length) {
@@ -207,7 +298,10 @@ void wifi_load_trusted(const char *path) {
     const u8 *p=0;
     if (vfs_read(path,file,bytes)==(int)bytes && file[0]==255)
         p=station_image(file,bytes,silicon,&len);
-    if (p) kprintf("RTL8852BE  %s\n",wifi_submit(p,len,silicon));
+    power_map map;
+    if (p && !limits(file,bytes,wifi_inspected_rfe(),&map))
+        kprintf("Unsupported or malformed power data. No DMA started.\n");
+    else if (p) kprintf("RTL8852BE  %s\n",wifi_submit(p,len,silicon));
     else kprintf("No unique supported NIC image for this chip. No DMA started.\n");
     kfree(file);
 }
@@ -247,6 +341,7 @@ void wifi_inspect(const char *path) {
         if (silicon<0) kprintf("Chip revision unavailable, showing all candidates\n");
         else kprintf("%d candidates for chip revision %d\n",matches,silicon);
     } else if (data[0]==255 || rtl8852_raw_size(data,bytes)==bytes) {
+        if (data[0]==255) describe_limits(data,bytes);
         if (silicon>=0) kprintf("cut %d %s\n",silicon,stage_station(data,bytes,silicon,page));
         else for (unsigned cut=2;cut<=3;cut++)
             kprintf("cut %u %s\n",cut,stage_station(data,bytes,cut,page));

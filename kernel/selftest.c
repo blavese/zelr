@@ -765,9 +765,29 @@ static void test_net(void) {
     ok("RTL8852BE channel 12 isolation, descriptor ownership and readiness",wifi_queue_test());
     ok("RTL8852BE PCI resume guards and power status preservation",wifi_power_test());
     ok("RTL8852BE staging rejects bad destinations, wrong cuts and partial writes",wifi_stage_test());
+    ok("RTL8852BE bounded channel power tables and board matching",wifi_limits_test());
     ok("RTL8852BE firmware directory bounds and cut matching",wifi_directory_test());
     ok("RTL8852B ECO 2 firmware layout and multi-record replay",bt_dat_test());
     ok("RTL8852B USB ROM match, patch fragments, acknowledgement and version",bt_patch_test());
+    {
+        u32 old=sound_volume(),l=0,r=0;
+        i16 frames[128]={1200,-2600},played[128];
+        sound_bt_route(48000);
+        sound_set_volume(100);
+        bool queued=sound_write(frames,64)==64 && sound_queued()==64;
+        sound_peaks(&l,&r);
+        sound_bt_pull(played);
+        bool same=!memcmp(frames,played,sizeof frames) && !sound_queued();
+        sound_write(frames,64);
+        sound_bt_route(44100);
+        sound_bt_pull(played);
+        memset(frames,0,sizeof frames);
+        bool clear=!memcmp(frames,played,sizeof frames);
+        sound_bt_route(0);
+        sound_set_volume(old);
+        ok("Bluetooth stereo queue, meter and clean route switch",queued && same &&
+           l==1200 && r==2600 && clear);
+    }
     ok("Bluetooth SBC allocation, silent frame CRC and channel separation",sbc_test());
     ok("Bluetooth HID and AVDTP negotiation and fragmented input",profile_test());
     ok("Bluetooth Classic inquiry, comparison, rejection and encrypted link events",bt_test());

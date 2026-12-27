@@ -23,6 +23,7 @@
 #include "timer.h"
 #include "sched.h"
 #include "io.h"
+#include "smp.h"
 
 /* About a second and a third at 48 kHz in stereo. A program that plays a
    stream has to fetch the next piece of it, and while it waits on the
@@ -76,7 +77,9 @@ static bool snd_start(void *buf, u32 bytes, u32 rate) {
 #define BT_FRAMES 16384
 static i16 wireless[BT_FRAMES*2];
 static u32 produced, consumed;
-static u32 remote; /* negotiated sample rate, zero for local sound */
+static spinlock_t audio_lock;
+static u32 route_generation;
+static volatile u32 remote; /* negotiated sample rate, zero for local sound */
 static bool  ready;
 static i16  *ring;
 static u32   ring_bytes;
@@ -108,10 +111,12 @@ u64 sound_played(void) { return played; }
 
 void sound_set_volume(u32 percent) {
     if (percent > 100) percent = 100;
+    bool on=spin_lock_irqsave(&audio_lock);
     volume = percent;
     /* Silence already queued samples without discarding the playback
        time that a browser uses to synchronise its video. */
     if (!percent && remote) memset(wireless,0,sizeof wireless);
+    spin_unlock_irqrestore(&audio_lock,on);
     if (!percent && ready) memset(ring, 0, ring_bytes);
 }
 
@@ -131,15 +136,19 @@ static void copy_at(i16 *dst, const i16 *src, u32 frames) {
 
 void sound_bt_route(u32 rate) {
     if (rate && rate!=48000 && rate!=44100) return;
-    if (remote==rate) return;
+    bool on=spin_lock_irqsave(&audio_lock);
+    if (remote==rate) { spin_unlock_irqrestore(&audio_lock,on); return; }
     if (ready) memset(ring,0,ring_bytes);
-    if (!rate) sound_set_volume(0); /* user unmutes local speakers */
+    if (!rate) volume=0; /* user unmutes local speakers */
+    route_generation++;
     produced=consumed=0;
     memset(wireless,0,sizeof wireless);
     remote=rate;
+    spin_unlock_irqrestore(&audio_lock,on);
 }
 
 void sound_bt_pull(i16 *frames) {
+    bool on=spin_lock_irqsave(&audio_lock);
     for (int i=0;i<64;i++) {
         u32 at=(consumed%BT_FRAMES)*2;
         bool data=remote && produced!=consumed;
@@ -147,6 +156,14 @@ void sound_bt_pull(i16 *frames) {
         frames[i*2+1]=data ? wireless[at+1] : 0;
         if (data) consumed++;
     }
+    spin_unlock_irqrestore(&audio_lock,on);
+}
+
+static u32 bt_queued(void) {
+    bool on=spin_lock_irqsave(&audio_lock);
+    u32 n=produced-consumed;
+    spin_unlock_irqrestore(&audio_lock,on);
+    return n;
 }
 
 bool sound_present(void)  { return remote || ready; }
@@ -303,7 +320,7 @@ void sound_poll(void) {
    queued nor too close to what is being read. A program that must not stop
    (the browser's player, between fetches) writes no more than this. */
 u32 sound_room(void) {
-    if (remote) return BT_FRAMES-(produced-consumed);
+    if (remote) return BT_FRAMES-bt_queued();
     if (!ready) return 0;
     advance();
     i64 room = (i64)ring_bytes - (i64)(written - played) - (i64)GUARD_FRAMES * frame_bytes;
@@ -314,7 +331,7 @@ u32 sound_room(void) {
    wants to be heard to stop (music's Stop) keeps short, now the ring holds
    more than a second. */
 u32 sound_queued(void) {
-    if (remote) return produced-consumed;
+    if (remote) return bt_queued();
     if (!ready) return 0;
     advance();
     return (u32)((written - played) / frame_bytes);
@@ -325,6 +342,20 @@ u32 sound_queued(void) {
    displayed peak, but no audio is consumed or delayed by the meter. */
 void sound_peaks(u32 *left, u32 *right) {
     *left = *right = 0;
+    if (remote) {
+        bool on=spin_lock_irqsave(&audio_lock);
+        unsigned n=produced-consumed;
+        if (n>512) n=512;
+        u32 peak[2]={0};
+        for (unsigned i=0;i<n;i++) for (unsigned j=0;j<2;j++) {
+            int sample=wireless[2*((consumed+i)%BT_FRAMES)+j];
+            unsigned magnitude=sample<0 ? -sample:sample;
+            if (magnitude>peak[j]) peak[j]=magnitude;
+        }
+        spin_unlock_irqrestore(&audio_lock,on);
+        *left=peak[0]; *right=peak[1];
+        return;
+    }
     if (!ready || !volume) return;
     bool were_on = interrupts_enabled();
     if (were_on) cli();
@@ -349,21 +380,36 @@ void sound_peaks(u32 *left, u32 *right) {
 u32 sound_write(const i16 *frames, u32 count) {
     if (!frames || !count || count>0x3fffffffu) return 0;
     if (remote) {
-        u32 n=0, waits=0;
-        while (remote && n<count) {
-            u32 room=sound_room();
-            if (!room) {
+        /* Copy user data before taking the lock. A writer sleeping for
+           space must never resume on a replacement headset. */
+        bool on=spin_lock_irqsave(&audio_lock);
+        u32 session=route_generation;
+        spin_unlock_irqrestore(&audio_lock,on);
+        u32 n=0,waits=0;
+        i16 block[256];
+        while (n<count) {
+            u32 chunk=count-n;
+            if (chunk>128) chunk=128;
+            memcpy(block,frames+2*n,chunk*4);
+            on=spin_lock_irqsave(&audio_lock);
+            if (!remote || session!=route_generation) {
+                spin_unlock_irqrestore(&audio_lock,on);
+                break;
+            }
+            u32 room=BT_FRAMES-(produced-consumed),at=produced%BT_FRAMES;
+            if (chunk>room) chunk=room;
+            if (chunk>BT_FRAMES-at) chunk=BT_FRAMES-at;
+            if (chunk) {
+                copy_at(wireless+2*at,block,chunk);
+                produced+=chunk;
+                n+=chunk;
+                waits=0;
+            }
+            spin_unlock_irqrestore(&audio_lock,on);
+            if (!chunk) {
                 if (++waits>50) break;
                 sleep_ms(10);
-                continue;
             }
-            waits=0;
-            u32 at=produced%BT_FRAMES;
-            if (room>BT_FRAMES-at) room=BT_FRAMES-at;
-            if (room>count-n) room=count-n;
-            copy_at(wireless+2*at,frames+2*n,room);
-            produced+=room;
-            n+=room;
         }
         return n;
     }
@@ -482,7 +528,9 @@ void sound_tone(u32 hz, u32 ms) {
 }
 
 void sound_silence(void) {
-    if (remote) { consumed=produced; memset(wireless,0,sizeof wireless); }
+    bool on=spin_lock_irqsave(&audio_lock);
+    if (remote) { route_generation++; consumed=produced; memset(wireless,0,sizeof wireless); }
+    spin_unlock_irqrestore(&audio_lock,on);
     if (!ready) return;
     memset(ring, 0, ring_bytes);
     advance();

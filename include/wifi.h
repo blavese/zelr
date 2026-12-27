@@ -69,3 +69,6 @@ void wifi_tune(unsigned channel);
 bool wifi_tx_test(void);
 void wifi_tx_loopback(const u8 *mac,u32 size,void (*sink)(const u8 *,u32));
 bool wifi_station_test(void);
+
+int wifi_inspected_rfe(void);
+bool wifi_limits_test(void);

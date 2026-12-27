@@ -385,7 +385,12 @@ bool wifi_factory_rf(volatile u32 *regs,u32 fields[4]) {
     return ok;
 }
 
+/* Cached for read-only package diagnostics. Never use this hint to
+   authorize a radio write or to infer a regulatory domain. */
+static int inspected_rfe=-1;
+int wifi_inspected_rfe(void) { return __atomic_load_n(&inspected_rfe,__ATOMIC_ACQUIRE); }
 static void factory(bool board,bool apply) {
+    if (board) __atomic_store_n(&inspected_rfe,-1,__ATOMIC_RELEASE);
     pci_dev_t d;
     if (!pci_find(0x10ec,0xb852,&d)) { kprintf("No RTL8852BE on PCI\n"); return; }
     u8 b=d.bus,s=d.slot,f=d.func;
@@ -408,6 +413,7 @@ static void factory(bool board,bool apply) {
         return;
     }
     if (board) {
+        if (info.rfe!=255) __atomic_store_n(&inspected_rfe,info.rfe,__ATOMIC_RELEASE);
         kprintf("RTL8852BE cut %u, PCI subsystem %x\n",cut,pci_read32(b,s,f,0x2c));
         kprintf("Factory bytes (ff means absent) RFE %x XTAL %x paths %x plan %x\n",
                 info.rfe,info.xtal,info.paths,info.plan);

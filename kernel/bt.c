@@ -11,7 +11,7 @@
 
 enum phase { OFF, IDLE, RESET, MASK, SIMPLE, SCAN, READY, CONNECT, AUTH,
              CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING, VERSION, INQUIRY_MODE,
-             ROM_QUERY, PATCH, VERIFY, COMMANDS, SECURE, KEY_SIZE, KEY_ID, FIXUP, FINISH };
+             ROM_QUERY, PATCH, VERIFY, COMMANDS, SECURE, KEY_SIZE, KEY_ID, FIXUP, FINISH, ADDRESS, LOCAL_NAME, DEVICE_CLASS };
 enum { PEERS=8, EVENTS=16 };
 typedef struct {
     enum phase state;
@@ -265,6 +265,18 @@ static void event(client *c,const u8 *e,unsigned size) {
     case 0x0e: { /* Command complete */
         if (n<4) return;
         u16 op=word(p+1);
+        /* Optional identity commands can be absent on older radios.
+           No page scan or discoverability is enabled by these writes. */
+        if (c->state==LOCAL_NAME && op==0x0c13 && n==4) {
+            const u8 computer[]={0,1,8};
+            step(c,DEVICE_CLASS,4); issue(c,0x0c24,computer,sizeof computer);
+            return;
+        }
+        if (c->state==DEVICE_CLASS && op==0x0c24 && n==4) {
+            args[0]=2;
+            step(c,INQUIRY_MODE,4); issue(c,0x0c45,args,1);
+            return;
+        }
         /* Extended inquiry gives names without a second connection.
            Older controllers may reject the mode and retain basic inquiry. */
         if (c->state==INQUIRY_MODE && op==0x0c45) {
@@ -345,8 +357,21 @@ static void event(client *c,const u8 *e,unsigned size) {
             step(c,ONLINE,0);
         } else if (c->state==SIMPLE && op==0x1005 && n>=11) {
             c->mtu=word(p+4); c->credits=word(p+7);
-            args[0]=2;
-            step(c,INQUIRY_MODE,4); issue(c,0x0c45,args,1);
+            if (c->mtu<48 || !c->credits) { fail(c,"No usable ACL buffers"); return; }
+            step(c,ADDRESS,4); issue(c,0x1009,0,0);
+        } else if (c->state==ADDRESS && op==0x1009) {
+            /* ROM-only adapters can report success with a blank address.
+               Validate in place without retaining or printing the value. */
+            if (n!=10) { fail(c,"Invalid controller address reply"); return; }
+            unsigned any=0,all=255;
+            for (int i=4;i<10;i++) { any|=p[i]; all&=p[i]; }
+            if (!any || all==255) {
+                fail(c,rtl_rom(c) ? "RTL ROM needs matching firmware, see bt info":
+                                    "Bluetooth controller has no usable address");
+                return;
+            }
+            static const u8 host[248]="Zelr";
+            step(c,LOCAL_NAME,4); issue(c,0x0c13,host,sizeof host);
         }
         break;
     }
@@ -607,7 +632,8 @@ const char *bt_status(void) {
         "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list","Reading radio version",
         "Requesting device names","Reading RTL ROM","Loading RTL patch","Checking RTL patch",
         "Reading Bluetooth capabilities","Enabling Secure Connections","Checking encryption key size",
-        "Checking RTL key ID","Setting RTL patch destination","Activating RTL patch"};
+        "Checking RTL key ID","Setting RTL patch destination","Activating RTL patch",
+        "Checking radio address","Setting computer name","Setting Bluetooth class"};
     if (radio.state==ONLINE) return profile_status();
     if (radio.state==APPROVED && radio.passkey) return "Keyboard passkey, use bt list";
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
@@ -823,6 +849,16 @@ bool bt_test(void) {
     EV(14,4,1,0x7a,12,0);
     if (last_op!=0x1005) return false;
     EV(14,11,1,5,16,0,0,4,0,8,0,0,0);
+    if (last_op!=0x1009 || c.state!=ADDRESS) return false;
+    caps=c;
+    EV(14,10,1,9,16,0,0,0,0,0,0,0);
+    if (c.state!=FAILED) return false;
+    c=caps;
+    EV(14,10,1,9,16,0,1,2,3,4,5,6);
+    if (last_op!=0x0c13 || last_len!=248 || last_index!='Z') return false;
+    EV(14,4,1,0x13,12,0);
+    if (last_op!=0x0c24 || last_len!=3) return false;
+    EV(14,4,1,0x24,12,0x11);
     if (last_op!=0x0c45 || c.state!=INQUIRY_MODE) return false;
     client legacy=c;
     EV(14,4,1,0x45,12,0);

@@ -529,6 +529,10 @@ enter `bt scan`, wait about eight seconds, then enter `bt list`. Check
 the device address before selecting its number. Only one session at a time
 is supported. Examples below assume the first result.
 
+- Before inquiry, Zelr checks for usable controller buffers and rejects a
+  blank Bluetooth address. It requests the local name Zelr and a computer
+  device class. Neither setting enables incoming pairing or discovery.
+  The local address is never logged.
 - Scanning requests extended inquiry results so available names appear
   automatically. Controllers that reject this request use basic inquiry.
   To look up a name, use `bt name 1` and then `bt list`. Names and
@@ -568,6 +572,11 @@ is supported. Examples below assume the first result.
   The Bluetooth route stays reserved while suspended. Zelr can split
   outgoing frames across smaller controller packets and continue a
   partial frame when the controller returns buffer credits.
+  The volume meter samples queued Bluetooth audio. Changing output or
+  clearing playback invalidates writes waiting for space on the old queue.
+- Both profiles reassemble continued configuration options and request
+  basic framing if the peer proposes an unsupported mode. See the
+  [Bluetooth L2CAP specification](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-60/out/en/host/logical-link-control-and-adaptation-protocol-specification.html).
 - After `bt scan`, use `bt info` for the controller version, manufacturer
   number, LMP subversion and buffer capacity. This command omits addresses.
   Scanning enables Classic Secure Connections when the controller advertises
@@ -637,6 +646,17 @@ Type 0 and wake-only type 3 cannot authorize a station load. See the
 and [RTL8852B CE preference](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b.c.html#894).
 The selected image must also match the revision in its inner header.
 Inspection stages the payload in RAM only.
+For multi-image firmware, `wifi inspect PATH` also checks the appended
+2.4 GHz power records. After `wifi board`, it uses the last reported RF
+front end for this diagnostic. Without a board reading, a unique file
+table is shown as file-only. Coverage counts channels 1 through 11 with
+usable worldwide entries for CCK, OFDM and MCS at 20 MHz on one chain.
+It excludes beamforming. This check does not set a legal transmit power.
+The country, antenna gain and exposure limits remain unresolved.
+Malformed or unsupported power data stops an explicit load before DMA.
+See the [firmware element layout](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/fw.h.html#4176)
+and [power limit records](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/fw.h.html#5247).
+
 No vendor image is bundled. Run `python tools/rtl8852guest.py`
 to test selection in a guest with synthetic firmware and no radio.
 Physical Wi-Fi requires cold-start initialization, verified firmware transfer,
@@ -770,8 +790,10 @@ sequence can leave the chip partially powered. Power off before retrying.
   or failed shutdown may require powering off. This test cannot confirm
   association or replace a board-specific RF configuration.
 
-The AX receive decoder validates completed single-buffer PCIe packets
-and passes raw frames to the station. Kernel tests drive simulated access
+The passive receive queue reassembles frames split across PCIe pages,
+including ring wrap and multiple polls. It discards orphan continuations,
+length mismatches and incomplete frames. The diagnostic never forwards
+these packets to the active station. Kernel tests drive simulated access
 point replies through both the descriptor boundary and station logic.
 In the same tests, management and data frames go through separate
 memory-backed AX transmit queues before the simulated access point sees

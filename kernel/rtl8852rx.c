@@ -1,6 +1,6 @@
 /* AX PCIe receive completions. Caller owns the buffer until wlan_rx
    returns. Require raw, software-decrypted 802.11 mode without FCS.
-   Do not feed reports, split DMA buffers or partial aggregates to WLAN. */
+   Only complete validated frames may reach WLAN. */
 #include "wifi.h"
 #include "wlan.h"
 #include "pci.h"
@@ -72,11 +72,12 @@ typedef struct {
     rxbd ring[SLOTS];
     u8 pad[PAGE_BYTES-SLOTS*sizeof(rxbd)];
     u8 page[SLOTS][PAGE_BYTES];
+    u8 joined[PAGE_BYTES]; /* host scratch, never published to RXQ */
 } rxmem;
 typedef struct {
     volatile u32 *reg;
     rxmem *mem;
-    unsigned next,received,frames,beacons;
+    unsigned next,received,frames,beacons,partial,expected;
     wlan_bss *table;
     unsigned count;
 } receiver;
@@ -129,6 +130,41 @@ static bool prepare(receiver *r) {
         (m[COUNT]&65535)==SLOTS && !m[INDEX] &&
         (m[CONFIG]&(RX_PACKET_SEPARATE|RX_TRUNC|RX_ENABLE))==RX_TRUNC;
 }
+/* Only the first segment contains the AX descriptor. A continuation
+   has a four-byte completion header followed directly by frame data.
+   Keep the partial copy private while the device recycles its pages. */
+static const u8 *segment(receiver *r,const u8 *page,u32 *size) {
+    unsigned bd=little(page),n=bd&0x3fff;
+    bool first=bd&0x8000,last=bd&0x4000;
+    unsigned used=r->partial;
+    r->partial=0;
+    if (n<=4 || n>PAGE_BYTES) return 0;
+    if (first && last) return unpack(page,n,size);
+    u8 *buf=r->mem->joined;
+    if (first) {
+        if (n<20) return 0;
+        u32 info=little(page+4),bytes=info&0x3fff;
+        unsigned offset=4+((info>>31) ? 32:16)+2*((info>>14)&3)+8*((info>>28)&7);
+        if (((info>>24)&15) || bytes<24 || bytes>2352 || offset>n ||
+            n>=offset+bytes || offset+bytes>PAGE_BYTES) return 0;
+        memcpy(buf,page,n);
+        r->expected=offset+bytes;
+        r->partial=n;
+        return 0;
+    }
+    if (!used || used>=r->expected || n-4>r->expected-used) return 0;
+    memcpy(buf+used,page+4,n-4);
+    used+=n-4;
+    if (!last) {
+        if (used<r->expected) r->partial=used;
+        return 0;
+    }
+    if (used!=r->expected) return 0;
+    buf[0]=used;
+    buf[1]=0xc0|(used>>8);
+    return unpack(buf,used,size);
+}
+
 static bool consume(receiver *r) {
     u32 cursors=r->reg[INDEX];
     unsigned head=(cursors>>16)&0xfff;
@@ -137,7 +173,7 @@ static bool consume(receiver *r) {
     while (r->next!=head) {
         u8 *page=r->mem->page[r->next];
         u32 n;
-        const u8 *mac=unpack(page,PAGE_BYTES,&n);
+        const u8 *mac=segment(r,page,&n);
         if (mac) {
             r->frames++;
             if (mac[0]==0x80 && n>=36) {
@@ -419,6 +455,26 @@ bool wifi_ring_test(void) {
            !strcmp(entry.ssid,"A");
     }
     ok=ok && r.next==1 && r.beacons==1+3*SLOTS;
+    /* Three completions, two polls, crossing slot 127 into slot 0. */
+    r.next=127;
+    page=r.mem->page[127];
+    page[0]=41; page[1]=0x80; page[4]=42; page[20]=0x80;
+    regs[INDEX]=127;
+    ok=ok && consume(&r) && r.partial==41 && !page[20];
+    page=r.mem->page[0]; page[0]=19;
+    page=r.mem->page[1]; page[0]=10; page[1]=0x40;
+    page[5]=1; page[6]='B'; page[7]=3; page[8]=1; page[9]=6;
+    regs[INDEX]=2<<16;
+    ok=ok && consume(&r) && !r.partial && r.beacons==2+3*SLOTS &&
+        r.count==1 && !strcmp(entry.ssid,"B");
+    u32 n;
+    page[0]=10; page[1]=0x40;
+    ok=ok && !segment(&r,page,&n);
+    page[0]=41; page[1]=0x80; page[4]=42;
+    ok=ok && !segment(&r,page,&n) && r.partial;
+    page[0]=26; page[1]=0x40;
+    ok=ok && !segment(&r,page,&n) && !r.partial;
+    r.next=1;
     regs[INDEX]=(SLOTS<<16)|1;
     ok=ok && !consume(&r);
     regs[INDEX]=2;

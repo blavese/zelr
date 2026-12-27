@@ -14,6 +14,7 @@ typedef struct {
     u16 remote, mtu;
     u8 req, config;
     bool ours, theirs, open, retried;
+    u8 options[72],used;
 } channel;
 enum stage { DOWN, OPENING, BOOT, KEYS_READY, DISCOVER, CAPS, SET, OPEN, START, PLAY, PAUSED, DRAIN, ERROR };
 typedef struct {
@@ -171,6 +172,57 @@ static bool drained(session *s) {
         timer_ticks()>=s->deadline;
 }
 
+/* Both HID and AVDTP use Basic L2CAP framing here. Do not silently
+   accept an enhanced channel and then parse its control field as data.
+   A continued request can split even the two-byte option header. */
+static void configure_peer(session *s,channel *ch,u8 id,const u8 *p,unsigned n) {
+    u8 reply[84]={0};
+    put(reply,ch->remote);
+    unsigned flags=get(p+2);
+    if (flags>1 || n-4>sizeof ch->options-ch->used) {
+        ch->used=0;
+        put(reply+4,2);
+        signal(s,5,id,reply,6);
+        return;
+    }
+    memcpy(ch->options+ch->used,p+4,n-4);
+    ch->used+=n-4;
+    if (flags) { signal(s,5,id,reply,6); return; }
+    unsigned len=ch->used,unknown=0,mtu=ch->mtu;
+    ch->used=0;
+    bool basic=false;
+    for (unsigned at=0;at<len;) {
+        const u8 *opt=ch->options+at;
+        if (len-at<2 || opt[1]>len-at-2) { abort_link(s); return; }
+        unsigned type=opt[0]&127,bytes=opt[1]+2;
+        if (type==1 && bytes==4) mtu=get(opt+2);
+        else if (type==4 && bytes==11) basic|=opt[2]!=0;
+        else if (type==2 && bytes==4) { /* Peer controls its own flush timeout. */ }
+        else if (!(opt[0]&128)) {
+            memcpy(reply+6+unknown,opt,bytes);
+            unknown+=bytes;
+        }
+        at+=bytes;
+    }
+    unsigned size=6;
+    if (unknown) {
+        put(reply+4,3);
+        size+=unknown;
+    } else if (basic) {
+        put(reply+4,1);
+        reply[6]=4; reply[7]=9;
+        size+=11;
+    } else if (mtu<48) {
+        put(reply+4,1);
+        reply[6]=1; reply[7]=2; put(reply+8,48);
+        size+=4;
+    } else {
+        ch->mtu=mtu;
+        ch->theirs=true;
+    }
+    signal(s,5,id,reply,size);
+}
+
 static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
     u8 reply[12]={0};
     if (!id || s->state==DRAIN) return;
@@ -217,15 +269,8 @@ static void control(session *s,u8 code,u8 id,const u8 *p,unsigned n) {
         ch->remote=get(p); ch->mtu=672;
         put(reply,ch->remote); reply[4]=1; reply[5]=2; put(reply+6,LIMIT);
         signal(s,4,ch->config=++s->serial,reply,8);
-    } else if (ch->remote && code==4 && n>=4 && !get(p+2)) {
-        for (unsigned j=4;j<n;) {
-            if (n-j<2 || p[j+1]>n-j-2) { abort_link(s); return; }
-            if (p[j]==1 && p[j+1]==2) ch->mtu=get(p+j+2);
-            j+=2+p[j+1];
-        }
-        if (ch->mtu<48) { abort_link(s); return; }
-        put(reply,ch->remote); signal(s,5,id,reply,6);
-        ch->theirs=true;
+    } else if (ch->remote && code==4 && n>=4) {
+        configure_peer(s,ch,id,p,n);
     } else if (code==5 && n>=6 && ch->remote && id==ch->config) {
         if (get(p+4)==4) return;
         /* Some peers reject an explicit MTU and propose a lower one.
@@ -636,6 +681,20 @@ static void test_open(session *s,int i) {
 }
 bool profile_test(void) {
     static session s;
+    s=(session){.test=true,.role=AUDIO,.state=OPENING};
+    s.ch[0]=(channel){.remote=80,.mtu=672,.req=1};
+    const u8 enhanced[]={LOCAL,0,0,0,4,9,3,1,0,0,0,0,0,0,0};
+    control(&s,4,5,enhanced,sizeof enhanced);
+    if (s.ch[0].theirs || get(s.tx[0].data+16)!=1 ||
+        s.tx[0].data[18]!=4 || s.tx[0].data[20]!=0) return false;
+    const u8 unknown_opt[]={LOCAL,0,0,0,0x44,1,0};
+    control(&s,4,6,unknown_opt,sizeof unknown_opt);
+    if (s.ch[0].theirs || get(s.tx[1].data+16)!=3 || s.tx[1].data[18]!=0x44) return false;
+    const u8 opt_first[]={LOCAL,0,1,0,1},opt_last[]={LOCAL,0,0,0,2,0,2,0xc4,1,1};
+    control(&s,4,7,opt_first,sizeof opt_first);
+    if (s.ch[0].theirs || s.ch[0].used!=1) return false;
+    control(&s,4,8,opt_last,sizeof opt_last);
+    if (!s.ch[0].theirs || s.ch[0].mtu!=512 || s.ch[0].used) return false;
     for (int k=0;k<2;k++) {
         s=(session){.test=true,.role=k ? AUDIO:KEYS,.handle=1,.state=OPENING,.initiate_at=10};
         u8 inbound[]={k ? 0x11:0x19,0,80,0};
