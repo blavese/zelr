@@ -6,6 +6,7 @@
 #include "../kernel/rtl8852pci.c"
 void spin_deadline_start(spin_deadline_t *t,u32 n) {t->left=n;}
 bool spin_deadline_passed(spin_deadline_t *t) {return !--t->left;}
+void kprintf(const char *fmt,...) {(void)fmt; abort();}
 bool pci_find(u16 a,u16 b,pci_dev_t *c) {abort();}
 void *kcalloc(size_t n) {return calloc(1,n);}
 void kfree(void *p) {free(p);}

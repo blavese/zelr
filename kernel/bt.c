@@ -11,7 +11,7 @@
 
 enum phase { OFF, IDLE, RESET, MASK, SIMPLE, SCAN, READY, CONNECT, AUTH,
              CHECK, APPROVED, ENCRYPT, ONLINE, CLOSING, FAILED, NAMING, VERSION, INQUIRY_MODE,
-             ROM_QUERY, PATCH, VERIFY, COMMANDS, SECURE, KEY_SIZE };
+             ROM_QUERY, PATCH, VERIFY, COMMANDS, SECURE, KEY_SIZE, KEY_ID, FIXUP, FINISH };
 enum { PEERS=8, EVENTS=16 };
 typedef struct {
     enum phase state;
@@ -24,7 +24,8 @@ typedef struct {
     struct {
         u8 *file, *image;
         u32 size, length, sent;
-        u8 index;
+        u8 index, record, fix;
+        bool v3, last;
     } patch;
     int role;
     bool keyboard, no_display, passkey, consent, retried_page;
@@ -108,12 +109,58 @@ static bool select_patch(client *c,u8 rom) {
     memcpy(p+chosen+length-4,p+8,4);
     return true;
 }
+/* BTNIC003 opcode 1, project 20 ECO 2. Only the observed three
+   layouts are allowed. Never use a file-supplied register address. */
+static const u32 destination[]={0x8010f730,0x8010e990,0x801084e0};
+static const u32 length_v3[]={0xfb19,0x234,0xde8};
+static u32 dword(const u8 *p) { return word(p)|((u32)word(p+2)<<16); }
+static bool v3_image(const u8 *file,u32 size) {
+    if (size!=71561 || memcmp(file,"BTNIC003",8) || dword(file+16) ||
+        dword(file+20)!=3) return false;
+    unsigned at=24;
+    for (unsigned i=0;i<3;i++) {
+        const u8 *p=file+at;
+        unsigned bytes=1032+length_v3[i];
+        if (size-at<12+bytes || dword(p)!=1 || dword(p+4)!=bytes || dword(p+8))
+            return false;
+        p+=12;
+        if (dword(p)!=0x20014 || p[1023]!=i || dword(p+1024)!=length_v3[i] ||
+            dword(p+1028)) return false;
+        for (unsigned j=4;j<991;j++) if (p[j]) return false;
+        const u32 fields[]={0x8012008c,0,destination[i],0,
+                             i ? 0:0x80120564,0,i ? 0:0x211,0};
+        for (unsigned j=0;j<8;j++) if (dword(p+991+4*j)!=fields[j]) return false;
+        at+=12+bytes;
+    }
+    return at==size;
+}
+
+static void position_v3(client *c,unsigned record,unsigned fix) {
+    unsigned at=24;
+    for (unsigned i=0;i<record;i++) at+=1044+length_v3[i];
+    c->patch.image=c->patch.file+at+1044;
+    c->patch.length=length_v3[record];
+    c->patch.sent=0;
+    c->patch.record=record;
+    c->patch.fix=fix;
+    u32 reg=fix==1 ? 0x80120564:0x8012008c;
+    u32 value=fix==1 ? 0x211:destination[record];
+    if (fix==2) value+=length_v3[0]-0x211;
+    u8 args[9]={0x21};
+    memcpy(args+1,&reg,4);
+    memcpy(args+5,&value,4);
+    step(c,FIXUP,4);
+    issue(c,0xfc62,args,sizeof args);
+}
+
 static void send_patch(client *c) {
     u8 packet[253];
     unsigned left=c->patch.length-c->patch.sent;
     unsigned part=c->patch.sent/252;
     u8 seq=part ? 1+(part-1)%127 : 0;
-    if (left<252) seq|=128;
+    c->patch.last=left<252;
+    if (c->patch.v3) seq=1+part%127;
+    else if (left<252) seq|=128;
     unsigned bytes=left<252 ? left:252;
     packet[0]=c->patch.index=seq;
     memcpy(packet+1,c->patch.image+c->patch.sent,bytes);
@@ -131,16 +178,18 @@ static void begin_patch(client *c,const char *path) {
         return;
     }
     if (!vfs_stat(path,&bytes,&dir) || dir || bytes<29 || bytes>1024*1024) {
-        kprintf("Expected a trusted RTL8852BU v1 epatch up to 1 MiB\n");
+        kprintf("Expected a trusted RTL8852BU patch up to 1 MiB\n");
         return;
     }
     u8 *file=kmalloc(bytes);
-    if (!file || vfs_read(path,file,bytes)!=(int)bytes || memcmp(file,"Realtech",8)) {
+    if (!file || vfs_read(path,file,bytes)!=(int)bytes ||
+        (memcmp(file,"Realtech",8) && !v3_image(file,bytes))) {
         if (file) kfree(file);
-        kprintf("Cannot read v1 epatch. Windows DAT files are unsupported.\n");
+        kprintf("Expected RTL8852B v1 epatch or supported ECO 2 BTNIC003 DAT.\n");
         return;
     }
     c->patch.file=file; c->patch.size=bytes;
+    c->patch.v3=!memcmp(file,"BTNIC003",8);
     /* ROM-only adapters can fail inquiry before accepting their patch.
        Identify the controller afresh before any vendor command. */
     scan(c);
@@ -225,11 +274,36 @@ static void event(client *c,const u8 *e,unsigned size) {
         }
         if (p[3]) { fail(c,"Controller rejected command"); return; }
         if (c->state==ROM_QUERY && op==0xfc6d) {
+            if (c->patch.v3) {
+                if (n!=5 || p[4]!=1) { fail(c,"Requires ECO 2 Bluetooth ROM"); return; }
+                const u8 key_reg[]={0x10,0xa4,0xad,0,0xb0};
+                step(c,KEY_ID,4); issue(c,0xfc61,key_reg,sizeof key_reg);
+                return;
+            }
             if (n!=5 || !select_patch(c,p[4])) { fail(c,"No matching RTL8852B patch"); return; }
             send_patch(c);
+        } else if (c->state==KEY_ID && op==0xfc61) {
+            if (n!=6 || p[4]) { fail(c,"Bluetooth patch key ID mismatch"); return; }
+            position_v3(c,0,0);
+        } else if (c->state==FIXUP && op==0xfc62) {
+            if (n!=4) { fail(c,"Unexpected RTL register response"); return; }
+            if (c->patch.fix==2) {
+                args[0]=0x80;
+                step(c,FINISH,4); issue(c,0xfc20,args,1);
+            } else if (!c->patch.record && !c->patch.fix) position_v3(c,0,1);
+            else send_patch(c);
+        } else if (c->state==FINISH && op==0xfc20) {
+            if (n!=5 || p[4]!=0x80) { fail(c,"RTL activation unconfirmed"); return; }
+            drop_patch(c);
+            step(c,VERIFY,4); issue(c,0x1001,0,0);
         } else if (c->state==PATCH && op==0xfc20) {
             if (n!=5 || p[4]!=c->patch.index) { fail(c,"Patch acknowledgement mismatch"); return; }
-            if (!(p[4]&128)) { send_patch(c); return; }
+            if (!c->patch.last) { send_patch(c); return; }
+            if (c->patch.v3) {
+                if (c->patch.record==2) position_v3(c,0,2);
+                else position_v3(c,c->patch.record+1,0);
+                return;
+            }
             drop_patch(c);
             step(c,VERIFY,4); issue(c,0x1001,0,0);
         } else if (c->state==RESET && op==0x0c03) {
@@ -532,13 +606,35 @@ const char *bt_status(void) {
         "Connecting","Authenticating","Compare numbers with bt list","Waiting for peer",
         "Enabling encryption","Encrypted link","Disconnecting","Failed","Requesting name, use bt list","Reading radio version",
         "Requesting device names","Reading RTL ROM","Loading RTL patch","Checking RTL patch",
-        "Reading Bluetooth capabilities","Enabling Secure Connections","Checking encryption key size"};
+        "Reading Bluetooth capabilities","Enabling Secure Connections","Checking encryption key size",
+        "Checking RTL key ID","Setting RTL patch destination","Activating RTL patch"};
     if (radio.state==ONLINE) return profile_status();
     if (radio.state==APPROVED && radio.passkey) return "Keyboard passkey, use bt list";
     if (radio.state==CHECK && radio.no_display) return "Audio only, use bt list";
     return radio.state==FAILED && radio.error ? radio.error : names[radio.state];
 }
+static bool replay_patch(u8 *file,u32 bytes);
+static void inspect_patch(const char *path) {
+    u32 size;
+    bool dir;
+    if (!vfs_stat(path,&size,&dir) || dir || size!=71561) {
+        kprintf("Expected RTL8852B ECO 2 DAT\n");
+        return;
+    }
+    u8 *file=kmalloc(size);
+    if (!file) { kprintf("Out of memory\n"); return; }
+    if (vfs_read(path,file,size)!=(int)size || !v3_image(file,size)) {
+        kfree(file);
+        kprintf("Unsupported Bluetooth patch layout\n");
+        return;
+    }
+    if (replay_patch(file,size))
+        kprintf("RTL8852B ECO 2 BTNIC003, 3 records replayed in RAM. No device accessed.\n");
+    else kprintf("Bluetooth patch replay failed\n");
+}
+
 static void run_command(u32 argc,char **argv) {
+    if (argc==3 && !strcmp(argv[1],"inspect")) { inspect_patch(argv[2]); return; }
     client *c=&radio;
     service_events();
     if (slot && argc>=2) {
@@ -563,7 +659,7 @@ static void run_command(u32 argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"info")) {
         if (c->hci) kprintf("HCI %u revision %x manufacturer %x LMP subversion %x\n",
                             c->hci,c->revision,c->maker,c->subversion);
-        if (rtl_rom(c)) kprintf("RTL8852B ROM. Optional bt load-trusted PATH for v1 epatch.\n");
+        if (rtl_rom(c)) kprintf("RTL8852B ROM. Optional bt load-trusted PATH for v1 or ECO 2 DAT.\n");
         if (c->mtu) kprintf("ACL %u bytes, %u controller buffers\n",c->mtu,c->credits);
         if (slot && !c->hci) kprintf("Use bt scan to query the controller\n");
         return;
@@ -605,6 +701,68 @@ static bool trace(u16 op,const u8 *p,u8 n) {
     }
     last_len=n; last_index=n ? p[0]:0; last_op=op; return true;
 }
+/* Replay through the same event handler with a RAM-only command sink.
+   Ownership of file passes to the test client. */
+static bool replay_patch(u8 *file,u32 bytes) {
+    client c={.send=trace,.state=ROM_QUERY,.handle=0xffff};
+    c.patch.file=file; c.patch.size=bytes; c.patch.v3=true;
+    const u8 rom[]={14,5,1,0x6d,0xfc,0,1},key[]={14,6,1,0x61,0xfc,0,0,0};
+    event(&c,rom,sizeof rom);
+    if (c.state!=KEY_ID || last_op!=0xfc61) goto bad;
+    event(&c,key,sizeof key);
+    unsigned writes=0,total=0,fragments=0;
+    for (unsigned i=0;i<300;i++) {
+        if (c.state==FIXUP && last_op==0xfc62 && last_len==9 && last_index==0x21) {
+            const u8 ok[]={14,4,1,0x62,0xfc,0};
+            writes++;
+            event(&c,ok,sizeof ok);
+        } else if (c.state==PATCH && last_op==0xfc20 && last_index && last_index<128) {
+            const u8 ack[]={14,5,1,0x20,0xfc,0,last_index};
+            total+=last_len-1;
+            fragments++;
+            event(&c,ack,sizeof ack);
+        } else if (c.state==FINISH && last_op==0xfc20 && last_index==128 && last_len==1) {
+            const u8 done[]={14,5,1,0x20,0xfc,0,128};
+            event(&c,done,sizeof done);
+            if (c.state==VERIFY && !c.patch.file && last_op==0x1001 &&
+                writes==5 && total==68405 && fragments==274) return true;
+            break;
+        } else break;
+    }
+bad:
+    drop_patch(&c);
+    return false;
+}
+bool bt_dat_test(void) {
+    u8 *p=kcalloc(71561);
+    if (!p) return false;
+    memcpy(p,"BTNIC003",8); p[20]=3;
+    unsigned at=24;
+    for (unsigned i=0;i<3;i++) {
+        u32 bytes=1032+length_v3[i];
+        p[at]=1;
+        memcpy(p+at+4,&bytes,4);
+        u8 *h=p+at+12;
+        h[0]=20; h[2]=2; h[1023]=i;
+        memcpy(h+1024,length_v3+i,4);
+        const u32 fields[]={0x8012008c,0,destination[i],0,
+                             i ? 0:0x80120564,0,i ? 0:0x211,0};
+        memcpy(h+991,fields,sizeof fields);
+        at+=12+bytes;
+    }
+    if (!v3_image(p,71561) || v3_image(p,71560)) goto bad;
+    p[38]=4;
+    if (v3_image(p,71561)) goto bad;
+    p[38]=2;
+    p[36+991]^=1;
+    if (v3_image(p,71561)) goto bad;
+    p[36+991]^=1;
+    return replay_patch(p,71561);
+bad:
+    kfree(p);
+    return false;
+}
+
 bool bt_patch_test(void) {
     client c={.send=trace,.state=ROM_QUERY,.handle=0xffff};
     u8 *p=kmalloc(281);

@@ -48,6 +48,9 @@ def main():
             '-device', 'usb-storage,bus=xhci.0,drive=stick'])
         try:
             assert guest.wait_boot()
+            for command in ('wifi board', 'wifi crystal'):
+                assert 'No RTL8852BE on PCI' in guest.fresh(command)
+            assert 'Expected RTL8852B ECO 2 DAT' in guest.fresh('bt inspect /usb/raw.bin')
             for attempt in range(2):
                 output = guest.fresh('wifi listen start')
                 assert 'starting' in output, output

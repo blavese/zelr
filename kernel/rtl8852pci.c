@@ -207,7 +207,7 @@ static bool decode_trim(u8 thermal,u8 bias,trim *out) {
     return true;
 }
 static bool trim_byte(command_queue *q,u16 offset,u8 *v) {
-    if (offset<0x5db || offset>0x5e9) return false;
+    if ((offset<4 || offset>=1212) && (offset<0x5db || offset>0x5e9)) return false;
     write_reg(q,0x30,(u32)offset<<16);
     spin_deadline_t deadline;
     spin_deadline_start(&deadline,50);
@@ -222,7 +222,123 @@ static bool trim_byte(command_queue *q,u16 offset,u8 *v) {
     } while (!spin_deadline_passed(&deadline));
     return false;
 }
-void wifi_trim(void) {
+/* Follow the AX sparse OTP log. Skip security boundaries and never
+   fetch unrelated values (including the station address). Later words
+   override older ones. Values are hints, never authority to transmit. */
+typedef struct { u8 plan,xtal,antenna,paths,rfe; } board_info;
+typedef bool (*otp_reader)(command_queue *,u16,u8 *);
+static bool read_board(command_queue *q,otp_reader read,board_info *out) {
+    unsigned at=4;
+    board_info b={255,255,255,255,255};
+    while (at<1212) {
+        u8 hi,lo;
+        if (!read(q,at++,&hi)) return false;
+        if (hi==255) break;
+        if (!read(q,at++,&lo) || lo==255) return false;
+        unsigned base=((hi&15)<<7)|((lo&240)>>1);
+        for (unsigned i=0;i<4;i++) {
+            if (lo&(1u<<i)) continue;
+            if (at>1210) return false;
+            switch (base+2*i) {
+            case 0x2b8:
+                if (!read(q,at,&b.plan) || !read(q,at+1,&b.xtal)) return false;
+                break;
+            case 0x2c2:
+                if (!read(q,at+1,&b.antenna)) return false;
+                break;
+            case 0x2c8:
+                if (!read(q,at+1,&b.paths)) return false;
+                break;
+            case 0x2ca:
+                if (!read(q,at,&b.rfe)) return false;
+                break;
+            }
+            at+=2;
+        }
+    }
+    *out=b;
+    return true;
+}
+
+static bool mock_otp(command_queue *q,u16 offset,u8 *out) {
+    if (offset<4 || offset>=21 || offset==6 || offset==7) return false;
+    *out=q->regs[offset];
+    return true;
+}
+static bool board_test(void) {
+    u8 bytes[21]={0,0,0,0,0x06,0x0e,0,0,0x05,0x7e,42,32,0x05,0x8d,0,1,
+                  0x05,0x9d,7,0,0xff};
+    command_queue q={.regs=bytes};
+    board_info b;
+    if (!read_board(&q,mock_otp,&b) || b.plan!=42 || b.xtal!=32 ||
+        b.antenna!=1 || b.paths!=255 || b.rfe!=7) return false;
+    bytes[17]=0x7e;
+    if (!read_board(&q,mock_otp,&b) || b.plan!=7 || b.xtal || b.rfe!=255) return false;
+    bytes[20]=1;
+    return !read_board(&q,mock_otp,&b);
+}
+
+/* Crystal trim is volatile, never an OTP write. Only allow the two
+   oscillator capacitors. Refuse the operation while Bluetooth owns SI. */
+typedef struct { u8 cap[2]; unsigned writes,fail; } cap_model;
+static bool crystal(command_queue *q,cap_model *model,unsigned reg,bool write,u8 *v) {
+    if (reg!=4 && reg!=5) return false;
+    if (model) {
+        if (!write) *v=model->cap[reg-4];
+        else if (++model->writes==model->fail) return false;
+        else model->cap[reg-4]=*v;
+        return true;
+    }
+    if (read_reg(q,0x270)&0xd0000000u) return false;
+    u32 cmd=write ? 0x80ff0000u|((u32)*v<<8):0x81000000u;
+    write_reg(q,0x270,cmd|reg);
+    spin_deadline_t end;
+    spin_deadline_start(&end,50);
+    do {
+        u32 reply=read_reg(q,0x270);
+        if (reply&0x50000000u) return false;
+        if (!(reply>>31)) {
+            if ((reply&255)!=reg) return false;
+            if (!write) *v=reply>>8;
+            return true;
+        }
+    } while (!spin_deadline_passed(&end));
+    return false;
+}
+static bool set_cap(command_queue *q,cap_model *m,unsigned reg,u8 cap) {
+    u8 check;
+    return crystal(q,m,reg,true,&cap) && crystal(q,m,reg,false,&check) && check==cap;
+}
+static const char *clock_trim(command_queue *q,cap_model *m,board_info b) {
+    if (b.rfe==255 || !b.xtal || b.xtal>127 || (read_reg(q,4)&0x30300)!=0x30000 ||
+        (read_reg(q,0)&0x3c100)!=0x100 || (read_reg(q,FW)&255) ||
+        (read_reg(q,INIT)&0x2808) || (read_reg(q,BUSY)&0x7f0f03))
+        return "requires factory trim and idle MAC before baseband release";
+    u8 xo,xi;
+    if (!crystal(q,m,5,false,&xo) || !crystal(q,m,4,false,&xi) || xo>127 || xi>127)
+        return "crystal bus busy or unavailable";
+    if (xo==b.xtal && xi==b.xtal) return "factory crystal trim already set";
+    if (set_cap(q,m,5,b.xtal) && set_cap(q,m,4,b.xtal)) return "factory crystal trim verified";
+    bool restored=set_cap(q,m,4,xi);
+    return set_cap(q,m,5,xo) && restored ? "trim failed, restored":"trim failed, power cycle required";
+}
+static bool crystal_test(void) {
+    u32 regs[0x1020/4]={0};
+    command_queue q={.regs=(volatile u8 *)regs};
+    board_info b={.rfe=1,.xtal=37};
+    cap_model m={.cap={20,21},.fail=2};
+    clock_trim(&q,&m,b);
+    if (m.writes) return false;
+    regs[0]=0x100; regs[1]=0x30000;
+    clock_trim(&q,&m,b);
+    if (m.writes!=4 || m.cap[0]!=20 || m.cap[1]!=21) return false;
+    clock_trim(&q,&m,b);
+    b.xtal=255;
+    clock_trim(&q,&m,b);
+    return m.writes==6 && m.cap[0]==37 && m.cap[1]==37;
+}
+
+static void factory(bool board,bool apply) {
     pci_dev_t d;
     if (!pci_find(0x10ec,0xb852,&d)) { kprintf("No RTL8852BE on PCI\n"); return; }
     u8 b=d.bus,s=d.slot,f=d.func;
@@ -252,7 +368,9 @@ void wifi_trim(void) {
     write_half(&q,0,iso|0xc000);
     write_half(&q,0,(iso|0xc000)&~0x100);
     bool ok=(*(volatile u16 *)q.regs&0xc100)==0xc000;
-    for (unsigned i=0;ok && i<5;i++) ok=trim_byte(&q,offsets[i],&values[i]);
+    board_info info;
+    if (board) ok=ok && read_board(&q,trim_byte,&info);
+    else for (unsigned i=0;ok && i<5;i++) ok=trim_byte(&q,offsets[i],&values[i]);
     write_half(&q,0,iso|0xc000);
     write_half(&q,0,iso|0x4000);
     spin_delay_ms(1);
@@ -260,6 +378,23 @@ void wifi_trim(void) {
     q.regs[0xcc]=gate;
     if (!ok || *(volatile u16 *)q.regs!=iso || q.regs[0xcc]!=gate) {
         kprintf("Trim read or power restoration failed\n"); return;
+    }
+    if (board) {
+        kprintf("RTL8852BE cut %u, PCI subsystem %x\n",cut,pci_read32(b,s,f,0x2c));
+        kprintf("Factory bytes (ff means absent) RFE %x XTAL %x paths %x plan %x\n",
+                info.rfe,info.xtal,info.paths,info.plan);
+        const char *antenna=info.rfe==255 ? "unknown":
+            (!info.rfe || (info.rfe&1)) ? "shared":"dedicated";
+        kprintf("RFE Bluetooth antenna %s, coexistence byte %x. TX disabled.\n",
+                antenna,info.antenna);
+        if (apply) {
+            if (pci_read16(b,s,f,4)!=cmd || pci_read32(b,s,f,0x18)!=bar ||
+                pci_read32(b,s,f,0)!=0xb85210ec || claimed) {
+                kprintf("Device ownership changed\n"); return;
+            }
+            kprintf("RTL8852BE  %s\n",clock_trim(&q,0,info));
+        }
+        return;
     }
     kprintf("Factory power calibration marker %s\n",values[0]==0xaa ? "present":"absent");
     for (unsigned i=0;i<2;i++) {
@@ -270,7 +405,17 @@ void wifi_trim(void) {
     }
 }
 
+static unsigned reading;
+static void factory_request(bool board,bool apply) {
+    if (__sync_lock_test_and_set(&reading,1)) { kprintf("Factory read busy\n"); return; }
+    factory(board,apply);
+    __sync_lock_release(&reading);
+}
+void wifi_trim(void) { factory_request(false,false); }
+void wifi_board(bool apply) { factory_request(true,apply); }
+
 bool wifi_queue_test(void) {
+    if (!board_test() || !crystal_test()) return false;
     trim t;
     if (decode_trim(255,0,&t) || decode_trim(0,255,&t) ||
         !decode_trim(7,0x32,&t) || t.thermal!=11 || t.bias_2g!=2 || t.bias_5g!=3) return false;

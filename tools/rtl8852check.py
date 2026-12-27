@@ -45,7 +45,13 @@ def main(exe):
             assert r.returncode == (0 if valid else 1), r
             assert r.stdout.count(b'offset ') == (8 if valid else 0), r
 
-        run(buf, True)
+            return r.stdout
+
+        assert b'wake-on-wireless' not in run(buf, True)
+        marked = buf.copy()
+        for at in (starts[3]+144, starts[4]+144, starts[5]+144+2064):
+            marked[at:at+12] = b'WoWLAN_RAM.c'
+        assert run(marked, True).count(b'wake-on-wireless') == 2
         for end in (63, 87, 127, 256, len(buf)-1):
             run(buf[:end])
         for offset in [0, 60, 64, 68, 88, 104, 108] + fields + starts + [

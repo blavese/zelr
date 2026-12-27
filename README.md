@@ -602,11 +602,21 @@ before its first scan. Zelr resets the controller and checks its identity
 before issuing a vendor command. This sends executable
 firmware to the controller. The checks establish format and revision
 compatibility only. They do not authenticate the file. No firmware is
-included or loaded automatically. Windows BTNIC003 data and v2 patches
-are unsupported. For a supported Realtech v1 project 20 image the driver
+included or loaded automatically. For a supported Realtech v1 project 20
+image the driver
 queries the ROM, selects one matching patch, checks each acknowledgement
 and reads the version again before restarting discovery. Hardware testing
 is pending. See [Realtek USB Bluetooth](https://codebrowser.dev/linux/linux/drivers/bluetooth/btrtl.c.html).
+
+The experimental v3.1 path accepts a specific three-record, 71,561-byte
+`rtl8852b_mp_chip_new.dat` layout (BTNIC003, project 20, ECO 2).
+With a trusted local copy named BT.DAT on a USB drive, `bt inspect /usb/bt.dat`
+checks the layout and replays 274 fragments in RAM. This works without
+a controller. `bt load-trusted /usb/bt.dat` requests a real download.
+It requires a matching USB ROM revision and controller key ID. Register
+destinations are fixed in the driver. On an acknowledgement failure, power
+off before retrying. Other DAT layouts, v2 and LE-only devices remain
+unsupported. See the [v3 command reference](https://github.com/Marcoapu/rtl8852be-dcut-bluetooth-fix/blob/main/patches/btrtl-fw-v3.patch).
 
 **RTL8852BE (experimental).** Zelr checks PCI power, BAR2 and chip
 version. If PCI memory decoding is off and bus mastering is disabled,
@@ -686,6 +696,17 @@ sequence can leave the chip partially powered. Power off before retrying.
   engine with channels stopped. It leaves PCI memory decoding on
   for a subsequent trusted load and keeps bus mastering off. A failure
   may require a power cycle. This partition is for firmware commands only.
+- `wifi board` reads factory settings from the awake, idle card before
+  firmware transfer. It decodes the sparse calibration log, skips the MAC
+  address and shows the RF front end, crystal trim, channel plan, antenna
+  arrangement and path settings. Missing fields appear as ff. The antenna
+  arrangement is inferred from the RF front end.
+- `wifi crystal` explicitly applies the factory oscillator trim to both
+  volatile capacitor settings before baseband release. It checks readback
+  and attempts to restore both values on failure. Power off if restoration
+  fails. This never programs factory memory or enables transmission.
+  See [OTP layout](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/rtw8852b_common.h.html)
+  and [crystal calibration](https://codebrowser.dev/linux/linux/drivers/net/wireless/realtek/rtw89/phy.c.html).
 - `wifi trims` temporarily powers the factory trim read path on a supported
   idle device. It requests the power marker, thermal trim and PA bias for
   each path and restores the previous power settings. It does not program
@@ -756,6 +777,11 @@ The optional host checker uses the same parser. Build it with
 `zig cc -O2 tools/rtl8852inspect.c -o build/rtl8852inspect.exe` and pass
 the path to the local driver as its sole argument. To test with synthetic
 data run `python tools/rtl8852check.py build/rtl8852inspect.exe`.
+Module hints come from diagnostic labels in the section payloads. In
+the observed 601 package, each cut has one image with scan offload and
+Bluetooth coexistence labels, and a separate one with wake-on-wireless
+labels. This evidence does not establish image roles. The tool never
+extracts or runs these images.
 
 **Device Manager.** Open Settings > System or run `settings devices` to
 see hardware, driver status, and unsupported formats. Performance and

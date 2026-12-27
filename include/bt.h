@@ -11,3 +11,5 @@ bool bt_test(void);
 
 bool bt_busy(void);
 bool bt_patch_test(void);
+
+bool bt_dat_test(void);

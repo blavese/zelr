@@ -51,6 +51,7 @@ bool wifi_queue_test(void);
 void wifi_load_trusted(const char *path);
 const char *wifi_submit(const u8 *image,u32 size,unsigned cut);
 void wifi_trim(void);
+void wifi_board(bool apply);
 enum wifi_action { WIFI_START, WIFI_STATION, WIFI_PREPARE, WIFI_BASEBAND, WIFI_MATCH, WIFI_TUNE, WIFI_CALIBRATE };
 void wifi_radio(enum wifi_action action);
 bool wifi_radio_test(void);
