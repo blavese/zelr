@@ -427,33 +427,65 @@ static void h264_intra_chroma(h264_dec *d, int mode) {
 
 static inline int h264_tap(int a, int b, int c, int dd, int e, int f) { return a - 5 * b + 20 * c + 20 * dd - 5 * e + f; }
 
+/* Integer motion is common in stationary backgrounds. Read exactly the
+   requested width even for a block at the end of the last scanline. */
+static inline void h264_copy_plane(u8 *dst, int ds, const u8 *src, int ss, int w, int h) {
+    for (int j = 0; j < h; j++) {
+        u8 *out = dst + j * ds;
+        const u8 *in = src + j * ss;
+        if (w == 16) __builtin_memcpy(out, in, 16);
+        else if (w == 8) __builtin_memcpy(out, in, 8);
+        else if (w == 4) __builtin_memcpy(out, in, 4);
+        else if (w == 2) __builtin_memcpy(out, in, 2);
+        else for (int i = 0; i < w; i++) out[i] = in[i];
+    }
+}
+
 /* A w x h block of luma from ref at integer (x, y) plus the fraction
    (fx, fy) in quarters, into dst (stride 16). */
 static void h264_mc_luma(const u8 *src, int W, int H, int x, int y, int fx, int fy, int w, int h, u8 *dst) {
-    u8 win[21 * 21];
-    int ws = w + 5;
-    for (int j = 0; j < h + 5; j++) {
-        int yy = h264_clip3(0, H - 1, y - 2 + j);
-        const u8 *row = src + yy * W;
-        for (int i = 0; i < ws; i++) win[j * ws + i] = row[h264_clip3(0, W - 1, x - 2 + i)];
+    if (!fx && !fy && x >= 0 && y >= 0 && x <= W - w && y <= H - h) {
+        h264_copy_plane(dst, 16, src + y * W + x, W, w, h);
+        return;
     }
-#define G(i, j) ((int)win[((j) + 2) * ws + (i) + 2])
+    /* Read interior samples directly. Only a filter crossing a picture
+       edge needs the temporary window with replicated border pixels. */
+    u8 win[21 * 21];
+    int ws = w + 5, stride = W;
+    const u8 *origin;
+    if (x >= 2 && y >= 2 && x <= W - w - 3 && y <= H - h - 3) {
+        origin = src + y * W + x;
+    } else {
+        for (int j = 0; j < h + 5; j++) {
+            int yy = h264_clip3(0, H - 1, y - 2 + j);
+            const u8 *row = src + yy * W;
+            for (int i = 0; i < ws; i++) win[j * ws + i] = row[h264_clip3(0, W - 1, x - 2 + i)];
+        }
+        origin = win + 2 * ws + 2;
+        stride = ws;
+    }
+#define G(i, j) ((int)origin[(j) * stride + (i)])
     if (!fx && !fy) {
         for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) dst[j * 16 + i] = (u8)G(i, j);
         return;
     }
-    /* Half samples: b1 across, h1 down, j1 both, unrounded. */
+    /* Only the diagonal half sample needs all six rows of horizontal
+       filtering. A purely vertical motion needs none of them. */
     int b1[21 * 21], h1[21 * 21];
-    /* Across: every column of the block, on the rows j's taps reach and the
-       one below the block (s). Down: the rows of the block, and the column
-       right of it too (m). Nothing reaches further, and the window ends
-       there. */
-    for (int j = -2; j < h + 3; j++)
-        for (int i = 0; i < w; i++)
-            b1[(j + 2) * ws + i] = h264_tap(G(i - 2, j), G(i - 1, j), G(i, j), G(i + 1, j), G(i + 2, j), G(i + 3, j));
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i <= w; i++)
-            h1[j * ws + i] = h264_tap(G(i, j - 2), G(i, j - 1), G(i, j), G(i, j + 1), G(i, j + 2), G(i, j + 3));
+    int diagonal = fx && fy && (fx == 2 || fy == 2);
+    if (fx) {
+        int first = diagonal ? -2 : fy == 3;
+        int end = diagonal ? h + 3 : h + first;
+        for (int j = first; j < end; j++)
+            for (int i = 0; i < w; i++)
+                b1[(j + 2) * ws + i] = h264_tap(G(i - 2, j), G(i - 1, j), G(i, j), G(i + 1, j), G(i + 2, j), G(i + 3, j));
+    }
+    if (fy && fx != 2) {
+        int first = fx == 3;
+        for (int j = 0; j < h; j++)
+            for (int i = first; i < w + first; i++)
+                h1[j * ws + i] = h264_tap(G(i, j - 2), G(i, j - 1), G(i, j), G(i, j + 1), G(i, j + 2), G(i, j + 3));
+    }
 #define B1(i, j) b1[((j) + 2) * ws + (i)]
 #define BH(i, j) h264_clip1((B1(i, j) + 16) >> 5)
 #define HV(i, j) h264_clip1((h1[(j) * ws + (i)] + 16) >> 5)
@@ -489,6 +521,21 @@ static void h264_mc_luma(const u8 *src, int W, int H, int x, int y, int fx, int 
 }
 
 static void h264_mc_chroma(const u8 *src, int W, int H, int x, int y, int fx, int fy, int w, int h, u8 *dst) {
+    if (x >= 0 && y >= 0 && x <= W - w && y <= H - h) {
+        if (!fx && !fy) {
+            h264_copy_plane(dst, 8, src + y * W + x, W, w, h);
+            return;
+        }
+        if (x < W - w && y < H - h) {
+            int a = (8 - fx) * (8 - fy), b = fx * (8 - fy), c = (8 - fx) * fy, d = fx * fy;
+            for (int j = 0; j < h; j++) {
+                const u8 *row = src + (y + j) * W + x;
+                for (int i = 0; i < w; i++)
+                    dst[j * 8 + i] = (u8)((a * row[i] + b * row[i+1] + c * row[i+W] + d * row[i+W+1] + 32) >> 6);
+            }
+            return;
+        }
+    }
     for (int j = 0; j < h; j++) {
         int y0 = h264_clip3(0, H - 1, y + j), y1 = h264_clip3(0, H - 1, y + j + 1);
         for (int i = 0; i < w; i++) {
@@ -507,6 +554,24 @@ static void h264_inter_block(h264_dec *d, int bx, int by, int w, int h, int pred
     int px = d->m.x * 16 + bx, py = d->m.y * 16 + by;
     static u8 pl[2][256], pc[2][2][64];
     int refs[2] = { ref0, ref1 };
+    /* With one unweighted reference and integer positions in all three
+       planes, the prediction already is the output. Avoid staging it twice. */
+    if ((predflags == 1 || predflags == 2) &&
+        ((d->sl.type == H264_P && !d->pp->weighted_pred) ||
+         (d->sl.type == H264_B && d->pp->weighted_bipred != 1))) {
+        int l = predflags == 2;
+        const short *mv = l ? mv1 : mv0;
+        h264_pic *r = d->sl.list[l][refs[l]];
+        int x = px + (mv[0] >> 2), y = py + (mv[1] >> 2);
+        if (r && r != d->cur && !((mv[0] | mv[1]) & 7) &&
+            x >= 0 && y >= 0 && x <= W - w && y <= H - h) {
+            int from = y / 2 * CW + x / 2, to = py / 2 * CW + px / 2;
+            h264_copy_plane(d->cur->y + py * W + px, W, r->y + y * W + x, W, w, h);
+            h264_copy_plane(d->cur->cb + to, CW, r->cb + from, CW, w / 2, h / 2);
+            h264_copy_plane(d->cur->cr + to, CW, r->cr + from, CW, w / 2, h / 2);
+            return;
+        }
+    }
     const short *mvs[2] = { mv0, mv1 };
     for (int l = 0; l < 2; l++) {
         if (!(predflags & (1 << l))) continue;

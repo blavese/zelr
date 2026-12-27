@@ -2618,6 +2618,12 @@ int main(void) {
                " performance.getEntriesByName('a').length, performance.getEntriesByType('measure')[0].name,"
                " performance.getEntries().length].join(' ');</script>"),
         "number true true 1 m 3");
+    oks("a measure with the same name cannot shadow a mark or replace a cleared mark",
+        titled("<script>performance.mark('a',{startTime:3}); performance.measure('a',{start:9,end:10});"
+               "var m = performance.measure('span','a'), r = 'none'; performance.clearMarks();"
+               "try { performance.measure('again','a'); } catch(e) { r=e.name; }"
+               "document.title=[m.startTime, r, performance.getEntriesByName('a').length].join(' ')</script>"),
+        "3 SyntaxError 1");
     /* The handler properties (jsprelude.h) are there before a page sets one;
        an element's comes from its attribute; one set still fires. React asks
        'oninput' in document, and without it fell back on attachEvent, which
@@ -4288,6 +4294,40 @@ int main(void) {
                    ".then(function(ab){ out.push(new Uint8Array(ab).length); document.title = out.join(' '); });"
                    "</script></body>"),
             "5 text/plain 3 x/y true a.txt 5 3 true true h\xc3\xa9!! 3");
+        {
+            char msg[128];
+            load("<body><p id=x></p><script>"
+                 "var r = new FileReader(), out = [r instanceof EventTarget, r.readyState === FileReader.EMPTY, r.error];"
+                 "r.onloadstart = function(e){out.push('start', e.total, e.loaded, this.readyState === this.LOADING)};"
+                 "r.addEventListener('progress', function(e){out.push(e instanceof ProgressEvent, e.target===r, e.loaded)});"
+                 "r.onload = function(){out.push(this.result, this.readyState===FileReader.DONE)};"
+                 "r.onloadend = function(){out.push('end'); document.getElementById('x').textContent=out.join(':')};"
+                 "try { r.readAsText('not a file') } catch(e) { out.push(e.name) }"
+                 "r.readAsText(new File([new Uint8Array([239,187,191,65,255])], 'a'), 'latin1');"
+                 "try { r.readAsText(new Blob([])) } catch(e) { out.push(e.name) }"
+                 "out.push(r.result===null,r.readyState===1);</script>");
+            run_scripts(&page, msg, (int)sizeof(msg), 0);
+            pump_until(1, 1000);
+            oks("FileReader delivers typed progress, a decoded file and loadend in order",
+                content_of(dom_by_id(&page, "x")),
+                "true:true::TypeError:InvalidStateError:true:true:start:5:0:true:true:true:5:A\xef\xbf\xbd:true:end");
+
+            load("<body><p id=x></p><script>"
+                 "var r = new FileReader(), out = [], b = new Blob([new Uint8Array([0,255,128])],{type:'X/Y'});"
+                 "r.onabort=function(){out.push('abort',r.readyState,r.result===null)};"
+                 "r.onloadend=function(){out.push('end');document.getElementById('x').textContent=out.join(':')};"
+                 "r.readAsText(b);r.abort();"
+                 "r.onloadstart=function(){r.onloadstart=null; r.abort(); r.readAsDataURL(b)};"
+                 "r.onload=function(){out.push(r.result); r.onload=function(){"
+                 " out.push(r.result.length,r.result.charCodeAt(1));"
+                 " r.onload=function(){out.push(new Uint8Array(r.result)[2])}; r.readAsArrayBuffer(b)"
+                 "};r.readAsBinaryString(b)};r.readAsText(b);</script>");
+            run_scripts(&page, msg, (int)sizeof(msg), 0);
+            pump_until(4, 1000);
+            oks("aborting and restarting a read never publishes stale data or a duplicate loadend",
+                content_of(dom_by_id(&page, "x")),
+                "abort:2:true:end:abort:2:true:end:data:x/y;base64,AP+A:3:255:128:end");
+        }
         jsdom_request_with(fake_request);
         asked[0] = 0;
         load("<body><p id=x>none</p><p id=y>none</p><script>"

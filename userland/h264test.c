@@ -81,7 +81,48 @@ static int run(const u8 *data, int len, const unsigned *sums, int nsums, int *wr
     return shown;
 }
 
+/* Compare all subpixel positions on a border with the same samples
+   inside an explicitly edge-extended reference. Include rectangular
+   partitions and a sentinel in the unused part of every output row. */
+static int check_prediction(int chroma) {
+    u8 picture[32*32], padded[48*48], edge[256], inside[256];
+    unsigned seed = 7129;
+    for (int i = 0; i < 32*32; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        picture[i] = seed >> 24;
+    }
+    for (int y = 0; y < 48; y++)
+        for (int x = 0; x < 48; x++)
+            padded[y*48+x] = picture[h264_clip3(0,31,y-8)*32+h264_clip3(0,31,x-8)];
+    int steps = chroma ? 8 : 4;
+    for (int w = chroma ? 2 : 4; w <= (chroma ? 8 : 16); w *= 2)
+        for (int h = chroma ? 2 : 4; h <= (chroma ? 8 : 16); h *= 2)
+            for (int pos = 0; pos < 4; pos++)
+                for (int f = 0; f < steps*steps; f++) {
+                    int x = (pos & 1) ? 32-w : -1;
+                    int y = (pos & 2) ? 33-h : 0;
+                    int fx = f % steps, fy = f / steps;
+                    memset(edge, 0x59, sizeof(edge));
+                    memset(inside, 0x59, sizeof(inside));
+                    if (chroma) {
+                        h264_mc_chroma(picture,32,32,x,y,fx,fy,w,h,edge);
+                        h264_mc_chroma(padded,48,48,x+8,y+8,fx,fy,w,h,inside);
+                    } else {
+                        h264_mc_luma(picture,32,32,x,y,fx,fy,w,h,edge);
+                        h264_mc_luma(padded,48,48,x+8,y+8,fx,fy,w,h,inside);
+                    }
+                    for (int i = 0; i < 256; i++) {
+                        int stride = chroma ? 8 : 16;
+                        if (edge[i] != inside[i]) return 0;
+                        if ((i%stride >= w || i/stride >= h) && edge[i] != 0x59) return 0;
+                    }
+                }
+    return 1;
+}
+
 int main(void) {
+    ok("all quarter-pixel luma positions match the edge-extended picture", check_prediction(0));
+    ok("all eighth-pixel chroma positions match the edge-extended picture", check_prediction(1));
     puts("h264\n");
     for (int k = 0; k < (int)(sizeof(H264_CASES) / sizeof(H264_CASES[0])); k++) {
         const h264_case *c = &H264_CASES[k];

@@ -2668,12 +2668,23 @@ static int script_ask_poll(int id, const char **text) {
         !jd_media[slot].paused && !jd_media[slot].seeking) {
         int now=ticks();
         if (!a->bundle_since) a->bundle_since=now;
-        if (now-a->bundle_since<250) {
+        int elapsed = now-a->bundle_since;
+        if (elapsed < 600) {
+            /* A second fragment was sometimes on its way when the
+               grace period expired. Parsing a large bundle then held
+               up delivery until after the audio queue ran dry. Give
+               only an in-flight media fetch extra time to finish. */
+            int media_pending = 0;
+            for (int i = 0; i < ASK_SLOTS; i++)
+                if (asks+i != a && asks[i].used &&
+                    w_starts_fold(asks[i].job.u.path, "/videoplayback")) media_pending = 1;
             double ranges[64], at=jd_media[slot].m.position;
             int count=jd_media_buffered(slot,ranges,32);
-            for (int i=0;i<count;i++)
-                if (ranges[i*2]<=at+0.05 && ranges[i*2+1]>at &&
-                    ranges[i*2+1]-at<30) return 0;
+            for (int i=0;i<count;i++) {
+                double ahead = ranges[i*2+1]-at;
+                if (ranges[i*2]>at+0.05 || ahead<=0) continue;
+                if ((elapsed<250 && ahead<30) || (media_pending && ahead<16)) return 0;
+            }
         }
     }
     scripts_outside++;
@@ -6754,15 +6765,62 @@ static double watch_replay_target(void) {
     return -1;
 }
 
-static int watch_replay(void) {
-    double start = watch_replay_target();
+static int watch_resume(double start) {
     if (start < 0) return 0;
     jdmedia *d = &jd_media[player];
     jval at = js_num(start);
     nat_media_set_time(&jd_J, js_from_obj(d->el), &at, 1);
     if (d->paused) jd_player_command(player, JM_TOGGLE);
+    /* The data is already here. Resolve the seek and restart the audio
+       clock before yielding to page timers, just as the main bar does. */
+    if (d->seeking) jd_media_judge(player);
     watch_notice = 0;
     return 1;
+}
+
+static int watch_replay(void) { return watch_resume(watch_replay_target()); }
+
+/* A long video can compress a minute of available media to a few pixels
+   on the main bar. Expand one continuous range here. Never map clicks
+   across a gap, or to the exclusive end of the buffered interval. */
+typedef struct { double start, end; int x, y, width; } watch_range;
+
+static int watch_available(watch_range *area, int x, int y, int w, int h) {
+    if (w < 390 || h < 222 || !watch_picture()) return 0;
+    double ranges[64];
+    int count = jd_media_buffered(player, ranges, 32);
+    double longest = 0;
+    for (int i = count-1; i >= 0; i--) {
+        double a = ranges[2*i], b = ranges[2*i+1];
+        if (!(a >= 0 && b < 3600000 && b-a > longest)) continue;
+        longest = b-a;
+        area->start = a;
+        area->end = b;
+    }
+    if (longest < 2) return 0;
+    area->width = w < 610 ? w-68 : 542;
+    area->x = x+(w-area->width)/2;
+    area->y = y+h/2+84;
+    return 1;
+}
+
+/* At most HHH:MM:SS, for positions below a thousand hours. */
+static int player_time(char *out, int sec) {
+    int n = 0;
+    if (sec >= 3600) {
+        number_into(out, sec / 3600);
+        n = strlen(out);
+        out[n++] = ':';
+        sec %= 3600;
+        if (sec < 600) out[n++] = '0';
+    }
+    number_into(out+n, sec / 60);
+    n += strlen(out+n);
+    out[n++] = ':';
+    out[n++] = '0' + sec % 60 / 10;
+    out[n++] = '0' + sec % 10;
+    out[n] = 0;
+    return n;
 }
 
 static void watch_message(surface *s,int x,int y,int w,int h) {
@@ -6782,6 +6840,18 @@ static void watch_message(surface *s,int x,int y,int w,int h) {
     for (int i = 0; i < 2 + replay; i++) {
         rect(s,left+118*i,row,106,30,i ? 0x343947 : 0x435cbf);
         face_centred(s,left+118*i,row,106,30,label[i],0xffffff,UI_FACE_BODY);
+    }
+    watch_range area;
+    if (watch_available(&area,x,y,w,h)) {
+        char from[16], to[16];
+        player_time(from, (int)area.start);
+        player_time(to, (int)area.end);
+        face_centred(s,area.x-22,area.y-27,78,22,from,0xbcc8e0,UI_FACE_BODY);
+        face_centred(s,area.x+area.width-56,area.y-27,78,22,to,0xbcc8e0,UI_FACE_BODY);
+        face_centred(s,area.x,area.y-27,area.width,22,"Click to replay buffered video",0xe1e7f9,UI_FACE_BODY);
+        rect(s,area.x,area.y-3,area.width,6,0x748fee);
+        rect(s,area.x,area.y-5,3,10,0xd6e0ff);
+        rect(s,area.x+area.width-3,area.y-5,3,10,0xd6e0ff);
     }
 }
 
@@ -8350,18 +8420,7 @@ static int player_bar(surface *s, ui_input *in, const ui_theme *t, int w, int h)
             info[n++] = ' ';
             if (i) info[n++] = '/';
             info[n++] = ' ';
-            if (sec >= 3600) {
-                number_into(value, sec / 3600);
-                for (char *p = value; *p; p++) info[n++] = *p;
-                info[n++] = ':';
-                sec %= 3600;
-                if (sec < 600) info[n++] = '0';
-            }
-            number_into(value, sec / 60);
-            for (char *p = value; *p; p++) info[n++] = *p;
-            info[n++] = ':';
-            info[n++] = '0' + sec % 60 / 10;
-            info[n++] = '0' + sec % 10;
+            n += player_time(info+n, sec);
         }
         info[n] = 0;
         if (show_info) ui_label(s, t, x + 4, y + (UI_ROW - face_h(UI_FACE_BODY)) / 2,
@@ -9275,7 +9334,16 @@ int main(int argc, char **argv) {
                 int row=view_y+view_h/2+(view_h>=128 ? 16 : 4);
                 int replay = wide >= 370 && watch_replay_target() >= 0;
                 int left = mid - (replay ? 171 : 112);
-                if (wide<250 || view_h<84 || ui_hit(&in,left,row,106,30)) {
+                watch_range area;
+                if (watch_available(&area,view_x,view_y,wide,view_h) &&
+                    ui_hit(&in,area.x,area.y-12,area.width,24)) {
+                    double f = (in.mx-area.x) / (double)area.width;
+                    double at = area.start + f*(area.end-area.start);
+                    /* A stopped player needs a full second to resume.
+                       Leave a small margin for track timestamp rounding. */
+                    if (at > area.end-1.05) at = area.end-1.05;
+                    if (watch_resume(at)) dirty=1;
+                } else if (wide<250 || view_h<84 || ui_hit(&in,left,row,106,30)) {
                     theater=0;
                     dirty=1;
                 } else if (ui_hit(&in,left+118,row,106,30) && visit_history(0)) {

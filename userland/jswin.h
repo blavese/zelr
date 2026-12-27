@@ -863,6 +863,8 @@ static jobj *jd_perf_entry(jctx *J, jstr *name, const char *type, double start, 
 static double jd_perf_find(const jstr *name) {
     for (u32 i = jd_perf_entries ? jd_perf_entries->len : 0; i > 0; i--) {
         jval e = jd_perf_entries->items[i - 1];
+        jval type = jd_pe(e.obj, PE_TYPE);
+        if (type.t != JS_STR || !js_str_is(type.str, "mark")) continue;
         jval nm = jd_pe(e.obj, PE_NAME);
         if (nm.t == JS_STR && js_str_eq(nm.str, name)) return js_to_num(&jd_J, jd_pe(e.obj, PE_START));
     }
@@ -953,6 +955,7 @@ static jval jd_perf_clear(jctx *J, jval *a, int n, const char *type) {
         int gone = ty.t == JS_STR && js_str_is(ty.str, type) && (!name || (nm.t == JS_STR && js_str_eq(nm.str, name)));
         if (!gone) jd_perf_entries->items[w++] = jd_perf_entries->items[i];
     }
+    for (u32 i = w; i < jd_perf_entries->len; i++) jd_perf_entries->items[i] = js_undef();
     jd_perf_entries->len = w;
     return js_undef();
 }
@@ -1795,23 +1798,194 @@ static jval nat_blob_slice(jctx *J, jval t, jval *a, int n) {
     return o ? js_from_obj(o) : js_null();
 }
 
+static jval jd_blob_decode(jctx *J, jstr *b, int kind) {
+    jcodec c = {0};
+    c.kind = (u8)kind;
+    return tx_decode(J, &c, (const u8 *)b->s, b->len, 0);
+}
+
+static jval jd_blob_buffer(jctx *J, jstr *b) {
+    jobj *buf = ta_new_buffer(J, J->p_buffer, b->len);
+    if (!buf) return js_undef();
+    if (b->len) memcpy(ta_bytes(buf), b->s, b->len);
+    return js_from_obj(buf);
+}
+
 static jval nat_blob_text(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     jstr *b, *ty;
     if (!jd_blob_parts(t, &b, &ty)) return jd_illegal(J);
-    return jd_promise_from(J, js_from_str(b));
+    return jd_promise_from(J, jd_blob_decode(J, b, TX_UTF8));
 }
 
 static jval nat_blob_buffer(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     jstr *b, *ty;
     if (!jd_blob_parts(t, &b, &ty)) return jd_illegal(J);
-    jobj *buf = ta_new_buffer(J, J->p_buffer, b->len);
-    if (buf) {
-        u8 *d = ta_bytes(buf);
-        for (u32 i = 0; i < b->len; i++) d[i] = (u8)b->s[i];
+    return jd_promise_from(J, jd_blob_buffer(J, b));
+}
+
+/* FileReader sees only bytes already owned by a Blob or File. Keep one
+   pending task per read. A listener can abort and start another read on
+   the same object, even from loadstart or progress. */
+enum { FR_STATE, FR_RESULT, FR_ERROR, FR_TASK, FR_COUNT };
+static jstr *jd_fr[FR_COUNT];
+
+static jval nat_reader_ctor(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    if (J->new_target.t == JS_UNDEF || !js_is_obj(t))
+        return js_throw(J, JS_ERR_TYPE, "FileReader is made with new", J->error_line);
+    jd_keep(t.obj, jd_fr[FR_STATE], js_num(0));
+    for (int i = FR_RESULT; i < FR_COUNT; i++) jd_keep(t.obj, jd_fr[i], js_null());
+    return js_undef();
+}
+
+static jval nat_reader_get(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    int k = (int)J->callee->data.num;
+    jval v = js_is_obj(t) ? jd_kept(t.obj, jd_fr[k]) : js_undef();
+    return v.t == JS_UNDEF ? jd_illegal(J) : v;
+}
+
+static void jd_reader_event(jobj *o, const char *name, u32 count, u32 total) {
+    jobj *ev = jd_new_event(jd_evkind("ProgressEvent"), name, 0, 0);
+    if (!ev) return;
+    js_set(&jd_J, ev, "lengthComputable", js_bool(1));
+    js_set(&jd_J, ev, "loaded", js_num(count));
+    js_set(&jd_J, ev, "total", js_num(total));
+    jd_dispatch_to(ev, js_from_obj(o), js_from_obj(o));
+}
+
+enum { FR_BUFFER, FR_TEXT, FR_BINARY, FR_URL };
+static jval jd_reader_result(jctx *J, jstr *b, jstr *type, int format, int encoding) {
+    if (format == FR_BUFFER) return jd_blob_buffer(J, b);
+    if (format == FR_TEXT) {
+        const u8 *p = (const u8 *)b->s;
+        if (b->len >= 3 && p[0] == 0xef && p[1] == 0xbb && p[2] == 0xbf) encoding = TX_UTF8;
+        if (b->len >= 2 && p[0] == 0xff && p[1] == 0xfe) encoding = TX_UTF16LE;
+        return jd_blob_decode(J, b, encoding);
     }
-    return jd_promise_from(J, js_from_obj(buf));
+    const char *mime = type && type->len ? type->s : "application/octet-stream";
+    u32 m = (u32)w_len(mime);
+    u64 cap = format == FR_BINARY ? 2ULL*b->len : 13ULL + m + (b->len+2ULL)/3*4;
+    if (cap > 0x7fffffff) { js_out_of_memory(J); return js_undef(); }
+    char *out = (char *)malloc(cap + 1);
+    if (!out) { js_out_of_memory(J); return js_undef(); }
+    u32 w = 0;
+    if (format == FR_BINARY) {
+        for (u32 i = 0; i < b->len; i++) w += js_utf8((u8)b->s[i], out+w);
+    } else {
+        memcpy(out, "data:", 5);
+        memcpy(out + 5, mime, m);
+        memcpy(out + 5 + m, ";base64,", 8);
+        w = 13 + m;
+        w += tx_base64(out+w, (const u8 *)b->s, b->len);
+    }
+    jstr *r = js_str_n(J, out, w);
+    free(out);
+    return r ? js_from_str(r) : js_undef();
+}
+
+static int jd_reader_current(jobj *o, jobj *task) {
+    jval v = jd_kept(o, jd_fr[FR_TASK]);
+    return js_is_obj(v) && v.obj == task;
+}
+
+static void jd_reader_due(jval arg) {
+    jobj *task = arg.obj;
+    jobj *o = task->items[0].obj;
+    jstr *b, *type;
+    if (!jd_reader_current(o, task) || !jd_blob_parts(task->items[1], &b, &type)) return;
+    jd_reader_event(o, "loadstart", 0, b->len);
+    if (!jd_reader_current(o, task)) return;
+    if (b->len) jd_reader_event(o, "progress", b->len, b->len);
+    if (!jd_reader_current(o, task)) return;
+    jval result = jd_reader_result(&jd_J, b, type, (int)task->items[2].num, (int)task->items[3].num);
+    jd_keep(o, jd_fr[FR_TASK], js_null());
+    jd_keep(o, jd_fr[FR_STATE], js_num(2));
+    int ok = result.t != JS_UNDEF;
+    if (ok) jd_keep(o, jd_fr[FR_RESULT], result);
+    else {
+        jobj *e = js_domexc_new(&jd_J, 0, js_str(&jd_J, "Could not read Blob"), js_str(&jd_J, "NotReadableError"));
+        if (e) jd_keep(o, jd_fr[FR_ERROR], js_from_obj(e));
+    }
+    jd_reader_event(o, ok ? "load" : "error", ok ? b->len : 0, b->len);
+    if (!js_is_obj(jd_kept(o, jd_fr[FR_TASK]))) jd_reader_event(o, "loadend", ok ? b->len : 0, b->len);
+}
+
+static jval nat_reader_abort(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    jval task = js_is_obj(t) ? jd_kept(t.obj, jd_fr[FR_TASK]) : js_undef();
+    if (task.t == JS_UNDEF) return jd_illegal(J);
+    jd_keep(t.obj, jd_fr[FR_RESULT], js_null());
+    if (!js_is_obj(task)) return js_undef();
+    for (int i = 0; i < jd_ntimer; i++) {
+        jtimer *tm = &jd_timer[i];
+        if (tm->used && tm->native == jd_reader_due && tm->arg.obj == task.obj) {
+            memset(tm, 0, sizeof(*tm));
+            break;
+        }
+    }
+    jd_keep(t.obj, jd_fr[FR_TASK], js_null());
+    jd_keep(t.obj, jd_fr[FR_STATE], js_num(2));
+    jd_reader_event(t.obj, "abort", 0, 0);
+    if (!js_is_obj(jd_kept(t.obj, jd_fr[FR_TASK]))) jd_reader_event(t.obj, "loadend", 0, 0);
+    return js_undef();
+}
+
+static jval nat_reader_read(jctx *J, jval t, jval *a, int n) {
+    int format = (int)J->callee->data.num, encoding = TX_UTF8;
+    jstr *b, *ty;
+    if (!n || !jd_blob_parts(a[0], &b, &ty))
+        return js_throw(J, JS_ERR_TYPE, "FileReader needs a Blob", J->error_line);
+    if (format == FR_TEXT && n > 1 && a[1].t != JS_UNDEF) {
+        jstr *s = js_to_str(J, a[1]);
+        if (J->sig != JS_OK || !s) return js_undef();
+        int kind = tx_label(s);
+        if (kind >= 0) encoding = kind;
+    }
+    jval prev = js_is_obj(t) ? jd_kept(t.obj, jd_fr[FR_TASK]) : js_undef();
+    if (prev.t == JS_UNDEF) return jd_illegal(J);
+    if (js_is_obj(prev)) return js_throw_dom(J, "InvalidStateError", "FileReader is busy");
+    jobj *task = js_array(J);
+    if (!task) return js_undef();
+    js_arr_push(J, task, t);
+    js_arr_push(J, task, a[0]);
+    js_arr_push(J, task, js_num(format));
+    js_arr_push(J, task, js_num(encoding));
+    if (task->len != 4 || !jd_later_native(jd_reader_due, js_from_obj(task), 1))
+        return js_throw_dom(J, "QuotaExceededError", "Could not queue FileReader");
+    jd_keep(t.obj, jd_fr[FR_STATE], js_num(1));
+    jd_keep(t.obj, jd_fr[FR_RESULT], js_null());
+    jd_keep(t.obj, jd_fr[FR_ERROR], js_null());
+    jd_keep(t.obj, jd_fr[FR_TASK], js_from_obj(task));
+    return js_undef();
+}
+
+static void jd_setup_reader(jctx *J) {
+    static const char *const fields[] = { "readyState", "result", "error", "pending" };
+    static const char *const states[] = { "EMPTY", "LOADING", "DONE", 0 };
+    static const char *const methods[] = { "readAsArrayBuffer", "readAsText", "readAsBinaryString", "readAsDataURL" };
+    jobj *p = jd_interface(J, "FileReader", jd_p[JI_EVENTTARGET], nat_reader_ctor, 0);
+    jd_method(J, p, "abort", nat_reader_abort, 0);
+    jd_consts(J, p, states, 0);
+    jd_consts(J, jd_ctor_of(p), states, 0);
+    for (int k = 0; k < FR_COUNT; k++) {
+        jd_fr[k] = js_sym_new(J, fields[k], (u32)w_len(fields[k]));
+        if (k == FR_TASK) continue;
+        jobj *get = js_native(J, fields[k], nat_reader_get);
+        if (!get) continue;
+        get->data = js_num(k);
+        get->flags |= JOF_NOCTOR;
+        js_define_accessor(J, p, js_str(J, fields[k]), js_from_obj(get), js_undef(), JP_ENUM | JP_CONF);
+    }
+    for (int k = 0; k <= FR_URL; k++) {
+        jobj *fn = js_native_n(J, methods[k], nat_reader_read, 1);
+        if (!fn) continue;
+        fn->data = js_num(k);
+        fn->flags |= JOF_NOCTOR;
+        js_define(J, p, js_str(J, methods[k]), js_from_obj(fn), JP_WRITE | JP_CONF);
+    }
 }
 
 /* --- blob: addresses --- */
@@ -1935,6 +2109,7 @@ static void jd_setup_blobs(jctx *J, jscope *g) {
     jd_method(J, jd_p_blob, "text", nat_blob_text, 0);
     jd_method(J, jd_p_blob, "arrayBuffer", nat_blob_buffer, 0);
     jd_p_file = jd_interface(J, "File", jd_p_blob, nat_file_ctor, 2);
+    jd_setup_reader(J);
     jd_p_filelist = jd_interface(J, "FileList", 0, 0, 0);
     jd_accessor(J, jd_p_filelist, "length", nat_filelist_length, 0);
     jd_method(J, jd_p_filelist, "item", nat_filelist_item, 1);

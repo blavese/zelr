@@ -7,6 +7,7 @@
  * only structure here, and the comment above the queue says what it cost to
  * learn that it was needed. */
 #include "net.h"
+#include "rng.h"
 #include "wlan.h"
 #include "netdev.h"
 #include "timer.h"
@@ -272,7 +273,9 @@ static char dhcp_zone[40];
 
 static volatile bool  dns_got;
 static volatile ipv4_t dns_result;
-static volatile u16   dns_id;
+static volatile u16   dns_port;
+static u8 dns_query[512];
+static u16 dns_query_size;
 
 static void handle_arp(const u8 *p, u16 len) {
     if (len < sizeof(arp_t)) return;
@@ -373,7 +376,12 @@ static void handle_udp(const ip_t *ip, const u8 *p, u16 len) {
             handle_dhcp(body, (u16)(size - sizeof(udp_t)));
     }
     else if (dport >= 39000 && dport < 40000) handle_sntp_reply(dport, body, blen);
-    else if (dport >= 40000) handle_dns_reply(body, blen);
+    else if (dns_port && dport == dns_port && hs(u->sport) == 53 &&
+             hl(ip->src) == my_dns && hl(ip->dst) == my_ip) {
+        u16 size = hs(u->len);
+        if (size >= sizeof(udp_t) && size <= len)
+            handle_dns_reply(body, (u16)(size - sizeof(udp_t)));
+    }
 }
 
 static void handle_ip(const u8 *p, u16 len) {
@@ -859,37 +867,54 @@ int net_ping(ipv4_t dst, u32 timeout_ms) {
 
 /* --- dns ---------------------------------------------------------------- */
 
+/* Match the uncompressed question we sent, including A and IN. A
+   temporary resolver error must leave the retry timer running. A real
+   negative answer ends the wait. See RFC 1035, 5452 and 9520. */
 static void handle_dns_reply(const u8 *p, u16 len) {
-    if (len < 12) return;
-    u16 id = (u16)((p[0] << 8) | p[1]);
-    if (id != dns_id) return;
-
-    u16 qd = (u16)((p[4] << 8) | p[5]);
-    u16 an = (u16)((p[6] << 8) | p[7]);
-    if (an == 0) { dns_got = true; dns_result = 0; return; }
-
-    u16 off = 12;
-    for (u16 q = 0; q < qd && off < len; q++) {          /* skip questions */
-        while (off < len && p[off] != 0) off = (u16)(off + p[off] + 1);
-        off = (u16)(off + 5);
+    u32 off = dns_query_size;
+    if (dns_got || off < 17 || len < off ||
+        p[0] != dns_query[0] || p[1] != dns_query[1] ||
+        (p[2] & 0xfa) != 0x80 || p[4] != 0 || p[5] != 1) return;
+    for (u32 i = 12; i < off; i++) {
+        u8 a = p[i], b = dns_query[i];
+        if (a >= 'A' && a <= 'Z') a += 'a'-'A';
+        if (b >= 'A' && b <= 'Z') b += 'a'-'A';
+        if (a != b) return;
     }
-    for (u16 a = 0; a < an && off + 12 <= len; a++) {
-        if ((p[off] & 0xC0) == 0xC0) off = (u16)(off + 2);
-        else { while (off < len && p[off] != 0) off = (u16)(off + p[off] + 1); off++; }
-        if (off + 10 > len) break;
-        u16 type = (u16)((p[off] << 8) | p[off + 1]);
-        u16 rdlen = (u16)((p[off + 8] << 8) | p[off + 9]);
-        off = (u16)(off + 10);
-        if (type == 1 && rdlen == 4 && off + 4 <= len) {
-            dns_result = (ipv4_t)p[off] << 24 | (ipv4_t)p[off + 1] << 16 |
-                         (ipv4_t)p[off + 2] << 8 | p[off + 3];
+    int code = p[3] & 15;
+    if (code == 2) return;                         /* SERVFAIL */
+    u16 an = (u16)((p[6] << 8) | p[7]);
+    for (u32 a = 0; !code && a < an; a++) {
+        /* Advance over a possibly compressed owner without following
+           pointers. Keep offsets wide so a bad length cannot wrap. */
+        for (;;) {
+            if (off >= len) return;
+            u8 n = p[off++];
+            if (!n) break;
+            if ((n & 0xc0) == 0xc0) {
+                if (off >= len || ((u32)(n & 63)*256 + p[off]) >= off-1) return;
+                off++;
+                break;
+            }
+            if (n > 63) return;
+            off += n;
+        }
+        if (off + 10 > len) return;
+        u16 type = (u16)((p[off] << 8) | p[off+1]);
+        u16 cls = (u16)((p[off+2] << 8) | p[off+3]);
+        u16 size = (u16)((p[off+8] << 8) | p[off+9]);
+        off += 10;
+        if (off + size > len) return;
+        if (type == 1 && cls == 1 && size == 4) {
+            dns_result = (ipv4_t)p[off] << 24 | (ipv4_t)p[off+1] << 16 |
+                         (ipv4_t)p[off+2] << 8 | p[off+3];
             dns_got = true;
             return;
         }
-        off = (u16)(off + rdlen);
+        off += size;
     }
-    dns_got = true;
     dns_result = 0;
+    dns_got = true;
 }
 
 /* One question at a time.
@@ -925,6 +950,7 @@ bool net_resolve(const char *host, ipv4_t *out, u32 timeout_ms) {
     if (!netdev_up() || !my_dns) return false;
     if (!dns_take(timeout_ms)) return false;
     bool ok = ask_dns(host, out, timeout_ms);
+    dns_port = 0;
     dns_asker = 0;
     return ok;
 }
@@ -940,20 +966,20 @@ void net_abandon(const void *task) {
     bool were_on = interrupts_enabled();
     if (were_on) cli();
     if (deliver_owner == task) { deliver_depth = 0; deliver_owner = 0; }
-    if (dns_asker == task) dns_asker = 0;
+    if (dns_asker == task) { dns_port = 0; dns_asker = 0; }
     if (sntp_asker == task) sntp_asker = 0;
     if (were_on) sti();
 }
 
 static bool ask_dns(const char *host, ipv4_t *out, u32 timeout_ms) {
-    static u16 next_id = 0x1234;
-    dns_id = next_id++;
+    u8 nonce[4];
+    rng_bytes(nonce, sizeof(nonce));
     dns_got = false;
     dns_result = 0;
 
-    u8 q[512];
+    u8 *q = dns_query;
     u32 n = 0;
-    q[n++] = (u8)(dns_id >> 8); q[n++] = (u8)dns_id;
+    q[n++] = nonce[0]; q[n++] = nonce[1];
     q[n++] = 0x01; q[n++] = 0x00;            /* recursion desired */
     q[n++] = 0; q[n++] = 1;                  /* one question */
     q[n++] = 0; q[n++] = 0;
@@ -966,7 +992,7 @@ static bool ask_dns(const char *host, ipv4_t *out, u32 timeout_ms) {
         const char *dot = s;
         while (*dot && *dot != '.') dot++;
         u32 l = (u32)(dot - s);
-        if (l == 0 || l > 63 || n + l + 1 >= sizeof(q)) return false;
+        if (l == 0 || l > 63 || n + l + 1 + 5 > sizeof(dns_query)) return false;
         q[n++] = (u8)l;
         for (u32 i = 0; i < l; i++) q[n++] = (u8)s[i];
         s = *dot ? dot + 1 : dot;
@@ -975,7 +1001,9 @@ static bool ask_dns(const char *host, ipv4_t *out, u32 timeout_ms) {
     q[n++] = 0; q[n++] = 1;                  /* A */
     q[n++] = 0; q[n++] = 1;                  /* IN */
 
-    u16 sport = (u16)(40000 + (timer_ticks() & 0x3FF));
+    u16 sport = (u16)(49152 + ((nonce[2] & 63) << 8) + nonce[3]);
+    dns_query_size = (u16)n;
+    dns_port = sport;
 
     /* Asked more than once, because this is one UDP datagram each way and
        either of them is allowed to go missing. A resolver client that sends
@@ -990,11 +1018,11 @@ static bool ask_dns(const char *host, ipv4_t *out, u32 timeout_ms) {
     u64 deadline = timer_ticks() + (timeout_ms * timer_hz()) / 1000u;
     u64 gap = (timer_hz() * 3) / 4;             /* three quarters of a second */
 
-    for (int tries = 0; tries < 4 && !dns_got; tries++) {
+    for (int tries = 0; tries < 3 && !dns_got; tries++) {
         if (!net_udp_send(my_dns, sport, 53, q, (u16)n)) return false;
 
         u64 until = timer_ticks() + gap;
-        if (until > deadline) until = deadline;
+        if (until > deadline || tries == 2) until = deadline;
         while (!dns_got && timer_ticks() < until) {
             net_poll();
             if (!dns_got) net_wait();

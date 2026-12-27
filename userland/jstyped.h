@@ -639,6 +639,23 @@ static jval nat_atob(jctx *J, jval t, jval *a, int n) {
    String.fromCharCode and atob make them; a byte that is not UTF-8 is read
    as itself, as everything else reads it (js.h, js_uchar); a character past
    U+00FF cannot be said in a byte and is refused. */
+/* Both btoa and FileReader encode bytes. Only btoa starts with a
+   JavaScript string of code points. The caller reserves 4*ceil(nb/3). */
+static u32 tx_base64(char *out, const u8 *bytes, u32 nb) {
+    static const char AL[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    u32 w = 0;
+    for (u32 i = 0; i < nb; i += 3) {
+        u32 v = (u32)bytes[i] << 16;
+        if (i + 1 < nb) v |= (u32)bytes[i + 1] << 8;
+        if (i + 2 < nb) v |= bytes[i + 2];
+        out[w++] = AL[(v >> 18) & 63];
+        out[w++] = AL[(v >> 12) & 63];
+        out[w++] = i + 1 < nb ? AL[(v >> 6) & 63] : '=';
+        out[w++] = i + 2 < nb ? AL[v & 63] : '=';
+    }
+    return w;
+}
+
 static jval nat_btoa(jctx *J, jval t, jval *a, int n) {
     (void)t;
     if (n < 1) return js_throw(J, JS_ERR_TYPE, "btoa needs something to encode", J->error_line);
@@ -658,17 +675,7 @@ static jval nat_btoa(jctx *J, jval t, jval *a, int n) {
         i += js_uchar(s->s + i, s->len - i, &cp);
         bytes[nb++] = (u8)cp;
     }
-    static const char AL[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    u32 w = 0;
-    for (u32 i = 0; i < nb; i += 3) {
-        u32 v = (u32)bytes[i] << 16;
-        if (i + 1 < nb) v |= (u32)bytes[i + 1] << 8;
-        if (i + 2 < nb) v |= bytes[i + 2];
-        out[w++] = AL[(v >> 18) & 63];
-        out[w++] = AL[(v >> 12) & 63];
-        out[w++] = i + 1 < nb ? AL[(v >> 6) & 63] : '=';
-        out[w++] = i + 2 < nb ? AL[v & 63] : '=';
-    }
+    u32 w = tx_base64(out, bytes, nb);
     jstr *r = js_str_n(J, out, w);
     free(bytes);
     free(out);
@@ -836,21 +843,7 @@ static jval nat_textdec_ignorebom(jctx *J, jval t, jval *a, int n) {
     return c ? js_bool(c->ignore_bom) : js_undef();
 }
 
-/* decode(bytes, { stream }): the bytes as text, a malformed one as U+FFFD
-   (or a TypeError when the decoder was made fatal), and, while streaming,
-   an unfinished character kept for the next call rather than replaced. */
-static jval nat_textdec_decode(jctx *J, jval t, jval *a, int n) {
-    jcodec *c = tx_this_codec(J, t);
-    if (!c) return js_undef();
-    const u8 *src = 0;
-    u32 len = 0;
-    jval in = js_arg(a, n, 0);
-    if (in.t != JS_UNDEF && !tx_bytes_of(in, &src, &len))
-        return js_throw(J, JS_ERR_TYPE, "decode reads an ArrayBuffer, a typed array or a DataView", J->error_line);
-    jval opts = js_arg(a, n, 1);
-    int stream = js_is_obj(opts) && js_to_bool(js_get(J, opts, js_str(J, "stream")));
-    if (J->sig != JS_OK) return js_undef();
-
+static jval tx_decode(jctx *J, jcodec *c, const u8 *src, u32 len, int stream) {
     /* What was held back, then the new bytes, in one run. */
     u32 total = c->npend + len;
     u8 *p = (u8 *)malloc(total + 1);
@@ -937,6 +930,23 @@ static jval nat_textdec_decode(jctx *J, jval t, jval *a, int n) {
     jstr *r = js_str_n(J, out, w);
     free(out);
     return r ? js_from_str(r) : js_undef();
+}
+
+/* decode(bytes, { stream }): the bytes as text, a malformed one as U+FFFD
+   (or a TypeError when the decoder was made fatal), and, while streaming,
+   an unfinished character kept for the next call rather than replaced. */
+static jval nat_textdec_decode(jctx *J, jval t, jval *a, int n) {
+    jcodec *c = tx_this_codec(J, t);
+    if (!c) return js_undef();
+    const u8 *src = 0;
+    u32 len = 0;
+    jval in = js_arg(a, n, 0);
+    if (in.t != JS_UNDEF && !tx_bytes_of(in, &src, &len))
+        return js_throw(J, JS_ERR_TYPE, "decode reads an ArrayBuffer, a typed array or a DataView", J->error_line);
+    jval opts = js_arg(a, n, 1);
+    int stream = js_is_obj(opts) && js_to_bool(js_get(J, opts, js_str(J, "stream")));
+    if (J->sig != JS_OK) return js_undef();
+    return tx_decode(J, c, src, len, stream);
 }
 
 static void js_setup_text(jctx *J) {
