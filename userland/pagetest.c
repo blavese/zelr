@@ -701,6 +701,83 @@ int main(void) {
     puts("a document, and a script on it\n");
 
     /* Small hand-encoded binaries exercise the page API without a toolchain. */
+    oks("WebAssembly passive data is copied and dropped separately for each instance",
+        titled("<script>var W=WebAssembly;var m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,"
+               "1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,12,1,1,10,22,1,20,0,65,1,65,0,65,2,252,8,0,0,252,9,"
+               "0,65,1,47,1,0,11,11,5,1,1,2,1,2])),a=new W.Instance(m).exports,b=new W.Instance(m).exports,"
+               "r=[a.f()];try{a.f()}catch(e){r.push(e.name)}r.push(b.f());document.title=r.join();</script>"),
+        "513,RuntimeError,513");
+    oks("WebAssembly rejects mismatched data counts and bad i64 encodings",
+        titled("<script>var W=WebAssembly;var a=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,"
+               "5,4,1,1,1,2,7,5,1,1,102,0,0,12,1,1,10,22,1,20,0,65,1,65,0,65,2,252,8,0,0,252,9,0,65,1,47,1,0,"
+               "11,11,5,1,1,2,1,2]),b=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,126,3,2,1,0,7,5,1,1,"
+               "102,0,0,10,15,1,13,0,66,128,128,128,128,128,128,128,128,128,127,11]);a[a.indexOf(12)+2]=3;"
+               "b[b.length-2]=2;document.title=[W.validate(a),W.validate(b)].join();</script>"),
+        "false,false");
+    oks("WebAssembly i64 arithmetic crosses safe integers and wraps at 64 bits",
+        titled("<script>var W=WebAssembly;var add=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,"
+               "0,0,0,1,7,1,96,2,126,126,1,126,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,124,"
+               "11]))).exports.f,mul=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,"
+               "96,2,126,126,1,126,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,126,11]))).exports.f,"
+               "a=[add(9223372036854775807n,1n),mul(9007199254740993n,3n)];try{add(1,"
+               "1n)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
+        "-9223372036854775808,27021597764222979,TypeError");
+    oks("WebAssembly signed and unsigned i64 division and shifts",
+        titled("<script>var W=WebAssembly;var d=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,7,1,96,2,126,126,1,126,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,127,"
+               "11]))).exports.f,u=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,"
+               "2,126,126,1,126,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,128,11]))).exports.f,"
+               "r=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,126,126,1,126,3,"
+               "2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,136,11]))).exports.f,a=[d(-7n,2n),u(-1n,2n),r(-1n,"
+               "65n)];try{d(1n,0n)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
+        "-3,9223372036854775807,9223372036854775807,RuntimeError");
+    oks("WebAssembly i64 data, signed constants, locals and loads",
+        titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,126,1,126,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,10,16,1,14,0,65,1,32,0,55,0,0,65,"
+               "1,41,0,0,11]))).exports.f,c=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,"
+               "1,5,1,96,0,1,126,3,2,1,0,7,5,1,1,102,0,0,10,15,1,13,0,66,128,128,128,128,128,128,128,128,128,"
+               "127,11]))).exports.f,z=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,"
+               "96,0,1,126,3,2,1,0,7,5,1,1,102,0,0,10,8,1,6,1,1,126,32,0,11]))).exports.f;"
+               "document.title=[f(-1234567890123456789n),c(),z()].join();</script>"),
+        "-1234567890123456789,-9223372036854775808,0");
+    oks("WebAssembly i64 float conversions, bit reinterpretation and saturation",
+        titled("<script>var W=WebAssembly;var a=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,124,1,126,3,2,1,0,7,5,1,1,102,0,0,10,7,1,5,0,32,0,189,11]))).exports.f,"
+               "b=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,124,1,126,3,2,1,"
+               "0,7,5,1,1,102,0,0,10,8,1,6,0,32,0,252,6,11]))).exports.f,"
+               "c=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,126,1,127,3,2,1,"
+               "0,7,5,1,1,102,0,0,10,7,1,5,0,32,0,167,11]))).exports.f;document.title=[a(1),b(Infinity),"
+               "b(NaN),c(4294967295n)].join();</script>"),
+        "4607182418800017408,9223372036854775807,0,-1");
+    oks("WebAssembly immutable globals expose their typed values",
+        titled("<script>var W=WebAssembly;var g=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,6,6,1,126,0,66,123,11,7,5,1,1,103,3,0]))).exports.g,a=[g instanceof W.Global,g.valueOf()];"
+               "try{g.value=9n}catch(e){a.push(e.name)}document.title=a.join();</script>"),
+        "true,-5,TypeError");
+    oks("WebAssembly mutable imports stay live in both directions",
+        titled("<script>var W=WebAssembly;var g=new W.Global({value:'i32',mutable:true},2),"
+               "m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,97,1,98,3,127,1,"
+               "3,2,1,0,7,9,2,1,103,3,0,1,102,0,0,10,13,1,11,0,35,0,65,1,106,36,0,35,0,11])),"
+               "e=new W.Instance(m,{a:{b:g}}).exports;g.value=41;var a=[e.g===g,e.f(),g.value,"
+               "W.Module.imports(m)[0].kind];try{new W.Instance(m,"
+               "{a:{b:42}})}catch(err){a.push(err.name)}document.title=a.join();</script>"),
+        "true,42,42,global,LinkError");
+    oks("WebAssembly table exports preserve function identity, size and limits",
+        titled("<script>var W=WebAssembly;var e=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,4,5,1,112,1,1,3,7,9,2,1,116,1,0,1,102,0,0,9,7,1,0,65,0,11,1,"
+               "0,10,9,1,7,0,32,0,65,2,108,11]))).exports,t=e.t,a=[t.get(0)===e.f,t.get(0)(5),t.grow(1),"
+               "t.length,t.get(1)===null];try{t.grow(2)}catch(err){a.push(err.name)}try{t.set(1,"
+               "function(){})}catch(err){a.push(err.name)}document.title=a.join();</script>"),
+        "true,10,1,2,true,RangeError,TypeError");
+    oks("WebAssembly imported tables dispatch to functions from another instance",
+        titled("<script>var W=WebAssembly;var t=new W.Table({initial:1,element:'anyfunc'}),"
+               "f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,9,1,"
+               "1,97,1,116,1,112,0,1,3,2,1,0,7,5,1,1,102,0,0,10,11,1,9,0,32,0,65,0,17,0,0,11])),"
+               "{a:{t:t}}).exports.f;t.set(0,new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,"
+               "1,6,1,96,1,127,1,127,3,2,1,0,4,5,1,112,1,1,3,7,9,2,1,116,1,0,1,102,0,0,9,7,1,0,65,0,11,1,0,10,"
+               "9,1,7,0,32,0,65,2,108,11]))).exports.f);var a=[f(21)];t.set(0,null);"
+               "try{f(1)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
+        "42,RuntimeError");
     oks("WebAssembly branch tables select labels and fall back to the default",
         titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
                "0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,21,1,19,0,2,64,2,64,32,0,14,1,0,1,11,65,7,"

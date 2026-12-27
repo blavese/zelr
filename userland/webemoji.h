@@ -9,12 +9,19 @@ enum {
     WE_BOLT, WE_COFFEE, WE_SUN, WE_MOON, WE_GLOBE, WE_CHECK, WE_CROSS,
     WE_WARN, WE_LAMP, WE_LOCK, WE_SEARCH, WE_MAIL, WE_GIFT, WE_PARTY,
     WE_THUMB, WE_DOWN, WE_EYES, WE_CAMERA, WE_PC, WE_MUSIC, WE_BOOK,
+    WE_THINK, WE_SWEAT, WE_BLUSH, WE_KISS, WE_STARS, WE_SLEEP, WE_PLEAD,
+    WE_HALO, WE_MASK, WE_GRIMACE, WE_CAT, WE_DOG, WE_BEAR, WE_PANDA,
+    WE_FLOWER, WE_LEAF, WE_TREE, WE_WATER, WE_RAINBOW, WE_CLOUD, WE_SNOW,
+    WE_RAIN, WE_PIZZA, WE_BURGER, WE_FRUIT, WE_BALL, WE_TROPHY, WE_MEDAL,
+    WE_PHONE, WE_GAME, WE_BELL, WE_PIN, WE_CAL, WE_CLOCK, WE_FOLDER,
+    WE_GRAPH, WE_KEY, WE_HOUSE, WE_CAR, WE_BADGE, WE_PLAY, WE_PAUSE,
+    WE_STOP, WE_FORWARD, WE_BACK, WE_INFO, WE_QUESTION, WE_SHOUT,
     WE_RED_DOT, WE_BLUE_DOT, WE_GREEN_DOT, WE_ORANGE_DOT, WE_YELLOW_DOT,
     WE_PURPLE_DOT, WE_BROWN_DOT, WE_BLACK_DOT, WE_WHITE_DOT, WE_COUNT
 };
 
 static inline int we_kind(unsigned cp) {
-    if (cp < 0x2300 || cp > 0x1faff) return 0;
+    if (cp < 0x2139 || cp > 0x1faff) return 0;
     switch (cp) {
         case 0x1f600: case 0x1f603: case 0x1f604: case 0x1f601: return WE_GRIN;
         case 0x1f602: case 0x1f923: return WE_JOY;
@@ -65,6 +72,54 @@ static inline int we_kind(unsigned cp) {
         case 0x1f4bb: return WE_PC;
         case 0x1f3b5: case 0x1f3b6: return WE_MUSIC;
         case 0x1f4d6: return WE_BOOK;
+        case 0x1f914: case 0x1f928: return WE_THINK;
+        case 0x1f605: case 0x1f613: case 0x1f630: return WE_SWEAT;
+        case 0x1f60c: case 0x1f917: case 0x1f633: return WE_BLUSH;
+        case 0x1f618: case 0x1f617: case 0x1f619: case 0x1f61a: return WE_KISS;
+        case 0x1f929: return WE_STARS;
+        case 0x1f634: case 0x1f62a: return WE_SLEEP;
+        case 0x1f97a: case 0x1f979: return WE_PLEAD;
+        case 0x1f607: return WE_HALO;
+        case 0x1f637: return WE_MASK;
+        case 0x1f62c: return WE_GRIMACE;
+        case 0x1f431: case 0x1f408: case 0x1f63a: case 0x1f638: return WE_CAT;
+        case 0x1f436: case 0x1f415: return WE_DOG;
+        case 0x1f43b: return WE_BEAR;
+        case 0x1f43c: return WE_PANDA;
+        case 0x1f338: case 0x1f33a: case 0x1f33c: return WE_FLOWER;
+        case 0x1f331: case 0x1f33f: case 0x1f343: return WE_LEAF;
+        case 0x1f332: case 0x1f384: return WE_TREE;
+        case 0x1f4a7: return WE_WATER;
+        case 0x1f308: return WE_RAINBOW;
+        case 0x2601: case 0x1f32b: return WE_CLOUD;
+        case 0x2744: return WE_SNOW;
+        case 0x1f327: case 0x1f326: case 0x26c8: return WE_RAIN;
+        case 0x1f355: return WE_PIZZA;
+        case 0x1f354: return WE_BURGER;
+        case 0x1f34e: case 0x1f34f: return WE_FRUIT;
+        case 0x26bd: return WE_BALL;
+        case 0x1f3c6: return WE_TROPHY;
+        case 0x1f3c5: case 0x1f947: case 0x1f396: return WE_MEDAL;
+        case 0x1f4f1: case 0x1f4f2: return WE_PHONE;
+        case 0x1f3ae: return WE_GAME;
+        case 0x1f514: return WE_BELL;
+        case 0x1f4cd: case 0x1f4cc: return WE_PIN;
+        case 0x1f4c5: case 0x1f4c6: case 0x1f5d3: return WE_CAL;
+        case 0x23f0: case 0x23f1: case 0x1f550: return WE_CLOCK;
+        case 0x1f4c1: case 0x1f4c2: return WE_FOLDER;
+        case 0x1f4ca: case 0x1f4c8: return WE_GRAPH;
+        case 0x1f511: case 0x1f5dd: return WE_KEY;
+        case 0x1f3e0: case 0x1f3e1: return WE_HOUSE;
+        case 0x1f697: case 0x1f699: return WE_CAR;
+        case 0x1f6e1: return WE_BADGE;
+        case 0x23ef: return WE_PLAY;
+        case 0x23f8: return WE_PAUSE;
+        case 0x23f9: return WE_STOP;
+        case 0x23e9: case 0x23ed: return WE_FORWARD;
+        case 0x23ea: case 0x23ee: return WE_BACK;
+        case 0x2139: return WE_INFO;
+        case 0x2753: case 0x2754: return WE_QUESTION;
+        case 0x2757: case 0x2755: return WE_SHOUT;
         case 0x1f534: return WE_RED_DOT;
         case 0x1f535: return WE_BLUE_DOT;
         case 0x1f7e2: return WE_GREEN_DOT;
@@ -119,11 +174,192 @@ static u32 we_sample(int kind, int x, int y) {
         }
         return 0;
     }
+    if (kind>=WE_THINK && kind<=WE_GRIMACE) {
+        int eye=we_abs(dx-11);
+        if (kind==WE_HALO && we_abs(we_sq(a)+we_sq((y-9)*3)-445)<210) return sky;
+        if (kind==WE_SWEAT && (we_disk(x-53,y-20,8) || (y>1 && y<21 && we_abs(x-53)*2<y))) return sky;
+        if (kind==WE_THINK && (we_disk(x-23,y-51,11) || we_disk(x-33,y-47,6) ||
+            (x>=13 && x<34 && y>=41 && y<=53) || we_disk(x-14,y-39,5))) return gold;
+        if (kind==WE_KISS && (we_disk(we_abs(x-48)-5,y-39,6) || (y>=39 && we_abs(x-48)+y<51))) return red;
+        if (d>900) return 0;
+        if (kind==WE_MASK && b>=2 && b<21 && dx<20) return b%6==0?0x90bbdb:paper;
+        if (kind==WE_GRIMACE && b>5 && b<19 && dx<19) return (dx%8==4 || b==12)?0xba9381:paper;
+        if ((kind==WE_BLUSH || kind==WE_PLEAD) && we_disk(dx-18,b-4,6)) return 0xff8a69;
+        if (kind==WE_PLEAD && we_disk(eye,b+6,9))
+            return we_disk(dx-9,b+9,3) || we_disk(dx-14,b+3,2)?paper:ink;
+        if (kind==WE_STARS && eye<10 && we_abs(b+7)<11 && (eye<=2 || we_abs(b+7)<=2 ||
+            we_abs(eye-we_abs(b+7))<=1)) return red;
+        if (kind==WE_THINK && eye<7 && we_abs(b+17+a/6)<2) return ink;
+        if (kind==WE_SLEEP || kind==WE_BLUSH || (kind==WE_KISS && a>0)) {
+            if (eye<=7 && we_abs(b+5+eye/2)<2) return ink;
+        } else if (eye*eye*2+we_sq(b+7)<26) return ink;
+        if (kind==WE_SLEEP || kind==WE_KISS) {
+            if (we_disk(dx,b-10,5)) return ink;
+        } else if (kind==WE_STARS || kind==WE_SWEAT) {
+            if (b>=6 && we_disk(dx,b-3,17)) return b<10?paper:ink;
+        } else if (kind==WE_THINK || kind==WE_PLEAD) {
+            if (dx<=8 && we_abs(b-9-dx/3)<2) return ink;
+        } else if (dx<=13 && we_abs(b-14+dx*dx/26)<2) return ink;
+        return d>775?0xf69917:b>16?gold:light;
+    }
+    if (kind>=WE_CAT && kind<=WE_PANDA) {
+        int cat=kind==WE_CAT, dog=kind==WE_DOG, panda=kind==WE_PANDA;
+        u32 fur=cat?0xf6a03d:dog?0xe6b581:panda?0xe7ecf1:0xb37240;
+        if (cat && y<25 && y>2 && dx<27 && dx+y>28) return dx+y<36?fur:0xf28469;
+        if (dog && we_sq(dx-23)*3+we_sq(y-25)<285) return 0x844c36;
+        if (we_sq(a)*3+we_sq(y-35)*4<2310) {
+            if (we_disk(a,y-38,4)) return cat?0xf26370:ink;
+            if (we_disk(dx-4,y-43,4) && y>43 && !we_disk(dx-4,y-42,3)) return ink;
+            if (we_sq(dx-11)*2+we_sq(y-29)<=22) return panda?paper:ink;
+            if (panda && we_disk(dx-12,y-29,8)) return ink;
+            if (cat && dx>13 && (we_abs(y-39)<=1 || we_abs(y-39-dx/4)<=1)) return ink;
+            if (we_disk(a,y-42,11)) return panda?paper:0xffe2b3;
+            return fur;
+        }
+        if (!cat && we_disk(dx-18,y-16,11)) return panda?ink:fur;
+        return 0;
+    }
     if (kind>=WE_RED_DOT) {
         static const u32 hue[]={0xf43647,0x2688ff,0x33c35c,0xff8118,0xffca00,0x9656df,0x9f6946,0x272633,0xf2f2ff};
         return d<=810 ? hue[kind-WE_RED_DOT] : 0;
     }
     switch (kind) {
+        case WE_FLOWER:
+            if (d<75) return light;
+            if (we_disk(a,y-16,12) || we_disk(dx-17,y-27,12) || we_disk(dx-11,y-45,12))
+                return d<350?0xf55c8b:0xff9ec9;
+            break;
+        case WE_LEAF:
+            if (dx<3 && y>=26 && y<59) return 0x268b45;
+            if (y>=6 && y<36 && dx>0 && dx<=27 && we_abs(y+dx-(a<0?40:32))<11 && we_disk(dx-14,y-(a<0?26:18),17))
+                return a<0?0x44b652:0x83ce39;
+            break;
+        case WE_TREE:
+            if (dx<6 && y>=50 && y<62) return 0x9b6030;
+            if (y>=4 && y<54 && dx*2<y)
+                return y<27?0x36bd71:y<40?0x17a863:0x068149;
+            break;
+        case WE_WATER:
+            if (we_disk(x-22,y-38,4)) return paper;
+            if (we_disk(a,y-39,20) || (y>=2 && y<40 && dx*5<y*3)) return b>10?0x1682df:sky;
+            break;
+        case WE_RAINBOW: {
+            static const u32 band[]={0x8946d1,blue,0x25c376,light,0xff9127,red};
+            int rr=we_sq(a)+we_sq(y-49);
+            if (y<=49 && rr>=100 && rr<1024) {
+                for (int i=0;i<6;i++) if (rr<we_sq(14+i*4)) return band[i];
+            }
+            break;
+        }
+        case WE_CLOUD: case WE_RAIN:
+            if (we_disk(x-29,y-24,16) || we_disk(x-15,y-32,12) || we_disk(x-47,y-31,13) ||
+                (dx<=17 && y>=21 && y<45)) return y<37?0xc9dcf2:0x9bbcd8;
+            if (kind==WE_RAIN && y>=47 && y<59 && dx<22 && (x+y/3)%13<5) return blue;
+            break;
+        case WE_SNOW:
+            if (d<795 && (dx<3 || we_abs(dx-2*dy)<5 || (dy>12 && dy+dx<26 && we_abs(dx-dy+12)<3)
+                || (dx>11 && dx<23 && (dy<2 || we_abs(dx-16)<2) && dy<16))) return 0x42bbf1;
+            break;
+        case WE_PIZZA:
+            if (y>=6+dx/5 && y<=60 && dx*2+y<63) {
+                if (y<15+dx/5) return 0xc96a23;
+                if (we_disk(x-21,y-23,6)||we_disk(x-41,y-21,5)||we_disk(a,y-39,6)) return red;
+                return gold;
+            }
+            break;
+        case WE_BURGER:
+            if (y<29 && we_sq(a)+we_sq((y-30)*5/4)<779) return (x*3+y*5)%37<3 ? light:gold;
+            if (dx<=28 && y>=29 && y<55) return y<34?0x6fc532:y<38?light:y<48?0x91432c:gold;
+            break;
+        case WE_FRUIT:
+            if (we_sq(dx-10)+we_sq(y-35)*2/3<326 && y<56+dx/4) return we_disk(x-16,y-25,4)?paper:red;
+            if (y>=4 && y<18 && we_abs(x+y-48)<9 && x>=31 && x<50) return 0x3cb957;
+            break;
+        case WE_BALL:
+            if (d<830) return d>742 || d<90 || we_disk(dx-21,b+8,7) || we_disk(dx-13,b-19,7) ||
+                we_disk(a,b+23,7) ? dark:paper;
+            break;
+        case WE_TROPHY:
+            if ((y>=7 && y<=39 && dx<18 && (y<20 || we_disk(a,b+11,18))) || (dx<5 && y>=36 && y<52))
+                return dx<8?light:gold;
+            if (y>=49 && y<58 && dx<16) return dark;
+            if (we_abs(we_sq(dx-18)+we_sq(y-21)-110)<51) return gold;
+            break;
+        case WE_MEDAL:
+            if (we_disk(a,y-41,19)) return (dx<3 && y>29 && y<52)|| (dx<8 && we_abs(y-51)<2)?0xb76c12:
+                we_disk(a,y-41,15)?light:gold;
+            if (y>3 && y<33 && we_abs(2*dx+y-39)<14) return a>0?red:blue;
+            break;
+        case WE_PHONE:
+            if (dy<30 && dx<17) return y>=8 && y<=52 && dx<=13?(y<25?sky:blue):we_disk(a,y-57,3)?paper:dark;
+            break;
+        case WE_GAME:
+            if (we_disk(dx-19,b-5,12) || (dx<27 && dy<13)) {
+                if (a<0 && dx>=7 && dx<=21 && dy<8 && (dy<3 || we_abs(dx-14)<3)) return paper;
+                if (a>0 && we_disk(a-18,b+3,4)) return red;
+                if (a>0 && we_disk(a-10,b-3,4)) return sky;
+                return dark;
+            }
+            break;
+        case WE_BELL:
+            if (we_disk(a,y-51,8)) return 0xc08016;
+            if ((y>=21 && y<51 && dx<(y>42?24:18)) || we_disk(a,y-25,18) || we_disk(a,y-9,6))
+                return y<43?light:gold;
+            break;
+        case WE_PIN:
+            if (we_disk(a,y-23,19) || (y>=25 && y<=60 && dx*2+y<61))
+                return we_disk(a,y-23,8)?paper:red;
+            break;
+        case WE_CAL:
+            if (dx<=25 && dy<=25) {
+                if (y<22) return red;
+                if (dx>21 || y>53) return dark;
+                return dx<17 && y>26 && y<50 && (x+2)%12<7 && (y-26)%12<7?blue:paper;
+            }
+            break;
+        case WE_CLOCK:
+            if (d<810) return d>583?blue:((dx<3 && y>=13 && y<=33)||(a>=0 && a<15 && we_abs(b-a/2)<3))?ink:paper;
+            break;
+        case WE_FOLDER:
+            if (dx<28 && y<54 && (y>=18 || (y>=11 && x<=27))) return y<25?gold:light;
+            break;
+        case WE_GRAPH:
+            if (dx<27 && y<58 && x%19<14 && y>(x<19?31:x<38?9:22))
+                return x<19?red:x<38?blue:0x3dbb60;
+            break;
+        case WE_KEY:
+            if (we_disk(x-42,y-21,16)) return we_disk(x-46,y-17,6)?0:gold;
+            if (x>=5 && x<=40 && y<60 && (we_abs(x+y-63)<6 || (x%10<5 && x+y>62 && x+y<74 && x<26))) return gold;
+            break;
+        case WE_HOUSE:
+            if (y>=6 && y<36 && dx<=y-6) return red;
+            if (y>=35 && y<58 && dx<21) return dx<7 && y>=41?dark:0xf8c271;
+            break;
+        case WE_CAR:
+            if (we_disk(dx-17,y-47,8)) return dark;
+            if (dx<29 && y>=29 && y<47) return y<41 && dx>=22?light:red;
+            if (y>=13 && y<30 && dx<=14+(y-13)/2) return y<17 || dx>=15 || dx<=2?red:sky;
+            break;
+        case WE_BADGE:
+            if (y>5+dx/4 && y<60 && dx<24 && dx+y<62) return dx>=20 || dx+y>=57 || y<10+dx/4?dark:a<0?sky:blue;
+            break;
+        case WE_PLAY: case WE_STOP: case WE_PAUSE: case WE_FORWARD: case WE_BACK:
+            if (dx>26 || dy>26) break;
+            if (kind==WE_PLAY && a>=-10 && 2*dy+a<19) return paper;
+            if (kind==WE_STOP && dx<14 && dy<14) return paper;
+            if (kind==WE_PAUSE && we_abs(dx-10)<5 && dy<16) return paper;
+            if ((kind==WE_FORWARD || kind==WE_BACK) && dx<18 && (kind==WE_BACK?63-x:x)%18+dy<16) return paper;
+            return 0xff8919;
+        case WE_INFO:
+            if (d<830) return (dx<=4 && y>=27 && y<=48) || we_disk(a,y-17,5)?paper:blue;
+            break;
+        case WE_QUESTION:
+            if ((y<=24 && we_abs(d+22*b+121-199)<125) || (y>=23 && y<40 && we_abs(a+y-36)<6)
+                || we_disk(a,y-53,6)) return red;
+            break;
+        case WE_SHOUT:
+            if ((y>=5 && y<=40 && dx<9-y/10) || we_disk(a,y-53,6)) return red;
+            break;
         case WE_ROCKET: {
             int u=x-y, v=we_abs(x+y-64);
             if (u < -18 && u > -50 && v<13 && v*2<u+50) return v<6 ? light : 0xff6b18;

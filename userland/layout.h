@@ -79,7 +79,7 @@ typedef struct {
     unsigned char kind, under, strike, radius;
     union { struct { unsigned char bt, br, bb, bl; }; u32 text_rgba; };
     unsigned char has_bg;
-    unsigned char ofit;           /* LK_IMAGE: its object-fit (css.h, cstyle.obj_fit) */
+    union { unsigned char ofit, field_left; }; /* image fit or left inset for a select */
     short bgi;                    /* Box background or text gradient in bgs, or -1 */
     unsigned short zc;            /* its stacking context, in zctx (lay_z_enter) */
     unsigned char zl;             /* and its layer there: ZL_BG, ZL_FLOW or ZL_POS */
@@ -140,6 +140,14 @@ typedef struct {
     int w, h;
 } limage;
 
+/* A sticky block stays in normal flow. Its displayed offset is bounded
+   by the parent and recomputed on scroll, without reflowing the document. */
+#define LAY_STICKY 96
+typedef struct {
+    int first, end, context, parent, applied;
+    short top, bottom;
+} lsticky;
+
 typedef struct {
     litem items[LAY_ITEMS];
     int   nitems;
@@ -165,6 +173,8 @@ typedef struct {
        drawn as they were laid out. */
     int   zorder[LAY_ITEMS];
     int   zsorted;
+    int   nsticky;
+    lsticky sticky[LAY_STICKY];
 } ldoc;
 
 /* --- form controls --------------------------------------------------------
@@ -310,9 +320,8 @@ static inline const char *lay_control_label(const ddoc *d, int el, int kind) {
         return "Submit";
     }
     if (kind == CTL_SELECT) {
-        /* Whatever the first option says, because nothing here opens one.
-           A list that cannot be opened, showing its first entry, is at
-           least the value it would send. */
+        /* Initial label for layout. The browser reads the selected
+           option at paint time and handles the open picker. */
         for (int c = d->nodes[el].first; c >= 0; c = d->nodes[c].next)
             if (d->nodes[c].kind == DN_ELEMENT && d->nodes[c].tag == T_OPTION) {
                 dom_text_content(d, c, buf, (int)sizeof(buf));
@@ -533,9 +542,9 @@ static int lay_z_enter(lctx *L, int node, const cstyle *st) {
     z->z = st->z_set ? st->zidx : 0;
     z->first = L->out->nitems;
     z->node = node;
-    z->pseudo = !st->z_set;
+    z->pseudo = !st->z_set && st->position != POS_STICKY;
     L->z_ctx = c;
-    if (st->z_set) L->z_real = c;
+    if (!z->pseudo) L->z_real = c;
     L->z_layer = ZL_FLOW;
     return c;
 }
@@ -2630,6 +2639,16 @@ static void lay_drawing(lctx *L, int at, const cstyle *st, int *y) {
        with no size at all is 300 pixels wide, the size every browser gives
        a picture that has none. Laid out in a block, it fills the line. */
     if (L->measuring && st->width_pct) w = -1;
+    /* An SVG with two automatic CSS dimensions can still supply its
+       intrinsic size. A percentage is relative to the containing box. */
+    if (w < 0 && h < 0 && !st->width_pct) {
+        const char *aw = dom_attr(d,at,"width"), *ah = dom_attr(d,at,"height");
+        if (aw && ah) {
+            int iw = css_px(css_len(aw),st->font_px,L->root_px,-1);
+            int ih = css_px(css_len(ah),st->font_px,L->root_px,-1);
+            if (iw > 0 && ih > 0 && iw <= 4000 && ih <= 4000) { w = iw; h = ih; }
+        }
+    }
     if (w < 0 && h < 0) {
         w = L->measuring ? 300 : L->line_width;
         h = vw > 0 ? (int)((long long)w * vh / vw) : 150;
@@ -2637,6 +2656,14 @@ static void lay_drawing(lctx *L, int at, const cstyle *st, int *y) {
         w = vw > 0 ? (int)((long long)h * vw / vh) : 300;
     } else if (h < 0) {
         h = vw > 0 ? (int)((long long)w * vh / vw) : 150;
+    }
+    if (st->max_width >= 0 && w > st->max_width) {
+        if (st->height < 0) h = (int)((long long)h * st->max_width / w);
+        w = st->max_width;
+    }
+    if (st->max_height >= 0 && h > st->max_height) {
+        if (st->width < 0) w = (int)((long long)w * st->max_height / h);
+        h = st->max_height;
     }
     if (w > L->line_width && L->line_width > 0) {
         h = (int)((long long)h * L->line_width / w);
@@ -3135,6 +3162,8 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                     litem *it = lay_item(L);
                     if (it) {
                         it->kind = LK_FIELD;
+                        it->field_left = ck == CTL_SELECT && st.pl > 5 ?
+                            (unsigned char)(st.pl > 255 ? 255 : st.pl) : 5;
                         it->x = L->pen;
                         it->y = L->line_top;
                         it->w = fw;
@@ -5469,12 +5498,14 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
                at the top. */
             if (last && top == start) {
                 int fill = lay_inner_height(st);
-                if (fill > rowh) rowh = fill;
+                /* In a positioned header an oversized logo must not push
+                   the other cells below a single, explicitly sized row. */
+                if (fill > rowh || (st->height >= 0 && fill > 0 && L->pos_id)) rowh = fill;
             }
             for (int i = 0; i < nrow; i++) {
                 int dy = row[i].al == AI_CENTER ? (rowh - row[i].h) / 2
                        : row[i].al == AI_END ? rowh - row[i].h : 0;
-                if (dy > 0)
+                if (dy)
                     for (int j = row[i].first; j < row[i].end; j++) L->out->items[j].y += dy;
                 cstyle sb;
                 lay_stretch(L, row[i].node, lay_item_parent(L, st, row[i].from, cw, &sb), cw, st->align_items,
@@ -5765,6 +5796,35 @@ static void lay_block(lctx *L, int node, const cstyle *parent, int x,
         return;
     }
 
+    if (probe.position == POS_STICKY) {
+        int zc = lay_z_enter(L, node, &probe);
+        ldoc *out = L->out;
+        lsticky *pin = 0;
+        if (zc >= 0 && out->nsticky < LAY_STICKY &&
+            (probe.top != CSS_AUTO_OFF || probe.bottom != CSS_AUTO_OFF)) {
+            pin = &out->sticky[out->nsticky++];
+            pin->context = zc;
+            pin->first = moved_from;
+            pin->top = probe.top;
+            pin->bottom = probe.bottom;
+            pin->parent = -1;
+            pin->applied = 0;
+            int parent_node = L->d->nodes[node].parent;
+            for (int i = moved_from - 1; i >= 0 && parent_node >= 0; i--) {
+                const litem *it = out->items+i;
+                if (it->node == parent_node && (it->kind == LK_BOX || it->kind == LK_EDGE)) {
+                    pin->parent = i;
+                    break;
+                }
+            }
+        }
+        lay_block_placed(L, node, parent, x, avail, y);
+        if (pin) pin->end = out->nitems;
+        if (!L->measuring) lay_translate(L, node, &probe, moved_from);
+        lay_z_leave(L, zc, moved_from, z_was, zr_was, zl_was);
+        return;
+    }
+
     if (probe.position == POS_RELATIVE) {
         int zc = lay_z_enter(L, node, &probe);
         int first = L->out->nitems;
@@ -5939,6 +5999,13 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
         st.height = (short)(h < 0 ? 0 : h > 30000 ? 30000 : h);
     }
 
+    /* A gradient mask can fade either edge of a clipped strip over
+       nearby content. Until the children can be composited through the
+       mask, keep its opaque rows out of the adjacent lines of text. */
+    if (st.masked && !st.bg_mask && st.clip == 1) {
+        if (st.mt < 0) st.mt = 0;
+        if (st.mb < 0) st.mb = 0;
+    }
     *y += st.mt == CSS_AUTO_OFF ? 0 : st.mt;
     int box_top = *y;
 
@@ -6814,6 +6881,7 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
     L.floating = -1;
     L.z_ctx = L.z_real = 0;
     L.z_layer = ZL_FLOW;
+    out->nsticky = 0;
     out->nzctx = 1;
     out->zctx[0].parent = -1;
     out->zctx[0].z = 0;
@@ -6872,6 +6940,37 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
     if (d->overflowed) out->overflowed = 1;
     lay_replaced_images(out, d);
     lay_z_order(out);
+}
+
+/* Update the same rectangles used by paint, links and DOM hit tests.
+   Parents precede children so a nested block sees its parent's new position.
+   Ignore discarded trial layouts and panels too tall for the viewport. */
+static inline void lay_scroll_boxes(ldoc *o, int scroll, int height) {
+    for (int n = 0; n < o->nsticky; n++) {
+        lsticky *p = o->sticky+n;
+        if (p->first >= p->end || p->end > o->nitems) continue;
+        litem *box = o->items+p->first;
+        if (box->zc != p->context || (box->kind != LK_BOX && box->kind != LK_EDGE)) continue;
+        int natural = box->y - p->applied, wanted = natural;
+        int start = 0, end = o->height;
+        if (p->parent >= 0) {
+            const litem *parent = o->items+p->parent;
+            start = parent->y;
+            end = start+parent->h;
+        }
+        if (box->h > 0 && box->h < height && end-start >= box->h) {
+            if (p->bottom != CSS_AUTO_OFF && wanted+box->h > scroll+height-p->bottom)
+                wanted = scroll+height-p->bottom-box->h;
+            if (p->top != CSS_AUTO_OFF && wanted < scroll+p->top)
+                wanted = scroll+p->top;
+            if (wanted > end-box->h) wanted = end-box->h;
+            if (wanted < start) wanted = start;
+        }
+        int delta = wanted-box->y;
+        if (!delta) continue;
+        for (int i = p->first; i < p->end; i++) o->items[i].y += delta;
+        p->applied += delta;
+    }
 }
 
 /* How many words came out of it. Zero from a document with words in it is

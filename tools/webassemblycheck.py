@@ -15,23 +15,26 @@ HTML = """<!doctype html><meta charset="utf-8"><title>Browser checks</title>
 body{background:#f6f8fc;color:#182846;margin:28px}
 h1{font-size:30px;margin:0 0 14px}
 p{font-size:23px;margin:10px 0}
-#result{padding:15px;background:#efcdce;border-radius:12px;width:330px}
+#result{padding:15px;background:#efcdce;border-radius:12px;width:490px}
 .icons{font-size:34px;line-height:48px}
 </style>
 <body><h1>WebAssembly</h1>
 <p id="result">Waiting for the module</p>
 <p class="icons">&#x1f600; &#x1f602; &#x1f609; &#x1f60d; &#x1f60e; &#x2764;&#xfe0f; &#x1f499; &#x2705;</p>
 <p class="icons">&#x1f680; &#x1f30d; &#x1f525; &#x2728; &#x2615; &#x1f44d; &#x1f389; &#x1f4bb;</p>
+<p class="icons">&#x1f914; &#x1f60c; &#x1f929; &#x1f431; &#x1f436; &#x1f43b; &#x1f43c; &#x1f308;</p>
+<p class="icons">&#x1f338; &#x1f332; &#x1f355; &#x1f354; &#x1f3c6; &#x1f3ae; &#x1f4f1; &#x26bd;</p>
+<p>&#xc548;&#xb155;&#xd558;&#xc138;&#xc694; &middot; &#xd55c;&#xad6d;&#xc5b4; &middot; &#xd55c;&#xae00;</p>
 <p>Ti&#x1ebf;ng Vi&#x1ec7;t &middot; &#x110;&#x1b0;&#x1edd;ng ph&#x1ed1; H&#xe0; N&#x1ed9;i</p>
 <script>
-// (func (export "f") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
-var code=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,
-    3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,106,11]);
+// (func (export "f") (param i64 i64) (result i64) local.get 0 local.get 1 i64.add)
+var code=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,126,126,1,126,
+    3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,124,11]);
 WebAssembly.instantiate(code).then(function(pair){
-  var result=pair.instance.exports.f(19,23);
+  var result=pair.instance.exports.f(9007199254740992n,1n);
   var label=document.getElementById("result");
-  label.textContent="19 + 23 = "+result;
-  if(result===42) label.style.backgroundColor="#a3edd8";
+  label.textContent="64-bit result = "+result;
+  if(result===9007199254740993n) label.style.backgroundColor="#a3edd8";
 });
 </script>"""
 SUCCESS = (163, 237, 216)
@@ -58,9 +61,10 @@ def main():
                 lambda w, h, px: count_in(px, w, PAGE, SUCCESS) > 8000, timeout=20)
             if not ok:
                 raise SystemExit("FAIL missing module result " + shot)
-            print("PASS WebAssembly promise, addition and DOM update")
+            print("PASS WebAssembly promise, 64-bit addition and DOM update")
             for name, colour in [("smile", (255, 223, 73)), ("heart", (250, 48, 74)),
-                                 ("blue heart", (39, 135, 255)), ("check", (25, 180, 92))]:
+                                 ("blue heart", (39, 135, 255)), ("check", (25, 180, 92)),
+                                 ("flower", (255, 158, 201)), ("cat", (246, 160, 61))]:
                 pixels = count_in(px, w, PAGE, colour)
                 if pixels < 25:
                     raise SystemExit(f"FAIL {name} {pixels} pixels in {shot}")

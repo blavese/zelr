@@ -838,7 +838,7 @@ int main(void) {
         memset(found,0,sizeof(found));
         int painted_emoji = 0, types=0;
         const face_t *font = tface_of(face_pick(16,0,0));
-        for (unsigned cp=0x2300;cp<=0x1faff;cp++) {
+        for (unsigned cp=0x2139;cp<=0x1faff;cp++) {
             int kind=we_kind(cp);
             if (!kind || found[kind]) continue;
             found[kind]=1;
@@ -867,6 +867,25 @@ int main(void) {
         ok("menu, disclosure, checkbox and mathematical symbols survive folding",
            word("\xe2\x98\xb0") && word("\xe2\x96\xbe") && word("\xe2\x96\xb6") && word("\xe2\x98\x91") &&
            word("\xe2\x86\x97") && word("\xe2\x88\x9e") && word("\xe2\x89\x88") && word("\xe2\x88\x9a"));
+        lay("<body>&#xd55c;&#xae00; &#x1112;&#x1161;&#x11ab; &#xac00;&#x11a8; &#x3131;&#x314e; &#x2139;</body>",600);
+        ok("precomposed Hangul, combined jamo and individual letters survive folding",
+           word("\xed\x95\x9c\xea\xb8\x80") && word("\xed\x95\x9c") && word("\xea\xb0\x81") &&
+           word("\xe3\x84\xb1\xe3\x85\x8e") && word("\xe2\x84\xb9"));
+        int syllables=0, groups=0, bad=0;
+        for (unsigned cp=0xac00;cp<=0xd7a3;cp++) {
+            if (wt_advance(font,cp)!=font->size) bad++;
+            syllables++;
+            /* Sample each initial, vowel and final with different neighbours. */
+            if ((cp-0xac00)%19 && (cp-0xac00)%588 && (cp-0xac00)%28) continue;
+            const u8 *mask;
+            const face_glyph *g=wt_glyph(font,cp,&mask);
+            int ink=0;
+            for(int i=0;i<g->w*g->h;i++) if(mask[i]) ink++;
+            if (ink<8 || g->advance!=font->size) bad++;
+            groups++;
+        }
+        okn("all modern Hangul blocks take one em and sampled syllables have ink",
+            syllables==11172 && groups>900 && !bad,syllables);
         int greek = 0, empty = 0;
         for (unsigned cp = 0x386; cp <= 0x3ce; cp++) {
             if (!wt_greek_width(cp)) continue;
@@ -1610,6 +1629,20 @@ int main(void) {
         s = image_of(by_id("s"));
         okn("the page's rules beat what it says", s && s->w == 24 && s->h == 24, s ? s->w : -1);
 
+        lay("<style>svg{width:auto;height:auto}</style><svg id=s width=69 height=28 viewBox='0 0 246 100'></svg>",600);
+        s = image_of(by_id("s"));
+        ok("automatic SVG dimensions retain intrinsic logo size",s && s->w==69 && s->h==28);
+        lay("<style>svg{max-height:24px;max-width:64px}</style><svg id=s viewBox='0 0 100 50'></svg>",600);
+        s = image_of(by_id("s"));
+        ok("the tighter SVG bound wins and preserves its ratio",s && s->w==48 && s->h==24);
+        lay("<style>body{margin:0}header{position:fixed;top:0;height:64px;width:600px;padding:12px;box-sizing:border-box}"
+            "nav{height:40px;display:grid;grid-template-columns:1fr 1fr;align-items:center}"
+            "svg{margin-block:18px}#search{height:36px;background:red}</style>"
+            "<header><nav><div><svg id=s width=106 height=32></svg></div><div id=search></div></nav></header>",600);
+        const litem *search=box_of(by_id("search"));
+        okn("a tall logo does not push the adjacent search box out of a fixed grid header",
+             search && search->y>=12 && search->y+search->h<=52,search?search->y:-1);
+
         lay("<svg id=s height=30 viewBox=\"0 0 324 60\"></svg>", 600);
         s = image_of(by_id("s"));
         okn("a height alone and its viewBox make the width", s && s->w == 162 && s->h == 30,
@@ -2094,6 +2127,44 @@ int main(void) {
     }
 
     /* --- a table narrower than its cells' lines ---------------------------------- */
+    {
+        lay("<style>body{margin:0}main{height:400px;background:white}.lead{height:120px}"
+            "nav{position:sticky;top:60px;height:40px;background:red}</style>"
+            "<main><div class=lead></div><nav id=bar><a href='/one'>Jump</a></nav>Article</main><div style='height:800px'></div>",600);
+        const litem *bar=box_of(by_id("bar")), *jump=word("Jump"), *article=word("Article");
+        lay_scroll_boxes(&page,0,300);
+        okn("sticky inset leaves normal flow alone above the threshold",
+            bar && bar->y==120 && article && article->y>=160,bar?bar->y:-1);
+        int normal=article?article->y:-1;
+        lay_scroll_boxes(&page,100,300);
+        okn("sticky text and hit area follow the header while the article stays in place",
+            bar && bar->y==160 && jump && jump->y>=160 && jump->link>=0 &&
+            article && article->y==normal && lay_link_at(&page,jump->x+1,jump->y+1)==jump->link,bar?bar->y:-1);
+        lay_scroll_boxes(&page,600,300);
+        okn("the containing block stops its sticky child",bar && bar->y==360,bar?bar->y:-1);
+        lay_scroll_boxes(&page,0,300);
+        ok("returning to the top restores the original link position",bar && bar->y==120 && jump && jump->y<160);
+        lay("<style>body{margin:0}div{height:700px}nav{position:sticky;bottom:10px;height:40px;background:red}</style>"
+            "<main><div></div><nav id=foot>Actions</nav></main>",600);
+        bar=box_of(by_id("foot"));
+        lay_scroll_boxes(&page,0,300);
+        okn("bottom sticky actions stay above the viewport edge",bar && bar->y==250,bar?bar->y:-1);
+        lay_scroll_boxes(&page,475,300);
+        ok("bottom sticky actions return to flow",bar && bar->y==700);
+    }
+    {
+        lay("<style>body{margin:0}aside{overflow:hidden;mask-image:linear-gradient(transparent,black,transparent);"
+            "margin-block:-24px;height:50px;background:blue}</style>"
+            "<div>Before</div><aside>Strip</aside><div>After</div>",600);
+        const litem *before=word("Before"), *strip=word("Strip"), *after=word("After");
+        ok("a strip with a missing gradient mask keeps clear of text on both sides",
+            before && strip && after && before->y+before->h<=strip->y && strip->y+strip->h<=after->y);
+        lay("<select id=choose style='padding-inline:21px 26px;width:104px'><option>Day</option></select>",600);
+        int found=0;
+        for(int i=0;i<page.nitems;i++) if(page.items[i].kind==LK_FIELD && page.items[i].node==by_id("choose"))
+            found=page.items[i].field_left;
+        okn("select controls preserve left padding for an adjacent icon",found==21,found);
+    }
     {
         /* Wikipedia's infobox: 22em wide, with cells holding lists of
            inline-blocks with nothing between them, which were measured at

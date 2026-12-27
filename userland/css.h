@@ -95,7 +95,7 @@ enum {
    the space it would have taken is still taken. ABSOLUTE and FIXED are
    out of the flow entirely, measured from an ancestor and from the
    window respectively, and take no space at all. */
-enum { POS_STATIC = 0, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED };
+enum { POS_STATIC = 0, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED, POS_STICKY };
 
 /* What an offset of `auto` is, which is not the same as zero: an
    absolute box with no top and no bottom stays where the flow put it. */
@@ -4783,7 +4783,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             if (w_starts_fold(v, "absolute")) st->position = POS_ABSOLUTE;
             else if (w_starts_fold(v, "fixed")) st->position = POS_FIXED;
             else if (w_starts_fold(v, "relative")) st->position = POS_RELATIVE;
-            else if (w_starts_fold(v, "sticky")) st->position = POS_RELATIVE;
+            else if (w_starts_fold(v, "sticky") || w_starts_fold(v, "-webkit-sticky")) st->position = POS_STICKY;
             else st->position = POS_STATIC;
             break;
 

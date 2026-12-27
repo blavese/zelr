@@ -254,6 +254,7 @@ static inline int wt_cyr_width(unsigned cp) {
 
 /* Advance in hundredths of an em. */
 static inline int wt_units(unsigned cp) {
+    if ((cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) return 100;
     if (we_kind(cp)) return 100;
     if (cp >= 0x386 && cp <= 0x3ce) return wt_greek_width(cp);
     if (wt_cyrillic(cp)) return wt_cyr_width(cp);
@@ -344,6 +345,20 @@ static inline int wt_prepare(const char *s, int n, char *out, int cap) {
         unsigned cp;
         i += wt_next(s+i, n-i, &cp);
         cp = wt_plain(cp);
+        /* Compose a modern L + V (+ T), or an LV followed by T. */
+        if (cp>=0x1100 && cp<=0x1112 && i<n) {
+            unsigned vowel;
+            int k=wt_next(s+i,n-i,&vowel);
+            if (vowel>=0x1161 && vowel<=0x1175) {
+                cp=0xac00+((cp-0x1100)*21+vowel-0x1161)*28;
+                i+=k;
+            }
+        }
+        if (cp>=0xac00 && cp<=0xd7a3 && (cp-0xac00)%28==0 && i<n) {
+            unsigned tail;
+            int k=wt_next(s+i,n-i,&tail);
+            if (tail>=0x11a8 && tail<=0x11c2) { cp+=tail-0x11a7; i+=k; }
+        }
         for (int accents=0;accents<2 && i<n && (u8)s[i]==0xcc;accents++) {
             unsigned mark;
             int k=wt_next(s+i,n-i,&mark);
@@ -374,7 +389,7 @@ static inline int wt_invisible(unsigned cp) {
 static inline int wt_advance(const face_t *f, unsigned cp) {
     if (cp>=0x200b) {
         if (wt_invisible(cp)) return 0;
-        if (we_kind(cp)) return f->size;
+        if (we_kind(cp) || (cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) return f->size;
     }
     if (cp == 0xa0) cp = ' ';
     if (cp >= 0x386 && cp <= 0x3ce) {
@@ -431,6 +446,8 @@ static void wt_stroke(wt_tile *t, int x0, int y0, int x1, int y1, int width) {
         }
     }
 }
+
+#include "webhangul.h"
 
 static void wt_mark(wt_tile *t, int x, int y, int mark, int p) {
     switch (mark) {
@@ -823,6 +840,7 @@ static const face_glyph *wt_glyph_colour(const face_t *f, unsigned cp, const u8 
         }
     } else if (cyr) wt_cyr_draw(t,cyr,low,f->bold ? 11 : 8);
     else if (cp >= 0x386 && cp <= 0x3ce) wt_greek_draw(t,greek,f->bold ? 11 : 8);
+    else if ((cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) wh_draw(t,cp,f->bold);
     else wt_symbol(t,cp,f->bold ? 10 : 8);
     if (letter || mark >= 0) {
         int high = (latin >= 'A' && latin <= 'Z') || latin == 'l' || latin == 'h' ||

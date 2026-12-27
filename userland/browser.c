@@ -6507,9 +6507,17 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             }
             /* Keep the insertion point visible, then fill the rest from
                the right. Hints are display-only and never move the caret. */
-            int room = w-10;
+            int room = w-10, inset = 5;
             if (ck == CTL_SELECT && w >= 28) {
                 room -= 16;
+                /* Leave space for an icon in the page's left padding.
+                   Only use the surplus after the selected label fits. */
+                if (it->field_left > 5) {
+                    int spare = room - tface_wn(shown,n,it->face);
+                    int extra = it->field_left - 5;
+                    if (extra > spare) extra = spare;
+                    if (extra > 0) { inset += extra; room -= extra; }
+                }
                 for (int r = 0; r < 5; r++)
                     rect(s, x+w-16+r, sy+h/2-2+r, 9-2*r, 1, it->color);
             }
@@ -6557,7 +6565,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             shown[end] = 0;
             int th = tface_h(it->face);
             int ty = ck == CTL_AREA ? sy+4 : sy+(h-th)/2;
-            int tx = ck == CTL_BUTTON ? x+(w-used)/2 : x+5;
+            int tx = ck == CTL_BUTTON ? x+(w-used)/2 : x+inset;
             u32 ink = it->color;
             if (hint) ink = ((ink & 0xfefefe) >> 1) + ((inside & 0xfefefe) >> 1);
             if (focused && !hint && field_anchor >= 0 && field_anchor != caret) {
@@ -10189,6 +10197,7 @@ int main(int argc, char **argv) {
                    but a line or a box half scrolled off the top, which is always
                    drawn, landed on the toolbar above the bevel. */
                 surface pg = { px + (u32)(view_y + 2) * (u32)w, w, view_h - 4 };
+                lay_scroll_boxes(&page, scroll, view_h - 4);
                 sel_range();
                 draw_page(&pg, view_x + UI_PAD, 0, view_w, view_h - 4);
             }
