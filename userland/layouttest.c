@@ -2433,6 +2433,27 @@ int main(void) {
         ok("an embedded document keeps an independent default height without a player link",
            embeds==1 && page.nlinks==0);
 
+        lay("<style>body{margin:0}iframe{display:block;border:0}#max{width:600px;max-width:280px}"
+            "#fixed{width:700px;height:220px}#short{max-height:80px}"
+            "#floor{width:100px;min-width:160px;height:30px;min-height:96px}"
+            "#ratio{width:720px;max-width:288px;aspect-ratio:16/9}</style>"
+            "<iframe srcdoc='a' id=max></iframe><iframe srcdoc='b' id=fixed></iframe>"
+            "<iframe srcdoc='c' id=short></iframe><iframe srcdoc='d' id=floor></iframe>"
+            "<iframe srcdoc='e' id=ratio></iframe>",360);
+        const litem *maxframe=image_of(by_id("max")), *fixedframe=image_of(by_id("fixed")),
+                    *shortframe=image_of(by_id("short")), *floorframe=image_of(by_id("floor")),
+                    *ratioframe=image_of(by_id("ratio"));
+        ok("a width cap keeps the default iframe height",
+           maxframe && maxframe->w==280 && maxframe->h==150);
+        ok("a narrow column keeps an explicit iframe height",
+           fixedframe && fixedframe->w==360 && fixedframe->h==220);
+        ok("a height cap keeps the default iframe width",
+           shortframe && shortframe->w==300 && shortframe->h==80);
+        ok("minimum iframe sizes keep room for the embedded content",
+           floorframe && floorframe->w==160 && floorframe->h==96);
+        ok("an iframe with an explicit aspect ratio follows its capped width",
+           ratioframe && ratioframe->w==288 && ratioframe->h==162);
+
         lay("<style>.row{display:flex;gap:6px}.row div{height:36px;aspect-ratio:1;flex-shrink:0;"
             "padding:4px;background:#ddd}#r2{aspect-ratio:2/1;max-height:28px;box-sizing:border-box}"
             "#r3{width:50px}#r4{flex-basis:60px}</style><div class=row><div id=r1></div>"

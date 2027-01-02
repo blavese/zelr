@@ -5,6 +5,8 @@
    JS objects cross the boundary. Reuse worker timers and structured clone. */
 #define JF_MAX 4
 #define JF_PREVIEWS 4
+#define JF_NESTED_BYTES 65536
+#define JF_NESTED_LOADS (2*JF_PREVIEWS)
 #define JF_SCRIPTS 24
 #define JF_BYTES (512*1024)
 #define JF_PICTURES 8
@@ -45,12 +47,16 @@ typedef struct {
     int deferred[JF_SCRIPTS], ndeferred, next_deferred;
     char *sheets[4];
     jf_picture images[JF_PICTURES];
-    int nimages, image_cursor, image_due, dom_ready;
+    int nimages, image_cursor, resource_due, dom_ready;
     jobj *proxy;
     jval click, notify;
     char url[URL_TEXT], origin[URL_TEXT], parent[URL_TEXT];
     void *paint, *scene;
-    /* Passive nested srcdoc rasters belong to one parent layout. */
+    /* Keep a bounded history of nested navigations, including failures.
+       Reflow may discard the rasters without fetching these pages again. */
+    struct { int node; char *html; } nested[JF_NESTED_LOADS];
+    int nnested, nested_cursor;
+    /* Passive rasters belong to one parent layout. */
     struct { int node; void *paint; } previews[JF_PREVIEWS];
     int npreviews, preview_pixels, preview_extra;
     int content_h, scroll_y, scroll_pending, scroll_event, scroll_node, scroll_align;
@@ -220,6 +226,7 @@ static void jf_drop(jframe *f) {
         jw_ended[f->slot]=jw[f->slot].gen;
         jw_free_slot(f->slot);
     }
+    for (int i=0;i<f->nnested;i++) free(f->nested[i].html);
     if (f->mapped) unmap(f->tree,sizeof(ddoc));
     else free(f->tree);
     for (int i=0;i<f->nsheets;i++) free(f->sheets[i]);
@@ -313,14 +320,34 @@ static jval nat_frame_post(jctx *J, jval t, jval *a, int n) {
     return js_undef();
 }
 
-static void jf_picture_due(jval arg);
-static void jf_picture_changed(jframe *f) {
-    if (!f->dom_ready || !jf_picture_take || f->inline_only || f->nimages>=JF_PICTURES) return;
+static int jf_network_ok(const char *url);
+static void jf_resource_due(jval arg);
+static void jf_resources_changed(jframe *f) {
+    if (!f->dom_ready || f->inline_only) return;
+    if ((!jf_picture_take || f->nimages>=JF_PICTURES) &&
+        (f->nnested>=JF_NESTED_LOADS || f->opaque || jf_restrict ||
+         !w_same(f->origin,f->parent) || !jf_network_ok(f->url))) return;
     /* Coalesce edits. The in-flight response or the initial parser loop
        will resume the scan if either is still running. */
-    f->image_cursor=0;
-    if (f->phase==2 && !f->request && !f->image_due)
-        f->image_due=jd_later_native(jf_picture_due,js_num(f->serial),1);
+    f->image_cursor=f->nested_cursor=0;
+    if (f->phase==2 && !f->request && !f->resource_due)
+        f->resource_due=jd_later_native(jf_resource_due,js_num(f->serial),1);
+}
+
+/* Attribute writes can reuse the same arena address. Invalidate by
+   node on each real navigation, even if the new URL is the same length.
+   A reply in flight still owns its slot, but can no longer publish it. */
+static int jf_nested_attr(const char *key) {
+    return w_same_fold(key,"src") || w_same_fold(key,"srcdoc") || w_same_fold(key,"sandbox") ||
+           w_same_fold(key,"csp") || w_same_fold(key,"credentialless") || w_same_fold(key,"integrity");
+}
+static void jf_nested_forget(jframe *f,int node) {
+    for (int i=0;i<f->nnested;i++) if (f->nested[i].node==node) {
+        free(f->nested[i].html);
+        f->nested[i].html=0;
+        f->nested[i].node=-1;
+    }
+    jf_resources_changed(f);
 }
 
 static void jf_picture_forget(jframe *f,int node) {
@@ -380,7 +407,7 @@ static jval jf_markup_edit(jctx *J, jframe *f, int el, const char *where, jstr *
     while (temp>=0 && d->nodes[temp].first>=0)
         dom_insert_before(d,parent,d->nodes[temp].first,before);
     if (outer) dom_unlink(d,el);
-    jf_picture_changed(f);
+    jf_resources_changed(f);
     f->revision++;
     jd_dirty=1;
     return js_undef();
@@ -930,7 +957,7 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
             if (d->nodes[before].parent!=i) return js_null();
         }
         dom_insert_before(d,i,child,before);
-        if (d->nodes[child].kind==DN_ELEMENT) jf_picture_changed(f);
+        if (d->nodes[child].kind==DN_ELEMENT) jf_resources_changed(f);
     } else if (w_same(op,"unset") && *key) {
         if (w_same_fold(key,"src") && d->nodes[i].tag==T_IMG) jf_picture_forget(f,i);
         dnode *node=&d->nodes[i];
@@ -939,6 +966,7 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
             if (w_same_fold(d->arena+d->attrs[node->attr_at+k].name,key)) break;
         if (k==node->attr_n) return js_null();
         dom_attr_erase(d,node,k);
+        if (node->tag==T_IFRAME && jf_nested_attr(key)) jf_nested_forget(f,i);
     } else if (w_same(op,"detach") && i!=d->root && d->nodes[i].parent>=0) {
         dom_unlink(d,i);
     } else if (w_same(op,"write") && w_len(key)<65536) {
@@ -959,11 +987,13 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     } else if (w_same(op,"set") && *key && n>=4 && a[3].t==JS_STR && a[3].str->len<65536) {
         /* dom_attr_set may reuse the previous arena bytes. */
         const char *old=dom_attr(d,i,key);
-        int replaced=d->nodes[i].tag==T_IMG && w_same(key,"src") &&
-                     (!old || !w_same(old,a[3].str->s));
-        if (dom_attr_set(d,i,key,a[3].str->s) && replaced) {
-            jf_picture_forget(f,i);
-            jf_picture_changed(f);
+        int changed=!old || !w_same(old,a[3].str->s);
+        if (dom_attr_set(d,i,key,a[3].str->s) && changed) {
+            if (d->nodes[i].tag==T_IMG && w_same_fold(key,"src")) {
+                jf_picture_forget(f,i);
+                jf_resources_changed(f);
+            }
+            if (d->nodes[i].tag==T_IFRAME && jf_nested_attr(key)) jf_nested_forget(f,i);
         }
     } else return js_null();
     if (d->nodes[i].tag==T_INPUT && w_same_fold(key,"value")) {
@@ -1287,10 +1317,9 @@ static const char JF_PRELUDE[] =
     " if(type==='load'||(ready&&!e.stopped))g.dispatchEvent(e)}"
     "return {parent:parent,click:click,notify:notify};})";
 
-static int jf_network_ok(const char *url);
 static void jf_poll(jval arg);
 
-/* Small stylesheets and classic scripts on the document's own HTTP(S) origin.
+/* Child resources stay on the containing document's HTTP(S) origin.
    Check the final URL too, since an initial URL may redirect. */
 static int jf_resource_origin(jframe *f,const char *url) {
     if (!jf_network_ok(url) || f->opaque) return 0;
@@ -1299,7 +1328,7 @@ static int jf_resource_origin(jframe *f,const char *url) {
     free(u);
     return ok;
 }
-enum { JF_SCRIPT=1, JF_STYLE=2, JF_IMAGE=3 };
+enum { JF_SCRIPT=1, JF_STYLE=2, JF_IMAGE=3, JF_NESTED=4 };
 static int jf_resource_begin(jframe *f,const char *src,int kind,int node) {
     if (f->inline_only || (kind==JF_SCRIPT && f->files>=6) || (kind==JF_STYLE && f->nsheets>=4) ||
         f->bytes>=JF_BYTES || !jd_ask_start || !jd_ask_poll || !jd_ask_end) return 0;
@@ -1310,8 +1339,10 @@ static int jf_resource_begin(jframe *f,const char *src,int kind,int node) {
     free(base_url);
     free(url);
     if (!full || full->len>=URL_TEXT || !jf_resource_origin(f,full->s)) return 0;
-    int id=jf_fetch_start ? jf_fetch_start(f,full->s,kind,node,JF_BYTES-f->bytes) :
-        jd_ask_start("GET",full->s,0,0,0,"",JF_BYTES-f->bytes);
+    int limit=JF_BYTES-f->bytes;
+    if (kind==JF_NESTED && limit>JF_NESTED_BYTES) limit=JF_NESTED_BYTES;
+    int id=jf_fetch_start ? jf_fetch_start(f,full->s,kind,node,limit) :
+        jd_ask_start("GET",full->s,0,0,0,"",limit);
     if (id<0) return 0;
     if (!jd_later_native(jf_poll,js_num(f->serial),1)) {jd_ask_end(id);return 0;}
     if (kind==JF_SCRIPT) {
@@ -1493,13 +1524,108 @@ static int jf_pictures(jframe *f) {
     return 0;
 }
 
-static void jf_picture_due(jval arg) {
+/* Only one passive level under an HTTP(S) document with the same
+   origin as the top page. Do not infer a base or relax an embedding
+   policy. The ordinary resource loader checks both ends of the fetch. */
+static int jf_nested_parent(jframe *f) {
+    if (!f->tree || f->el<0 || f->opaque || f->inline_only || jf_restrict ||
+        !jf_network_ok(f->url) || !w_same(f->origin,f->parent) || w_same(f->origin,"null") ||
+        jd_attr(f->el,"sandbox") || jd_attr(f->el,"credentialless") || jd_attr(f->el,"csp")) return 0;
+    ddoc *d=f->tree;
+    for (int i=0;i<d->count;i++) {
+        if (d->nodes[i].kind!=DN_ELEMENT) continue;
+        if (d->nodes[i].tag==T_META && dom_attr(d,i,"http-equiv")) return 0;
+        if (w_same_fold(dom_tag_name(d,i),"base")) return 0;
+    }
+    return 1;
+}
+
+static const char *jf_nested_src(jframe *f,int node) {
+    ddoc *d=f->tree;
+    if (node<=0 || node>=d->count || d->nodes[node].tag!=T_IFRAME || jf_inert(d,node) ||
+        dom_attr(d,node,"srcdoc") || dom_attr(d,node,"sandbox") || dom_attr(d,node,"csp") ||
+        dom_attr(d,node,"credentialless") || dom_attr(d,node,"integrity")) return 0;
+    const char *src=dom_attr(d,node,"src");
+    return src && *src && *src!='#' ? src : 0;
+}
+
+static int jf_nested_index(const jframe *f,int node) {
+    for (int k=0;k<f->nnested;k++) if (f->nested[k].node==node) return k;
+    return -1;
+}
+
+static const char *jf_nested_text(jframe *f,int node) {
+    int k=jf_nested_index(f,node);
+    return k>=0 && f->nested[k].html && jf_nested_src(f,node) && jf_nested_parent(f) ?
+           f->nested[k].html : 0;
+}
+
+static int jf_nested_begin(jframe *f) {
+    ddoc *d=f->tree;
+    if (f->nnested>=JF_NESTED_LOADS || f->nested_cursor>=d->count) return 0;
+    int checked=0;
+    while (f->nested_cursor<d->count && f->nnested<JF_NESTED_LOADS) {
+        int i=f->nested_cursor++;
+        if (d->nodes[i].tag!=T_IFRAME || jf_nested_index(f,i)>=0) continue;
+        const char *src=jf_nested_src(f,i);
+        if (!src) continue;
+        if (!checked) {
+            if (!jf_nested_parent(f)) { f->nested_cursor=d->count; return 0; }
+            checked=1;
+        }
+        int live=0;
+        for (int k=0;k<f->nnested;k++) {
+            if (!f->nested[k].html) continue;
+            if (!jf_inert(d,f->nested[k].node)) { live++; continue; }
+            free(f->nested[k].html);
+            f->nested[k].html=0;
+            f->nested[k].node=-1;
+        }
+        if (live>=JF_PREVIEWS) return 0;
+        /* Bound URL parsing too. A rejected address must not be retried
+           by every unrelated change to the containing document. */
+        f->nested[f->nnested++].node=i;
+        if (!jf_resource_begin(f,src,JF_NESTED,i)) continue;
+        jf_change(f);
+        return 1;
+    }
+    return 0;
+}
+
+/* A nested response never becomes a script realm or a source of
+   subrequests. Enforce policy before passing any markup to the painter. */
+static void jf_nested_reply(jframe *f,const jd_reply *r) {
+    int k=f->nnested-1;
+    f->bytes+=r->len;
+    if (k<0 || r->len>JF_NESTED_BYTES || !r->head || r->hlen<=0 ||
+        !w_starts_fold(r->type,"text/html") ||
+        (r->type[9] && r->type[9]!=';' && r->type[9]!=' ') ||
+        !jf_nested_src(f,f->nested[k].node) || !jf_nested_parent(f)) return;
+    char policy[32],extra[4];
+    if (wh_header(r->head,r->hlen,"content-security-policy",policy,sizeof(policy)) ||
+        wh_header(r->head,r->hlen,"content-disposition",policy,sizeof(policy)) ||
+        wh_header_nth(r->head,r->hlen,"content-type",extra,sizeof(extra),1)) return;
+    if (wh_header(r->head,r->hlen,"x-frame-options",policy,sizeof(policy)) &&
+        (!w_same_fold(policy,"sameorigin") ||
+         wh_header_nth(r->head,r->hlen,"x-frame-options",extra,sizeof(extra),1))) return;
+    char *html=malloc(r->len+1);
+    if (!html) return;
+    memcpy(html,r->body,r->len);
+    html[r->len]=0;
+    f->nested[k].html=html;
+}
+
+static int jf_resources(jframe *f) {
+    return jf_pictures(f) || jf_nested_begin(f);
+}
+
+static void jf_resource_due(jval arg) {
     for (int i=0;i<JF_MAX;i++) {
         jframe *f=jf_list+i;
-        if (!f->image_due || f->serial!=(unsigned)arg.num || f->stale) continue;
-        f->image_due=0;
+        if (!f->resource_due || f->serial!=(unsigned)arg.num || f->stale) continue;
+        f->resource_due=0;
         if (!jd_connected_deep(f->el)) {jf_drop(f);return;}
-        if (!f->request) jf_pictures(f);
+        if (!f->request) jf_resources(f);
         return;
     }
 }
@@ -1555,7 +1681,7 @@ static void jf_run(jframe *f) {
         f->dom_ready=1;
         jf_notify(f,"DOMContentLoaded",-1);
     }
-    if (jf_pictures(f)) return;
+    if (jf_resources(f)) return;
     f->phase=2;
     jf_notify(f,"readystatechange",-1);
     jf_notify(f,"load",-1);
@@ -1704,7 +1830,9 @@ static void jf_poll(jval arg) {
         if (done>0 && !f->external) jf_accept(f,&r);
         else if (done>0 && r.status==200 && r.body && r.len>0 && r.len<=JF_BYTES-f->bytes &&
                  r.type && jf_resource_origin(f,r.url)) {
-            if (f->external==JF_IMAGE) {
+            if (f->external==JF_NESTED) {
+                jf_nested_reply(f,&r);
+            } else if (f->external==JF_IMAGE) {
                 jf_picture *pic=&f->images[f->nimages-1];
                 f->bytes+=r.len;
                 if (w_starts_fold(r.type,"image/") && jf_picture_current(f,pic) &&
@@ -1745,10 +1873,18 @@ static void jf_poll(jval arg) {
         f->request=0;
         if (f->external==JF_SCRIPT) jf_notify(f,loaded?"load":"error",f->requested_script);
         if (f->external==JF_IMAGE) jf_picture_finish(f,&f->images[f->nimages-1],loaded);
+        if (f->external==JF_NESTED && f->nnested) {
+            int node=f->nested[f->nnested-1].node;
+            /* Loading a restricted page must not reveal the reason or
+               response status to the document that embedded it. */
+            jf_change(f);
+            if (jf_nested_src(f,node)) jf_notify(f,"load",node);
+            else if (node>=0) jf_nested_forget(f,node);
+        }
         f->external=0;
         if (f->phase==2) {
-            /* A later image change must not fire another document load. */
-            jf_pictures(f);
+            /* Later resource changes must not fire another document load. */
+            jf_resources(f);
             return;
         }
         if (f->parser_end) jf_run(f);

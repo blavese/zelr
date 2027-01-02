@@ -274,6 +274,42 @@ static int fake_frame_capacity(jframe *f,const char *url,int kind,int node,int m
     return ++frame_attempts<3 ? -1 : -2;
 }
 
+/* The first reply is an ordinary frame. Its three nested resources
+   include a refusal and a final URL on a different origin. */
+static const char *const nested_urls[]={
+    "https://host.test/docs/outer.htm","https://host.test/docs/part.htm",
+    "https://host.test/docs/deny.htm","https://host.test/docs/jump.htm",
+    "https://host.test/docs/last.htm"
+};
+static int nested_asked[5],nested_unexpected;
+static int fake_nested_start(jframe *f,const char *url,int kind,int node,int max) {
+    (void)f; (void)node;
+    for (int i=0;i<5;i++) if (w_same(url,nested_urls[i])) {
+        if (kind!=(i ? JF_NESTED : 0) || (i && max!=JF_NESTED_BYTES)) nested_unexpected++;
+        nested_asked[i]++;
+        return i;
+    }
+    nested_unexpected++;
+    return -2;
+}
+
+static int fake_nested_poll(int id,jd_reply *out) {
+    if (id<0 || id>4) return -1;
+    const char *outer="<body><iframe id=a src='part.htm'></iframe><iframe id=b src='deny.htm'></iframe>"
+        "<iframe id=c src='jump.htm'></iframe><iframe srcdoc='' src='fallback.htm'></iframe>"
+        "<iframe src='https://elsewhere.test/foreign.htm'></iframe><iframe sandbox src='bar.htm'></iframe>"
+        "<script>var n=0;document.getElementById('a').onload=function(){"
+        "if(++n===1)this.src='last.htm';else parent.postMessage('updated','*')}</script>";
+    out->status=200;
+    out->url=id==3 ? "https://elsewhere.test/jump.htm" : nested_urls[id];
+    out->type="text/html";
+    out->head=id==2 ? "HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\n\r\n" : "HTTP/1.1 200 OK\r\n\r\n";
+    out->hlen=w_len(out->head);
+    out->body=!id ? outer : id==4 ? "last chapter" : "first chapter";
+    out->len=w_len(out->body);
+    return 1;
+}
+
 static int fake_ask_poll(int id, jd_reply *out) {
     if (id < 0 || id >= 8 || !ask_slot[id].used) return -1;
     if (--ask_slot[id].left > 0) return 0;
@@ -936,6 +972,18 @@ int main(void) {
     oks("WebAssembly typed reference select and default reference locals",
         titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,21,2,4,0,65,42,11,14,1,1,112,32,0,210,0,65,1,28,1,112,209,11]));"
                "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;document.title=String(f())</script>"),"1");
+    oks("WebAssembly compact and expression segments declare an otherwise private function",
+        titled("<script>var W=WebAssembly;function test(e){var mod=new W.Module(new Uint8Array("
+               "[0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,e.length]"
+               ".concat(e,[10,12,2,4,0,65,42,11,5,0,210,0,209,11])));var x=new W.Instance(mod).exports;"
+               "return [x.f(),x.t.get(0)(),x.t.get(1)===null].join()}"
+               "document.title=test([1,0,65,0,11,1,0])+';'+test([1,4,65,0,11,2,210,0,11,208,112,11]);</script>"),
+        "0,42,true;0,42,true");
+    oks("WebAssembly expression tables reject invalid types, indices and missing terminators",
+        titled("<script>function test(e){return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,"
+               "4,4,1,112,0,2,9,6+e.length,1,4,65,0,11,1].concat(e)))}"
+               "document.title=[test([208,112,11]),test([208,111,11]),test([210,0,11]),test([208,112]),"
+               "test([208,112,1]),test([35,0,11])].join()</script>"),"true,false,false,false,false,false");
     oks("WebAssembly rejects undeclared functions, missing tables and invalid reference operands",
         titled("<script>var v=function(b){return WebAssembly.validate(new Uint8Array(b))};document.title=["
                "v([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,10,12,2,4,0,65,42,11,5,0,210,0,209,11]),"
@@ -2522,7 +2570,28 @@ int main(void) {
         ok("a frame waits only for capacity and finishes a failed request exactly once",
             busy && busy->unavailable && !busy->waiting && !busy->request && frame_attempts==3 &&
             page.title>=0 && w_same(page.arena+page.title,"1"));
+        jf_fetch_start=fake_nested_start;
+        jf_ask_poll=fake_nested_poll;
+        load("<body><script>onmessage=function(e){document.title=e.data};"
+             "var f=document.createElement('iframe');f.id='reader';f.src='/docs/outer.htm';"
+             "document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,220);
+        jframe *reader=jf_get(dom_by_id(&page,"reader"));
+        int finished=reader && reader->tree && !reader->request && reader->phase==2;
+        int item=finished ? dom_by_id(reader->tree,"a") : -1;
+        const char *chapter=item>=0 ? jf_nested_text(reader,item) : 0;
+        ok("nested documents resolve relative paths, honor srcdoc and stay on origin",
+           finished && !nested_unexpected && nested_asked[0]==1 && nested_asked[1]==1 &&
+           nested_asked[2]==1 && nested_asked[3]==1 && nested_asked[4]==1);
+        ok("same-length src updates and nested load handlers replace the preview",
+           chapter && w_same(chapter,"last chapter") && page.title>=0 && w_same(page.arena+page.title,"updated"));
+        ok("frame restrictions and a foreign final URL keep nested response bodies private",
+           finished && nested_asked[2] && nested_asked[3] &&
+           !jf_nested_text(reader,dom_by_id(reader->tree,"b")) &&
+           !jf_nested_text(reader,dom_by_id(reader->tree,"c")));
         jf_fetch_start=0;
+        jf_ask_poll=0;
         jsdom_asks_with(0,0,0);
         load("<body><script>var f=document.createElement('iframe');f.id='viewport';"
              "f.setAttribute('sandbox','allow-scripts');onmessage=function(e){document.title=e.data};"

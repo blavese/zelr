@@ -94,27 +94,47 @@ static jval wc_name(jctx *J, jval self, jval *a, int n) {
     return js_from_str(js_str_n(J,name,len));
 }
 
-/* Read an entire vector at a section boundary. The output view can
-   start after a prefix of imported functions. Table indices are stored
-   one-based so that zero can still mean an empty or replaced slot. */
+/* Decode type indices, or one-based function slots in element segments.
+   Mark declarations in this pass so the JS reader need not revisit every
+   table entry. A global.get needs per-instance binding: return null to
+   retry the segment with the expression reader. The validated prefix has
+   the same slot values and declarations on both paths. */
 static jval wc_indices(jctx *J, jval self, jval *a, int n) {
     (void)self;
     const u8 *src;
     u32 size;
-    if (n!=4 || !tx_bytes_of(a[0],&src,&size) || size>2097152 ||
+    if (n!=5 || !tx_bytes_of(a[0],&src,&size) || size>2097152 ||
         !js_is_obj(a[1]) || a[1].obj->kind!=JO_TYPED ||
-        a[2].t!=JS_NUM || a[3].t!=JS_NUM) return js_undef();
+        a[2].t!=JS_NUM || a[4].t!=JS_NUM) return js_undef();
     jtyped *out=a[1].obj->internal;
-    u32 limit=js_d_to_i32(a[2].num), bias=js_d_to_i32(a[3].num);
-    if (!out || out->type!=TA_U16 || out->len>16384 || limit>16384 || bias>1) return js_undef();
+    u32 limit=js_d_to_i32(a[2].num), expr=js_d_to_i32(a[4].num);
+    if (!out || out->type!=TA_U16 || out->len>16384 || limit>16384 ||
+        (expr && expr!=WC_FUNC && expr!=WC_EXTERN)) return js_undef();
+    u8 *declared=0;
+    if (a[3].t!=JS_UNDEF) {
+        if (!js_is_obj(a[3]) || a[3].obj->kind!=JO_TYPED) return js_undef();
+        jtyped *flags=a[3].obj->internal;
+        if (!flags || flags->type!=TA_U8 || flags->len!=limit) return js_undef();
+        declared=ta_bytes(flags->buf)+flags->off;
+    } else if (expr) return js_undef();
     wc_decoder *r=malloc(sizeof(*r));
     if (!r) { js_out_of_memory(J); return js_undef(); }
     r->p=src; r->end=src+size; r->bad=0;
     u8 *dst=ta_bytes(out->buf)+out->off;
     for (u32 i=0;i<out->len;i++) {
+        if (expr) {
+            u8 op=wc_byte(r);
+            if (op==35) { free(r); return js_null(); }
+            if (op==208) {
+                if (wc_byte(r)!=expr || wc_byte(r)!=11) { r->bad=1; break; }
+                dst[2*i]=dst[2*i+1]=0;
+                continue;
+            }
+            if (op!=210 || expr!=WC_FUNC) { r->bad=1; break; }
+        }
         u32 index=wc_u(r);
-        if (r->bad || index>=limit) { r->bad=1; break; }
-        index+=bias;
+        if (r->bad || index>=limit || (expr && wc_byte(r)!=11)) { r->bad=1; break; }
+        if (declared) { declared[index]=1; index++; }
         dst[2*i]=(u8)index;
         dst[2*i+1]=(u8)(index>>8);
     }

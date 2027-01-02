@@ -2926,6 +2926,12 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
 static int frame_start(jframe *f,const char *url,int kind,int node,int max) {
     if (!script_may_ask(url)) return WEB_ERR_SCHEME;
     const ddoc *d=kind ? f->tree : &doc;
+    if (kind==JF_NESTED) {
+        url_t from,to;
+        if (!url_parse(f->url,&from) || !url_parse(url,&to) ||
+            from.secure!=to.secure || from.port!=to.port || !w_same_fold(from.host,to.host))
+            return WEB_ERR_SCHEME;
+    }
     int policy=web_policy_of(dom_attr(d,node,"referrerpolicy"));
     int child=kind && jf_network_ok(f->url);
     if (policy<0 && child) policy=web_policy_of(f->refpol);
@@ -6988,7 +6994,7 @@ static frame_raster *frame_preview(jframe *f,const litem *it,const char *html) {
     f->previews[slot].node=node;
     f->previews[slot].paint=0;
     int len=w_len(html);
-    if (len>65536 || frame_meta_policy(f->tree) || dom_attr(f->tree,node,"csp")) return 0;
+    if (len>JF_NESTED_BYTES || frame_meta_policy(f->tree) || dom_attr(f->tree,node,"csp")) return 0;
     ddoc *sub=(ddoc *)map(sizeof(ddoc),PROT_READ|PROT_WRITE);
     if (!sub) return 0;
     dom_use_arena(sub,0,0);
@@ -7046,10 +7052,14 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
         else if (it->kind==LK_IMAGE && it->node>=0 && it->node<d->count && d->nodes[it->node].tag==T_IFRAME) {
             const char *src=dom_attr(d,it->node,"src");
             const char *html=dom_attr(d,it->node,"srcdoc");
+            if (!html) html=jf_nested_text(f,it->node);
             frame_raster *sub=html && *html ? frame_preview(f,it,html) : 0;
             if (sub) frame_copy(&child,sub,it->x,y);
-            else if (html ? *html!=0 : (src && *src && !w_same_fold(src,"about:blank")))
-                frame_notice(&child,it->x,y,it->w,it->h,-3);
+            else if (html ? *html!=0 : (src && *src && !w_same_fold(src,"about:blank"))) {
+                int loading=f->request && f->external==JF_NESTED && f->nnested &&
+                            f->nested[f->nnested-1].node==it->node;
+                frame_notice(&child,it->x,y,it->w,it->h,loading ? 0 : -3);
+            }
             else rect(&child,it->x,y,it->w,it->h,0xffffff);
         } else if (it->kind==LK_IMAGE && it->node>=0 && it->node<d->count) {
             if (it->has_bg || it->bgi>=0) frame_box(&child,v,it,y);

@@ -3042,17 +3042,36 @@ static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
     if (w < 0 && h < 0) w = iw;
     if (w < 0) w = (int)((long long)h * rw / rh);
     else if (h < 0) h = (int)((long long)w * rh / rw);
-    if (st->max_width >= 0 && w > st->max_width && !(L->measuring && st->width_pct)) {
-        if (st->height < 0) h = (int)((long long)h * st->max_width / (w > 0 ? w : 1));
-        w = st->max_width;
-    }
-    if (st->max_height >= 0 && h > st->max_height) {
-        if (st->width < 0) w = (int)((long long)w * st->max_height / h);
-        h = st->max_height;
-    }
-    if (w > L->line_width && L->line_width > 0) {
-        h = (int)((long long)h * L->line_width / w);
-        w = L->line_width;
+    if (embedded) {
+        /* An iframe is a viewport, not a scalable picture. A narrower
+           column reflows its contents without shortening the document.
+           Only an explicit aspect-ratio can link the two axes. */
+        int ratio=st->ratio_w>0 && st->ratio_h>0;
+        if (ratio && st->width<0 && st->height>=0) {
+            if (st->max_height>=0 && h>st->max_height) h=st->max_height;
+            if (h<st->min_height) h=st->min_height;
+            w=(int)((long long)h*rw/rh);
+        }
+        if (st->max_width>=0 && w>st->max_width && !(L->measuring && st->width_pct))
+            w=st->max_width;
+        if (w<st->min_width) w=st->min_width;
+        if (L->line_width>0 && w>L->line_width) w=L->line_width;
+        if (ratio && st->height<0) h=(int)((long long)w*rh/rw);
+        if (st->max_height>=0 && h>st->max_height) h=st->max_height;
+        if (h<st->min_height) h=st->min_height;
+    } else {
+        if (st->max_width >= 0 && w > st->max_width && !(L->measuring && st->width_pct)) {
+            if (st->height < 0) h = (int)((long long)h * st->max_width / (w > 0 ? w : 1));
+            w = st->max_width;
+        }
+        if (st->max_height >= 0 && h > st->max_height) {
+            if (st->width < 0) w = (int)((long long)w * st->max_height / h);
+            h = st->max_height;
+        }
+        if (w > L->line_width && L->line_width > 0) {
+            h = (int)((long long)h * L->line_width / w);
+            w = L->line_width;
+        }
     }
     if (w < 1 || h < 1) return;
     int ml = st->ml == CSS_AUTO_OFF ? 0 : st->ml;
