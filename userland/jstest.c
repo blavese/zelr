@@ -1481,6 +1481,30 @@ int main(void) {
            " var c = new Uint8Array(s.buffer.slice(3)); c[1] = 0;"
            " return [...s].join() + ';' + s.subarray(2).byteOffset + ';' + [...c].join(); })()",
            "1,9,3,6,5;2;6,0");
+    expect("copying typed array methods preserve offsets, types and the original view",
+           "(function(){var s=new Int16Array([111,9,-4,2,222]),v=s.subarray(1,4),r=v.toReversed(),a=v.toSorted();"
+           "return [s.join(),r.join(),a.join(),r instanceof Int16Array,r.buffer!==s.buffer,a.byteOffset,"
+           "v.with(-2,65537).join()].join('|')})()",
+           "111,9,-4,2,222|2,-4,9|-4,2,9|true|true|0|9,1,2");
+    expect("typed array with converts before checking the index and copies after conversion",
+           "(function(){var v=new Uint8ClampedArray([1,2,3]),r=[],x={valueOf(){v[0]=4;return 8.5}};"
+           "r.push(v.with(-1,x).join(),v.with(NaN,300).join());try{v.with(5,{valueOf(){throw 42}})}"
+           "catch(e){r.push(e)}try{v.with(-4,0)}catch(e){r.push(e.name)}return r.join('|')})()",
+           "4,2,8|255,2,3|42|RangeError");
+    expect("signed bytes and 32-bit words sort numerically with guards at both ends",
+           "(function(){var v=new Int32Array([33,2147483647,0,-2147483648,-4,22]);v.subarray(1,5).sort();"
+           "return [v.join(),new Int8Array([-1,127,-128,0]).sort().join(),"
+           "new Uint32Array([4294967295,0,2147483648]).sort().join()].join('|')})()",
+           "33,-2147483648,-4,0,2147483647,22|-128,-1,0,127|0,2147483648,4294967295");
+    expect("floating arrays sort negative zero first and all NaNs last",
+           "(function(){var a=[];for(var T of [Float32Array,Float64Array]){var v=new T([NaN,3,0,-1,-0,-Infinity,Infinity,NaN]).sort();"
+           "a.push(v[0]===-Infinity&&v[1]===-1&&Object.is(v[2],-0)&&Object.is(v[3],0)&&v[4]===3&&"
+           "v[5]===Infinity&&Number.isNaN(v[6])&&Number.isNaN(v[7]))}return a.join()})()",
+           "true,true");
+    expect("typed array copy sorting uses the comparator and rejects an invalid one even for an empty view",
+           "(function(){var a=new Uint8Array([3,7,2]),r=a.toSorted((x,y)=>y-x);"
+           "try{new Uint8Array(0).sort(null)}catch(e){return [r.join(),a.join(),e.name].join('|')}})()",
+           "7,3,2|3,7,2|TypeError");
     expect("typed array methods keep their kind and sort as numbers",
            "(function(){ var s = new Uint8Array([1, 2, 3]); var m = s.map(x => x * 100);"
            " return [m instanceof Uint8Array, m[2], [...new Float64Array([10, 2, 1]).sort()].join(' '),"

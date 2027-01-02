@@ -56,7 +56,7 @@
 
 enum {
     P_NONE = 0,
-    P_COLOR, P_BACKGROUND, P_BG_CLIP, P_CONTAINER, P_CONTAINER_NAME, P_CONTAINER_TYPE, P_DISPLAY, P_FONT_SIZE, P_FONT_WEIGHT,
+    P_COLOR, P_COLOR_SCHEME, P_BACKGROUND, P_BG_CLIP, P_CONTAINER, P_CONTAINER_NAME, P_CONTAINER_TYPE, P_DISPLAY, P_FONT_SIZE, P_FONT_WEIGHT,
     P_FONT_STYLE, P_FONT_FAMILY, P_TEXT_ALIGN, P_TEXT_DECORATION,
     P_MARGIN_T, P_MARGIN_R, P_MARGIN_B, P_MARGIN_L,
     P_PADDING_T, P_PADDING_R, P_PADDING_B, P_PADDING_L,
@@ -283,6 +283,7 @@ typedef struct {
        and the parent's background, what is behind a box whose own background
        a later rule takes away (the browser's button grey). */
     unsigned char ink_alpha_up;
+    unsigned char dark, dark_up;  /* used color scheme and inherited value */
     u32 color_up, background_up;
 
     /* A transform's translation: pixels, plus a percentage of the box's own
@@ -1035,7 +1036,7 @@ static inline void css_two_sides(const char *lower, int *first, int *second) {
 typedef struct { const char *name; short prop; } cprop;
 
 static const cprop CSS_PROPS[] = {
-    { "color", P_COLOR },
+    { "color", P_COLOR }, { "color-scheme", P_COLOR_SCHEME },
     { "background-color", P_BACKGROUND },
     { "background", P_BACKGROUND },
     { "container", P_CONTAINER }, { "container-name", P_CONTAINER_NAME },
@@ -1900,8 +1901,40 @@ static int css_mix_weight(const char *p, int n, float *weight) {
 
 /* Split only top-level commas, including when one input is itself a mix.
    Bound both token size and recursion before copying either operand. */
-static int css_color_at(const char *s, u32 *out, u32 current, int depth) {
+static int css_color_at(const char *s, u32 *out, u32 current, int depth, int dark) {
     while (css_space(*s)) s++;
+    if (w_starts_fold(s, "light-dark(")) {
+        /* Both colours must be valid. Keep the chosen raw RGB and alpha:
+           parsing the other arm also updates the parser's colour result. */
+        if (depth >= 6) return 0;
+        int start = 11, level = 0, arm = 0, opacity = 0;
+        u32 rgb = 0;
+        for (int i = start; i < 512 && s[i]; i++) {
+            if (s[i] == '(') level++;
+            else if (level && s[i] == ')') level--;
+            else if (!level && (s[i] == ',' || s[i] == ')')) {
+                if ((s[i] == ')') != arm) return 0;
+                int end = i;
+                while (start < end && css_space(s[start])) start++;
+                while (end > start && css_space(s[end-1])) end--;
+                if (end == start) return 0;
+                char token[512];
+                memcpy(token, s + start, end - start);
+                token[end - start] = 0;
+                u32 ignored;
+                if (!css_color_at(token, &ignored, current, depth + 1, dark)) return 0;
+                if (arm == dark) { rgb = css_last_raw; opacity = css_last_alpha; }
+                if (arm) {
+                    const char *tail = s + i + 1;
+                    while (css_space(*tail)) tail++;
+                    return !*tail && css_rgba_result(rgb, opacity, out);
+                }
+                arm = 1;
+                start = i + 1;
+            }
+        }
+        return 0;
+    }
     if (!w_starts_fold(s, "color-mix(")) {
         if (w_same_fold(s, "currentcolor")) return css_rgba_result(current, 255, out);
         return css_plain_color(s, out);
@@ -1939,7 +1972,7 @@ static int css_color_at(const char *s, u32 *out, u32 current, int depth) {
         memcpy(token, p + st[color], ln[color]);
         token[ln[color]] = 0;
         u32 ignored;
-        if (!css_color_at(token, &ignored, current, depth + 1)) return 0;
+        if (!css_color_at(token, &ignored, current, depth + 1, dark)) return 0;
         alpha[k] = css_last_alpha;
         rgb[k] = css_last_raw;
     }
@@ -1965,7 +1998,7 @@ static int css_color_at(const char *s, u32 *out, u32 current, int depth) {
 }
 
 static inline int css_color(const char *s, u32 *out) {
-    return css_color_at(s, out, 0, 0);
+    return css_color_at(s, out, 0, 0, 0);
 }
 
 /* The font shorthand: style and weight, then the size, a line height after
@@ -2186,7 +2219,7 @@ static inline void css_declare_body(csheet *s, const char *name, int nlen,
             memcpy(token, v + st[i], ln[i]);
             token[ln[i]] = 0;
             if (css_color(token, &c)) { found = i; break; }
-            if (w_starts_fold(token, "color-mix(")) return;
+            if (w_starts_fold(token, "color-mix(") || w_starts_fold(token, "light-dark(")) return;
         }
         if (found < 0) {
             /* No colour named is transparent, as the shorthand resets it:
@@ -2507,8 +2540,10 @@ static inline int css_supports(csheet *s, const char *p, int n) {
     int no = 0;
     for (int k = 0; k < n; k++) {
         if (k+7<=n && css_named(p+k,7,"subgrid")) no=1;
-        if (k + 10 <= n && css_named(p + k, 9, "color-mix") && p[k + 9] == '(') {
-            int end = k + 10, nesting = 1;
+        int fn = k + 10 <= n && css_named(p + k, 9, "color-mix") && p[k+9] == '(' ? 10 :
+                 k + 11 <= n && css_named(p + k, 10, "light-dark") && p[k+10] == '(' ? 11 : 0;
+        if (fn) {
+            int end = k + fn, nesting = 1;
             while (end < n && end - k < 511 && nesting) {
                 if (p[end] == '(') nesting++;
                 if (p[end] == ')') nesting--;
@@ -3716,6 +3751,7 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->bg_px = st->bg_py = 0;
     st->bg_ppx = st->bg_ppy = 1;
     st->ink_alpha = st->ink_alpha_up = 255;
+    st->dark = st->dark_up = 0;
     st->color_up = st->color;
     st->background_up = st->background;
     st->tx_px = st->ty_px = st->tx_pct = st->ty_pct = 0;
@@ -3786,6 +3822,7 @@ static inline void css_inherit(cstyle *child, const cstyle *parent) {
     child->collapse = parent->collapse;
     child->vars = parent->vars;
     child->ink_alpha = child->ink_alpha_up = parent->ink_alpha;
+    child->dark = child->dark_up = parent->dark;
     child->color_up = parent->color;
     child->background_up = parent->background;
     child->ttrans = parent->ttrans;
@@ -4242,6 +4279,22 @@ static inline void css_apply(const csheet *s, const cdecl *dcl, cstyle *st,
 
 static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px, int pct_of) {
     switch (prop) {
+        case P_COLOR_SCHEME: {
+            if (w_same_fold(v,"inherit") || w_same_fold(v,"unset")) { st->dark = st->dark_up; break; }
+            if (w_same_fold(v,"normal") || w_same_fold(v,"initial")) { st->dark = 0; break; }
+            int start[4], len[4], n = css_parts(v,w_len(v),start,len,4);
+            int light = 0, dark = 0, only = 0;
+            for (int i = 0; i < n; i++) {
+                if (css_named(v + start[i],len[i],"light")) light++;
+                else if (css_named(v + start[i],len[i],"dark")) dark++;
+                else if (css_named(v + start[i],len[i],"only")) only++;
+                else return;
+            }
+            /* The browser advertises a light preference. A dark-only
+               subtree uses its own palette regardless of declaration order. */
+            if (only <= 1 && (light || dark)) st->dark = dark && !light;
+            break;
+        }
         case P_COLOR:
             if (w_same_fold(v, "currentcolor")) break;
             /* bbc.com's links say unset, and kept the browser's blue: its logo,
@@ -4252,7 +4305,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                 break;
             }
             if (w_same_fold(v, "initial")) { st->color = 0x1A1A1A; st->ink_alpha = 255; break; }
-            if (css_color_at(v, &st->color, st->color_up, 0)) {
+            if (css_color_at(v, &st->color, st->color_up, 0, st->dark)) {
                 st->ink_alpha = (unsigned char)css_last_alpha;
                 st->color = css_last_raw;
             }
@@ -4268,7 +4321,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                 break;
             }
             if (w_same_fold(v, "currentcolor")) css_rgba_result(st->color, st->ink_alpha, &c);
-            else if (!css_color_at(v, &c, st->color, 0)) break;
+            else if (!css_color_at(v, &c, st->color, 0, st->dark)) break;
             /* (Nearly) transparent is no background at all, and what shows is
                what is behind: the grey it took away was the backdrop its
                drawings were made on, and Spotify's grey cross was drawn on a
@@ -4286,7 +4339,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             st->has_bg = 1;
             break;
         }
-        case P_BORDER_COLOR: css_color_at(v, &st->border_color, st->color, 0); break;
+        case P_BORDER_COLOR: css_color_at(v, &st->border_color, st->color, 0, st->dark); break;
         case P_BG_CLIP:
             st->bg_clip_text = w_same_fold(v, "text");
             break;
@@ -4514,7 +4567,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             unsigned char said = 0;
             if (w_starts_fold(v, "none")) said = 2;
             else if (w_starts_fold(v, "currentcolor")) said = 3;
-            else if (!w_starts_fold(v, "url(") && css_color_at(v, &c, st->color, 0)) said = 1;
+            else if (!w_starts_fold(v, "url(") && css_color_at(v, &c, st->color, 0, st->dark)) said = 1;
             if (!said) break;
             if (prop == P_FILL) { st->fill = c; st->fill_said = said; }
             else { st->stroke = c; st->stroke_said = said; }
@@ -4812,7 +4865,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                         color = 1;
                         continue;
                     }
-                    if (css_color_at(tok[i], &rgb, st->color, 0)) {
+                    if (css_color_at(tok[i], &rgb, st->color, 0, st->dark)) {
                         if (color) return;
                         color = 2;
                         rgba = ((u32)css_last_alpha << 24) | (css_last_alpha < 255 ? css_last_raw : rgb);
@@ -5161,7 +5214,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
                     if (w_starts_fold(part, "none") || w_starts_fold(part, "hidden")) hidden = 1;
                     else if (w_starts_fold(part, "medium")) px = 2;
                     else if (w_starts_fold(part, "thick")) px = 4;
-                    else if (css_color_at(part, &color, st->color, 0)) st->border_color = color;
+                    else if (css_color_at(part, &color, st->color, 0, st->dark)) st->border_color = color;
                     else {
                         clen width = css_len(part);
                         if (width.unit != U_AUTO)

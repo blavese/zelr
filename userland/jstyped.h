@@ -328,34 +328,126 @@ static jval nat_ta_filter(jctx *J, jval t, jval *a, int n) {
     return r ? js_from_obj(r) : js_undef();
 }
 
-/* sort, by number rather than by text as an ordinary array sorts. */
+/* Sort one byte at a time, least significant first. The signed integer
+   key flips the sign bit. For IEEE numbers, invert negative keys and put
+   every NaN in the last bucket, preserving payloads and the order of ties. */
+static inline unsigned ta_sort_byte(const u8 *p, int type, int byte, int size) {
+    unsigned digit=p[byte];
+    if (type==TA_F32 || type==TA_F64) {
+        unsigned top=p[size-1];
+        if ((top&127)==127) {
+            unsigned mask=type==TA_F32 ? 128 : 240;
+            if ((p[size-2]&mask)==mask) {
+                unsigned fraction=p[size-2]&~mask;
+                for (int j=0;j<size-2;j++) fraction|=p[j];
+                if (fraction) return 255;
+            }
+        }
+        if (top&128) return 255-digit;
+        if (byte==size-1) return digit^128;
+    } else if (byte==size-1 && (type==TA_I8 || type==TA_I16 || type==TA_I32)) return digit^128;
+    return digit;
+}
+
+static void ta_numeric_sort(jctx *J, jtyped *x) {
+    u32 n=x->len, offsets[256];
+    int size=TA_SIZE[x->type];
+    u8 *data=ta_bytes(x->buf)+x->off;
+    u8 *scratch=size>1 ? (u8 *)malloc((u64)n*size) : 0;
+    if (size>1 && !scratch) { js_out_of_memory(J); return; }
+    u8 *src=data, *dst=scratch;
+    for (int b=0;b<size;b++) {
+        for (int k=0;k<256;k++) ((volatile u32 *)offsets)[k]=0;
+        for (u32 i=0;i<n;i++) {
+            if (!(i&31) && !js_tick(J)) goto done;
+            offsets[ta_sort_byte(src+i*size,x->type,b,size)]++;
+        }
+        if (size==1) {
+            u32 out=0;
+            for (int k=0;k<256;k++)
+                for (u32 j=0;j<offsets[k];j++) data[out++]=(u8)(x->type==TA_I8 ? k^128 : k);
+            break;
+        }
+        u32 at=0;
+        for (int k=0;k<256;k++) { u32 count=offsets[k]; offsets[k]=at; at+=count; }
+        for (u32 i=0;i<n;i++) {
+            const u8 *p=src+i*size;
+            unsigned key=ta_sort_byte(p,x->type,b,size);
+            u8 *to=dst+offsets[key]++*size;
+            for (int j=0;j<size;j++) to[j]=p[j];
+        }
+        u8 *tmp=src; src=dst; dst=tmp;
+    }
+    /* Sizes above one are even, so the final pass ends in the view. */
+done:
+    free(scratch);
+}
+
 static jval nat_ta_sort(jctx *J, jval t, jval *a, int n) {
     jobj *o = js_this_ta(J, t);
     if (!o) return js_undef();
     jval fn = js_arg(a, n, 0);
+    if (fn.t != JS_UNDEF && !js_callable(fn))
+        return js_throw(J, JS_ERR_TYPE, "the comparison must be callable", J->error_line);
     u32 len = js_ta_length(o);
     if (len < 2) return t;
-    jval *v = (jval *)malloc((u64)len * 2 * sizeof(jval));
+    if (fn.t==JS_UNDEF) {
+        ta_numeric_sort(J,(jtyped *)o->internal);
+        return t;
+    }
+    /* User comparison callbacks see a snapshot and can change the source. */
+    u64 bytes=(u64)len*2*sizeof(jval);
+    if (bytes>J->mem_cap) return js_throw(J, JS_ERR_RANGE, "comparison buffer limit", J->error_line);
+    jval *v = (jval *)malloc(bytes);
     if (!v) { js_out_of_memory(J); return t; }
     for (u32 i = 0; i < len; i++) v[i] = js_ta_get(J, o, i);
-    if (js_callable(fn)) {
-        jsortctx S = { J, fn, 0 };
-        js_merge_sort(&S, v, v + len, len);
-    } else {
-        /* numbers, with NaN last */
-        for (u32 i = 1; i < len; i++) {
-            jval x = v[i];
-            u32 k = i;
-            while (k > 0 && (v[k - 1].num > x.num || (v[k - 1].num != v[k - 1].num && x.num == x.num))) {
-                v[k] = v[k - 1];
-                k--;
-            }
-            v[k] = x;
-        }
-    }
+    jsortctx S = { J, fn, 0 };
+    js_merge_sort(&S, v, v + len, len);
     if (J->sig == JS_OK) for (u32 i = 0; i < len; i++) js_ta_set(J, o, i, v[i]);
     free(v);
     return t;
+}
+
+static jval nat_ta_sorted(jctx *J, jval t, jval *a, int n) {
+    if (n && a[0].t!=JS_UNDEF && !js_callable(a[0]))
+        return js_throw(J, JS_ERR_TYPE, "the comparison must be callable", J->error_line);
+    jval copy=js_ta_part(J,t,0,0,1);
+    return J->sig==JS_OK ? nat_ta_sort(J,copy,a,n) : js_undef();
+}
+
+static jval nat_ta_reversed(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    jobj *o=js_this_ta(J,t);
+    if (!o) return js_undef();
+    jtyped *x=(jtyped *)o->internal;
+    jobj *r=ta_alloc(J,x->type,x->len);
+    if (!r) return js_undef();
+    u32 size=TA_SIZE[x->type];
+    u8 *dst=ta_bytes(((jtyped *)r->internal)->buf), *src=ta_bytes(x->buf)+x->off;
+    for (u32 i=0;i<x->len;i++) {
+        if (!(i&31) && !js_tick(J)) return js_undef();
+        for (u32 k=0;k<size;k++) dst[i*size+k]=src[(x->len-i-1)*size+k];
+    }
+    return js_from_obj(r);
+}
+
+static jval nat_ta_with(jctx *J, jval t, jval *a, int n) {
+    jobj *o=js_this_ta(J,t);
+    if (!o) return js_undef();
+    jtyped *x=(jtyped *)o->internal;
+    double at=js_to_num(J,js_arg(a,n,0));
+    if (J->sig!=JS_OK) return js_undef();
+    at=at==at ? js_trunc(at) : 0;
+    if (at<0) at+=x->len;
+    /* Convert the replacement before checking the index or copying bytes.
+       Its valueOf can throw or mutate this array. */
+    double value=js_to_num(J,js_arg(a,n,1));
+    if (J->sig!=JS_OK) return js_undef();
+    if (!(at>=0 && at<x->len))
+        return js_throw(J, JS_ERR_RANGE, "that index is not in the typed array", J->error_line);
+    jval v=js_ta_part(J,t,0,0,1);
+    if (J->sig==JS_OK && js_is_obj(v)) js_ta_set(J,v.obj,(u32)at,js_num(value));
+    return v;
 }
 
 static jval nat_ta_tostring_tag(jctx *J, jval t, jval *a, int n) {
@@ -1025,6 +1117,9 @@ static void js_setup_typed(jctx *J) {
     js_method(J, tp, "map", nat_ta_map, 1);
     js_method(J, tp, "filter", nat_ta_filter, 1);
     js_method(J, tp, "sort", nat_ta_sort, 1);
+    js_method(J, tp, "toSorted", nat_ta_sorted, 1);
+    js_method(J, tp, "toReversed", nat_ta_reversed, 0);
+    js_method(J, tp, "with", nat_ta_with, 2);
     struct { const char *n; jnative f; int k; } M[] = {
         { "forEach", nat_arr_foreach, 1 }, { "indexOf", nat_arr_indexof, 1 },
         { "lastIndexOf", nat_arr_lastindexof, 1 }, { "includes", nat_arr_includes, 1 },

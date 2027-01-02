@@ -756,6 +756,8 @@ static jval jw_import_meta(jctx *J, void *module) {
     return js_undef();
 }
 
+static void jd_setup_wasm(jctx *J);  /* jsprelude.h */
+
 static int jw_new(const char *url, const char *name, int frame) {
     int slot = -1;
     for (int i = 0; i < JW_MAX && slot < 0; i++) if (!jw[i].J) slot = i;
@@ -804,6 +806,8 @@ static int jw_new(const char *url, const char *name, int frame) {
     if (jd_page_secure()) jw_native(W, cr, "randomUUID", nat_crypto_uuid, 0);
     jw_put(W, 0, "crypto", js_from_obj(cr));
 
+    jd_setup_wasm(W);
+    if (W->sig != JS_OK) { jw_free_slot(slot); return -1; }
     W->own_src = W->nsrcs + 1;
     jval prelude = js_eval_source(W, js_str(W, JW_PRELUDE), W->global, W->global_lex, js_undef());
     jobj *rep = js_native_n(W, "report", nat_jw_report, 1), *tb = js_native_n(W, "toBuffer", nat_jw_to_buffer, 1);

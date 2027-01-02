@@ -50,8 +50,11 @@
 #include "wasmcode.h"
 #include "jscompression.h"
 
-static const char JD_PRELUDE[] =
+static const char JD_WASM[] =
 #include "jswasm.h"
+;
+
+static const char JD_PRELUDE[] =
     "(function (g) {\n"
     "if (g.ReadableStream) return;\n"
     "var hide = function (o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true }); };\n"
@@ -2147,16 +2150,24 @@ static const char JD_PRELUDE[] =
     "hide(g, 'XPathEvaluator', XPathEvaluator); hide(g, 'XPathExpression', XPathExpression); hide(g, 'XPathResult', XPathResult);\n"
     "})(this);\n";
 
-/* Run as the page's context opens, before any of the page's scripts. A
-   failure here is the browser's own fault and is not the page's to see. */
-static void jd_setup_prelude(jctx *J) {
-    jsignal outer = J->sig;
-    js_declare(J, J->global, js_str(J, "__streamLink"), js_from_obj(js_native_n(J, "__streamLink", nat_stream_link, 2)));
-    js_declare(J, J->global, js_str(J, "__compressionBytes"), js_from_obj(js_native_n(J, "__compressionBytes", jz_transform, 3)));
+/* Install separate constructors, WeakMaps and native entry points per
+   realm. Only the immutable source is shared with workers and frames. */
+static void jd_setup_wasm(jctx *J) {
     js_declare(J, J->global, js_str(J, "__wasmIndices"), js_from_obj(js_native_n(J, "__wasmIndices", wc_indices, 4)));
     js_declare(J, J->global, js_str(J, "__wasmData"), js_from_obj(js_native_n(J, "__wasmData", wc_data, 3)));
     js_declare(J, J->global, js_str(J, "__wasmDecode"), js_from_obj(js_native_n(J, "__wasmDecode", wc_decode, 9)));
     js_declare(J, J->global, js_str(J, "__wasmInvoke"), js_from_obj(js_native_n(J, "__wasmInvoke", wc_run, 4)));
+    J->wasm_src = J->nsrcs + 1;
+    js_eval_source(J, js_str(J, JD_WASM), J->global, J->global_lex, js_from_obj(J->global_obj));
+}
+
+/* Run as the page's context opens, before any of the page's scripts. A
+   failure here is the browser's own fault and is not the page's to see. */
+static void jd_setup_prelude(jctx *J) {
+    jsignal outer = J->sig;
+    jd_setup_wasm(J);
+    js_declare(J, J->global, js_str(J, "__streamLink"), js_from_obj(js_native_n(J, "__streamLink", nat_stream_link, 2)));
+    js_declare(J, J->global, js_str(J, "__compressionBytes"), js_from_obj(js_native_n(J, "__compressionBytes", jz_transform, 3)));
     J->own_src = J->nsrcs + 1;
     js_eval_source(J, js_str(J, JD_PRELUDE), J->global, J->global_lex, js_from_obj(J->global_obj));
     J->sig = outer;

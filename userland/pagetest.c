@@ -2061,6 +2061,23 @@ int main(void) {
         policy="HTTP/1.1 200 OK\r\nContent-Security-Policy: child-src 'none'\r\n\r\n";
         jf_policy_from(policy,w_len(policy));
         ok("child-src applies to frames with no explicit frame-src",!jf_permits("https://host.test/"));
+        policy="HTTP/1.1 200 OK\r\nContent-Security-Policy: frame-src *.Media.test docs.test "
+               "https://*.slides.test:8443 *.port.test:* https://path.test/safe\r\n\r\n";
+        jf_policy_from(policy,w_len(policy));
+        ok("frame host sources accept exact names, subdomains and explicit ports",
+           jf_permits("https://docs.test/a") && jf_permits("https://a.b.media.test/a") &&
+           jf_permits("https://example.slides.test:8443/") && jf_permits("https://a.port.test:449/"));
+        ok("frame host patterns reject the apex, lookalikes and unrelated credentials or paths",
+           !jf_permits("https://media.test/") && !jf_permits("https://xxmedia.test/") &&
+           !jf_permits("https://news.media.test.other/") && !jf_permits("https://sub.docs.test/") &&
+           !jf_permits("https://a.media.test@other.test/") && !jf_permits("https://other.test/a.media.test"));
+        ok("frame host patterns enforce the parent scheme, ports and unsupported restrictions",
+           !jf_permits("http://a.media.test/") && !jf_permits("https://a.media.test:444/") &&
+           !jf_permits("https://sub.slides.test/") && !jf_permits("https://path.test/other"));
+        policy="HTTP/1.1 200 OK\r\nContent-Security-Policy: frame-src *.media.test\r\n"
+               "Content-Security-Policy: frame-src 'none'\r\n\r\n";
+        jf_policy_from(policy,w_len(policy));
+        ok("a second policy never widens frame permissions",!jf_permits("https://cdn.media.test/"));
         jf_policy_from(0,0);
         static jframe guarded;
         guarded.slot=-1;
@@ -2122,6 +2139,86 @@ int main(void) {
         pump_until(1000,180);
         oks("frame datasets reflect data attributes, enumerate camelCase keys and delete both ways",
             err[0]?err:page.title>=0?page.arena+page.title:"","true,abc,def,12,string,true,entryId|rowCount,3,false,false,0,SyntaxError");
+        load("<body><script>"
+             "var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<div id=box><span>old</span></div><script>var b=document.getElementById('box'),old=b.firstChild,list=b.children;b.innerHTML='<b id=x>A &amp; B</b><!--ok--><br>';var a=[list.length,old.isConnected,b.innerHTML];var e=b.firstChild;e.outerHTML='<i>new</i> tail';a.push(e.parentNode===null,b.firstChild.outerHTML,b.textContent);b.innerHTML='';a.push(list.length);parent.postMessage(a.join('|'),'*')<\\/script>\";"
+             "document.body.appendChild(f)"
+             "</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame HTML fragments preserve live lists and serialise escaped text and comments",
+            err[0]?err:page.title>=0?page.arena+page.title:"","2|false|<b id=\"x\">A &amp; B</b><!--ok--><br>|true|<i>new</i>|new tail|0");
+        load("<body><script>"
+             "var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<p id=box><b>3</b></p><script>var b=document.getElementById('box'),q=b.firstChild;q.insertAdjacentHTML('BeforeBegin','<i>1</i>');q.insertAdjacentHTML('afterend','5');q.insertAdjacentHTML('afterbegin','2');q.insertAdjacentHTML('beforeend','4');try{q.insertAdjacentHTML('inner','bad')}catch(e){parent.postMessage([e.name,b.innerHTML,b.textContent].join('|'),'*')}<\\/script>\";"
+             "document.body.appendChild(f)"
+             "</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("all four adjacent HTML positions preserve order and reject invalid positions",
+            err[0]?err:page.title>=0?page.arena+page.title:"","SyntaxError|<i>1</i><b>234</b>5|12345");
+        load("<body><script>"
+             "var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<section id=box></section><script>var b=document.getElementById('box');b.innerHTML='<script>parent.postMessage(99,\\\\x22*\\\\x22)</scr'+'ipt>';var t=document.createElement('textarea'),st=document.createElement('style');st.innerHTML='a>b{color:red}';t.innerHTML='A &lt; B';parent.postMessage([b.children.length,st.innerHTML,t.textContent,t.innerHTML].join('|'),'*')<\\/script>\";"
+             "document.body.appendChild(f)"
+             "</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame insertion leaves scripts inert and handles raw text and character references",
+            err[0]?err:page.title>=0?page.arena+page.title:"","1|a>b{color:red}|A < B|A &lt; B");
+        load("<body><script>"
+             "var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<div id=box>safe</div><script>var b=document.getElementById('box'),s=b.firstChild,a=[];try{b.innerHTML='<br>'.repeat(8300)}catch(e){a.push(e.name)}a.push(s===b.firstChild,b.textContent);b.innerHTML='<b>next</b>';a.push(b.textContent);parent.postMessage(a.join(),'*')<\\/script>\";"
+             "document.body.appendChild(f)"
+             "</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("oversized frame fragments leave existing nodes intact and allow a later edit",
+            err[0]?err:page.title>=0?page.arena+page.title:"","RangeError,true,safe,next");
+        load("<body><script>var f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts');"
+             "WebAssembly.topOnly=77;onmessage=function(e){document.title=[e.data,WebAssembly.topOnly,"
+             "typeof WebAssembly.childOnly,f.contentDocument===null].join()};"
+             "f.srcdoc=\"<script>var b=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,"
+             "7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);WebAssembly.childOnly=11;"
+             "WebAssembly.instantiate(b).then(function(x){parent.postMessage([x.instance.exports.f(),"
+             "typeof WebAssembly.topOnly,typeof __wasmInvoke,typeof fetch].join(),'*')})<\\/script>\";"
+             "document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,220);
+        oks("WebAssembly works in a sandboxed scripted frame without sharing globals or fetch",
+            err[0]?err:page.title>=0?page.arena+page.title:"","42,undefined,undefined,undefined,77,undefined,true");
+        load("<body><script>"
+             "var h=document.createElement('div'),r=h.attachShadow({mode:'open'}),f=document.createElement('iframe');"
+             "document.body.appendChild(h);var hits=0;"
+             "f.onload=function(){hits++};onmessage=function(e){document.title=[e.data,e.source===f.contentWindow,"
+             "f.contentWindow===frames[0],window.length,document.querySelector('iframe')===null,hits].join()};"
+             "f.srcdoc=\"<script>parent.postMessage('inside','*')<\\/script>\";r.appendChild(f)"
+             "</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("a frame attached inside a shadow root gets its own window without leaking selectors",
+            err[0]?err:page.title>=0?page.arena+page.title:"","inside,true,true,1,true,1");
+        load("<body><script>"
+             "var h=document.createElement('div'),r=h.attachShadow({mode:'open'}),k=document.createElement('div');"
+             "r.appendChild(k);var inner=k.attachShadow({mode:'closed'}),f=document.createElement('iframe');"
+             "f.setAttribute('sandbox','allow-scripts');f.srcdoc=\"<script>parent.postMessage('ready','*')<\\/script>\";"
+             "inner.appendChild(f);var a=[f.contentWindow===null,frames.length];"
+             "onmessage=function(e){a.push(e.data,f.contentDocument===null,frames.length,e.source===f.contentWindow);"
+             "h.remove();a.push(frames.length,f.contentWindow===null);document.title=a.join()};"
+             "document.body.appendChild(h)"
+             "</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frames inside nested shadow roots stay inert until their outer host connects",
+            err[0]?err:page.title>=0?page.arena+page.title:"","true,0,ready,true,1,true,0,true");
+        load("<body><script>"
+             "var h=document.createElement('div'),r=h.attachShadow({mode:'open'});document.body.appendChild(h);"
+             "try{r.appendChild(h)}catch(e){document.title=[e.name,h.isConnected].join()}"
+             "</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("an element cannot be inserted beneath its own shadow root",
+            err[0]?err:page.title>=0?page.arena+page.title:"","HierarchyRequestError,true");
         load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
              "f.srcdoc=\"<div id=box></div><script>"
              "var d=document,p=d.getElementById('box'),c=p.children,n=p.childNodes,t=d.createTextNode('x'),"
@@ -5123,6 +5220,21 @@ int main(void) {
         pump_until(1000, 1500);
         oks("a worker has MessageChannel, AbortController and fetch",
             page.title >= 0 ? page.arena + page.title : "", "port aborted, hello there, AbortError");
+    }
+
+    {
+        load("<body><script>WebAssembly.pageOnly=1;var src=\"var b=new Uint8Array([0,97,115,109,1,0,0,0,1,7,"
+             "1,96,2,127,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,106,11]);"
+             "var m=new WebAssembly.Module(b),i=new WebAssembly.Instance(m);WebAssembly.workerOnly=2;"
+             "postMessage([WebAssembly.validate(b),i.exports.f(23,19),typeof WebAssembly.pageOnly,"
+             "typeof __wasmDecode].join());close();\";"
+             "var w=new Worker(URL.createObjectURL(new Blob([src])));w.onmessage=function(e){"
+             "document.title=[e.data,typeof WebAssembly.workerOnly].join()}</script></body>");
+        char err[128];
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,1500);
+        oks("a dedicated worker can compile and execute a Wasm module in its own realm",
+            err[0]?err:page.title>=0?page.arena+page.title:"","true,42,undefined,undefined,undefined");
     }
 
     /* --- the page's geometry ----------------------------------------------------------

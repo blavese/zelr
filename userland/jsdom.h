@@ -192,19 +192,21 @@ __attribute__((unused)) static void jd_put_num(jtext *t, int v) {
  * never in the tree to be drawn at all. */
 enum { JN_ELEMENT = 1, JN_TEXT = 3, JN_COMMENT = 8, JN_DOCUMENT = 9, JN_FRAGMENT = 11 };
 
-static int jd_kind(int n) {
-    const dnode *x = &jd_doc->nodes[n];
+static int jd_tree_kind(const ddoc *d, int n) {
+    const dnode *x = &d->nodes[n];
     if (x->kind == DN_TEXT) return JN_TEXT;
     if (x->kind == DN_COMMENT) return JN_COMMENT;
-    if (x->tag == T_OTHER && x->text >= 0 && jd_doc->arena[x->text] == '#') {
+    if (x->tag == T_OTHER && x->text >= 0 && d->arena[x->text] == '#') {
         /* "#comment", "#document-fragment", or "#document" (jd_new_document),
            which is nine letters long. */
-        const char *nm = jd_doc->arena + x->text;
+        const char *nm = d->arena + x->text;
         if (nm[1] == 'c') return JN_COMMENT;
-        return nm[9] == 0 ? JN_DOCUMENT : JN_FRAGMENT;
+        return w_same(nm, "#document") ? JN_DOCUMENT : JN_FRAGMENT;
     }
     return JN_ELEMENT;
 }
+
+static int jd_kind(int n) { return jd_tree_kind(jd_doc, n); }
 
 static int jd_is_element(int n) { return n >= 0 && jd_kind(n) == JN_ELEMENT; }
 
@@ -737,7 +739,7 @@ static int jd_can_insert(jctx *J, int parent, int child) {
         return 0;
     }
     if (jd_kind(parent) == JN_TEXT || jd_kind(parent) == JN_COMMENT || jd_kind(child) == JN_DOCUMENT
-        || dom_contains(jd_doc, child, parent)) {
+        || jd_within_deep(parent, child)) {
         js_throw_dom(J, "HierarchyRequestError", "a node cannot be put there");
         return 0;
     }
@@ -769,9 +771,11 @@ static void jd_insert(int parent, int child, int before) {
     if (jd_connected(child)) {
         jd_scripts_inserted(child);
         if (jd_doc->nodes[parent].tag == T_SCRIPT) jd_scripts_inserted(parent);
-        jd_frames_inserted(child);
     }
-    if (jd_connected_deep(child)) jd_custom_connected(child);
+    if (jd_connected_deep(child)) {
+        jd_frames_inserted(child);
+        jd_custom_connected(child);
+    }
 }
 
 /* A value that may be a node or a string, as append() and before() take:
@@ -805,67 +809,91 @@ static int jd_nodes_arg(jctx *J, jval *a, int n) {
  * names in lower case, attribute values quoted, the characters that would
  * be read back as markup escaped, and the contents of script and style left
  * as they are, because they were never markup. */
-static int jd_void(int el) {
-    if (jd_doc->nodes[el].tag != T_OTHER) return html_void(jd_doc->nodes[el].tag);
-    return jd_word_in("area base col embed param source track wbr keygen", dom_tag_name(jd_doc, el));
+static int jd_void(const ddoc *d, int el) {
+    if (d->nodes[el].tag != T_OTHER) return html_void(d->nodes[el].tag);
+    return jd_word_in("area base col embed param source track wbr keygen", dom_tag_name(d, el));
 }
 
-static int jd_raw_text(int el) {
-    int t = jd_doc->nodes[el].tag;
+static int jd_raw_text(const ddoc *d, int el) {
+    int t = d->nodes[el].tag;
     if (t == T_SCRIPT || t == T_STYLE || t == T_NOSCRIPT || t == T_IFRAME) return 1;
-    return t == T_OTHER && jd_word_in("xmp noembed noframes plaintext", dom_tag_name(jd_doc, el));
+    return t == T_OTHER && jd_word_in("xmp noembed noframes plaintext", dom_tag_name(d, el));
 }
 
-static void jd_escape(jtext *t, const char *s, int attr) {
+static void jd_html_put(jctx *J, jtext *t, const char *s) {
+    jt_put(J, t, s, (u32)w_len(s));
+}
+
+/* Copy unescaped runs at once. Neither the source document nor the
+   receiving JS heap is necessarily the top-level page. */
+static void jd_escape(jctx *J, jtext *t, const char *s, int attr) {
+    const char *start = s;
     for (; *s; s++) {
-        if (*s == '&') jd_put(t, "&amp;");
-        else if (*s == '<' && !attr) jd_put(t, "&lt;");
-        else if (*s == '>' && !attr) jd_put(t, "&gt;");
-        else if (*s == '"' && attr) jd_put(t, "&quot;");
-        else jd_putc(t, *s);
+        const char *entity = *s == '&' ? "&amp;" : !attr && *s == '<' ? "&lt;" :
+                             !attr && *s == '>' ? "&gt;" : attr && *s == '"' ? "&quot;" : 0;
+        if (!entity) continue;
+        if (s > start) jt_put(J, t, start, (u32)(s - start));
+        jd_html_put(J, t, entity);
+        start = s + 1;
     }
+    if (s > start) jt_put(J, t, start, (u32)(s - start));
 }
 
-static void jd_serialise(int n, jtext *t, int self);
-
-static void jd_serialise_children(int el, jtext *t) {
-    for (int c = jd_doc->nodes[el].first; c >= 0; c = jd_doc->nodes[c].next)
-        jd_serialise(c, t, 1);
+/* Walk down through children and back along parent links. Script-created
+   trees can be much deeper than the markup parser's own stack. */
+static void jd_tree_html(jctx *J, const ddoc *d, int root, jtext *t, int self) {
+    int n = self ? root : d->nodes[root].first;
+    while (n >= 0 && !t->full) {
+        const dnode *x = &d->nodes[n];
+        int k = jd_tree_kind(d, n);
+        if (k == JN_TEXT || k == JN_COMMENT) {
+            const char *text = x->kind != DN_ELEMENT && x->text >= 0 ? d->arena + x->text : "";
+            if (k == JN_COMMENT) {
+                jd_html_put(J, t, "<!--");
+                jd_html_put(J, t, text);
+                jd_html_put(J, t, "-->");
+            } else if (x->parent >= 0 && jd_raw_text(d, x->parent)) jd_html_put(J, t, text);
+            else jd_escape(J, t, text, 0);
+        } else {
+            if (k == JN_ELEMENT) {
+                jt_put(J, t, "<", 1);
+                jd_html_put(J, t, dom_tag_name(d, n));
+                for (int i = 0; i < x->attr_n; i++) {
+                    const dattr *a = &d->attrs[x->attr_at + i];
+                    jt_put(J, t, " ", 1);
+                    jd_html_put(J, t, d->arena + a->name);
+                    jt_put(J, t, "=\"", 2);
+                    jd_escape(J, t, d->arena + a->value, 1);
+                    jt_put(J, t, "\"", 1);
+                }
+                jt_put(J, t, ">", 1);
+            }
+            if (x->first >= 0 && (k != JN_ELEMENT || !jd_void(d, n))) {
+                n = x->first;
+                continue;
+            }
+        }
+        for (;;) {
+            if (k == JN_ELEMENT && !jd_void(d, n)) {
+                jt_put(J, t, "</", 2);
+                jd_html_put(J, t, dom_tag_name(d, n));
+                jt_put(J, t, ">", 1);
+            }
+            if (n == root) return;
+            if (d->nodes[n].next >= 0) { n = d->nodes[n].next; break; }
+            n = d->nodes[n].parent;
+            if (n < 0 || (!self && n == root)) return;
+            k = jd_tree_kind(d, n);
+        }
+    }
 }
 
 static void jd_serialise(int n, jtext *t, int self) {
-    int k = jd_kind(n);
-    if (k == JN_TEXT) {
-        int p = jd_doc->nodes[n].parent;
-        if (p >= 0 && jd_raw_text(p)) jd_put(t, jd_text_of(n));
-        else jd_escape(t, jd_text_of(n), 0);
-        return;
-    }
-    if (k == JN_COMMENT) {
-        jd_put(t, "<!--");
-        jd_put(t, jd_text_of(n));
-        jd_put(t, "-->");
-        return;
-    }
-    if (k == JN_FRAGMENT || k == JN_DOCUMENT || !self) { jd_serialise_children(n, t); return; }
-    const char *nm = dom_tag_name(jd_doc, n);
-    jd_putc(t, '<');
-    jd_put(t, nm);
-    const dnode *x = &jd_doc->nodes[n];
-    for (int i = 0; i < x->attr_n; i++) {
-        const dattr *a = &jd_doc->attrs[x->attr_at + i];
-        jd_putc(t, ' ');
-        jd_put(t, jd_doc->arena + a->name);
-        jd_put(t, "=\"");
-        jd_escape(t, jd_doc->arena + a->value, 1);
-        jd_putc(t, '"');
-    }
-    jd_putc(t, '>');
-    if (jd_void(n)) return;
-    jd_serialise_children(n, t);
-    jd_put(t, "</");
-    jd_put(t, nm);
-    jd_putc(t, '>');
+    jd_tree_html(&jd_J, jd_doc, n, t, self);
+}
+
+static void jd_serialise_children(int el, jtext *t) {
+    jd_serialise(el, t, 0);
 }
 
 /* --- markup in ------------------------------------------------------------------------
@@ -924,7 +952,7 @@ static void jd_set_inner(int el, const char *html, int len) {
        standard reads it there. Next.js sets the code of the scripts it makes
        this way, and a `<` in the code began a tag and cut the script off. */
     int tag = jd_doc->nodes[el].tag;
-    if (jd_raw_text(el) || tag == T_TEXTAREA || tag == T_TITLE) {
+    if (jd_raw_text(jd_doc, el) || tag == T_TEXTAREA || tag == T_TITLE) {
         int t;
         if (tag == T_TEXTAREA || tag == T_TITLE) {
             /* A byte that is not part of a character comes out as three. */
@@ -5749,9 +5777,32 @@ static int jd_by_id(const char *id) {
 /* Called only after normal bindings and inherited properties miss.
    Renaming or removing the element must never leave a stale global. */
 static jval jd_frame_window(jctx *J, jobj *el, int x);
+/* Frames in connected shadow trees have their own browsing contexts.
+   Traverse those trees for the frame list and load events only. Keep DOM
+   queries scoped to their original root, and template content inert. */
+static int jd_frame_next(int i, int top) {
+    const dnode *nodes = jd_doc->nodes;
+    int s = jd_shadow_find(i, 0);
+    if (s >= 0 && nodes[jd_shadow_root[s]].first >= 0)
+        return nodes[jd_shadow_root[s]].first;
+    if (nodes[i].first >= 0 && !(nodes[i].kind == DN_ELEMENT && jd_is_template(i)))
+        return nodes[i].first;
+    while (i >= 0 && i != top) {
+        if (nodes[i].next >= 0) return nodes[i].next;
+        i = nodes[i].parent;
+        s = jd_shadow_find(i, 1);
+        if (s >= 0 && i != top) {
+            i = jd_shadow_host[s];
+            if (nodes[i].first >= 0 && !jd_is_template(i)) return nodes[i].first;
+        }
+    }
+    return -1;
+}
+
 static int jd_frame_index(u32 index) {
     int count=0;
-    for (int i=jd_walk_first(-1);i>=0;i=jd_walk_next(i,-1)) {
+    int root=jd_top();
+    for (int i=root;i>=0;i=jd_frame_next(i,root)) {
         if (jd_doc->nodes[i].kind!=DN_ELEMENT || jd_doc->nodes[i].tag!=T_IFRAME) continue;
         if ((u32)count==index) return i;
         count++;

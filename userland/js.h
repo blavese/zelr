@@ -561,6 +561,7 @@ typedef struct jctx {
     int     nsrcs, capsrcs, cur_src;
     int     own_src;          /* the browser's own script (a prelude), its index plus one: its functions are
                                  built-ins, and print as native code */
+    int     wasm_src;         /* the other built-in source, also used in child realms */
     int     eager;            /* read every function's body as it is met (none left for later) */
     jspan  *spans;
     int     nspans, capspans;

@@ -3576,6 +3576,26 @@ int main(void) {
     }
     {
         u32 c;
+        ok("light-dark accepts nested functional colours and preserves the selected alpha",
+           css_color("light-dark(rgb(1,2,3), red)", &c) && c==0x010203 &&
+           css_color("light-dark(color-mix(in srgb, blue, red), white)", &c) && c==0x800080 &&
+           css_color("light-dark(#4080c080,black)", &c) && css_last_alpha==128 && css_last_raw==0x4080c0);
+        ok("light-dark rejects empty, unsupported and excess arms",
+           !css_color("light-dark(red,)",&c) && !css_color("light-dark(red,unknown)",&c) &&
+           !css_color("light-dark(red,blue,green)",&c) && !css_color("light-dark(red,blue)junk",&c));
+        lay("<style>:root{--panel:light-dark(var(--paper),#0e1822);--paper:#fffabc}"
+            "nav{position:sticky;top:0;background:var(--panel);color:light-dark(#113355,white)}"
+            "#b{color-scheme:only dark}#c{color-scheme:dark light}"
+            "em{color:color-mix(in srgb,light-dark(black,white),white)}</style>"
+            "<nav id=a>day</nav><nav id=b>night <em>nested</em></nav><nav id=c>both</nav>",600);
+        const litem *light=box_of(by_id("a")), *dark=box_of(by_id("b")), *both=box_of(by_id("c"));
+        ok("a sticky navigation bar resolves light-dark inside a custom property",
+           light && light->has_bg && light->bg==0xfffabc && word("day") && word("day")->color==0x113355);
+        ok("color-scheme resolves before colors and is inherited by nested color mixes",
+           dark && dark->has_bg && dark->bg==0x0e1822 && word("night") && word("night")->color==0xffffff &&
+           word("nested") && word("nested")->color==0xffffff);
+        ok("a component supporting both schemes follows the browser light preference",
+           both && both->bg==0xfffabc && word("both") && word("both")->color==0x113355);
         ok("sRGB mixes default to equal weights, including named colours",
            css_color("color-mix(in srgb, red, blue)", &c) && c == 0x800080);
         ok("linear light and OKLab interpolate in different spaces",

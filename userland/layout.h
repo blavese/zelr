@@ -1393,7 +1393,7 @@ static void lay_font_put(void *ctx, int prop, const char *v, int n) {
     if (n > 255) n = 255;
     for (int i = 0; i < n; i++) one[i] = v[i];
     one[n] = 0;
-    if (x->L->font_pass && (x->L->font_pass == 1) != (prop == P_FONT_SIZE)) return;
+    if (x->L->font_pass && (x->L->font_pass == 1) != (prop == P_FONT_SIZE || prop == P_COLOR_SCHEME)) return;
     css_apply_v(prop, one, x->st, x->L->root_px, x->pct_of);
 }
 
@@ -1449,7 +1449,7 @@ static void lay_apply_short(lctx *L, cstyle *st, const char *nv, int pct_of) {
             one[m] = 0;
             u32 c;
             if (css_color(one, &c)) { css_apply_v(P_BACKGROUND, one, st, L->root_px, pct_of); return; }
-            if (w_starts_fold(one, "color-mix(")) return;
+            if (w_starts_fold(one, "color-mix(") || w_starts_fold(one, "light-dark(")) return;
         }
         if (!css_bg_undrawn(v, w_len(v))) css_apply_v(P_BACKGROUND, "transparent", st, L->root_px, pct_of);
         return;
@@ -1482,7 +1482,7 @@ static void lay_apply_short(lctx *L, cstyle *st, const char *nv, int pct_of) {
 static inline void lay_apply_decl(lctx *L, const cdecl *dc, cstyle *out, int pct_of) {
     int prop = CSS_PROP(dc->prop);
     if (prop == P_CUSTOM) return;                 /* gathered already */
-    if (L->font_pass && prop != P_DEFER && (L->font_pass == 1) != (prop == P_FONT_SIZE)) return;
+    if (L->font_pass && prop != P_DEFER && (L->font_pass == 1) != (prop == P_FONT_SIZE || prop == P_COLOR_SCHEME)) return;
     int important = (dc->prop & CSS_IMPORTANT) != 0;
     if (important) L->saw_important = 1;
     if (important != L->imp_pass) return;
@@ -1926,7 +1926,8 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
     }
     out->vars = head;
 
-    /* The font size first, in the cascade's own order, and then everything
+    /* Resolve color-scheme before light-dark(), and font size before em.
+       Apply the font size first, in cascade order, and then everything
        else: an em of a margin or a padding is of the element's font size,
        whichever rule set it. Applied as they came, the browser's margin of
        0.55em on an h1 was of its 2em when the page's rule after it made the
@@ -2614,7 +2615,7 @@ static inline void lay_gradient(lbg *b, const char *g, const cstyle *st, int roo
         }
         col[c] = 0;
         u32 rgb;
-        if (!css_color_at(col, &rgb, st->color, 0)) continue;
+        if (!css_color_at(col, &rgb, st->color, 0, st->dark)) continue;
         b->stop_c[n] = css_last_raw;
         b->stop_a[n] = (unsigned char)css_last_alpha;
         placed[n] = 0;

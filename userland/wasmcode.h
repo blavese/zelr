@@ -1248,7 +1248,8 @@ static jval wc_run(jctx *J, jval self, jval *a, int n) {
        Large modules get up to 15 seconds of extra execution time in
        total per task, never a fresh deadline for each call. */
     int ordinary=J->time_cap, begin=0;
-    int extra=ordinary>0 && !J->wasm_depth && m->len>=65536 ? 1500-J->wasm_credit : 0;
+    /* A frame or worker must keep its shorter task deadline. */
+    int extra=J==&jd_J && ordinary>0 && !J->wasm_depth && m->len>=65536 ? 1500-J->wasm_credit : 0;
     if (extra>0) { begin=ticks(); J->time_cap+=extra; }
     if (!J->wasm_depth++) J->wasm_fuel=m->len>=65536?64000000:4000000;
     if (!err) err=wc_eval(J,ws,m,id,a[2],a[3],fast,targets,target_count,&result);

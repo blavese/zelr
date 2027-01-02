@@ -105,14 +105,14 @@ static jval jd_frame_window(jctx *J, jobj *el, int x) {
 static jval nat_frame_window_get(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int x = jd_node_of(t);
-    if (x < 0 || !js_is_obj(t) || !jd_connected(x)) return js_null();
+    if (x < 0 || !js_is_obj(t) || !jd_connected_deep(x)) return js_null();
     return jd_frame_window(J, t.obj, x);
 }
 
 static jval nat_frame_document_get(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int x = jd_node_of(t);
-    if (x < 0 || !js_is_obj(t) || !jd_connected(x) || !jd_frame_own(x)) return js_null();
+    if (x < 0 || !js_is_obj(t) || !jd_connected_deep(x) || !jd_frame_own(x)) return js_null();
     jd_frame_window(J, t.obj, x);
     return jd_frame_document(J, t.obj, x);
 }
@@ -129,7 +129,7 @@ static void jd_frame_load(int x) {
 
 static void jd_frame_ready(int x) {
     jval el=jd_el_value(&jd_J,x);
-    if (!js_is_obj(el) || !jd_connected(x)) return;
+    if (!js_is_obj(el) || !jd_connected_deep(x)) return;
     jval w=jd_kept(el.obj,jd_k_fwin);
     jobj *ev = jd_new_event(0, "load", 0, 0);
     if (ev && w.t == JS_OBJ) {
@@ -141,7 +141,7 @@ static void jd_frame_ready(int x) {
 
 static void jd_frame_load_due(jval arg) {
     int x = jd_node_of(arg);
-    if (x >= 0 && jd_connected(x)) jd_frame_load(x);
+    if (x >= 0 && jd_connected_deep(x)) jd_frame_load(x);
 }
 
 /* Never release another context inside a message getter or callback.
@@ -156,13 +156,13 @@ static void jd_frame_changed(int x, const char *name) {
     jd_keep(el,jd_k_fwin,js_undef());
     jd_keep(el,jd_k_fdoc,js_undef());
     jd_keep(el,jf_markup,js_undef());
-    if (jd_connected(x)) jd_later_native(jd_frame_load_due,js_from_obj(el),1);
+    if (jd_connected_deep(x)) jd_later_native(jd_frame_load_due,js_from_obj(el),1);
 }
 
 static jval jf_stream(jctx *J,jval t,jval *a,int n,int op) {
     jval owner=jd_kept(t.obj,jf_owner);
     int x=jd_node_of(owner);
-    if (x<0 || !js_is_obj(owner) || !jd_connected(x) || !jd_frame_own(x)) return js_undef();
+    if (x<0 || !js_is_obj(owner) || !jd_connected_deep(x) || !jd_frame_own(x)) return js_undef();
     jval current=jd_kept(owner.obj,jd_k_fdoc);
     if (!js_is_obj(current) || current.obj!=t.obj) return js_undef();
     jval old=jd_kept(t.obj,jf_buffer);
@@ -195,7 +195,7 @@ static jval jf_stream(jctx *J,jval t,jval *a,int n,int op) {
 
 /* Each iframe in what was just put in the page, told load on the next pass. */
 static void jd_frames_inserted(int top) {
-    for (int i = top; i >= 0; i = jd_walk_next(i, top))
+    for (int i = top; i >= 0; i = jd_frame_next(i, top))
         if (jd_doc->nodes[i].kind == DN_ELEMENT && jd_doc->nodes[i].tag == T_IFRAME)
             jd_later_native(jd_frame_load_due, jd_el_value(&jd_J, i), 1);
 }
@@ -203,8 +203,8 @@ static void jd_frames_inserted(int top) {
 /* And the ones the page was written with, before the page's own load. */
 static void jd_frames_loaded(void) {
     int root = jd_doc->root;
-    for (int i = root; i >= 0; i = jd_walk_next(i, root))
-        if (jd_doc->nodes[i].kind == DN_ELEMENT && jd_doc->nodes[i].tag == T_IFRAME && jd_connected(i))
+    for (int i = root; i >= 0; i = jd_frame_next(i, root))
+        if (jd_doc->nodes[i].kind == DN_ELEMENT && jd_doc->nodes[i].tag == T_IFRAME && jd_connected_deep(i))
             jd_frame_load(i);
 }
 

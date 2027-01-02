@@ -37,8 +37,58 @@ static void jf_policy_from(const char *head, int len) {
     for (const char *p=jf_policy;*p;p++) if (*p==',') jf_restrict=2;
 }
 
-/* Use the most specific source list. Only match whole origins, self,
-   wildcard and network schemes. Unrecognised patterns grant nothing. */
+/* Match the DNS host form of a frame source. A bare name uses the
+   protected page's scheme. A leading wildcard requires a whole subdomain,
+   never the apex. Use parsed hosts only, not a suffix of the original URL.
+   Source paths and non-DNS patterns are deliberately unsupported here. */
+static int jf_dns_name(const char *p, int len) {
+    if (len<=0 || len>253) return 0;
+    int part=0, numeric=1;
+    for (int i=0;i<len;i++) {
+        char c=p[i];
+        if (c=='.') {
+            if (!part || p[i-1]=='-') return 0;
+            part=0; numeric=1;
+            continue;
+        }
+        if ((c>='a' && c<='z') || (c>='A' && c<='Z')) numeric=0;
+        else if (c=='-') { if (!part) return 0; numeric=0; }
+        else if (c<'0' || c>'9') return 0;
+        if (++part>63) return 0;
+    }
+    return part && !numeric && p[len-1]!='-';
+}
+
+static int jf_host_source(const char *p, int len, const jurl *url, const char *self) {
+    int secure=w_same(url->scheme,"https");
+    if (!secure && !w_same(url->scheme,"http")) return 0;
+    if (len>=8 && w_starts_fold(p,"https://")) {
+        if (!secure) return 0;
+        p+=8; len-=8;
+    } else if (len>=7 && w_starts_fold(p,"http://")) {
+        p+=7; len-=7;
+    } else if (!w_starts_fold(self,"http://") && !(secure && w_starts_fold(self,"https://"))) return 0;
+    int wildcard=len>2 && p[0]=='*' && p[1]=='.';
+    if (wildcard) { p+=2; len-=2; }
+    int n=0;
+    while (n<len && p[n]!=':') n++;
+    int h=w_len(url->host);
+    if (!jf_dns_name(p,n) || !jf_dns_name(url->host,h)) return 0;
+    if (wildcard ? h<=n+1 || url->host[h-n-1]!='.' : h!=n) return 0;
+    if (!w_starts_fold(p,url->host+h-n)) return 0;
+    if (n==len) return url->port<0;
+    if (++n==len) return 0;
+    if (n+1==len && p[n]=='*') return 1;
+    int port=0;
+    for (;n<len;n++) {
+        if (p[n]<'0' || p[n]>'9') return 0;
+        port=port*10+p[n]-'0';
+        if (port>65535) return 0;
+    }
+    return port==(url->port>=0 ? url->port : ju_default_port(url->scheme));
+}
+
+/* Use the most specific source list. Unrecognised sources grant nothing. */
 static int jf_permits(const char *address) {
     if (!jf_restrict) return 1;
     if (jf_restrict>1) return 0;
@@ -59,8 +109,8 @@ static int jf_permits(const char *address) {
     jurl *url=(jurl *)malloc(sizeof(jurl));
     if (!url || !ju_parse(address,0,url)) { free(url);return 0; }
     jstr *dest=ju_origin(&jd_J,url), *self=jd_page_origin(&jd_J);
-    free(url);
-    if (!dest || !self || js_str_is(dest,"null")) return 0;
+    if (!dest || !self || js_str_is(dest,"null")) { free(url); return 0; }
+    int permitted=0;
     p=list;
     while (*p && *p!=';') {
         while (*p && (u8)*p<=32) p++;
@@ -71,9 +121,14 @@ static int jf_permits(const char *address) {
             (len==6 && w_starts_fold(start,"'self'") && js_str_eq(self,dest)) ||
             (len==6 && w_starts_fold(start,"https:") && w_starts_fold(dest->s,"https:")) ||
             (len==5 && w_starts_fold(start,"http:") && w_starts_fold(dest->s,"http:")) ||
-            (len==(int)dest->len && w_starts_fold(start,dest->s))) return 1;
+            (len==(int)dest->len && w_starts_fold(start,dest->s)) ||
+            jf_host_source(start,len,url,self->s)) {
+            permitted=1;
+            break;
+        }
     }
-    return 0;
+    free(url);
+    return permitted;
 }
 static jd_ask_poll_fn jf_ask_poll;
 static int (*jf_player)(const ddoc *, int);
@@ -111,7 +166,7 @@ static void jd_frame_sweep(void) {
     for (int i=0;i<JF_MAX;i++) {
         jframe *f=&jf_list[i];
         if (!f->serial) continue;
-        if (!f->stale && !jd_connected(f->el)) {
+        if (!f->stale && !jd_connected_deep(f->el)) {
             jobj *el=jd_wrap[f->el];
             jd_keep(el,jd_k_floaded,js_undef());
             jd_keep(el,jd_k_fwin,js_undef());
@@ -179,6 +234,58 @@ static jval nat_frame_post(jctx *J, jval t, jval *a, int n) {
         if (jd_later_native(jw_inbox_due,js_num(jw_name(f->slot)),1)) js_arr_push(w->J,w->inbox,data);
         break;
     }
+    return js_undef();
+}
+
+/* Parse into a detached node first. Roll back the new nodes and strings
+   on overflow, leaving both the old content and cached node handles intact.
+   New scripts lie past parser_end and are never queued by jf_run. */
+static jval jf_markup_edit(jctx *J, jframe *f, int el, const char *where, jstr *html) {
+    ddoc *d=f->tree;
+    if (d->nodes[el].kind!=DN_ELEMENT) return jd_illegal(J);
+    int inner=w_same(where,"inner"), outer=w_same(where,"outer");
+    int parent=el, before=-1;
+    if (outer || w_same(where,"beforebegin") || w_same(where,"afterend")) {
+        parent=d->nodes[el].parent;
+        if (parent<0) {
+            if (el==d->root) return js_throw_dom(J,"NoModificationAllowedError","cannot replace the document root");
+            return js_undef();
+        }
+        before=w_same(where,"afterend") ? d->nodes[el].next : el;
+    } else if (w_same(where,"afterbegin")) before=d->nodes[el].first;
+    else if (!inner && !w_same(where,"beforeend"))
+        return js_throw_dom(J,"SyntaxError","unknown markup position");
+
+    int count=d->count, used=d->used, attrs=d->nattrs, over=d->overflowed;
+    int head=d->head, body=d->body, title=d->title, standards=d->standards;
+    int tag=d->nodes[el].tag, temp=-1;
+    if (html->len) {
+        if (html->len>JF_BYTES || count>=8192 || used>JF_BYTES*2)
+            return js_throw(J,JS_ERR_RANGE,"frame markup limit",J->error_line);
+        temp=dom_new(d,DN_ELEMENT,T_OTHER);
+        if (temp<0) return js_throw(J,JS_ERR_RANGE,"frame node limit",J->error_line);
+        if (inner && jd_raw_text(d,el)) dom_set_text(d,temp,html->s,(int)html->len);
+        else if (inner && (tag==T_TITLE || tag==T_TEXTAREA)) {
+            dparse p; p.d=d; p.depth=0; p.base=temp;
+            int at=dp_text(&p,html->s,(int)html->len,1);
+            int text=dom_new(d,DN_TEXT,T_OTHER);
+            if (text>=0) {
+                d->nodes[text].text=at;
+                dom_append(d,temp,text);
+            }
+        } else dom_parse_into(d,html->s,(int)html->len,temp);
+        d->head=head; d->body=body; d->title=title; d->standards=standards;
+        if (d->overflowed || d->count>8192 || d->used>JF_BYTES*2) {
+            d->count=count; d->used=used; d->nattrs=attrs; d->overflowed=over;
+            return js_throw(J,JS_ERR_RANGE,"frame markup limit",J->error_line);
+        }
+    }
+    if (inner) dom_set_text(d,el,"",0);
+    while (temp>=0 && d->nodes[temp].first>=0)
+        dom_insert_before(d,parent,d->nodes[temp].first,before);
+    if (outer) dom_unlink(d,el);
+    f->revision++;
+    jd_dirty=1;
     return js_undef();
 }
 
@@ -271,6 +378,13 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         if (self) return js_bool(found>=0);
         return all ? js_from_obj(matches) : found<0 ? js_null() : js_num(found);
     }
+    if (w_same(op,"html")) {
+        jtext text={0};
+        jd_tree_html(J,d,i,&text,w_same(key,"outer"));
+        return js_from_str(jt_done(J,&text));
+    }
+    if (w_same(op,"markup") && n==4 && a[3].t==JS_STR)
+        return jf_markup_edit(J,f,i,key,a[3].str);
     if (w_same(op,"names")) {
         jobj *arr=js_array(J);
         if (!arr) return js_undef();
@@ -475,6 +589,12 @@ static const char JF_PRELUDE[] =
     " e.append=function(){for(var j=0;j<arguments.length;j++){var x=arguments[j];"
     "  e.appendChild(ids.has(x)?x:d.createTextNode(x))}};"
     " Object.defineProperty(e,'innerText',txt);"
+    " function html(k){return {get:function(){return dom('html',i,k)},"
+    "  set:function(v){dom('markup',i,k,v==null?'':String(v))}}}"
+    " Object.defineProperty(e,'innerHTML',html('inner'));Object.defineProperty(e,'outerHTML',html('outer'));"
+    " e.insertAdjacentHTML=function(pos,value){var p=String(pos).toLowerCase();"
+    "  if(['beforebegin','afterbegin','beforeend','afterend'].indexOf(p)<0)problem('SyntaxError');"
+    "  dom('markup',i,p,String(value))};"
     " function attr(k){return {get:function(){return e.getAttribute(k)||''},set:function(v){e.setAttribute(k,v)}}}"
     " Object.defineProperty(e,'id',attr('id'));Object.defineProperty(e,'className',attr('class'));"
     " if(e.tagName==='SCRIPT'){"
@@ -732,7 +852,7 @@ static void jf_poll(jval arg) {
     for (int i=0;i<JF_MAX;i++) {
         jframe *f=&jf_list[i];
         if (!f->serial || f->serial!=(unsigned)arg.num || f->stale || !f->request) continue;
-        if (!jd_connected(f->el)) {jf_drop(f);return;}
+        if (!jd_connected_deep(f->el)) {jf_drop(f);return;}
         jd_reply r={0};
         int done=(jf_ask_poll?jf_ask_poll:jd_ask_poll)(f->request-1,&r);
         if (!done && jd_later_native(jf_poll,arg,1)) return;
