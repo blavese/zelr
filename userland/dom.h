@@ -65,7 +65,8 @@ typedef struct {
     unsigned char check_state;    /* live checkedness, independent of the HTML default */
     short tag;
     int   text;                  /* DN_TEXT, DN_COMMENT: the string, into the arena.
-                                    DN_ELEMENT with an unknown tag: its name */
+                                    DN_ELEMENT with an unknown tag: its name.
+                                    T_TEXTAREA: immutable live value, -1 until edited */
     int   attr_at, attr_n;
     int   parent, first, last, next, prev;
 } dnode;
@@ -392,6 +393,53 @@ static inline int dom_text_content(const ddoc *d, int el, char *out, int cap) {
     }
     out[w] = 0;
     return w;
+}
+
+/* Textarea API values use one LF per line break, including when
+   assigned by a script. In-place normalization only shrinks the string. */
+static inline void dom_area_lines(char *out, const char *src) {
+    while (*src) {
+        char ch=*src++;
+        if (ch=='\r') {
+            ch='\n';
+            if (*src=='\n') src++;
+        }
+        *out++=ch;
+    }
+    *out=0;
+}
+
+/* Parsed textareas have one raw text child. Keep that direct path
+   so an unedited value is never shortened to the editor's capacity. */
+static inline const char *dom_area_text(const ddoc *d,int el) {
+    int i=d->nodes[el].first;
+    if (i<0) return "";
+    if (d->nodes[i].kind==DN_TEXT && d->nodes[i].next<0) {
+        const char *v=d->arena+d->nodes[i].text;
+        int j=0;
+        while (v[j] && v[j]!='\r') j++;
+        if (!v[j]) return v;
+    }
+    static char joined[16384];
+    dom_text_content(d,el,joined,sizeof(joined));
+    dom_area_lines(joined,joined);
+    return joined;
+}
+
+/* Textarea content is its default. A live edit must not become
+   visible as an attribute, change outerHTML or mutate a cloned value. */
+static inline const char *dom_area_value(const ddoc *d,int el) {
+    int at=d->nodes[el].text;
+    return at>=0 ? d->arena+at : dom_area_text(d,el);
+}
+
+static inline int dom_area_set(ddoc *d,int el,const char *v) {
+    int len=w_len(v);
+    if (len>=d->arena_cap-d->used-1) return 0;
+    int at=dom_str(d,v,len);
+    dom_area_lines(d->arena+at,d->arena+at);
+    d->nodes[el].text=at;
+    return 1;
 }
 
 /* Replaces everything inside an element with one piece of text.
@@ -848,6 +896,11 @@ static inline void dom_parse_into(ddoc *d, const char *p, int len, int parent) {
                 int decode = (tag == T_TITLE || tag == T_TEXTAREA);
                 if (end > i) {
                     int txt = dp_text(&z, p + i, end - i, decode);
+                    /* The opening tag consumes one leading line break. */
+                    if (tag==T_TEXTAREA && txt<d->used && d->arena[d->used-1]==0) {
+                        dom_area_lines(d->arena+txt,d->arena+txt);
+                        if (d->arena[txt]=='\n') txt++;
+                    }
                     int t = dom_new(d, DN_TEXT, T_OTHER);
                     if (t < 0) return;
                     d->nodes[t].text = txt;

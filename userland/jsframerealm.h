@@ -26,7 +26,7 @@ typedef struct {
     int kind,face;
 } jf_box;
 /* Only allocate storage when focus, a selection or an assignment needs
-   it. The value attribute remains the default and cannot expose edits
+   it. The default attribute or child text cannot expose edits
    through markup, attribute selectors or the parent's document mirror. */
 #define JF_FIELDS 64
 #define JF_FIELD_CAP 1024
@@ -482,7 +482,9 @@ static jval jf_measure(jctx *J,jframe *f,int i) {
 /* Only local activation is supported. A button never submits to a
    network destination or reaches the parent document's form machinery. */
 static int jf_text_input(const ddoc *d,int i) {
-    if (i<=0 || i>=d->count || d->nodes[i].tag!=T_INPUT) return 0;
+    if (i<=0 || i>=d->count) return 0;
+    if (d->nodes[i].tag==T_TEXTAREA) return 1;
+    if (d->nodes[i].tag!=T_INPUT) return 0;
     const char *t=dom_attr(d,i,"type");
     return !t || !*t || w_same_fold(t,"text") || w_same_fold(t,"search") ||
            w_same_fold(t,"email") || w_same_fold(t,"password") ||
@@ -495,6 +497,7 @@ static void jf_redraw(jframe *f) {
 }
 
 static const char *jf_default(const ddoc *d,int i) {
+    if (d->nodes[i].tag==T_TEXTAREA) return dom_area_text(d,i);
     const char *v=dom_attr(d,i,"value");
     return v ? v : "";
 }
@@ -522,8 +525,13 @@ static void jf_set_value(jframe *f,int i,const char *v) {
     jf_field *e=jf_editor(f,i,1);
     if (!e || w_len(v)>=JF_FIELD_CAP) return;
     int n=0;
-    for (;*v;v++) if (*v!='\n' && *v!='\r') e->text[n++]=*v;
-    e->text[n]=0;
+    if (f->tree->nodes[i].tag==T_TEXTAREA) {
+        dom_area_lines(e->text,v);
+        n=w_len(e->text);
+    } else {
+        for (;*v;v++) if (*v!='\n' && *v!='\r') e->text[n++]=*v;
+        e->text[n]=0;
+    }
     e->dirty=1;
     e->anchor=-1;
     e->first=0;
@@ -1145,16 +1153,18 @@ static const char JF_PRELUDE[] =
     "   if(before)before.parentNode.insertBefore(el,before);else e.appendChild(el)};"
     "  e.remove=function(n){if(!arguments.length)dom('detach',i);else{var o=options.item(n);if(o)o.remove()}};"
     "  e.focus=function(){focus(i)};e.blur=function(){if(dom('active',0)===i)focus(0)}}"
-    " if(e.tagName==='INPUT'||e.tagName==='BUTTON'){"
+    " if(e.tagName==='INPUT'||e.tagName==='BUTTON'||e.tagName==='TEXTAREA'){"
     "  Object.defineProperty(e,'disabled',{get:function(){return e.hasAttribute('disabled')},"
     "   set:function(v){e.toggleAttribute('disabled',!!v)}});"
     "  Object.defineProperty(e,'name',attr('name'));"
-    "  Object.defineProperty(e,'type',{get:function(){return (e.getAttribute('type')||"
+    "  if(e.tagName==='TEXTAREA')Object.defineProperty(e,'type',{value:'textarea'});"
+    "  else Object.defineProperty(e,'type',{get:function(){return (e.getAttribute('type')||"
     "    (e.tagName==='BUTTON'?'submit':'text')).toLowerCase()},set:attr('type').set});"
     "  Object.defineProperty(e,'value',{get:function(){if(dom('editing',i))return dom('value',i);"
     "   var v=e.getAttribute('value');return v===null?(e.type==='checkbox'||e.type==='radio'?'on':''):v},"
     "   set:function(v){if(dom('editing',i))dom('value',i,v==null?'':String(v));else e.setAttribute('value',v)}});"
-    "  if(e.tagName==='INPUT'){Object.defineProperty(e,'defaultValue',attr('value'));"
+    "  if(e.tagName!=='BUTTON'){Object.defineProperty(e,'defaultValue',e.tagName==='TEXTAREA'?txt:attr('value'));"
+    "   Object.defineProperty(e,'textLength',{get:function(){return e.value.length}});"
     "   Object.defineProperty(e,'readOnly',{get:function(){return e.hasAttribute('readonly')},"
     "     set:function(v){e.toggleAttribute('readonly',!!v)}});"
     "   e.setSelectionRange=function(a,b){dom('selection',i,Number(a),Number(b))};"

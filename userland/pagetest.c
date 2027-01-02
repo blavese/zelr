@@ -1197,6 +1197,18 @@ int main(void) {
                "11]))).exports.f;document.title=[a.exports.f(),a.exports.f(),c.exports.f(),mul(1.5,3)].join();"
                "</script>"),
         "1,2,1,4.5");
+    oks("WebAssembly short exports read memory after converting arguments",
+        titled("<script>var W=WebAssembly,e=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,11,2,1,102,0,0,3,109,101,109,2,0,10,9,1,7,0,32,"
+               "0,40,2,0,11]))).exports,r=[];var x={valueOf(){r.push(e.f(0),e.mem.grow(1));"
+               "new Int32Array(e.mem.buffer)[16384]=73;return 65536}};r.push(e.f(x,999),e.f.length);"
+               "try{e.f({valueOf(){throw new Error('stop')}})}catch(err){r.push(err.message)}"
+               "r.push(e.f(65536));document.title=r.join()</script>"),"0,1,73,1,stop,73");
+    oks("WebAssembly three arguments convert left to right and ignore extras",
+        titled("<script>var W=WebAssembly,f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,8,1,96,3,127,127,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,12,1,10,0,32,0,32,1,106,32,2,107,11]))).exports.f;"
+               "var s='';function v(i){return {valueOf(){s+=i;return i}}}"
+               "document.title=[f(v(4),v(6),v(3),v(9)),s,f.length,f(8)].join()</script>"),"7,463,3,8");
     oks("WebAssembly memory, data, growth, stores and bounds",
         titled("<script>var W=WebAssembly;var m=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
                "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,11,2,1,102,0,0,3,109,101,109,2,0,10,9,1,7,0,32,"
@@ -2842,6 +2854,14 @@ int main(void) {
                "s.removeAttribute('multiple'); types.push(s.type); document.title=types.join(' ');"
                "</script></body>"),
         "select-multiple select-one select-multiple select-one");
+    oks("textarea edits keep the default and markup separate until form reset",
+        titled("<form id=f><textarea id=t value=unused>\r\none\rtwo</textarea></form><script>"
+               "let t=document.getElementById('t'),f=document.getElementById('f'),a=[t.value==='one\\ntwo'];"
+               "t.value='A\\r\\nB\\rC';let c=t.cloneNode(true);c.value='clone';"
+               "a.push(t.value==='A\\nB\\nC',t.defaultValue==='one\\ntwo',t.getAttribute('value'),t.textLength);"
+               "t.defaultValue='reset';function stop(e){e.preventDefault()}f.addEventListener('reset',stop);"
+               "f.reset();a.push(t.value==='A\\nB\\nC');f.removeEventListener('reset',stop);f.reset();"
+               "a.push(t.value,c.value);document.title=a.join()</script>"),"true,true,true,unused,5,true,reset,clone");
     oks("textarea type stays textarea regardless of the type attribute",
         titled("<body><script>var t=document.createElement('textarea');"
                "t.setAttribute('type','text'); document.title=t.type;</script></body>"),

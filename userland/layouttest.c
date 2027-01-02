@@ -1856,6 +1856,18 @@ int main(void) {
         }
     }
 
+    /* A large universal block seeds variables even when no regular
+       property needs applying. The two important passes are independent. */
+    {
+        lay("<style>*{--gap:1.5em;--ink:#123abc;--size:20px;--edge:0 0 0 var(--gap)}"
+            ".card,#unused{font-size:var(--size)!important}"
+            ".card{color:var(--ink)!important}#a{padding:var(--edge);background:#fff}"
+            "</style><div id=a class=card style='font-size:10px;color:red'>important</div>",600);
+        const litem *a=box_of(by_id("a")), *w=word("important");
+        ok("important font size feeds a deferred padding shorthand", a && w && w->x-a->x==30);
+        ok("important color wins over a normal inline style", w && w->color==0x123abc);
+    }
+
     /* --- custom properties, calc(), masks and @import --------------------------- */
     {
         lay("<style>:root{--brand:#ff0000;--pad:12px}.box{--brand:#00ff00}"

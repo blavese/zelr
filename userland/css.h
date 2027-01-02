@@ -412,7 +412,7 @@ typedef struct {
        at least mq_lo and at most mq_hi pixels, -1 for no bound. */
     short mq_lo, mq_hi;
     short mq_shortest, mq_tallest, container;
-    unsigned char mq_orientation;
+    unsigned char mq_orientation, passes;
     short layer;              /* its @layer's rank (css_layer), or CSS_UNLAYERED */
     short pe;                 /* 0 for the element, or the ::before (1) or ::after (2) it styles */
 } crule;
@@ -1816,6 +1816,22 @@ static inline void css_parse_block(csheet *s, const char *p, int len, int *at,
    (layout.h, lay_style). The property is what is left (CSS_PROP). */
 #define CSS_IMPORTANT 0x2000
 #define CSS_PROP(p) ((p) & ~(CSS_HAS_VAR | CSS_IMPORTANT))
+
+/* Each selector in a list shares one block. Index it once as the sheet
+   is read. A deferred shorthand can participate in both passes (font
+   size first, then the other properties using that size). */
+enum { CSS_PASS_FONT=1, CSS_PASS_BOX=2, CSS_PASS_VARS=16 };
+static inline unsigned char css_rule_passes(const cdecl *decls, int n) {
+    unsigned mask=0;
+    for (int i=0;i<n;i++) {
+        int raw=decls[i].prop, p=CSS_PROP(raw);
+        if (p==P_CUSTOM) { mask|=CSS_PASS_VARS; continue; }
+        unsigned bits=p==P_DEFER ? CSS_PASS_FONT|CSS_PASS_BOX :
+                      p==P_FONT_SIZE || p==P_COLOR_SCHEME ? CSS_PASS_FONT : CSS_PASS_BOX;
+        mask |= raw & CSS_IMPORTANT ? bits<<2 : bits;
+    }
+    return (unsigned char)mask;
+}
 static int css_important;               /* the declaration being added said !important */
 
 /* Write named declarations straight into the sheet. A fixed scratch
@@ -3317,6 +3333,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
         int decl_at = 0, decl_n = 0;
         css_parse_block(s, p, len, &i, &decl_at, &decl_n);
         if (decl_n <= 0) continue;
+        unsigned char passes=css_rule_passes(s->decls+decl_at,decl_n);
 
         for (int k = 0; k < nsel_lists; k++) {
             if (s->nrules >= CSS_RULES) { s->overflowed = 1; return; }
@@ -3325,6 +3342,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
             r->sel_n = sel_counts[k];
             r->decl_at = decl_at;
             r->decl_n = decl_n;
+            r->passes = passes;
             r->spec = specs[k];
             r->order = s->nrules;
             css_view_filter view=views[nested<16 ? nested : 16];

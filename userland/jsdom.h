@@ -992,7 +992,7 @@ static int jd_clone(int n, int deep) {
     if (c < 0) return -1;
     x = &jd_doc->nodes[n];
     jd_doc->nodes[c].check_state = x->check_state;
-    jd_doc->nodes[c].text = x->text;              /* the name, shared: never written */
+    jd_doc->nodes[c].text = x->text;              /* immutable name or textarea value */
     /* Values copied rather than shared: a value that fits is rewritten where
        it lies (dom.h, dom_attr_set), and a shared one would change on both
        elements. Names are never written. */
@@ -3871,9 +3871,9 @@ static jval nat_value(jctx *J, jval t, jval *a, int n) {
         return o >= 0 ? jd_option_value(o) : jd_str("");
     }
     if (tag == T_OPTION) return jd_option_value(x);
+    if (tag == T_TEXTAREA) return jd_str(dom_area_value(jd_doc,x));
     const char *v = jd_attr(x, "value");
     if (v) return jd_str(v);
-    if (tag == T_TEXTAREA) return jd_text_value(x);
     if (tag == T_INPUT) {
         const char *ty = jd_attr(x, "type");
         if (ty && (w_same_fold(ty, "checkbox") || w_same_fold(ty, "radio"))) return jd_str("on");
@@ -3897,7 +3897,9 @@ static jval nat_set_value(jctx *J, jval t, jval *a, int n) {
         jd_touched();
         return js_undef();
     }
-    jd_attr_set(x, "value", s->s);
+    if (jd_doc->nodes[x].tag==T_TEXTAREA) {
+        if (dom_area_set(jd_doc,x,s->s)) jd_touched();
+    } else jd_attr_set(x, "value", s->s);
     return js_undef();
 }
 
@@ -4116,7 +4118,17 @@ static jval nat_form_reset(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return jd_illegal(J);
-    jd_fire_simple(x, "reset", 1, 1);
+    if (!jd_fire_simple(x, "reset", 1, 1)) {
+        int changed=0;
+        for (int i=0;i<jd_doc->count;i++) {
+            dnode *node=&jd_doc->nodes[i];
+            if (node->tag==T_TEXTAREA && node->text>=0 && jd_form_owner(i)==x) {
+                node->text=-1;
+                changed=1;
+            }
+        }
+        if (changed) jd_touched();
+    }
     return js_undef();
 }
 
@@ -7824,6 +7836,7 @@ static void jd_setup_html(jctx *J) {
         jd_accessor(J, p, "form", nat_form_of, 0);
         jd_accessor(J, p, "labels", nat_labels, 0);
         jd_accessor(J, p, "type", nat_textarea_type, 0);
+        jd_accessor(J, p, "textLength", nat_selection_end, 0);
         jd_accessor(J, p, "selectionStart", nat_selection_end, nat_nothing_js);
         jd_accessor(J, p, "selectionEnd", nat_selection_end, nat_nothing_js);
         jd_method(J, p, "select", nat_select_text, 0);

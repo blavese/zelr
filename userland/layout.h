@@ -347,12 +347,7 @@ static inline const char *lay_control_label(const ddoc *d, int el, int kind) {
             }
         return "";
     }
-    if (kind == CTL_AREA) {
-        const char *v = dom_attr(d, el, "value");
-        if (v) return v;
-        dom_text_content(d, el, buf, (int)sizeof(buf));
-        return buf;
-    }
+    if (kind == CTL_AREA) return dom_area_value(d,el);
     const char *v = dom_attr(d, el, "value");
     return v ? v : "";
 }
@@ -1565,6 +1560,13 @@ static void lay_animation_end(lctx *L, int el, cstyle *st, int pct_of) {
 
 static inline void lay_apply_rule(lctx *L, int rule, cstyle *out, int pct_of) {
     const crule *r = &L->s->rules[rule];
+    if (!r->decl_n) return;
+    /* A reset rule with only custom properties was already processed
+       while building the variable chain. A rule containing only important
+       declarations must still schedule its later pass. */
+    unsigned pass=L->font_pass==1 ? CSS_PASS_FONT : CSS_PASS_BOX;
+    if (r->passes & (pass<<2)) L->saw_important=1;
+    if (!(r->passes & (L->imp_pass ? pass<<2 : pass))) return;
     for (int k = 0; k < r->decl_n; k++)
         lay_apply_decl(L, &L->s->decls[r->decl_at + k], out, pct_of);
 }
@@ -1972,6 +1974,7 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
             for (int i = 0; i < n; i++) {
                 if ((rules[i] < ua) != (pass == 0)) continue;
                 const crule *r = &L->s->rules[rules[i]];
+                if (!(r->passes & CSS_PASS_VARS)) continue;
                 for (int k = 0; k < r->decl_n; k++) {
                     const cdecl *dc = &L->s->decls[r->decl_at + k];
                     if (CSS_PROP(dc->prop) == P_CUSTOM) h = lay_var_push_own(h, head, L->s->text + dc->value);
