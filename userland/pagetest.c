@@ -1028,6 +1028,29 @@ int main(void) {
                "0,7,5,1,1,102,0,0,10,7,1,5,0,32,0,167,11]))).exports.f;document.title=[a(1),b(Infinity),"
                "b(NaN),c(4294967295n)].join();</script>"),
         "4607182418800017408,9223372036854775807,0,-1");
+    oks("WebAssembly descriptor hooks run once in property order",
+        titled("<script>var W=WebAssembly,log='';var d={"
+               "get address(){log+='a';return 'i32'},get initial(){log+='i';return 1},"
+               "get maximum(){log+='x';return 2},get shared(){log+='s';return false},"
+               "get mutable(){log+='m';return true},get value(){log+='v';return {toString(){log+='g';return 'i32'}}},"
+               "get element(){log+='e';return {toString(){log+='t';return 'externref'}}}};"
+               "var m=new W.Memory(d),t=new W.Table(d),g=new W.Global(d,3);g.value++;"
+               "document.title=[log,m.buffer.byteLength,t.length,g.value].join()</script>"),
+        "aixsetaixmvg,65536,1,4");
+    oks("WebAssembly rejects an unknown table type before reading size or address",
+        titled("<script>var s='';try{new WebAssembly.Table({element:'invalid',"
+               "get address(){s+='a'},get initial(){s+='i'}})}catch(e){s+=e.name}document.title=s</script>"),
+        "TypeError");
+    oks("WebAssembly refuses invalid address types before reading the initial size",
+        titled("<script>var s='',d={address:'invalid',element:'externref',get initial(){s+='i';return 1}};"
+               "for(let C of [WebAssembly.Memory,WebAssembly.Table])try{new C(d)}catch(e){s+=e.name}"
+               "document.title=s</script>"),"TypeErrorTypeError");
+    oks("WebAssembly global and table accessors require their own receivers",
+        titled("<script>var W=WebAssembly,g=W.Global.prototype,t=W.Table.prototype,"
+               "v=Object.getOwnPropertyDescriptor(g,'value'),a=[];"
+               "for(let f of [v.get,v.set,g.valueOf,Object.getOwnPropertyDescriptor(t,'length').get])"
+               "try{f.call({},2)}catch(e){a.push(e.name)}document.title=a.join()</script>"),
+        "TypeError,TypeError,TypeError,TypeError");
     oks("WebAssembly immutable globals expose their typed values",
         titled("<script>var W=WebAssembly;var g=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
                "0,0,6,6,1,126,0,66,123,11,7,5,1,1,103,3,0]))).exports.g,a=[g instanceof W.Global,g.valueOf()];"

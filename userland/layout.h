@@ -1856,6 +1856,32 @@ static inline int lay_container_matches(const lctx *L, int index) {
     return 1;
 }
 
+/* A grid or flex trial can ask for the same element's full cascade
+   dozens of times. Cache only inside a single layout, where the tree,
+   sheet and strings backing computed properties cannot change. Compare
+   the parent by value: the caller often reuses the same stack address
+   for siblings. A different padding byte merely costs a cache miss. */
+#define LAY_STYLE_SLOTS 512
+typedef struct {
+    unsigned gen, query;
+    int node, width, root_px;
+    cstyle parent, result;
+} lay_style_entry;
+static lay_style_entry lay_styles[LAY_STYLE_SLOTS];
+
+static inline int lay_same_style(const cstyle *a, const cstyle *b) {
+    const unsigned char *p=(const unsigned char *)a, *q=(const unsigned char *)b;
+    unsigned k=0;
+    for (;k+8<=sizeof(*a);k+=8) {
+        unsigned long long x,y;
+        __builtin_memcpy(&x,p+k,8);
+        __builtin_memcpy(&y,q+k,8);
+        if (x!=y) return 0;
+    }
+    for (;k<sizeof(*a);k++) if (p[k]!=q[k]) return 0;
+    return 1;
+}
+
 static inline void lay_style(lctx *L, int el, const cstyle *parent,
                              cstyle *out, int pct_of) {
     if (el == L->pct_node) pct_of = L->pct_w;
@@ -1876,6 +1902,21 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
     /* Words have no rules of their own: what they inherit is their style
        (words that are a flex or grid item, lay_items_next). */
     if (el < 0 || el >= L->d->count || L->d->nodes[el].kind != DN_ELEMENT) return;
+    /* The query id represents the whole container chain, including
+       names and widths. The remaining percentages use the supplied width
+       and the height derived from the parent above. Root and body have
+       additional visibility bookkeeping. */
+    lay_style_entry *entry=0;
+    unsigned query=L->cq_depth ? L->cq[L->cq_depth-1].id : 0;
+    if (lay_gen && !lay_reading && el!=L->d->root && el!=L->d->body) {
+        unsigned slot=((unsigned)el ^ ((unsigned)pct_of*2654435761u>>16)) % LAY_STYLE_SLOTS;
+        entry=lay_styles+slot;
+        if (entry->gen==lay_gen && entry->node==el && entry->width==pct_of &&
+            entry->query==query && entry->root_px==L->root_px && lay_same_style(&entry->parent,parent)) {
+            lay_cs(out,&entry->result);
+            return;
+        }
+    }
     /* The browser's own rules, then what the markup says about itself, then
        the page's sheets: an author's rule beats the browser's whatever
        either's specificity, which is the order the cascade has always had
@@ -2080,6 +2121,15 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
         out->min_width = out->min_height = out->max_height = -1;
         out->position = POS_STATIC;
         out->floated = 0;
+    }
+    if (entry) {
+        entry->gen=lay_gen;
+        entry->node=el;
+        entry->width=pct_of;
+        entry->root_px=L->root_px;
+        entry->query=query;
+        lay_cs(&entry->parent,parent);
+        lay_cs(&entry->result,out);
     }
 }
 

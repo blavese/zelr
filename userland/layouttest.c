@@ -4858,6 +4858,46 @@ int main(void) {
             end && bx ? end->y - bx->y : -1);
     }
 
+    /* A flex trial can revisit one element with the same lctx and the
+       same parent address but different inputs. Only identical trials
+       may share the computed style. */
+    {
+        lay("<style>#trial{width:50%;height:50%;padding-left:1rem}"
+            "@container (min-width:320px){#trial{width:75%}}</style>"
+            "<section><div id=trial>Sample</div></section>",600);
+        static lctx ctx;
+        ctx.out=&page; ctx.d=&doc; ctx.s=&sheet; ctx.x=&index_;
+        ctx.m=&match; ctx.inl=inl; ctx.root_px=16; ctx.pct_node=-1;
+        int el=by_id("trial");
+        cstyle parent, trial;
+        css_default_style(&parent,16);
+        parent.display=D_BLOCK;
+        parent.height=80;
+        parent.color=0x123456;
+        lay_style(&ctx,el,&parent,&trial,280);
+        trial.width=0;
+        lay_style(&ctx,el,&parent,&trial,280);
+        ok("repeated style trials return independent values",trial.width==140 && trial.height==40 &&
+           trial.color==0x123456 && trial.pl==16);
+        parent.height=100;
+        parent.color=0x315470;
+        lay_style(&ctx,el,&parent,&trial,280);
+        ok("a reused parent address carries its new height and ink",trial.height==50 && trial.color==0x315470);
+        ctx.root_px=20;
+        lay_style(&ctx,el,&parent,&trial,280);
+        ok("the resolved root size reaches repeated rem trials",trial.pl==20);
+        parent.container_width=1;
+        lay_container_push(&ctx,&parent,380);
+        lay_style(&ctx,el,&parent,&trial,280);
+        int wide=trial.width;
+        ctx.cq_depth=0;
+        lay_container_push(&ctx,&parent,180);
+        lay_style(&ctx,el,&parent,&trial,280);
+        ok("a changed query container invalidates the same percentage trial",wide==210 && trial.width==140);
+        lay_style(&ctx,el,&parent,&trial,200);
+        ok("a changed percentage basis invalidates the same element",trial.width==100);
+    }
+
     puts(failed ? "LAYOUTTEST_FAIL\n" : "LAYOUTTEST_PASS\n");
     return failed;
 }

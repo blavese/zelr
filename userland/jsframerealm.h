@@ -52,7 +52,7 @@ typedef struct {
     void *paint, *scene;
     /* Passive nested srcdoc rasters belong to one parent layout. */
     struct { int node; void *paint; } previews[JF_PREVIEWS];
-    int npreviews, preview_pixels;
+    int npreviews, preview_pixels, preview_extra;
     int content_h, scroll_y, scroll_pending, scroll_event, scroll_node, scroll_align;
     char refpol[128];
     int waiting, inline_only;
@@ -210,7 +210,7 @@ static jframe *jf_realm(jctx *J) {
 }
 static void jf_clear_previews(jframe *f) {
     for (int i=0;i<f->npreviews;i++) free(f->previews[i].paint);
-    f->npreviews=f->preview_pixels=0;
+    f->npreviews=f->preview_pixels=f->preview_extra=0;
 }
 
 static void jf_drop(jframe *f) {

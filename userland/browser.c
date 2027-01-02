@@ -6312,7 +6312,7 @@ static void browser_status(surface *s, const ui_theme *theme, int w, int h, cons
    Child nodes and link indices belong only to the child document. */
 typedef struct { u16 left,top,right,bottom,node; } frame_hit;
 typedef struct {
-    int w,h,revision,nhit,scroll_y;
+    int w,h,revision,nhit,scroll_y,rows;
     frame_hit hit[512];
     u32 px[];
 } frame_raster;
@@ -6646,14 +6646,23 @@ static void frame_control(surface *s,jframe *f,const litem *it,int y) {
     field_caption(s,d,it,ck,it->x,y,bg,val,focused,e?e->cursor:0,e?e->anchor:-1,e?&e->first:&first);
 }
 
-static frame_raster *frame_paint(jframe *f, int w, int h);
+static frame_raster *frame_paint(jframe *f, int w, int h, int extra);
 
 static void frame_copy(surface *s,const frame_raster *frame,int x,int sy) {
     int w=frame->w, h=frame->h;
     int left=x<0?-x:0, right=x+w>s->w?s->w-x:w;
     if (left>=right) return;
+    /* A normal frame is already painted at its scroll position. An
+       inert example can instead cache the rows below its viewport. */
+    int offset=frame->rows>h ? frame->scroll_y : 0;
     for (int y=sy<0?-sy:0;y<h && sy+y<s->h;y++)
-        memcpy(s->px+(sy+y)*s->w+(x+left),frame->px+y*w+left,4u*(right-left));
+        memcpy(s->px+(sy+y)*s->w+(x+left),frame->px+(offset+y)*w+left,4u*(right-left));
+    if (frame->rows>h && w>=48 && h>=32) {
+        int thumb=h*h/frame->rows;
+        if (thumb<16) thumb=16;
+        int y=(h-thumb)*offset/(frame->rows-h);
+        see_through_rect(s,x+w-6,sy+y,4,thumb,2,0x546980,62);
+    }
 }
 
 static int frame_meta_policy(const ddoc *d) {
@@ -6691,8 +6700,14 @@ static frame_raster *frame_preview(jframe *f,const litem *it,const char *html) {
             nest->el=nest->slot=-1;
             nest->tree=sub;
             nest->inline_only=1;
-            f->previews[slot].paint=frame_paint(nest,w,h);
-            if (nest->paint) f->preview_pixels+=w*h;
+            const char *mode=dom_attr(f->tree,node,"scrolling");
+            int budget=mode && w_same_fold(mode,"no") ? 0 : 256*1024-f->preview_extra;
+            frame_raster *r=frame_paint(nest,w,h,budget);
+            f->previews[slot].paint=r;
+            if (r) {
+                f->preview_pixels+=w*h;
+                f->preview_extra+=w*(r->rows-h);
+            }
             free(nest->boxes);
             free(nest->scene);
             free(nest);
@@ -6764,7 +6779,7 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
     }
 }
 
-static frame_raster *frame_paint(jframe *f, int w, int h) {
+static frame_raster *frame_paint(jframe *f, int w, int h, int extra) {
     frame_raster *cache=f->paint;
     if (cache && cache->w==w && cache->h==h && cache->revision==f->revision) {
         if (cache->scroll_y==f->scroll_y && !f->refresh) return cache;
@@ -6779,10 +6794,7 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     jf_clear_previews(f);
     free(f->paint);
     free(f->scene);
-    f->scene=0;
-    f->paint=cache=(frame_raster *)malloc(sizeof(*cache)+4u*w*h);
-    if (!cache) {unmap(work,sizeof(*work));return 0;}
-    cache->w=w;cache->h=h;cache->revision=f->revision;cache->nhit=0;
+    f->paint=f->scene=0;
     ddoc *d=f->tree;
     csheet *rules=&work->rules;
     ldoc *p=&work->boxes;
@@ -6842,14 +6854,39 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     lay_hits_forget();
     lay_hits_keep=keep;
     css_view_w=oldw;css_view_h=oldh;
+    /* The viewport determines CSS lengths, including vh. Keep overflow
+       only for a complete, static example under the parent's shared
+       pixel budget. Never retain a second tree or reparse on wheel input. */
+    int rows=h;
+    if (extra>0 && p->height>h && p->height<=4096 && !p->nsticky && p->height-h<=extra/w)
+        rows=p->height;
+    cache=malloc(sizeof(*cache)+4u*w*rows);
+    if (!cache && rows>h) {
+        rows=h;
+        cache=malloc(sizeof(*cache)+4u*w*h);
+    }
+    if (!cache) { unmap(work,sizeof(*work));return 0; }
+    f->paint=cache;
+    cache->w=w;cache->h=cache->rows=rows;cache->revision=f->revision;cache->nhit=0;
     frame_measure(f,p->items,p->nitems,w,h);
     jf_scroll_layout(f,h,p->height);
     frame_scene v={p->items,p->sticky,p->bgs,p->zsorted ? p->zorder : 0,p->text,
                    p->nitems,p->nsticky,p->nbgs,p->height,p->has_canvas ? p->canvas : 0xffffff};
-    if (p->height>h || f->nfields) f->scene=frame_keep_scene(&v,p->used);
-    frame_render(f,cache,f->scene ? (frame_scene *)f->scene : &v);
+    frame_render(f,cache,&v);
+    cache->h=h;
+    if (f->el>=0 && (p->height>h || f->nfields || f->preview_extra))
+        f->scene=frame_keep_scene(&v,p->used);
     unmap(work,sizeof(*work));
     return cache;
+}
+
+/* A click and a wheel event must agree on the topmost visible box. */
+static int frame_hit_at(const frame_raster *r,int cx,int cy,int fallback) {
+    for (int i=0;i<r->nhit;i++) {
+        const frame_hit *hit=&r->hit[i];
+        if (cx>=hit->left && cy>=hit->top && cx<hit->right && cy<hit->bottom) return hit->node;
+    }
+    return fallback;
 }
 
 /* A child click never bubbles into the parent document. Discard input
@@ -6867,14 +6904,7 @@ static int frame_click(int node,int x,int y) {
         int cx=x-it->x,cy=y-it->y;
         if (cx<0 || cy<0 || cx>=r->w || cy>=r->h) continue;
         f->interacting=1;
-        int target=f->tree->body;
-        for (int i=0;i<r->nhit;i++) {
-            frame_hit *hit=&r->hit[i];
-            if (cx>=hit->left && cy>=hit->top && cx<hit->right && cy<hit->bottom) {
-                target=hit->node;
-                break;
-            }
-        }
+        int target=frame_hit_at(r,cx,cy,f->tree->body);
         if (target>=0 && f->tree->nodes[target].tag==T_IFRAME) return 1;
         /* Position the insertion point before the click handler gets
            a chance to change the selection. A label focuses at the end. */
@@ -6911,6 +6941,35 @@ static int frame_move(int node,int delta) {
     if (!f || !f->tree || f->content_h<=f->height || (mode && w_same_fold(mode,"no"))) return 0;
     long long target=(long long)f->scroll_y+delta;
     return jf_scroll_to(f,target<=0 ? 0 : target>f->content_h ? f->content_h : (int)target);
+}
+
+/* A nested example never receives script events. Move its cached
+   viewport first, passing the wheel out at either end. */
+static int frame_wheel(int node,int x,int y,int delta) {
+    if (node<0 || node>=doc.count || doc.nodes[node].tag!=T_IFRAME) return 0;
+    jframe *f=jf_get(node);
+    frame_raster *r=f ? f->paint : 0;
+    if (r && f->tree && f->scene && f->preview_extra && r->revision==f->revision &&
+        r->scroll_y==f->scroll_y) {
+        for (int i=0;i<page.nitems;i++) {
+            const litem *it=&page.items[i];
+            if (it->node!=node || it->kind!=LK_IMAGE) continue;
+            int target=frame_hit_at(r,x-it->x,y-it->y,-1);
+            for (int k=0;k<f->npreviews;k++) {
+                if (f->previews[k].node!=target) continue;
+                frame_raster *sub=f->previews[k].paint;
+                if (!sub || sub->rows<=sub->h) break;
+                int end=sub->rows-sub->h;
+                long long pos=(long long)sub->scroll_y+delta;
+                int next=pos<0 ? 0 : pos>end ? end : (int)pos;
+                if (next==sub->scroll_y) break;
+                sub->scroll_y=next;
+                jf_redraw(f);
+                return 1;
+            }
+        }
+    }
+    return frame_move(node,delta);
 }
 
 /* Walk actual tree order, including elements inserted before older
@@ -7060,7 +7119,7 @@ static void draw_frame_box(surface *s, const litem *it, int x, int sy, int vw) {
         return;
     }
     if ((f && f->tree) || dom_attr(&doc,it->node,"srcdoc")) {
-        frame_raster *frame=f && f->tree ? frame_paint(f,w,h) : 0;
+        frame_raster *frame=f && f->tree ? frame_paint(f,w,h,0) : 0;
         if (!frame) return;
         frame_copy(s,frame,x,sy);
         return;
@@ -10653,6 +10712,13 @@ int main(int argc, char **argv) {
         if (watch_recover_jump()) dirty = 1;
         if (page_changed) {
             relayout(view_w - UI_PAD * 2);
+            /* This pass already included pictures decoded since the
+               previous layout. Publish the updated text just once. */
+            if (pics_relayout) {
+                pics_relayout = 0;
+                pics_laid_at = ticks();
+                publish_text();
+            }
             dirty = 1;
         }
         /* One play request for a clicked video. Never restart a pause
@@ -10715,7 +10781,11 @@ int main(int argc, char **argv) {
             if (came & 2) dirty = 1;
             if (came & 4) { status_compose(); dirty = 1; }
         }
-        if (pics_relayout && (!npic_wait || ticks() - pics_laid_at >= 25)) {
+        /* Animating pages can change on every pass. While pictures
+           remain, the queue schedules another pass, so fold new sizes
+           into that layout instead of walking the tree twice per frame.
+           Always finish the last batch before announcing the page. */
+        if (pics_relayout && (!npic_wait || (!page_changed && ticks() - pics_laid_at >= 25))) {
             pics_relayout = 0;
             pics_laid_at = ticks();
             relayout(view_w - UI_PAD * 2);
@@ -10786,7 +10856,7 @@ int main(int argc, char **argv) {
         if (scrolled && !reading && !menu_open && !want_load && jsdom_live() &&
             in.mx>=view_x && in.mx<view_x+view_w && in.my>=view_y && in.my<view_y+view_h) {
             int x=in.mx-view_x-UI_PAD,y=in.my-view_y+scroll;
-            if (frame_move(page_node(lay_node_at(&page,x,y)),-scrolled*48)) scrolled=0;
+            if (frame_wheel(page_node(lay_node_at(&page,x,y)),x,y,-scrolled*48)) scrolled=0;
         }
         if (jf_repaint) { dirty=1; jf_repaint=0; }
         scroll -= scrolled * 48;
