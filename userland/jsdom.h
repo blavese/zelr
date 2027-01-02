@@ -7232,6 +7232,7 @@ static void jd_consts(jctx *J, jobj *on, const char *const *names, int from);
 #include "jsobs.h"
 #include "jsmatrix.h"
 #include "jsform.h"
+#include "jsedit.h"
 #include "jscssom.h"
 #include "jswalk.h"
 #include "jsmod.h"
@@ -7490,11 +7491,11 @@ static void jd_setup_node(jctx *J) {
     jd_accessor(J, he, "offsetWidth", nat_offset_width, 0);
     jd_accessor(J, he, "offsetHeight", nat_offset_height, 0);
     jd_accessor(J, he, "offsetParent", nat_offset_parent, 0);
-    jd_accessor(J, he, "isContentEditable", nat_false_getter, 0);
+    jd_accessor(J, he, "isContentEditable", nat_is_editable, 0);
     jd_reflect_strs(J, he, "title lang dir accessKey nonce autocapitalize enterKeyHint inputMode");
     jd_reflect_bools(J, he, "draggable spellcheck inert autofocus");
     jd_reflect_as(J, he, "tabIndex", "tabindex", JR_INT, js_num(-1));
-    jd_reflect_as(J, he, "contentEditable", "contenteditable", JR_ENUM, jd_str("inherit"));
+    jd_accessor(J, he, "contentEditable", nat_edit_mode, nat_set_edit_mode);
     jd_method(J, he, "click", nat_click, 0);
     jd_method(J, he, "showPopover", nat_popover, 0);
     jd_method(J, he, "hidePopover", nat_popover, 0);
@@ -8072,6 +8073,8 @@ static int jd_page_scripts(const ddoc *d) {
         for (int a = n->attr_at; a < n->attr_at + n->attr_n; a++) {
             const char *nm = d->arena + d->attrs[a].name;
             if (nm[0] == 'o' && nm[1] == 'n' && nm[2]) return 1;
+            /* An editable page without scripts still needs a Selection. */
+            if (nm[0] == 'c' && w_same(nm,"contenteditable") && !w_same_fold(dom_get(d,d->attrs[a].value),"false")) return 1;
         }
     }
     return 0;
@@ -8145,6 +8148,7 @@ static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
     jd_tick0 = (started || received) ? started : ticks();
     jd_ready = 0;
     jd_active = -1;
+    jd_edit_saved = -1;
     jd_current_script = -1;
     jd_nwritten = 0;
     jd_upgrading = -1;

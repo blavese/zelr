@@ -537,6 +537,13 @@ static int js_define_from_desc(jctx *J, jobj *o, jstr *key, jval desc) {
 
     if (js_str_eq(key, J->s_prototype)) js_proto_ready(J, o);
     jprop *p = js_find(o, key);
+    if (!p && js_function_default(J,o,key)) {
+        jval original;
+        if (js_exotic_get(J,o,key,&original)) {
+            js_put_prop_flags(J,o,key,original,JP_CONF);
+            p = js_find(o,key);
+        }
+    }
     if (p && !(p->flags & JP_CONF)) {
         /* Not configurable: only a writable value may still change. */
         if (p->v.t != JS_ACC && (p->flags & JP_WRITE)) {

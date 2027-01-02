@@ -998,6 +998,11 @@ int main(void) {
             "<span class=ic>menu</span> <span class=menu></span> <span>menu</span> <span class=ic>regular</span>",500);
         ok("icon ligatures stay inside their own font and preserve ordinary labels",
            word("\xe2\x98\xb0") && word("\xe2\x8c\x84") && word("menu") && word("regular"));
+        lay("<style>i{font-family:'Material Icons'}</style><i>bookmark_border</i> "
+            "<i>subject</i> <i>content_copy</i> <i>edit</i> <i>refresh</i> <span>subject</span>",600);
+        ok("bookmark, subject, copy, edit and reload icons keep their names out of the layout",
+           word("\xf0\x9f\x94\x96") && word("\xf0\x9f\x96\xb9") && word("\xf0\x9f\x97\x90") &&
+           word("\xe2\x9c\x8e") && word("\xe2\x86\xbb") && word("subject") && !word("bookmark_border"));
         int thai=0, missing=0;
         for (unsigned cp=0xe01;cp<=0xe5b;cp++) {
             if (cp>0xe3a && cp<0xe3f) continue;

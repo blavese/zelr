@@ -451,6 +451,7 @@ static jval nat_serialize(jctx *J, jval t, jval *a, int n) {
 
 static int jd_node_len(int x) {
     if (x == JD_DOCNODE) return jd_doc->root >= 0 ? 1 : 0;
+    if (x < 0 || x >= jd_doc->count) return 0;
     int k = jd_kind(x);
     if (k == JN_TEXT || k == JN_COMMENT) return (int)w_len(jd_text_of(x));
     int c = 0;
@@ -458,11 +459,37 @@ static int jd_node_len(int x) {
     return c;
 }
 
+/* Range internals cut UTF-8 strings. Script boundaries are measured in
+   UTF-16 units. Never put an edit in the middle of an encoded scalar. */
+static int jd_range_byte(int x, double d) {
+    int len = jd_node_len(x);
+    if (d != d) d = 0;
+    if (d < 0 || d > len) return -1;
+    int units = (int)d;
+    if (x < 0 || (jd_kind(x) != JN_TEXT && jd_kind(x) != JN_COMMENT)) return units;
+    const char *s = jd_text_of(x);
+    int b = 0;
+    while (units && b < len) {
+        u32 cp;
+        int w = js_uchar(s+b, len-b, &cp);
+        if (cp > 0xffff && units == 1) return b;
+        units -= 1 + (cp > 0xffff);
+        b += w;
+    }
+    return units ? -1 : b;
+}
+
+static int jd_range_units(int x, int off) {
+    if (x >= 0 && (jd_kind(x) == JN_TEXT || jd_kind(x) == JN_COMMENT))
+        return (int)js_ucount(jd_text_of(x), off, 0);
+    return off;
+}
+
 static int jd_parent_of(int x) {
-    if (x == JD_DOCNODE) return -3;
+    if (x < 0) return -3;
     int p = jd_doc->nodes[x].parent;
     if (p < 0 && x == jd_doc->root) return JD_DOCNODE;
-    return p;
+    return p < 0 ? -3 : p;
 }
 
 static int jd_child_index(int x) {
@@ -508,12 +535,23 @@ static int jd_cmp_points(int na, int oa, int nb, int ob) {
         while (jd_parent_of(c) != na) c = jd_parent_of(c);
         return jd_child_index(c) < oa ? 1 : -1;
     }
-    /* Neither holds the other: the order of the nodes in the document. */
-    for (int i = jd_walk_first(jd_doc->root); i >= 0; i = jd_walk_next(i, jd_doc->root)) {
-        if (i == na) return -1;
-        if (i == nb) return 1;
+    /* Compare the siblings at the first fork. A drag near the bottom of
+       a long article should not visit every node above it for every word. */
+    int a = na, b = nb, depth = 0;
+    for (int p=a; p>=0; p=jd_parent_of(p)) depth++;
+    for (int p=b; p>=0; p=jd_parent_of(p)) depth--;
+    while (depth > 0) { a=jd_parent_of(a); depth--; }
+    while (depth < 0) { b=jd_parent_of(b); depth++; }
+    while (a >= 0 && b >= 0 && jd_parent_of(a) != jd_parent_of(b)) {
+        a=jd_parent_of(a);
+        b=jd_parent_of(b);
     }
-    return na == jd_doc->root ? -1 : 1;
+    if (a < 0 || b < 0 || jd_parent_of(a) < 0) return na < nb ? -1 : 1;
+    for (int i=jd_doc->nodes[jd_parent_of(a)].first; i>=0; i=jd_doc->nodes[i].next) {
+        if (i == a) return -1;
+        if (i == b) return 1;
+    }
+    return na < nb ? -1 : 1;
 }
 
 typedef struct { int sn, so, en, eo; } jrange;
@@ -523,6 +561,11 @@ static int jd_range_get(jctx *J, jval t, jrange *r) {
     jval a = jd_kept(t.obj, jd_k_rstart), b = jd_kept(t.obj, jd_k_roff), c = jd_kept(t.obj, jd_k_rend), d = jd_kept(t.obj, jd_k_reoff);
     if (a.t != JS_NUM || b.t != JS_NUM || c.t != JS_NUM || d.t != JS_NUM) { jd_illegal(J); return 0; }
     r->sn = (int)a.num; r->so = (int)b.num; r->en = (int)c.num; r->eo = (int)d.num;
+    /* A retained range can outlive a replacement of the underlying text. */
+    int sn = jd_node_len(r->sn), en = r->sn == r->en ? sn : jd_node_len(r->en);
+    if (r->so > sn) r->so = sn;
+    if (r->eo > en) r->eo = en;
+    if (r->sn == r->en && r->eo < r->so) r->eo = r->so;
     return 1;
 }
 
@@ -568,7 +611,7 @@ static jval nat_range_offset(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     jrange r;
     if (!jd_range_get(J, t, &r)) return js_undef();
-    return js_num(J->callee->data.num ? r.eo : r.so);
+    return js_num(J->callee->data.num ? jd_range_units(r.en, r.eo) : jd_range_units(r.sn, r.so));
 }
 
 static jval nat_range_collapsed(jctx *J, jval t, jval *a, int n) {
@@ -599,13 +642,13 @@ static jval nat_range_set(jctx *J, jval t, jval *a, int n) {
     if (!jd_range_get(J, t, &r)) return js_undef();
     int which = (int)J->callee->data.num;
     int node = jd_range_node(js_arg(a, n, 0));
-    if (node < JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "a range's boundary is in a node", J->error_line);
+    if (node < 0 && node != JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "a range's boundary is in a node", J->error_line);
     int off;
     if (which <= 1) {
         double d = js_trunc(js_to_num(J, js_arg(a, n, 1)));
         if (J->sig != JS_OK) return js_undef();
-        if (d < 0 || d > jd_node_len(node)) return js_throw_dom(J, "IndexSizeError", "that offset is past the node's end");
-        off = (int)d;
+        off = jd_range_byte(node, d);
+        if (off < 0) return js_throw_dom(J, "IndexSizeError", "that offset is past the node's end");
     } else {
         int p = jd_parent_of(node);
         if (p < JD_DOCNODE) return js_throw_dom(J, "InvalidNodeTypeError", "that node has no parent");
@@ -629,7 +672,7 @@ static jval nat_range_select(jctx *J, jval t, jval *a, int n) {
     jrange r;
     if (!jd_range_get(J, t, &r)) return js_undef();
     int node = jd_range_node(js_arg(a, n, 0));
-    if (node < JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "a range selects a node", J->error_line);
+    if (node < 0 && node != JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "a range selects a node", J->error_line);
     if (J->callee->data.num) {                      /* selectNodeContents */
         r.sn = r.en = node;
         r.so = 0;
@@ -788,11 +831,9 @@ static int jd_after_subtree(int x, int top) {
    before anything changes: the text a boundary falls inside is cut in
    place, and the nodes wholly between the two are moved, copied or
    removed, outermost first. */
-static jval nat_range_contents(jctx *J, jval t, jval *a, int n) {
-    (void)a; (void)n;
+static jval jd_range_contents_op(jctx *J, jval t, int op) {
     jrange r;
     if (!jd_range_get(J, t, &r)) return js_undef();
-    int op = (int)J->callee->data.num;
     int frag = op ? jd_new_fragment() : -1;
     if (r.sn == r.en && r.so == r.eo) return frag >= 0 ? jd_el_value(J, frag) : js_undef();
     if (r.sn == r.en && r.sn >= 0 && jd_kind(r.sn) == JN_TEXT) {
@@ -850,6 +891,11 @@ static jval nat_range_contents(jctx *J, jval t, jval *a, int n) {
     return frag >= 0 ? jd_el_value(J, frag) : js_undef();
 }
 
+static jval nat_range_contents(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    return jd_range_contents_op(J, t, (int)J->callee->data.num);
+}
+
 static jval nat_range_surround(jctx *J, jval t, jval *a, int n) {
     int wrap = jd_node_of(js_arg(a, n, 0));
     if (wrap < 0) return js_throw(J, JS_ERR_TYPE, "surroundContents needs a node", J->error_line);
@@ -895,9 +941,10 @@ static jval nat_range_point(jctx *J, jval t, jval *a, int n) {
     jrange r;
     if (!jd_range_get(J, t, &r)) return js_undef();
     int node = jd_range_node(js_arg(a, n, 0));
-    if (node < JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "that is not a node", J->error_line);
-    int off = (int)js_to_num(J, js_arg(a, n, 1));
-    if (off < 0 || off > jd_node_len(node)) return js_throw_dom(J, "IndexSizeError", "that offset is past the node's end");
+    if (node < 0 && node != JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "that is not a node", J->error_line);
+    int off = jd_range_byte(node, js_trunc(js_to_num(J, js_arg(a, n, 1))));
+    if (J->sig != JS_OK) return js_undef();
+    if (off < 0) return js_throw_dom(J, "IndexSizeError", "that offset is past the node's end");
     int c = jd_cmp_points(node, off, r.sn, r.so) < 0 ? -1 : jd_cmp_points(node, off, r.en, r.eo) > 0 ? 1 : 0;
     return J->callee->data.num ? js_bool(c == 0) : js_num(c);
 }
@@ -913,9 +960,39 @@ static jval nat_range_intersects(jctx *J, jval t, jval *a, int n) {
     return js_bool(jd_cmp_points(p, i, r.en, r.eo) < 0 && jd_cmp_points(p, i + 1, r.sn, r.so) > 0);
 }
 
-/* The box of what the range holds: the element round it, as the layout
-   placed it. */
+/* Text geometry is supplied by the browser's painted runs. Other DOM
+   clients can still use the enclosing element's box. */
+static int (*jd_text_box)(int node, int from, int to, int *x, int *y, int *w, int *h);
+static int (*jd_text_point)(int x, int y, int *offset);
+
+static jval nat_caret_from_point(jctx *J, jval t, jval *a, int n) {
+    (void)t;
+    double x = js_to_num(J,js_arg(a,n,0)), y = js_to_num(J,js_arg(a,n,1));
+    if (J->sig != JS_OK || !jd_text_point || !(x >= 0 && x < jd_view_w && y >= 0 && y < jd_view_h))
+        return js_null();
+    int off = 0;
+    int node = jd_text_point((int)x,(int)y+jd_scroll_y,&off);
+    if (node < 0 || !jd_connected(node)) return js_null();
+    if (J->callee->data.num) {
+        jobj *p = js_object(J,JO_PLAIN);
+        if (!p) return js_null();
+        js_set(J,p,"offsetNode",jd_el_value(J,node));
+        js_set(J,p,"offset",js_num(jd_range_units(node,off)));
+        return js_from_obj(p);
+    }
+    jobj *o = jd_range_new(J,0);
+    if (!o) return js_null();
+    jrange r = {node,off,node,off};
+    jd_range_put(o,&r);
+    return js_from_obj(o);
+}
+
 static int jd_range_box(const jrange *r, int *x, int *y, int *w, int *h) {
+    if (jd_text_box && r->sn == r->en && r->sn >= 0 && jd_kind(r->sn) == JN_TEXT &&
+        jd_text_box(r->sn,r->so,r->eo,x,y,w,h)) {
+        *y -= jd_scroll_y;
+        return 1;
+    }
     int top = jd_common_ancestor(r->sn, r->en);
     while (top >= 0 && !jd_is_element(top)) top = jd_doc->nodes[top].parent;
     if (top < 0) top = jd_doc->body;
@@ -938,13 +1015,45 @@ static jval nat_range_rects(jctx *J, jval t, jval *a, int n) {
     if (!jd_range_get(J, t, &r)) return js_undef();
     jobj *list = js_array(J);
     int x, y, w, h;
-    if (list && !(r.sn == r.en && r.so == r.eo) && jd_range_box(&r, &x, &y, &w, &h)) js_arr_push(J, list, jd_rect(J, x, y, w, h));
+    if (list && (!(r.sn == r.en && r.so == r.eo) || (jd_text_box && r.sn >= 0 && jd_kind(r.sn)==JN_TEXT))
+        && jd_range_box(&r, &x, &y, &w, &h)) js_arr_push(J, list, jd_rect(J, x, y, w, h));
     return list ? js_from_obj(list) : js_undef();
 }
 
 /* --- Selection --------------------------------------------------------------------------------- */
 
 static jobj *jd_selection, *jd_sel_range;
+static int jd_sel_reverse, jd_sel_pending;
+
+static void jd_sel_notify(jval arg) {
+    (void)arg;
+    jd_sel_pending = 0;
+    if (!jd_document_obj) return;
+    jobj *ev = jd_new_event(0, "selectionchange", 0, 0);
+    jval doc = js_from_obj(jd_document_obj);
+    if (ev) jd_dispatch_to(ev, doc, doc);
+}
+
+static void jd_sel_changed(void) {
+    if (!jd_sel_pending) jd_sel_pending = jd_later_native(jd_sel_notify, js_undef(), 0);
+}
+
+/* The live range is always in document order. Preserve which end the
+   reader dragged, including when the focus crosses the anchor. */
+static void jd_sel_set(jctx *J, int an, int ao, int fn, int fo) {
+    jobj *o = jd_range_new(J, 0);
+    if (!o) return;
+    int reverse = jd_cmp_points(an,ao,fn,fo) > 0;
+    jrange r = reverse ? (jrange){fn,fo,an,ao} : (jrange){an,ao,fn,fo};
+    jrange prior;
+    int change = !jd_sel_range || jd_sel_reverse != reverse ||
+        !jd_range_get(J,js_from_obj(jd_sel_range),&prior) ||
+        r.sn != prior.sn || r.so != prior.so || r.en != prior.en || r.eo != prior.eo;
+    jd_range_put(o, &r);
+    jd_sel_range = o;
+    jd_sel_reverse = reverse;
+    if (change) jd_sel_changed();
+}
 
 static jval nat_get_selection(jctx *J, jval t, jval *a, int n) {
     (void)t; (void)a; (void)n;
@@ -958,11 +1067,11 @@ static jval nat_sel_add(jctx *J, jval t, jval *a, int n) {
     (void)t;
     jrange r;
     if (!jd_range_get(J, js_arg(a, n, 0), &r)) return js_undef();
-    if (!jd_sel_range) jd_sel_range = a[0].obj;
+    if (!jd_sel_range) { jd_sel_range = a[0].obj; jd_sel_reverse = 0; jd_sel_changed(); }
     return js_undef();
 }
 
-static jval nat_sel_remove_all(jctx *J, jval t, jval *a, int n) { (void)J; (void)t; (void)a; (void)n; jd_sel_range = 0; return js_undef(); }
+static jval nat_sel_remove_all(jctx *J, jval t, jval *a, int n) { (void)J; (void)t; (void)a; (void)n; if (jd_sel_range) jd_sel_changed(); jd_sel_range = 0; jd_sel_reverse = 0; return js_undef(); }
 
 static jval nat_sel_range_at(jctx *J, jval t, jval *a, int n) {
     (void)t;
@@ -978,11 +1087,11 @@ static jval nat_sel_point(jctx *J, jval t, jval *a, int n) {
         int k = (int)J->callee->data.num;
         return k < 2 ? js_null() : js_num(0);
     }
-    switch ((int)J->callee->data.num) {
+    switch ((int)J->callee->data.num ^ jd_sel_reverse) {
         case 0: return jd_node_value(J, r.sn);
         case 1: return jd_node_value(J, r.en);
-        case 2: return js_num(r.so);
-        default: return js_num(r.eo);
+        case 2: return js_num(jd_range_units(r.sn, r.so));
+        default: return js_num(jd_range_units(r.en, r.eo));
     }
 }
 
@@ -1006,25 +1115,50 @@ static jval nat_sel_tostring(jctx *J, jval t, jval *a, int n) {
     return nat_range_tostring(J, js_from_obj(jd_sel_range), 0, 0);
 }
 
-/* collapse(node, offset) and selectAllChildren(node) (data 0, 1). */
+/* collapse, selectAllChildren, extend, setBaseAndExtent. */
 static jval nat_sel_place(jctx *J, jval t, jval *a, int n) {
-    (void)t;
+    int op = (int)J->callee->data.num;
     jval nd = js_arg(a, n, 0);
-    if (nd.t == JS_NULL) { jd_sel_range = 0; return js_undef(); }
+    if (!op && nd.t == JS_NULL) return nat_sel_remove_all(J,t,a,n);
     int node = jd_range_node(nd);
-    if (node < JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "that is not a node", J->error_line);
-    jobj *o = jd_range_new(J, 0);
-    if (!o) return js_undef();
-    jrange r;
-    if (J->callee->data.num) { r.sn = r.en = node; r.so = 0; r.eo = jd_node_len(node); }
+    if (node < 0 && node != JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "that is not a node", J->error_line);
+    int an = node, ao = 0, fn = node, fo = 0;
+    if (op == 1) fo = jd_node_len(node);
     else {
-        int off = (int)js_to_num(J, js_arg(a, n, 1));
-        if (off < 0 || off > jd_node_len(node)) return js_throw_dom(J, "IndexSizeError", "that offset is past the node's end");
-        r.sn = r.en = node;
-        r.so = r.eo = off;
+        fo = jd_range_byte(node, js_trunc(js_to_num(J, js_arg(a,n,1))));
+        if (J->sig != JS_OK) return js_undef();
+        ao = fo;
+        if (op == 2) {
+            jrange r;
+            if (!jd_sel_range) return js_throw_dom(J, "InvalidStateError", "no selection to extend");
+            if (!jd_range_get(J, js_from_obj(jd_sel_range), &r)) return js_undef();
+            an = jd_sel_reverse ? r.en : r.sn;
+            ao = jd_sel_reverse ? r.eo : r.so;
+        } else if (op == 3) {
+            fn = jd_range_node(js_arg(a,n,2));
+            if (fn < 0 && fn != JD_DOCNODE) return js_throw(J, JS_ERR_TYPE, "a focus node is required", J->error_line);
+            fo = jd_range_byte(fn, js_trunc(js_to_num(J, js_arg(a,n,3))));
+            if (J->sig != JS_OK) return js_undef();
+        }
     }
-    jd_range_put(o, &r);
-    jd_sel_range = o;
+    if (ao < 0 || fo < 0) return js_throw_dom(J, "IndexSizeError", "that offset is past the node's end");
+    if ((an < 0 || jd_connected(an)) && (fn < 0 || jd_connected(fn))) jd_sel_set(J,an,ao,fn,fo);
+    return js_undef();
+}
+
+static jval nat_sel_finish(jctx *J, jval t, jval *a, int n) {
+    (void)t; (void)a; (void)n;
+    int op = (int)J->callee->data.num;
+    if (!jd_sel_range) return op == 2 ? js_undef() : js_throw_dom(J, "InvalidStateError", "no selection to collapse");
+    jrange r;
+    jval range = js_from_obj(jd_sel_range);
+    if (!jd_range_get(J,range,&r)) return js_undef();
+    if (op == 2) {
+        jd_range_contents_op(J,range,0);
+        jd_sel_reverse = 0;
+        jd_sel_changed();
+    } else if (op) jd_sel_set(J,r.en,r.eo,r.en,r.eo);
+    else jd_sel_set(J,r.sn,r.so,r.sn,r.so);
     return js_undef();
 }
 
@@ -1353,6 +1487,7 @@ static void jd_setup_form(jctx *J) {
     jd_doctype_obj = 0;
     jd_selection = 0;
     jd_sel_range = 0;
+    jd_sel_reverse = jd_sel_pending = 0;
 
     jd_p_validity = jd_interface(J, "ValidityState", 0, 0, 0);
     static const struct { const char *name; int bit; } FLAGS[] = {
@@ -1481,12 +1616,14 @@ static void jd_setup_form(jctx *J) {
     jd_fn(J, sp, "setPosition", nat_sel_place, 2, 0);
     jd_fn(J, sp, "selectAllChildren", nat_sel_place, 1, 1);
     jd_method(J, sp, "containsNode", nat_sel_contains, 1);
-    jd_method(J, sp, "collapseToStart", nat_nothing_node, 0);
-    jd_method(J, sp, "collapseToEnd", nat_nothing_node, 0);
-    jd_method(J, sp, "extend", nat_nothing_node, 2);
-    jd_method(J, sp, "setBaseAndExtent", nat_nothing_node, 4);
-    jd_method(J, sp, "deleteFromDocument", nat_nothing_node, 0);
+    jd_fn(J, sp, "collapseToStart", nat_sel_finish, 0, 0);
+    jd_fn(J, sp, "collapseToEnd", nat_sel_finish, 0, 1);
+    jd_fn(J, sp, "extend", nat_sel_place, 2, 2);
+    jd_fn(J, sp, "setBaseAndExtent", nat_sel_place, 4, 3);
+    jd_fn(J, sp, "deleteFromDocument", nat_sel_finish, 0, 2);
     jd_method(J, sp, "modify", nat_nothing_node, 3);
     js_declare(J, J->global, js_str(J, "getSelection"), js_from_obj(js_native_n(J, "getSelection", nat_get_selection, 0)));
     jd_method(J, jd_p[JI_DOCUMENT], "getSelection", nat_get_selection, 0);
+    jd_fn(J,jd_p[JI_DOCUMENT],"caretPositionFromPoint",nat_caret_from_point,2,1);
+    jd_fn(J,jd_p[JI_DOCUMENT],"caretRangeFromPoint",nat_caret_from_point,2,0);
 }

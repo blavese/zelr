@@ -1234,6 +1234,12 @@ int main(void) {
            "6,true,false,0,");
     expect("a static block runs once, with the class as this",
            "(function(){ class S { static n = 1; static { this.n += 1; } } return S.n; })()", "2");
+    expect("function name and length descriptors override the defaults and survive ordinary reads",
+           "(function(){ function f(a,b){} var r=[f.name,f.length];"
+           " Object.defineProperty(f,'name',{value:'mapped'});Object.defineProperty(f,'length',{get:function(){return 7}});"
+           " r.push(f.name,f.length,delete f.name,delete f.length,f.hasOwnProperty('name'),f.hasOwnProperty('length'));"
+           " Object.defineProperty(f,'length',{value:3});r.push(f.length);return r.join();})()",
+           "f,2,mapped,7,true,true,false,false,3");
     expect("new.target is the class new was given",
            "(function(){ class A { constructor() { this.t = new.target === B; } } class B extends A {}"
            " return new B().t; })()", "true");

@@ -1066,6 +1066,15 @@ int main(void) {
                "3,2,1,0,7,5,1,1,102,0,0,10,14,1,12,0,32,0,4,127,65,3,5,65,4,11,11]))).exports.f;"
                "document.title=[countdown(9),choose(0),choose(1)].join();</script>"),
         "0,4,3");
+    oks("WebAssembly export getters check their receiver, function metadata and linking use real callables",
+        titled("<script>let W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,"
+               "127,1,127,2,13,1,3,101,110,118,5,116,119,105,99,101,0,0,3,2,1,0,7,5,1,1,102,0,1,10,11,1,9,0,"
+               "32,0,16,0,65,1,106,11]));function twice(x){return x*2}twice.apply=null;"
+               "let i=new W.Instance(m,{env:{twice:twice}}),f=i.exports.f,get=Object.getOwnPropertyDescriptor(W.Instance.prototype,'exports').get;"
+               "let log=[get.call(i)===i.exports,!i.hasOwnProperty('exports'),f.name,f.length,f(20)];"
+               "for(let g of [()=>get.call({}),()=>new f(),()=>new W.Instance(m,{env:null})])"
+               "try{g()}catch(e){log.push(e.name)}document.title=log.join()</script>"),
+        "true,true,1,1,41,TypeError,TypeError,TypeError");
     oks("WebAssembly links imports and rejects missing functions",
         titled("<script>var W=WebAssembly;var m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,"
                "127,1,127,2,13,1,3,101,110,118,5,116,119,105,99,101,0,0,3,2,1,0,7,5,1,1,102,0,1,10,11,1,9,0,"
@@ -3896,6 +3905,82 @@ int main(void) {
      * keydown, keypress and keyup at whatever has the keyboard, with the
      * fields pages read; a refused key kept from the browser; and the
      * keyboard moved by the browser and by the page alike. */
+    {
+        load("<body><div contenteditable id=t>x</div></body>");
+        char err[128];
+        run_scripts(&page,err,sizeof(err),0);
+        int host = dom_by_id(&page,"t"), text = page.nodes[host].first;
+        int initial = page.used, success = jsdom_live();
+        if (success) {
+            jsdom_focused(host);
+            for (int i=0; i<256; i++) success &= jsdom_edit_key('w',0,0,0);
+        }
+        ok("typing 256 letters without a script uses less than 1 KiB of additional DOM storage",
+           success && text>=0 && w_len(dom_get(&page,page.nodes[text].text))==257 && page.used-initial<1024);
+    }
+    oks("editing mode inherits through ordinary spans and stops at read-only islands",
+        titled("<body><div id=e contenteditable><span><b id=b>A</b></span><i id=i contenteditable=false>"
+               "<em id=k contenteditable=plaintext-only></em></i></div><script>"
+               "let q=id=>document.getElementById(id),b=q('b'),i=q('i'),k=q('k');"
+               "let a=[q('e').contentEditable,b.contentEditable,b.isContentEditable,i.isContentEditable,k.contentEditable,k.isContentEditable];"
+               "i.contentEditable='inherit';a.push(i.isContentEditable,i.hasAttribute('contenteditable'));"
+               "try{b.contentEditable='invalid'}catch(e){a.push(e.name)}document.title=a.join(',')</script>"),
+        "true,inherit,true,false,plaintext-only,true,true,false,SyntaxError");
+    oks("selection direction, UTF-16 offsets and range cuts agree",
+        titled("<body><p>x&#233;&#x1f680;z</p><script>"
+               "let t=document.querySelector('p').firstChild,s=getSelection();s.setBaseAndExtent(t,4,t,1);"
+               "let a=[s.anchorOffset,s.focusOffset,s.getRangeAt(0).endOffset,s.toString()];"
+               "s.extend(t,2);a.push(s.toString());s.collapseToStart();a.push(s.isCollapsed,s.anchorOffset);"
+               "s.extend(t,4);s.deleteFromDocument();a.push(t.data,s.focusOffset);"
+               "s.selectAllChildren(t);s.collapseToEnd();a.push(s.focusOffset);document.title=a.join(':')</script>"),
+        "4:1:4:\xc3\xa9\xf0\x9f\x9a\x80:\xf0\x9f\x9a\x80:true:2:x\xc3\xa9z:2:3");
+    oks("invalid selection arguments and retained text boundaries stay safe",
+        titled("<body><p>word</p><script>let t=document.querySelector('p').firstChild,s=getSelection(),a=[];"
+               "s.setBaseAndExtent(t,1,t,4);try{s.extend(t,9)}catch(e){a.push(e.name)}"
+               "try{s.collapse({},0)}catch(e){a.push(e.name)}t.data='';a.push(s.toString(),s.focusOffset);"
+               "s.removeAllRanges();try{s.collapseToEnd()}catch(e){a.push(e.name)}document.title=a.join(':')</script>"),
+        "IndexSizeError:TypeError::0:InvalidStateError");
+    {
+        load("<body><div id=e contenteditable><b>ab</b><i>cd</i></div><p id=o></p><script>"
+             "let e=document.getElementById('e'),o=document.getElementById('o'),t=e.firstChild.firstChild,s=getSelection();"
+             "e.focus();s.collapse(t,1);let log=[];"
+             "e.addEventListener('beforeinput',v=>{log.push(v.inputType);if(v.data==='!')v.preventDefault()});"
+             "e.addEventListener('input',v=>{log.push(v.data+':'+s.focusOffset+':'+(t===e.firstChild.firstChild));o.textContent=log.join(',')});"
+             "document.addEventListener('selectionchange',()=>document.title='selected '+s.focusOffset)</script>");
+        char err[128];
+        run_scripts(&page,err,sizeof(err),0);
+        int e = dom_by_id(&page,"e");
+        jsdom_edit_key('!',0,0,0);
+        jsdom_edit_key('z',0,0,0);
+        oks("editable beforeinput cancellation, input payload and text identity",
+            err[0] ? err : content_of(dom_by_id(&page,"o")), "insertText,insertText,z:2:true");
+        oks("typing keeps the surrounding inline elements", content_of(e),"azbcd");
+        jsdom_edit_key(KEY_LEFT,1,0,0);
+        jsdom_edit_key(0,0,'v',"\xc3\xa9");
+        jsdom_edit_key('\b',0,0,0);
+        jsdom_edit_key(KEY_RIGHT,0,0,0);
+        jsdom_edit_key(KEY_DELETE,0,0,0);
+        oks("shift replacement, scalar erase and delete across an inline boundary", content_of(e),"abd");
+        jsdom_edit_key(0,0,'a',0);
+        jsdom_edit_key('Q',0,0,0);
+        oks("select all is scoped to the editor", content_of(e),"Q");
+        pump_until(1000,60);
+        oks("selectionchange reaches the document after typing", page.title>=0 ? page.arena+page.title : "","selected 1");
+    }
+    {
+        load("<body><div id=e contenteditable>A<span contenteditable=false>locked</span>B</div>"
+             "<div id=f contenteditable></div><script>"
+             "let e=document.getElementById('e'),f=document.getElementById('f');e.focus();"
+             "e.addEventListener('beforeinput',v=>{if(v.data==='z')f.focus()})</script>");
+        char err[128];
+        run_scripts(&page,err,sizeof(err),0);
+        jsdom_edit_key(0,0,'a',0);
+        jsdom_edit_key('q',0,0,0);
+        jsdom_edit_key('z',0,0,0);
+        jsdom_edit_key('x',0,0,0);
+        oks("a protected island survives replacing the whole editor",content_of(dom_by_id(&page,"e")),"AlockedB");
+        oks("beforeinput can transfer focus without leaking a key",content_of(dom_by_id(&page,"f")),"x");
+    }
     {
         load("<body><input id=i><input id=j><button id=b>b</button><p id=x>none</p><script>"
              "var seen = [], put = function(s){ seen.push(s); document.getElementById('x').textContent = seen.join(','); };"

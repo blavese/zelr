@@ -3116,6 +3116,9 @@ static int page_node(int n) {
     return n < doc.count ? n : -1;
 }
 
+static int text_box(int node, int from, int to, int *x, int *y, int *w, int *h);
+static int text_point(int x, int y, int *offset);
+
 /* What the layout drew at a point of the page, for elementFromPoint. */
 static int node_at_point(int x, int y) { return page_node(lay_node_at(&page, x, y)); }
 
@@ -4322,6 +4325,8 @@ static void build_document(const char *html, int len, int width, int want_sheets
         jsdom_script_asks_with(script_ask_start, script_ask_poll, ask_end);
         jsdom_boxes_with(box_of);
         jsdom_points_with(node_at_point);
+        jd_text_box = text_box;
+        jd_text_point = text_point;
         jsdom_pictures_with(picture_size);
         jd_image_state = picture_state;
         /* Embedded images were decoded before this document had a script
@@ -6690,7 +6695,135 @@ static inline int web_grid_pos(int n, int size, int cells) {
     return pos < 0 ? 0 : pos > (cells-1)*256 ? (cells-1)*256 : pos;
 }
 
+/* The hit target of a painted word is still its element. Its arena
+   address locates the exact text child, even in "one <b>two</b> one".
+   Skip synthetic and transformed runs with no matching source bytes. */
+static int edit_run(const litem *it, int *start, int *end) {
+    if (it->kind != LK_TEXT || it->at < 0 || it->source < 0 ||
+        it->node < 0 || it->node >= doc.count || it->source >= doc.used) return -1;
+    int n = w_len(page.text + it->at);
+    if (n <= 0 || n > doc.used-it->source) return -1;
+    for (int x=doc.nodes[it->node].first; x>=0; x=doc.nodes[x].next) {
+        const dnode *t = &doc.nodes[x];
+        if (t->kind != DN_TEXT || t->text < 0 || t->text > it->source) continue;
+        int at = it->source - t->text;
+        if (at+n > (int)w_len(doc.arena+t->text)) continue;
+        if (!jd_same_n(doc.arena+it->source,page.text+it->at,n)) return -1;
+        *start = at;
+        *end = at+n;
+        return x;
+    }
+    return -1;
+}
+
+static int edit_at_x(const litem *it, int dx) {
+    const char *s = page.text + it->at;
+    int k=0, pen=it->x, n=w_len(s);
+    while (k < n) {
+        unsigned cp;
+        int step = wt_next(s+k,n-k,&cp);
+        int w = wt_advance(tface_of(it->face),cp)+it->ls;
+        if (dx < pen + (w+1)/2) break;
+        pen += w;
+        k += step;
+    }
+    return k;
+}
+
+static int text_point(int x, int y, int *offset) {
+    int i = word_near(x,y);
+    if (i < 0) return -1;
+    const litem *it = &page.items[i];
+    if (y < it->y || y >= it->y+it->h || x < it->x-6 || x > it->x+it->w+6) return -1;
+    int start, end;
+    int node = edit_run(it,&start,&end);
+    if (node < 0) return -1;
+    *offset = start+edit_at_x(it,x);
+    return node;
+}
+
+static int edit_point(int host, int dx, int dy, int *offset) {
+    int target = host, best = 0x7fffffff;
+    *offset = 0;
+    for (int i=0; i<page.nitems; i++) {
+        const litem *it = &page.items[i];
+        if (it->kind != LK_TEXT || it->source < 0) continue;
+        int y = dy < it->y ? it->y-dy : dy >= it->y+it->h ? dy-it->y-it->h+1 : 0;
+        int x = dx < it->x ? it->x-dx : dx > it->x+it->w ? dx-it->x-it->w : 0;
+        if (y > best/4096 || y*4096+x >= best || jd_edit_host(it->node) != host) continue;
+        int start, end;
+        int node = edit_run(it,&start,&end);
+        if (node < 0) continue;
+        target = node;
+        best = y*4096+x;
+        *offset = start+edit_at_x(it,dx);
+        if (!best) break;
+    }
+    return target;
+}
+
+static int edit_width(const litem *it, int n) {
+    return n > 0 ? lay_word_w(page.text+it->at,n,it->face,it->ls) : 0;
+}
+
+static int text_box(int node, int from, int to, int *x, int *y, int *w, int *h) {
+    if (node < 0 || node >= doc.count) return 0;
+    int base = doc.nodes[node].text, parent = doc.nodes[node].parent;
+    int seen = 0, left=0, right=0, top=0, bottom=0;
+    if (base < 0 || parent < 0) return 0;
+    for (int i=0; i<page.nitems; i++) {
+        const litem *it = &page.items[i];
+        if (it->kind != LK_TEXT || it->node != parent || it->source < base ||
+            it->source > base+to || it->at < 0) continue;
+        int start = it->source-base, end = start+(int)w_len(page.text+it->at);
+        if (end < from || (from != to && (end == from || start == to))) continue;
+        int a = it->x + edit_width(it,from > start ? from-start : 0);
+        int b = it->x + edit_width(it,to < end ? to-start : end-start);
+        if (!seen || a < left) left = a;
+        if (!seen || b > right) right = b;
+        if (!seen || it->y < top) top = it->y;
+        if (!seen || it->y+it->h > bottom) bottom = it->y+it->h;
+        seen = 1;
+        if (from == to) break;
+    }
+    if (!seen) return 0;
+    *x=left; *y=top; *w=right-left; *h=bottom-top;
+    return 1;
+}
+
+static int edit_keyboard(u32 raw, int shift) {
+    int host = jd_edit_active();
+    if (host < 0) return 0;
+    int letter = KEY_CTRL(raw) ? key_ctrl_letter(raw) : 0;
+    if (KEY_CTRL(raw) && !letter) return 0;
+    char buf[4097];
+    if (letter == 'c' || letter == 'x') {
+        jrange r;
+        if (!jd_edit_range(host,&r) || (r.sn == r.en && r.so == r.eo)) return 1;
+        jval v = nat_sel_tostring(&jd_J,js_undef(),0,0);
+        if (v.t != JS_STR || !v.str->len || clip_set(v.str->s,(int)v.str->len) < 0 || letter == 'c') return 1;
+    } else if (letter == 'v') {
+        int n = clip_get(buf,sizeof(buf)-1), size = 0;
+        for (int i=0; i<n;) {
+            unsigned cp;
+            int step = wt_next(buf+i,n-i,&cp);
+            if (step == 1 && (u8)buf[i] >= 128) break;
+            if (cp >= 32 || cp == '\t' || cp == '\n') {
+                for (int k=0; k<step; k++) buf[size++]=buf[i+k];
+            }
+            i += step;
+        }
+        buf[size]=0;
+    }
+    return jsdom_edit_key(KEY_CODE(raw),shift,letter,letter == 'v' ? buf : 0);
+}
+
 static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
+    jrange edit = {0};
+    int host = reading ? -1 : jd_edit_active();
+    if (!jd_edit_range(host,&edit)) host = -1;
+    int caret = host >= 0 && edit.sn == edit.en && edit.so == edit.eo;
+    int cx = 0, cy = 0, ch = 0;
     int blur_budget = 4 * 1024 * 1024;
     /* In the order the layout worked out from z-indexes (lay_z_order). */
     for (int k = 0; k < page.nitems; k++) {
@@ -7011,6 +7144,27 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
 
         if (it->at < 0) continue;
         const char *str = page.text + it->at;
+        if (host >= 0 && jd_edit_host(it->node) == host) {
+            int start, end;
+            int node = edit_run(it,&start,&end);
+            if (node >= 0 && caret && edit.sn == node && edit.so >= start && edit.so <= end) {
+                cx = x + edit_width(it,edit.so-start);
+                cy = sy;
+                ch = it->h;
+            } else if (node >= 0 && !caret) {
+                int all = edit.sn == host && edit.en == host && !edit.so && edit.eo == jd_node_len(host);
+                int lo = all ? start : edit.sn == node ? edit.so :
+                    jd_cmp_points(edit.sn,edit.so,node,start) <= 0 ? start : end;
+                int hi = all ? end : edit.en == node ? edit.eo :
+                    jd_cmp_points(edit.en,edit.eo,node,end) >= 0 ? end : start;
+                if (lo < start) lo = start;
+                if (hi > end) hi = end;
+                if (hi > lo) {
+                    int left = edit_width(it,lo-start);
+                    rect(s,x+left,sy,edit_width(it,hi-start)-left,it->h,SEL_COLOUR);
+                }
+            }
+        }
 
         u32 col = it->color;
         /* The link under the pointer, and only that one. A whole page of
@@ -7040,6 +7194,16 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         if (it->strike)
             rect(s, x, sy + it->h / 2, it->w, 1, col);
     }
+    if (caret && !ch && (edit.sn == host || !jd_node_len(edit.sn))) {
+        int x,y,w,h;
+        if (box_of(host,&x,&y,&w,&h)) {
+            cx = ox+x+3;
+            cy = oy+y-scroll+3;
+            ch = h < 20 ? h-4 : 16;
+        }
+    }
+    if (ch > 0 && cy >= oy && cy+ch <= oy+vh && cx >= ox && cx < ox+vw)
+        rect(s,cx,cy,2,ch,0x357AF3);
 }
 
 /* Paint the styled document while the parser still has scripts to run.
@@ -7088,6 +7252,31 @@ static void give_focus(int el) {
     focus_control(el);
     jsdom_focused(el);
     page_active = el;
+}
+
+/* Editors often own their pointer selection and cancel mousedown. Let
+   them place the caret before the release and the subsequent click. */
+static int edit_mouse(int node, int down, int x, int y, int ctrl, int shift, int clicks) {
+    if (!jsdom_live() || jd_spent() || node < 0 || node >= doc.count || !jd_connected(node)) return 0;
+    jobj *ev = jd_mouse_event(down ? "mousedown" : "mouseup",node,1,x,y,0);
+    if (!ev) return 0;
+    js_set(&jd_J,ev,"ctrlKey",js_bool(ctrl));
+    js_set(&jd_J,ev,"shiftKey",js_bool(shift));
+    js_set(&jd_J,ev,"buttons",js_num(down));
+    js_set(&jd_J,ev,"detail",js_num(clicks));
+    jval tv = jd_el_value(&jd_J,node);
+    return jd_dispatch_to(ev,tv,tv);
+}
+
+static void edit_focus(int host, int an, int ao, int fn, int fo) {
+    bar.focused = 0;
+    sel_on = sel_all = 0;
+    focus_control(-1);
+    jsdom_focused(host);
+    page_active = jsdom_active();
+    if (jd_edit_active() == host && jd_edit_host(an) == host && jd_edit_host(fn) == host &&
+        ao <= jd_node_len(an) && fo <= jd_node_len(fn))
+        jd_sel_set(&jd_J,an,ao,fn,fo);
 }
 
 /* The popup uses only the visible rows. A large country list does not
@@ -7250,10 +7439,21 @@ static int tab_next(int backwards) {
         if (i < 0) i = doc.count-1;
         if (i >= doc.count) i = 0;
         int ck = lay_control_kind(&doc, i);
-        if (ck != CTL_TEXT && ck != CTL_PASSWORD && ck != CTL_AREA && ck != CTL_CHECK && ck != CTL_RADIO && ck != CTL_SELECT && ck != CTL_BUTTON)
+        int editor = jsdom_live() && doc.nodes[i].kind == DN_ELEMENT &&
+                     dom_attr(&doc,i,"contenteditable") && jd_edit_host(i) == i;
+        if (!editor && ck != CTL_TEXT && ck != CTL_PASSWORD && ck != CTL_AREA && ck != CTL_CHECK && ck != CTL_RADIO && ck != CTL_SELECT && ck != CTL_BUTTON)
             continue;
         const char *tab = dom_attr(&doc, i, "tabindex");
         if (dom_attr(&doc, i, "disabled") || (tab && *tab == '-')) continue;
+        if (editor) {
+            int x,y,w,h;
+            if (box_of(i,&x,&y,&w,&h)) {
+                int p, node = edit_point(i,x,y,&p);
+                edit_focus(i,node,p,node,p);
+                return y;
+            }
+            continue;
+        }
         for (int k = 0; k < page.nitems; k++)
             if (page.items[k].node == i && (page.items[k].kind == LK_FIELD ||
                                             (ck == CTL_BUTTON && lay_button_box(&doc,i)))) {
@@ -9530,7 +9730,7 @@ int main(int argc, char **argv) {
             if (k == KEY_F1 + 8 && !theater && !want_load) {
                 int next = reading ? 0 : reading_start();
                 if (!reading && !next) { say("No readable text on this page", 0); dirty = 1; continue; }
-                if (focus_node >= 0) give_focus(-1);
+                if (focus_node >= 0 || jd_edit_active() >= 0) give_focus(-1);
                 if (find_field.focused) find_close();
                 bar.focused = bar_fresh = 0;
                 suggest_clear();
@@ -9561,7 +9761,7 @@ int main(int argc, char **argv) {
                     dirty = 1;
                     continue;
                 }
-                if (focus_node >= 0) give_focus(-1);
+                if (focus_node >= 0 || jd_edit_active() >= 0) give_focus(-1);
                 bar.focused = bar_fresh = 0;
                 suggest_clear();
                 find_field.focused = 1;
@@ -9620,7 +9820,7 @@ int main(int argc, char **argv) {
             /* ctrl+L is the address bar's, whatever has the keyboard: what
                is typed next replaces the address, as after a click. */
             if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'l') {
-                if (focus_node >= 0) give_focus(-1);
+                if (focus_node >= 0 || jd_edit_active() >= 0) give_focus(-1);
                 bar.focused = 1;
                 bar_fresh = 1;
                 dirty = 1;
@@ -9725,6 +9925,8 @@ int main(int argc, char **argv) {
             } else if (k == '\t') {
                 int at = tab_next(in.key_shift[ki]);
                 if (at >= 0 && (at < scroll || at > scroll + view_h - 40)) scroll = at - view_h / 3;
+                dirty = 1;
+            } else if (focus_node < 0 && !reading && edit_keyboard(raw,in.key_shift[ki])) {
                 dirty = 1;
             } else if (focus_node >= 0) {
                 int ck = lay_control_kind(&doc, focus_node);
@@ -10109,7 +10311,7 @@ int main(int argc, char **argv) {
             /* Said once its pictures are in too (announce_page), which is
                what anything reading the console takes this line to mean. */
             if (tab_focus) {
-                if (focus_node >= 0) give_focus(-1);
+                if (focus_node >= 0 || jd_edit_active() >= 0) give_focus(-1);
                 bar.focused = bar_fresh = 1;
                 tab_focus = 0;
             }
@@ -10233,7 +10435,7 @@ int main(int argc, char **argv) {
            press and a release in place is a click, and puts a selection
            away. */
         static int sel_press, sel_drag, sel_px, sel_py, sel_kept;
-        static int drag_field = -1;
+        static int drag_field = -1, drag_edit = -1, drag_an = -1, drag_ao, edit_down = -1;
         /* Presses counted while each comes within half a second of the last
            and where it was: the second selects the word under the pointer,
            the third its paragraph, and the release after either keeps it. */
@@ -10256,7 +10458,29 @@ int main(int argc, char **argv) {
             int type = lay_control_kind(&doc, node_under);
             drag_field = (type == CTL_TEXT || type == CTL_AREA || type == CTL_PASSWORD)
                        && !dom_attr(&doc, node_under, "disabled") ? node_under : -1;
-            int wd = clicks >= 2 && drag_field < 0 ? word_at(dx, dy) : -1;
+            drag_edit = reading || drag_field >= 0 ? -1 : jd_edit_host(node_under);
+            edit_down = drag_edit;
+            if (drag_edit >= 0) {
+                int kept = edit_mouse(node_under,1,dx,in.my-view_y,in.ctrl,in.shift,clicks);
+                bar.focused = 0;
+                sel_on = sel_all = 0;
+                if (!kept && !in.ctrl && jd_edit_host(node_under)==drag_edit && jd_connected(drag_edit)) {
+                    int p, node = edit_point(drag_edit,dx,dy,&p);
+                    jrange prior;
+                    drag_an=node;
+                    drag_ao=p;
+                    if (in.shift && jd_edit_active()==drag_edit && jd_edit_range(drag_edit,&prior)) {
+                        drag_an=jd_sel_reverse ? prior.en : prior.sn;
+                        drag_ao=jd_sel_reverse ? prior.eo : prior.so;
+                    }
+                    edit_focus(drag_edit,drag_an,drag_ao,node,p);
+                } else {
+                    sel_press = 0;
+                    follow_page_focus();
+                }
+                dirty = 1;
+            }
+            int wd = clicks >= 2 && drag_field < 0 && drag_edit < 0 ? word_at(dx, dy) : -1;
             if (wd >= 0) {
                 if (clicks == 2) sel_words(wd, wd);
                 else sel_paragraph(wd);
@@ -10274,10 +10498,29 @@ int main(int argc, char **argv) {
                 field_sync();
                 if (focus_node == drag_field) field_click(drag_field, sel_px, 0);
             }
-            sel_on = drag_field < 0;
+            sel_on = drag_field < 0 && drag_edit < 0;
             sel_all = 0;
             sel_ax = sel_px;
             sel_ay = sel_py;
+        }
+        if (edit_down >= 0 && (in.released || !in.down)) {
+            edit_mouse(node_under>=0 ? node_under : edit_down,0,dx,in.my-view_y,in.ctrl,in.shift,clicks);
+            edit_down = -1;
+            dirty = 1;
+        }
+        if (sel_drag && drag_edit >= 0) {
+            if (jsdom_live() && drag_edit < doc.count && jd_connected(drag_edit)) {
+                int p, node = edit_point(drag_edit,dx,dy,&p);
+                jrange prior;
+                if (jd_edit_active() != drag_edit || !jd_edit_range(drag_edit,&prior) ||
+                    node != (jd_sel_reverse ? prior.sn : prior.en) || p != (jd_sel_reverse ? prior.so : prior.eo))
+                    edit_focus(drag_edit,drag_an,drag_ao,node,p);
+                dirty = 1;
+            }
+            if (in.released || !in.down) {
+                in.released = sel_press = sel_drag = 0;
+                drag_edit = -1;
+            }
         }
         if (sel_drag && drag_field >= 0) {
             if (drag_field == focus_node && focus_field.focused) {
@@ -10392,6 +10635,17 @@ int main(int argc, char **argv) {
             }
             if (stop) in.released = 0;
         }
+        if (in.released && !reading && jsdom_live() && node_under >= 0) {
+            int host = jd_edit_host(node_under);
+            if (host >= 0 && jd_connected(host) && !in.ctrl) {
+                /* Focus and the DOM selection were settled on the press. */
+                in.released = 0;
+                dirty = 1;
+            } else if (host < 0 && jd_edit_active() >= 0 && page_active == jsdom_active()) {
+                give_focus(-1);
+                dirty = 1;
+            }
+        }
         if (in.released && !reading && !jsdom_live() && node_under>=0) {
             int old=doc.npop;
             int hit=jd_pop_click(&doc,node_under,1);
@@ -10490,7 +10744,7 @@ int main(int argc, char **argv) {
         /* Clicking anywhere else puts the field down, so that what is typed
            next scrolls the page rather than going into a box nobody is
            looking at. */
-        if (in.released && focus_node >= 0
+        if (in.released && (focus_node >= 0 || (node_under < 0 && jd_edit_active() >= 0))
             && (node_under < 0
                 || lay_control_kind(&doc, node_under) == CTL_NONE))
             give_focus(-1);

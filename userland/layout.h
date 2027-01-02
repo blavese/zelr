@@ -78,6 +78,7 @@ typedef struct {
         struct { short pad_t, pad_r, pad_b, pad_l; };
     };
     union { struct { u32 bg, border; }; cshadow second_shadow; };
+    int source;                   /* LK_TEXT: first byte in the DOM arena, -1 for generated text */
     short face;
     int  node;                    /* which element this came from */
     int  link;                    /* into links, or -1 */
@@ -524,7 +525,7 @@ static inline litem *lay_item(lctx *L) {
     if (o->nitems >= LAY_ITEMS) { o->overflowed = 1; return 0; }
     litem *it = &o->items[o->nitems++];
     it->x = it->y = it->w = it->h = 0;
-    it->at = -1;
+    it->at = it->source = -1;
     it->color = 0x1A1A1A; it->bg = 0xFFFFFF; it->border = 0xD0D0D0;
     it->face = 0; it->node = -1; it->link = -1;
     it->kind = LK_TEXT; it->under = it->strike = it->radius = 0;
@@ -784,7 +785,7 @@ static inline int lay_min_word(const lctx *L, const cstyle *st) {
 }
 
 static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
-                            int *y, int face) {
+                            int *y, int face, int source) {
     if (n <= 0) return;
     /* Allow long runs without spaces to fit a narrow card even when
        the card is far from the viewport edge. Keep nowrap intact. */
@@ -859,7 +860,7 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
             int bytes = wt_next(s+k,n-k,&cp);
             int step = wt_advance(tface_of(face),cp) + st->lspace;
             if (k > start && used + step > L->line_width && !wth_mark(cp)) {
-                lay_word(L, s+start, k-start, st, y, face);
+                lay_word(L, s+start, k-start, st, y, face, source < 0 ? -1 : source+start);
                 int left = L->cont_left, width = L->cont_width, al = L->align;
                 lay_line_end(L, y);
                 lay_line_start(L, *y, left, width, al);
@@ -872,6 +873,7 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
         }
         if (start) {
             s += start;
+            if (source >= 0) source += start;
             n -= start;
             w = lay_word_w(s,n,face,st->lspace);
         }
@@ -894,6 +896,7 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
     it->strike = st->strike;
     it->link = L->cur_link;
     it->node = L->word_node;
+    it->source = source;
     L->pen += w;
     L->line_n++;
     lay_line_fit(L, tface_h(face), st->line_h);
@@ -965,6 +968,10 @@ static unsigned lay_icon(const char *s) {
         {"arrow_forward",0x2192},{"arrow_downward",0x2193},{"arrow_upward",0x2191},
         {"open_in_new",0x2197},{"north_east",0x2197},{"play_arrow",0x25b6},
         {"check",0x2713},{"done",0x2713},{"favorite",0x2665},{"star",0x2605},
+        {"bookmark_border",0x1f516},{"bookmark_outline",0x1f516},{"bookmark",0x1f516},
+        {"content_copy",0x1f5d0},{"copy_all",0x1f5d0},{"subject",0x1f5b9},{"description",0x1f5b9},
+        {"edit",0x270e},{"mode_edit",0x270e},{"refresh",0x21bb},{"replay",0x21ba},
+        {"favorite_border",0x2661},{"star_border",0x2606},{"navigate_before",0x2039},
         {"add",'+'},{"remove",0x2212},{"more_horiz",0x2026},{"more_vert",0x22ee}
     };
     while (lay_space(*s)) s++;
@@ -979,12 +986,12 @@ static unsigned lay_icon(const char *s) {
 }
 
 static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
-                                int *y) {
+                                int *y, int source) {
     if (st->font_px <= 0) return;                 /* font-size: 0 */
     char symbol[5];
     if (st->icon_font) {
         unsigned cp=lay_icon(s);
-        if (cp) { symbol[html_utf8(cp,symbol)]=0; s=symbol; }
+        if (cp) { symbol[html_utf8(cp,symbol)]=0; s=symbol; source=-1; }
     }
     int face = face_pick(st->font_px, st->bold, st->mono);
     if (st->white == WS_PRE) {
@@ -1010,6 +1017,7 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 lay_ink(L, it, st, ls, ln);
                 it->link = L->cur_link;
                 it->node = L->word_node;
+                it->source = source < 0 ? -1 : source+start;
                 L->pen += w;
                 L->line_n++;
                 lay_line_fit(L, tface_h(face), st->line_h);
@@ -1036,7 +1044,7 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 while (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') i++;
                 if (st->white == WS_PRE_LINE && i > start) { L->pending_space = 1; continue; }
                 while (s[i] && s[i] != '\n' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r') i++;
-                if (st->white == WS_PRE_LINE) { lay_word(L, s + start, i - start, st, y, face); continue; }
+                if (st->white == WS_PRE_LINE) { lay_word(L, s + start, i - start, st, y, face, source < 0 ? -1 : source+start); continue; }
                 const char *cs = s + start;
                 int cn = i - start;
                 char folded[512];
@@ -1047,14 +1055,14 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                     int left = L->cont_left, width = L->cont_width, al = L->align;
                     lay_line_end(L, y);
                     lay_line_start(L, *y, left, width, al);
-                    while (cn > 0 && *cs == ' ') { cs++; cn--; }
+                    while (cn > 0 && *cs == ' ') { cs++; cn--; start++; }
                     w = tface_wn(cs, cn, face);
                 }
                 if (cn <= 0) continue;
                 if (lay_min_word(L, st) ||
                     (!L->measuring && st->wbreak && w>L->line_width && L->line_width>0)) {
                     L->pending_space=0;
-                    lay_word(L,cs,cn,st,y,face);
+                    lay_word(L,cs,cn,st,y,face,source < 0 ? -1 : source+start);
                     continue;
                 }
                 litem *it = lay_item(L);
@@ -1069,6 +1077,7 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                 it->strike = st->strike;
                 it->link = L->cur_link;
                 it->node = L->word_node;
+                it->source = source < 0 ? -1 : source+start;
                 L->pen += w;
                 L->line_n++;
                 lay_line_fit(L, tface_h(face), st->line_h);
@@ -1090,7 +1099,7 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
         if (lay_space(s[i])) { L->pending_space = 1; i++; continue; }
         int start = i;
         while (s[i] && !lay_space(s[i])) i++;
-        lay_word(L, s + start, i - start, st, y, face);
+        lay_word(L, s + start, i - start, st, y, face, source < 0 ? -1 : source+start);
     }
 }
 
@@ -3076,7 +3085,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                was never reached by clicking the words. */
             L->word_node = n->parent;
             if ((stack[sp].visible || lay_show_hidden) && n->text >= 0)
-                lay_text_run(L, d->arena + n->text, &stack[sp], y);
+                lay_text_run(L, d->arena + n->text, &stack[sp], y, n->text);
         } else {
             cstyle st;
             lay_style(L, at, &stack[sp], &st, L->line_width);
@@ -3307,7 +3316,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                         s2.ink_alpha = 255;
                         s2.italic = 1;
                         L->word_node = at;
-                        lay_text_run(L, alt, &s2, y);
+                        lay_text_run(L, alt, &s2, y, -1);
                     }
                 }
             } else if (lay_control_kind(d, at) != CTL_NONE) {
@@ -6537,7 +6546,7 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
             if (d->nodes[child].kind == DN_TEXT) {
                 L->word_node = node;
                 if (d->nodes[child].text >= 0)
-                    lay_text_run(L, d->arena + d->nodes[child].text, &st, y);
+                    lay_text_run(L, d->arena + d->nodes[child].text, &st, y, d->nodes[child].text);
             } else {
                 lay_inline(L, child, &st, y);
             }

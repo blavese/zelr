@@ -313,6 +313,7 @@ static inline int wt_units(unsigned cp) {
         case 0x2013: case 0x2022: case 0x25cf: case 0x25aa: return 50;
         case 0x2014: return 100;
         case 0x2026: return 84;
+        case 0x1f516: case 0x1f5d0: case 0x1f5b9: case 0x270e: case 0x21ba: case 0x21bb:
         case 0x2190: case 0x2192: case 0x2605: case 0x2606:
         case 0x2661: case 0x2665: case 0x221e: case 0x2630:
         case 0x2194: case 0x21d2: case 0x2197: return 82;
@@ -725,6 +726,30 @@ static void wt_phonetic(wt_tile *t, unsigned cp, int pen) {
 static void wt_symbol(wt_tile *t, unsigned cp, int p) {
     int cx = wt_units(cp)/2;
     switch (cp) {
+        case 0x1f516:
+            wt_stroke(t,18,64,64,64,6);
+            for (int d=-1; d<=1; d+=2) {
+                wt_stroke(t,41+d*23,64,41+d*23,4,6);
+                wt_stroke(t,41+d*23,4,41,20,6);
+            }
+            break;
+        case 0x1f5d0:
+            wh_path(t,"2282882822",9,69,62,63,5);
+            wt_stroke(t,11,21,11,68,5); wt_stroke(t,11,68,50,68,5);
+            break;
+        case 0x1f5b9:
+            for (int i=0; i<4; i++) wt_stroke(t,10,60-16*i,i%2 ? 53 : 72,60-16*i,6);
+            break;
+        case 0x270e:
+            wh_path(t,"080660822808 4264",10,66,61,61,6);
+            break;
+        case 0x21ba: case 0x21bb: {
+            int d=cp==0x21bb ? 1 : -1;
+            wh_path(t,"866828060220608283",41-d*31,66,d*62,62,7);
+            wt_stroke(t,41+d*31,42,41+d*31,64,6);
+            wt_stroke(t,41+d*31,42,41+d*10,42,6);
+            break;
+        }
         case 0x2303: case 0x2304:
             wh_path(t,cp==0x2303?"084088":"004880",16,50,54,28,p); break;
         case 0x2039: case 0x203a:

@@ -224,6 +224,8 @@ typedef enum {
 #define JOF_FROZEN 2          /* an array whose elements cannot change */
 #define JOF_LINKED 4          /* a promise resolver whose pair has been used */
 #define JOF_NOCTOR 8          /* a native that `new` refuses */
+#define JOF_NO_NAME 32        /* deleted the function's implicit name */
+#define JOF_NO_LENGTH 64      /* deleted the function's implicit arity */
 #define JOF_PROXY  16         /* a Proxy: target in data, handler in data2 (jsproxy.h) */
 
 struct jctx;

@@ -614,6 +614,15 @@ static u32 js_ta_length(jobj *o);
 
 /* The own properties some objects have without a property table entry. 1
    and the value in *out when o answers for key that way. */
+/* Functions start with configurable, read-only name and length properties.
+   Keep them virtual until a descriptor actually changes one. Deleting an
+   explicit replacement must not expose the implicit value again. */
+static int js_function_default(jctx *J, jobj *o, jstr *key) {
+    if (o->kind != JO_FUNC && o->kind != JO_NATIVE) return 0;
+    int flag = js_str_eq(key,J->s_name) ? JOF_NO_NAME : js_str_eq(key,J->s_length) ? JOF_NO_LENGTH : 0;
+    return (o->flags & flag) ? 0 : flag;
+}
+
 static int js_exotic_get(jctx *J, jobj *o, jstr *key, jval *out) {
     u32 idx;
     switch (o->kind) {
@@ -641,17 +650,17 @@ static int js_exotic_get(jctx *J, jobj *o, jstr *key, jval *out) {
                 return 1;
             }
             return 0;
-        case JO_FUNC: case JO_NATIVE:
-            if (js_str_eq(key, J->s_name)) {
+        case JO_FUNC: case JO_NATIVE: {
+            int flag = js_function_default(J,o,key);
+            if (!flag || js_find(o,key)) return 0;
+            if (flag == JOF_NO_NAME) {
                 *out = js_from_str(o->name ? o->name : js_str(J, ""));
                 return 1;
             }
-            if (js_str_eq(key, J->s_length)) {
-                int n = o->kind == JO_FUNC && o->node >= 0 ? J->nodes[o->node].d : o->spare;
-                *out = js_num(n < 0 ? 0 : n);
-                return 1;
-            }
-            return 0;
+            int n = o->kind == JO_FUNC && o->node >= 0 ? J->nodes[o->node].d : o->spare;
+            *out = js_num(n < 0 ? 0 : n);
+            return 1;
+        }
         default:
             return 0;
     }
@@ -937,9 +946,7 @@ static void js_putv(jctx *J, jval target, jstr *key, jval v, jval receiver) {
     }
     /* A function's name and length are read only; its prototype is made on
        the first write as on the first read. */
-    if ((o->kind == JO_FUNC || o->kind == JO_NATIVE)
-        && (js_str_eq(key, J->s_name) || js_str_eq(key, J->s_length)))
-        return;
+    if (js_function_default(J,o,key)) return;
     int flags = JP_PLAIN;
     if (o->kind == JO_FUNC && js_str_eq(key, J->s_prototype)) flags = JP_WRITE;
 
@@ -1025,9 +1032,9 @@ static int js_delete(jctx *J, jval target, jstr *key) {
        deleting it is refused rather than answered yes and made again. */
     if (o->kind == JO_FUNC && js_str_eq(key, J->s_prototype) && !js_find(o, key)) js_make_proto_for(J, o);
     jprop *p = js_find(o, key);
-    if (!p) return 1;
-    if (!(p->flags & JP_CONF)) return 0;
-    return js_delete_prop(o, key);
+    if (p && !(p->flags & JP_CONF)) return 0;
+    o->flags |= js_function_default(J,o,key);
+    return !p || js_delete_prop(o, key);
 }
 
 /* --- calling --------------------------------------------------------------
