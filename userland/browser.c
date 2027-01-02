@@ -2928,12 +2928,15 @@ static int frame_start(jframe *f,const char *url,int kind,int node,int max) {
     const ddoc *d=kind ? f->tree : &doc;
     if (kind==JF_NESTED) {
         url_t from,to;
-        if (!url_parse(f->url,&from) || !url_parse(url,&to) ||
+        const char *base=jf_nested_base(f);
+        if (!base || !url_parse(base,&from) || !url_parse(url,&to) ||
             from.secure!=to.secure || from.port!=to.port || !w_same_fold(from.host,to.host))
             return WEB_ERR_SCHEME;
     }
     int policy=web_policy_of(dom_attr(d,node,"referrerpolicy"));
     int child=kind && jf_network_ok(f->url);
+    /* Do not expose the creator's URL through an inherited document. */
+    if (kind==JF_NESTED && !child) policy=REF_NONE;
     if (policy<0 && child) policy=web_policy_of(f->refpol);
     if (policy<0) policy=child ? REF_STRICT_CROSS : web_referrer_policy;
     frame_fetch frame={
@@ -4517,6 +4520,46 @@ static int frame_available(int x) {
     return f && (f->tree || f->request || f->waiting || f->unavailable);
 }
 
+/* Editors often insert a container and immediately read its dimensions
+   to decide how many lines to create. A previous paint cannot answer this.
+   While loading scripts there is no active hit test or paint borrowing the
+   page array, so use it for layout without painting, fetching images or
+   invoking observers. Reuse the result for reads with no intervening write.
+   Bound write/read loops independently of the script time limit. */
+static struct {
+    unsigned dom, css;
+    int width, passes, nodes;
+    u64 spent;
+} startup_layout;
+
+static int startup_box(int node,int *x,int *y,int *w,int *h) {
+    if (node<0 || node>=doc.count) return 0;
+    if (startup_layout.passes>=12 || doc.count>4096 ||
+        startup_layout.nodes+doc.count>16000 || startup_layout.spent>=20)
+        return laid && box_of(node,x,y,w,h);
+    unsigned dom=jsdom_dom_version(), css=jsdom_css_version();
+    if (!startup_layout.passes || dom!=startup_layout.dom || css!=startup_layout.css) {
+        u64 start=ticks();
+        startup_layout.passes++;
+        startup_layout.nodes+=doc.count;
+        startup_layout.dom=dom;
+        startup_layout.css=css;
+        sheets_follow_if_changed();
+        restyle_changed();
+        const ddoc *d=page_drawn(0);
+        cmatch state=match;
+        state.scope=0;
+        state.hover=-1;
+        state.focus=jsdom_active()+1;
+        lay_hits_keep=0;
+        lay_run(&page,d,&sheet,&index_,&state,inl,lay_sizes,sizes_for_layout(),
+                startup_layout.width,root_px);
+        laid=d;
+        startup_layout.spent+=ticks()-start;
+    }
+    return laid && box_of(node,x,y,w,h);
+}
+
 static void build_document(const char *html, int len, int width, int want_sheets,
                            int *fetched, int *skipped, int started, int received) {
     /* Before the tree it is bound to is taken apart under it. */
@@ -4647,7 +4690,11 @@ static void build_document(const char *html, int len, int width, int want_sheets
                     break;
                 }
         }
+        memset(&startup_layout,0,sizeof(startup_layout));
+        startup_layout.width=width;
+        jsdom_boxes_with(startup_box);
         scripts_ran = jsdom_scripts(script_err, (int)sizeof(script_err));
+        jsdom_boxes_with(box_of);
         ahead_drop();
         jsdom_loaded();
         if (watch_styles && !shell_since) shell_since = ticks();

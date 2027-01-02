@@ -1187,6 +1187,26 @@ int main(void) {
                "11,0,32,0,65,0,65,2,252,10,0,0,32,0,47,1,0,11]))).exports.f,a=[f(1),f(65534)];"
                "try{f(65535)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
         "5397,5397,RuntimeError");
+    oks("WebAssembly reads packed parameters and results even on import-only modules",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,"
+               "1,11,2,96,0,0,96,3,127,124,111,1,127,2,7,1,1,109,1,102,0,1,7,5,1,1,102,0,0]);"
+               "var m=new W.Module(b),o={},h={m:{f:function(a,b,c){return (c===o?a+b:0)+0.8}}};"
+               "b.fill(0);var f=new W.Instance(m,h).exports.f;"
+               "document.title=[f.length,f(3.75,1.25,o),typeof __wasmTypes].join()</script>"),
+        "3,5,undefined");
+    oks("WebAssembly validates even unused signatures within the declared type section",
+        titled("<script>function test(t){return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,t.length]"
+               ".concat(t,[0,1,0])))}document.title=[test([0]),test([1,96,0,0]),test([1,96,128,0,129,0,112]),"
+               "test([1,96,1,127]),test([1,96,0,1]),test([1,96,0,0,0]),test([1,96,0,1,0]),test([1,96,1,123,0]),"
+               "test([1,96,0,2,127,127]),test([1,95,0,0]),test([1,96,128,128,128,128,16,0]),"
+               "test([1,96,32].concat(Array(32).fill(126),[0])),test([1,96,33].concat(Array(33).fill(126),[0]))]"
+               ".join()</script>"),
+        "true,true,true,false,false,false,false,false,false,false,false,true,false");
+    oks("WebAssembly start requires a parameterless void function at the selected index",
+        titled("<script>function ok(i){return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,"
+               "1,12,3,96,1,127,0,96,0,1,127,96,0,0,3,4,3,0,1,2,8,1,i,"
+               "10,12,3,2,0,11,4,0,65,1,11,2,0,11]))}document.title=[ok(0),ok(1),ok(2),ok(3)].join()</script>"),
+        "false,false,true,false");
     oks("WebAssembly names preserve a BOM, embedded zero, accented text and non-BMP characters",
         titled("<script>var W=WebAssembly,a=[239,187,191,0,195,169,240,159,152,131],"
                "b=new Uint8Array([0,97,115,109,1,0,0,0,0,12,10,...a,42,0,2,0,9]),m=new W.Module(b);"

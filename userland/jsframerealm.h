@@ -321,12 +321,22 @@ static jval nat_frame_post(jctx *J, jval t, jval *a, int n) {
 }
 
 static int jf_network_ok(const char *url);
+/* A written document or srcdoc can inherit its creator's HTTP(S)
+   address for relative links. Never infer this for an opaque frame or a
+   navigated child. Other origin and policy checks still apply. */
+static const char *jf_nested_base(jframe *f) {
+    if (jf_network_ok(f->url)) return f->url;
+    if (f->opaque || (!w_same(f->url,"about:blank") && !w_same(f->url,"about:srcdoc")) ||
+        !jf_network_ok(jd_address) || !w_same(jd_base(),jd_address)) return 0;
+    return jd_address;
+}
+
 static void jf_resource_due(jval arg);
 static void jf_resources_changed(jframe *f) {
     if (!f->dom_ready || f->inline_only) return;
     if ((!jf_picture_take || f->nimages>=JF_PICTURES) &&
         (f->nnested>=JF_NESTED_LOADS || f->opaque || jf_restrict ||
-         !w_same(f->origin,f->parent) || !jf_network_ok(f->url))) return;
+         !w_same(f->origin,f->parent) || !jf_nested_base(f))) return;
     /* Coalesce edits. The in-flight response or the initial parser loop
        will resume the scan if either is still running. */
     f->image_cursor=f->nested_cursor=0;
@@ -1333,7 +1343,8 @@ static int jf_resource_begin(jframe *f,const char *src,int kind,int node) {
     if (f->inline_only || (kind==JF_SCRIPT && f->files>=6) || (kind==JF_STYLE && f->nsheets>=4) ||
         f->bytes>=JF_BYTES || !jd_ask_start || !jd_ask_poll || !jd_ask_end) return 0;
     jurl *base_url=(jurl *)malloc(sizeof(jurl)), *url=(jurl *)malloc(sizeof(jurl));
-    const char *base=jf_network_ok(f->url)?f->url:jd_base();
+    const char *base=kind==JF_NESTED ? jf_nested_base(f) :
+                     jf_network_ok(f->url) ? f->url : jd_base();
     jstr *full=base_url && url && base && ju_parse(base,0,base_url) && ju_parse(src,base_url,url) ?
                ju_href(&jd_J,url) : 0;
     free(base_url);
@@ -1524,13 +1535,19 @@ static int jf_pictures(jframe *f) {
     return 0;
 }
 
-/* Only one passive level under an HTTP(S) document with the same
-   origin as the top page. Do not infer a base or relax an embedding
-   policy. The ordinary resource loader checks both ends of the fetch. */
+/* Only one passive level under a same-origin document. Check both
+   ends of the fetch and decline ambiguous bases or embedding policies. */
 static int jf_nested_parent(jframe *f) {
     if (!f->tree || f->el<0 || f->opaque || f->inline_only || jf_restrict ||
-        !jf_network_ok(f->url) || !w_same(f->origin,f->parent) || w_same(f->origin,"null") ||
+        !jf_nested_base(f) || !w_same(f->origin,f->parent) || w_same(f->origin,"null") ||
         jd_attr(f->el,"sandbox") || jd_attr(f->el,"credentialless") || jd_attr(f->el,"csp")) return 0;
+    if (!jf_network_ok(f->url)) {
+        for (int i=0;i<jd_doc->count;i++) {
+            if (jd_doc->nodes[i].tag!=T_META) continue;
+            const char *v=dom_attr(jd_doc,i,"http-equiv");
+            if (v && w_same_fold(v,"content-security-policy")) return 0;
+        }
+    }
     ddoc *d=f->tree;
     for (int i=0;i<d->count;i++) {
         if (d->nodes[i].kind!=DN_ELEMENT) continue;

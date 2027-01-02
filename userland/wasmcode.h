@@ -19,6 +19,7 @@ typedef union {
     double d, doubles[2];
 } wc_value;
 typedef struct { u8 n, ret, arg[WC_PARAMS]; } wc_sig;
+_Static_assert(sizeof(wc_sig)==34, "jswasm.h uses 34 bytes per function signature");
 typedef struct { u32 pc, end; u16 type, locals, peak; u8 calls; } wc_fn;
 typedef struct { u16 op, base; u32 x; } wc_ins;
 typedef struct {
@@ -185,6 +186,47 @@ static jval wc_data(jctx *J, jval self, jval *a, int n) {
 
 static int wc_ref_type(u32 t) { return t==WC_FUNC || t==WC_EXTERN; }
 static int wc_type(u32 t) { return t>=WC_V && t<=WC_I; }
+/* Pack the type section directly into the decoder's signature format.
+   Read even unused signatures, including modules without a code section.
+   The JS boundary supports scalar and reference types, not SIMD lanes. */
+static int wc_signature_type(u8 t) {
+    return (t>=WC_D && t<=WC_I) || wc_ref_type(t);
+}
+static jval wc_types(jctx *J, jval self, jval *a, int n) {
+    (void)self;
+    const u8 *src;
+    u32 size;
+    if (n!=2 || !tx_bytes_of(a[0],&src,&size) || size>2097152 || a[1].t!=JS_NUM ||
+        !(a[1].num>=0 && a[1].num<=1024) || a[1].num!=(u32)a[1].num) return js_undef();
+    u32 count=(u32)a[1].num;
+    if (size<count*3 || !js_charge(J,count+(size+31)/32)) return js_undef();
+    jobj *out=ta_alloc(J,TA_U8,count*sizeof(wc_sig));
+    if (!out) return js_undef();
+    wc_sig *types=(wc_sig *)ta_bytes(((jtyped *)out->internal)->buf);
+    wc_decoder *r=malloc(sizeof(*r));
+    if (!r) { js_out_of_memory(J); return js_undef(); }
+    r->p=src; r->end=src+size; r->bad=0;
+    for (u32 i=0;i<count && !r->bad;i++) {
+        if (wc_byte(r)!=0x60) { r->bad=1; break; }
+        u32 params=wc_u(r);
+        if (r->bad || params>WC_PARAMS) { r->bad=1; break; }
+        types[i].n=(u8)params;
+        for (u32 k=0;k<params;k++) {
+            u8 t=wc_byte(r);
+            if (!wc_signature_type(t)) { r->bad=1; break; }
+            types[i].arg[k]=t;
+        }
+        if (r->bad) break;
+        u32 results=wc_u(r);
+        if (results>1) { r->bad=1; break; }
+        types[i].ret=results ? wc_byte(r) : 0;
+        if (results && !wc_signature_type(types[i].ret)) r->bad=1;
+    }
+    int ok=!r->bad && r->p==r->end;
+    free(r);
+    return ok ? js_from_obj(out) : js_undef();
+}
+
 static void wc_push(wc_decoder *r, u8 type) {
     if (r->sp>=WC_VALUES) r->bad=1;
     else r->stack[r->sp++]=type;

@@ -38,12 +38,8 @@ static u32 js_ta_length(jobj *o) {
     return t ? t->len : 0;
 }
 
-static jval js_ta_get(jctx *J, jobj *o, u32 i) {
-    (void)J;
-    jtyped *t = (jtyped *)o->internal;
-    if (!t || i >= t->len) return js_undef();
-    u8 *p = ta_bytes(t->buf) + t->off + i * TA_SIZE[t->type];
-    switch (t->type) {
+static jval ta_read(int type, const u8 *p) {
+    switch (type) {
         case TA_I8:  return js_num((double)(signed char)p[0]);
         case TA_U8: case TA_U8C: return js_num((double)p[0]);
         case TA_I16: return js_num((double)(short)(p[0] | (p[1] << 8)));
@@ -62,6 +58,14 @@ static jval js_ta_get(jctx *J, jobj *o, u32 i) {
             return js_num(x.d);
         }
     }
+}
+
+static jval js_ta_get(jctx *J, jobj *o, u32 i) {
+    (void)J;
+    jtyped *t = (jtyped *)o->internal;
+    if (!t || i >= t->len) return js_undef();
+    u8 *p = ta_bytes(t->buf) + t->off + i * TA_SIZE[t->type];
+    return ta_read(t->type, p);
 }
 
 /* A number into bytes of one kind, the way the standard converts: modulo for
@@ -236,40 +240,58 @@ static jval nat_ta_set(jctx *J, jval t, jval *a, int n) {
     if (!o) return js_undef();
     jval src = js_arg(a, n, 0);
     double off = n > 1 ? js_trunc(js_to_num(J, a[1])) : 0;
-    u32 len = js_is_obj(src) && src.obj->kind == JO_TYPED ? js_ta_length(src.obj) : js_len_of(J, src);
-    if (off < 0 || off + len > js_ta_length(o))
+    if (J->sig != JS_OK) return js_undef();
+    if (off < 0) return js_throw(J, JS_ERR_RANGE, "negative typed array offset", J->error_line);
+    if (src.t == JS_UNDEF || src.t == JS_NULL)
+        return js_throw(J, JS_ERR_TYPE, "set needs an array-like source", J->error_line);
+    int typed = js_is_obj(src) && src.obj->kind == JO_TYPED;
+    u32 len = typed ? js_ta_length(src.obj) :
+              src.t == JS_STR ? js_units(src.str) : js_len_of(J, src);
+    if (J->sig != JS_OK) return js_undef();
+    if (off + len > js_ta_length(o))
         return js_throw(J, JS_ERR_RANGE, "that does not fit in the typed array", J->error_line);
-    /* One typed array into another: its bytes moved when the kinds are the
-       same, as memmove would (the two may share a buffer), and its numbers
-       read out before any is written when they are not. They went through a
-       call's list of arguments, a value each, and hls.js joining two
-       segments of video, past a million bytes, was refused as too many. */
-    if (js_is_obj(src) && src.obj->kind == JO_TYPED) {
-        jtyped *s = (jtyped *)src.obj->internal, *d = (jtyped *)o->internal;
-        if (s->type == d->type) {
-            u32 bytes = len * TA_SIZE[d->type];
-            u8 *to = ta_bytes(d->buf) + d->off + (u32)off * TA_SIZE[d->type];
-            const u8 *from = ta_bytes(s->buf) + s->off;
-            if (d->buf != s->buf || to + bytes <= from || from + bytes <= to)
-                memcpy(to, from, bytes);
-            else if (to < from) for (u32 i = 0; i < bytes; i++) to[i] = from[i];
-            else if (to > from) for (u32 i = bytes; i-- > 0; ) to[i] = from[i];
-            return js_undef();
+    if (!len) return js_undef();
+    if (!typed) {
+        /* Each getter observes all previous writes. Conversion can also
+           run page code or throw, leaving the completed prefix intact. */
+        for (u32 i = 0; i < len; i++) {
+            if (!(i & 127) && !js_tick(J)) break;
+            jval value = js_get_index(J, src, i);
+            if (J->sig != JS_OK) break;
+            js_ta_set(J, o, (u32)off + i, value);
+            if (J->sig != JS_OK) break;
         }
-        double *tmp = (double *)malloc((u64)(len ? len : 1) * sizeof(double));
-        if (!tmp) { js_out_of_memory(J); return js_undef(); }
-        for (u32 i = 0; i < len; i++) tmp[i] = js_ta_get(J, src.obj, i).num;
-        for (u32 i = 0; i < len; i++) js_ta_set(J, o, (u32)off + i, js_num(tmp[i]));
-        free(tmp);
         return js_undef();
     }
-    /* Read first, then write, in case the two share a buffer. */
-    jargs A;
-    js_args_init(&A);
-    for (u32 i = 0; i < len && J->sig == JS_OK; i++)
-        js_args_push(J, &A, src.obj && src.obj->kind == JO_TYPED ? js_ta_get(J, src.obj, i) : js_get_index(J, src, i));
-    for (int i = 0; i < A.n && J->sig == JS_OK; i++) js_ta_set(J, o, (u32)off + (u32)i, A.v[i]);
-    js_args_free(&A);
+    jtyped *s = src.obj->internal, *d = o->internal;
+    u32 sw = TA_SIZE[s->type], dw = TA_SIZE[d->type];
+    u32 input = len * sw, output = len * dw;
+    const u8 *from = ta_bytes(s->buf) + s->off;
+    u8 *to = ta_bytes(d->buf) + d->off + (u32)off * dw;
+    int overlap = d->buf == s->buf && to < from + input && from < to + output;
+    if (s->type == d->type) {
+        if (!overlap) memcpy(to, from, input);
+        else if (to < from) for (u32 i = 0; i < input; i++) to[i] = from[i];
+        else if (to > from) for (u32 i = input; i-- > 0; ) to[i] = from[i];
+        return js_undef();
+    }
+
+    /* Different formats need a snapshot only for overlapping views.
+       Store the smaller of the source and destination byte ranges. */
+    u8 *tmp = 0;
+    if (overlap) {
+        tmp = malloc(input < output ? input : output);
+        if (!tmp) { js_out_of_memory(J); return js_undef(); }
+        if (input <= output) {
+            memcpy(tmp, from, input);
+            from = tmp;
+        }
+    }
+    u8 *dest = tmp && output < input ? tmp : to;
+    for (u32 i = 0; i < len; i++)
+        ta_store(d->type, dest + i * dw, ta_read(s->type, from + i * sw).num);
+    if (dest != to) memcpy(to, dest, output);
+    if (tmp) free(tmp);
     return js_undef();
 }
 
@@ -287,8 +309,7 @@ static jval js_ta_part(jctx *J, jval t, jval *a, int n, int copy) {
     if (!r) return js_undef();
     u8 *d = ta_bytes(((jtyped *)r->internal)->buf);
     u8 *s = ta_bytes(x->buf) + x->off + from * TA_SIZE[x->type];
-    volatile u8 *vd = d;
-    for (u32 i = 0; i < count * TA_SIZE[x->type]; i++) vd[i] = s[i];
+    memcpy(d, s, count * TA_SIZE[x->type]);
     return js_from_obj(r);
 }
 static jval nat_ta_subarray(jctx *J, jval t, jval *a, int n) { return js_ta_part(J, t, a, n, 0); }
@@ -501,9 +522,7 @@ static jval nat_buffer_slice(jctx *J, jval t, jval *a, int n) {
     u32 count = to > from ? to - from : 0;
     jobj *r = ta_new_buffer(J, 0, count);
     if (!r) return js_undef();
-    volatile u8 *d = ta_bytes(r);
-    u8 *s = ta_bytes(b) + from;
-    for (u32 i = 0; i < count; i++) d[i] = s[i];
+    memcpy(ta_bytes(r), ta_bytes(b) + from, count);
     return js_from_obj(r);
 }
 

@@ -73,6 +73,23 @@ document.getElementById('change').onclick=function(){
 </script>"""
 
 
+INLINE = """<!doctype html><title>Inline readers</title>
+<style>body{margin:22px;color:#19314c;font-size:18px}iframe{display:block;width:590px;height:96px;margin:10px 0 20px;border:none}</style>
+<body>Reader from an inline document
+<iframe srcdoc="<iframe width=550 height=84 src='note.htm'></iframe>"></iframe>
+Reader created by a script
+<iframe id=written></iframe>
+<iframe hidden sandbox srcdoc="<iframe src='opaque.htm'></iframe>"></iframe>
+<iframe hidden srcdoc="<base href='/jump/'><iframe src='other.htm'></iframe>"></iframe>
+<iframe hidden srcdoc="<iframe src='REMOTE/elsewhere.htm'></iframe>"></iframe>
+<script>
+var d=document.getElementById('written').contentWindow.document;
+d.open();
+d.write('<iframe width=550 height=84 src="again.htm"></iframe>');
+d.close();
+</script>"""
+
+
 def main():
     build_once()
     data = {"/": TOP, "/desk/index.htm": DESK, "/shelf/index.htm": SHELF,
@@ -135,7 +152,9 @@ def main():
             mon.wait_screen("shelf-ready", ready, timeout=16)
             time.sleep(.7)
             w, h, pixels, path = mon.screen("shelf-ready")
-            # Each unavailable page has its own notice. At the declared\n            # height of 26 pixels these panels would be too short to draw.\n            assert count_in(pixels, w, PAGE, (242, 245, 249)) > 68000, path
+            # Each unavailable page has its own notice. At the declared
+            # height of 26 pixels these panels would be too short to draw.
+            assert count_in(pixels, w, PAGE, (242, 245, 249)) > 68000, path
             assert ready(w, h, pixels) and count_in(pixels, w, PAGE, red) == 0, path
             assert sorted(seen) == sorted(initial)
             print("PASS two relative paths, one inline card, blocked embeds, no further resource requests")
@@ -166,6 +185,17 @@ def main():
             assert ok and count_in(p, w, PAGE, sky) == 0, (path, seen)
             assert sorted(seen) == sorted(data), seen
             print("PASS changing src replaces the child once and signals each navigation")
+
+            data.update({"/local/index.htm": INLINE, "/local/note.htm": NOTE,
+                         "/local/again.htm": NEXT})
+            mon.send("sendkey ctrl-l", settle=.3)
+            vm.type(parent + "/local/index.htm\n")
+            w, h, p, path, ok = mon.wait_screen("inline-readers", lambda w,h,p:
+                count_in(p, w, PAGE, mint) > 5000 and count_in(p, w, PAGE, sky) > 5000, timeout=12)
+            assert ok and sorted(seen) == sorted(data), (path, seen)
+            assert not headers["/local/note.htm"].get("Referer")
+            assert not headers["/local/again.htm"].get("Referer")
+            print("PASS written and srcdoc readers inherit a safe base without sending a referrer")
         finally:
             vm.stop()
             server.shutdown()

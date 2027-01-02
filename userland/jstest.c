@@ -1673,6 +1673,36 @@ int main(void) {
            " var u = new Uint8Array(2); u.set(new Int16Array([-1, 300]));"
            " return [b[1500000], b[0], c.join(''), d.join(''), f[0], u.join(' ')].join(); })()",
            "7,0,11234,23455,250,255 44");
+    expect("set converts each item before calling the next getter",
+           "(function(){var x=new Uint8Array([8,9,10]),log='';"
+           "x.set({length:2,get 0(){log+='a';return {valueOf:function(){log+='b';return 33}}},"
+           "get 1(){log+='c';return x[0]+1}});return [x.join(),log].join()})()",
+           "33,34,10,abc");
+    expect("a throwing getter or conversion leaves the completed prefix intact",
+           "(function(){var x=new Uint8Array([8,9,10]),log='';"
+           "try{x.set({length:2,0:23,get 1(){throw 'a'}})}catch(e){log+=e}"
+           "try{x.set({length:2,0:17,1:{valueOf:function(){throw 'b'}}},1)}catch(e){log+=e}"
+           "return [x.join(),log].join()})()",
+           "23,17,10,ab");
+    expect("negative offsets precede length access and positive overflow precedes indexed reads",
+           "(function(){var x=new Uint8Array([1]),log='',s={get length(){log+='L';return 1},get 0(){log+='I';return 7}};"
+           "try{x.set(s,-1)}catch(e){log+=e.name}"
+           "try{x.set(s,2)}catch(e){log+=e.name}"
+           "try{x.set(null)}catch(e){log+=e.name}"
+           "try{x.set(s,{valueOf:function(){throw 'T'}})}catch(e){log+=e}"
+           "return log+x[0]})()",
+           "RangeErrorLRangeErrorTypeErrorT1");
+    expect("overlapping conversions preserve all inputs when widening and narrowing",
+           "(function(){var b=new ArrayBuffer(24),n=new Uint8Array(b,1,6),w=new Uint16Array(b,2,6);"
+           "n.set([1,2,3,4,5,6]);w.set(n);var a=w.join();w.set([32,258,271,29,37,255]);"
+           "var x=new Uint8Array(b,6,6);x.set(w);return [a,x.join()].join('/')})()",
+           "1,2,3,4,5,6/32,2,15,29,37,255");
+    expect("set copies string units and overlapping floats without changing their bits",
+           "(function(){var x=new Uint8Array(3);x.set('7\\u00e99',NaN);var b=new Uint32Array([2143289359,2147483648,0]);"
+           "var f=new Float32Array(b.buffer);f.set(f.subarray(0,2),1);"
+           "return [x.join(),b.join(),new Uint32Array(f.slice(1).buffer).join(),"
+           "new Uint32Array(f.buffer.slice(4)).join()].join('/')})()",
+           "7,0,9/2143289359,2143289359,2147483648/2143289359,2147483648/2143289359,2147483648");
     /* React's value tracker defines an input's value as an accessor and then
        sets it enumerable on its own; that turned it into undefined, and
        GitHub's repository page stopped. */
