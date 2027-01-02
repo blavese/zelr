@@ -3568,11 +3568,13 @@ static inline int css_part_matches(const csheet *s, const ddoc *d, int el,
             }
             break;
         case PS_CHECKED:
-            if (!dom_checked(d,el) && !dom_attr(d,el,"selected")) return 0;
+            if (n->tag==T_OPTION ? !dom_selected(d,el) : n->tag!=T_INPUT || !dom_checked(d,el)) return 0;
             break;
-        case PS_DISABLED: if (!dom_attr(d, el, "disabled")) return 0; break;
+        case PS_DISABLED:
+            if (n->tag==T_OPTION ? !dom_option_locked(d,el) : !dom_attr(d,el,"disabled")) return 0;
+            break;
         case PS_ENABLED:
-            if (dom_attr(d, el, "disabled")) return 0;
+            if (n->tag==T_OPTION ? dom_option_locked(d,el) : dom_attr(d,el,"disabled")!=0) return 0;
             if (n->tag != T_INPUT && n->tag != T_BUTTON && n->tag != T_SELECT
                 && n->tag != T_TEXTAREA && n->tag != T_OPTION) return 0;
             break;

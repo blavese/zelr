@@ -537,8 +537,11 @@ static jstr *jd_body_of(jctx *J, jval b, const char **type) {
 /* A form's controls as its submission would send them: the named ones,
    boxes only when ticked, buttons not at all. */
 static void jd_formdata_from(jctx *J, jobj *pairs, int form) {
-    for (int i = jd_walk_first(form); i >= 0; i = jd_walk_next(i, form)) {
-        if (!jd_is_element(i) || !jd_is_form_control(i)) continue;
+    /* Connected controls can name their form from outside it. Keep
+       document order and leave out descendants owned by another form. */
+    int root=jd_connected(form) ? -1 : form;
+    for (int i=jd_walk_first(root);i>=0 && js_tick(J);i=jd_walk_next(i,root)) {
+        if (!jd_is_element(i) || !jd_is_form_control(i) || dom_form_owner(jd_doc,i)!=form) continue;
         const char *name = jd_attr(i, "name");
         if (!name || !*name || jd_attr(i, "disabled")) continue;
         int tag = jd_doc->nodes[i].tag;
@@ -548,6 +551,20 @@ static void jd_formdata_from(jctx *J, jobj *pairs, int form) {
                                                        || w_same_fold(ty, "file")))) continue;
         if (tag == T_INPUT && ty && (w_same_fold(ty, "checkbox") || w_same_fold(ty, "radio"))) {
             if (!dom_checked(jd_doc,i)) continue;
+        }
+        if (tag==T_SELECT) {
+            int many=jd_attr(i,"multiple")!=0;
+            int one=many ? -1 : dom_selected_option(jd_doc,i);
+            for (int k=i;(k=dom_next_option(jd_doc,i,k))>=0 && js_tick(J);) {
+                if ((many ? !dom_option_marked(jd_doc,k) : k!=one) || dom_option_locked(jd_doc,k)) continue;
+                jobj *entry=js_array(J);
+                if (!entry) return;
+                js_arr_push(J,entry,jd_str(name));
+                js_arr_push(J,entry,jd_option_value(k));
+                js_arr_push(J,pairs,js_from_obj(entry));
+                if (!many) break;
+            }
+            continue;
         }
         jobj *pair = js_array(J);
         js_arr_push(J, pair, jd_str(name));

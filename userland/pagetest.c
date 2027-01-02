@@ -882,6 +882,28 @@ int main(void) {
         titled("<script>var W=WebAssembly,x=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,3,111,0,3,2,1,0,4,5,1,111,1,4,4,7,9,2,1,102,0,0,1,116,1,0,9,23,2,6,0,65,0,11,111,2,35,0,11,208,111,11,5,111,2,208,111,11,35,0,11,10,22,1,20,0,65,3,65,0,65,2,252,12,1,0,252,13,1,65,3,37,0,209,11])),{m:{g:{}}}).exports;"
                "var o={};x.t.set(3,o);try{x.f()}catch(e){document.title=[e instanceof W.RuntimeError,x.t.get(3)===o].join()}</script>"),
         "true,true");
+    oks("WebAssembly table initializers seed indirect calls before active segments",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,"
+               "4,9,1,64,0,112,0,3,210,0,11,7,13,3,1,102,0,0,1,103,0,1,1,116,1,0,"
+               "9,9,1,4,65,1,11,1,208,112,11,10,14,2,4,0,65,42,11,7,0,65,2,17,0,0,11]),"
+               "m=new W.Module(b),a=new W.Instance(m).exports,c=new W.Instance(m).exports;"
+               "a.t.set(0,null);document.title=[a.g(),a.t.get(0)===null,a.t.get(1)===null,"
+               "a.t.get(2)===a.f,c.t.get(0)===c.f,a.f!==c.f].join()</script>"),
+        "42,true,true,true,true,true");
+    oks("WebAssembly table seeds use each instance's immutable reference import",
+        titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,"
+               "2,8,1,1,109,1,103,3,111,0,4,9,1,64,0,111,0,2,35,0,11,7,5,1,1,116,1,0])),"
+               "x={},y={},a=new W.Instance(m,{m:{g:x}}).exports.t,b=new W.Instance(m,{m:{g:y}}).exports.t,"
+               "c=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,4,4,1,111,0,1,"
+               "7,5,1,1,116,1,0]))).exports.t;document.title=[a.get(1)===x,b.get(0)===y,c.get(0)===null].join()</script>"),
+        "true,true,true");
+    oks("WebAssembly rejects malformed, mistyped, mutable and imported table initializers",
+        titled("<script>var h=[0,97,115,109,1,0,0,0];function valid(a){return WebAssembly.validate(new Uint8Array(h.concat(a)))}"
+               "document.title=[valid([4,9,1,64,0,111,0,1,208,111,11]),valid([4,9,1,64,1,111,0,1,208,111,11]),"
+               "valid([4,9,1,64,0,111,0,1,208,112,11]),valid([4,9,1,64,0,112,0,1,210,0,11]),"
+               "valid([2,8,1,1,109,1,103,3,111,1,4,9,1,64,0,111,0,2,35,0,11]),"
+               "valid([2,14,1,1,109,1,116,1,64,0,111,0,1,208,111,11])].join()</script>"),
+        "true,false,false,false,false,false");
     oks("WebAssembly extended constant arithmetic wraps i32 products and i64 intermediates",
         titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,6,40,2,127,0,65,255,255,255,255,7,65,255,255,255,255,7,108,11,126,0,66,255,255,255,255,255,255,255,255,255,0,66,2,126,66,11,124,66,3,125,11,7,9,2,1,97,3,0,1,98,3,1]);"
                "var e=new W.Instance(new W.Module(b)).exports;document.title=[e.a.value,e.b.value].join()</script>"),"1,6");
@@ -2279,6 +2301,22 @@ int main(void) {
             ok("a frame commits the changed text only once",
                jf_commit_edit(editor,q) && !jf_commit_edit(editor,q));
         }
+        load("<body><script>var f=document.createElement('iframe');f.sandbox='allow-scripts';"
+             "onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<body><select id=s><option value=a>A<option id=b value=b selected>B</select>"
+             "<script>var s=document.getElementById('s'),all=s.options,set=s.selectedOptions;"
+             "var r=[all.length,s.type,s.selectedIndex,s.value,set[0]===all.namedItem('b')];"
+             "s.value='a';r.push(all[0].matches(':checked'),all[1].defaultSelected,all[1].selected);"
+             "s.selectedIndex=-1;r.push(set.length,s.value);s.multiple=true;"
+             "s.add(new Option('C','c',false,true));all[0].selected=true;"
+             "r.push(s.type,all.length,all[2].index,set.length,set[1].label);s.remove(0);"
+             "r.push(set.length,s.value);parent.postMessage(r.join(),'*')"
+             "<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame options and selectedOptions track edits, insertions and removals",
+            err[0]?err:page.title>=0?page.arena+page.title:"",
+            "2,select-one,1,b,true,true,true,false,0,,select-multiple,3,2,2,C,1,c");
         load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
              "f.srcdoc=\"<body><input type=radio name=r id=a checked><input type=radio name=r id=b>"
              "<script>var a=document.getElementById('a'),b=document.getElementById('b'),r=[];"
@@ -2800,6 +2838,41 @@ int main(void) {
                "document.title=[s.selectedIndex,s.value,s.options[0].selected,t.selectedIndex,"
                "t.options[0].selected,t.options[1].selected].join('|');</script></body>"),
         "-1||false|0|true|true");
+    oks("a select defaults to its first enabled option and exposes that in selectedOptions",
+        titled("<body><select id=s><option disabled>Empty<optgroup disabled><option>Locked"
+               "<optgroup><option id=a value=x>North<option value=x>South</select>"
+               "<script>var s=document.getElementById('s'),o=s.options,z=s.selectedOptions;"
+               "var r=[o.length,s.value,s.selectedIndex,z.length,z[0]===o[2],"
+               "o[1].matches(':disabled'),o[2].matches(':checked')];"
+               "s.selectedIndex=3;r.push(z[0]===o[3]);s.value='x';r.push(s.selectedIndex,z.length);"
+               "document.title=r.join()</script>"),"4,x,2,1,true,true,true,true,2,1");
+    oks("an explicit empty selection survives reads and does not change HTML defaults",
+        titled("<body><form id=f><select name=flavor id=s><option value=a>A<option selected value=b>B</select></form>"
+               "<script>var s=document.getElementById('s'),a=s.options[0],b=s.options[1],z=s.selectedOptions;"
+               "s.value='none';var r=[s.selectedIndex,s.value,z.length,b.selected,b.defaultSelected,"
+               "new FormData(document.getElementById('f')).has('flavor')];"
+               "a.selected=true;r.push(a.selected,b.selected,b.hasAttribute('selected'),a.defaultSelected);"
+               "s.selectedIndex=-1;r.push(s.selectedIndex,s.querySelector(':checked')===null);"
+               "document.title=r.join()</script>"),"-1,,0,false,true,false,true,false,true,false,-1,true");
+    oks("FormData sends multiple selected values in order and skips disabled groups",
+        titled("<form id=f><select multiple name=day id=d><option selected>Sun<option selected disabled>Mon"
+               "<optgroup disabled><option selected>Tue</optgroup><option value=w>Wed</select></form>"
+               "<script>var s=document.getElementById('d'),f=document.getElementById('f');s.options[3].selected=true;"
+               "var r=[s.selectedOptions.length,new FormData(f).getAll('day').join('|')];"
+               "s.value='w';r.push(s.selectedIndex,s.selectedOptions.length,new FormData(f).get('day'));"
+               "document.title=r.join()</script>"),"4,Sun|w,3,1,w");
+    oks("FormData respects form owners and collapses only implicit option values",
+        titled("<body><select name=a form=f><option>  West  \n  Coast  </select>"
+               "<form id=f><select name=a form=g><option>East</select><select name=a>"
+               "<option value='  South  '>South</select></form><form id=g></form>"
+               "<script>var s=document.querySelector('select'),x=s.options[0];"
+               "document.title=[x.text,s.value,x.textContent!==x.text,"
+               "new FormData(document.getElementById('f')).getAll('a').join('|')+'!'].join()</script>"),
+        "West Coast,West Coast,true,West Coast|  South  !");
+    oks("option constructor keeps its current state separate from its default",
+        titled("<script>var a=new Option('N','n',true,false),b=new Option('S','s',false,true);"
+               "document.title=[a.selected,a.defaultSelected,b.selected,b.defaultSelected].join()</script>"),
+        "false,true,true,false");
     oks("DOMRect orders the edges while keeping signed fractional sizes",
         titled("<body><script>var r = new DOMRect(10.5, 4.25, -3.25, -5.5);"
                "document.title = [r.x, r.y, r.width, r.height, r.left, r.right, r.top, r.bottom].join(' ');"

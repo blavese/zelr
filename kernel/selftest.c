@@ -968,6 +968,9 @@ static void test_tcp(void) {
        tcp_ended(h) && tcp_test_next(h) == 17);
     tcp_test_close(h);
 
+    ok("a reply and FIN arriving together acknowledge the sent payload", tcp_test_fast_close(true));
+    ok("a close with a partial acknowledgement still fails the send", tcp_test_fast_close(false));
+
     /* A peer that answers seven seconds late, as badssl.com's servers did
        on 2026-11-20, is waited for; one that never answers is let go at the
        deadline asked for, not held. */

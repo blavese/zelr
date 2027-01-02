@@ -757,7 +757,15 @@ static inline void dom_parse_into(ddoc *d, const char *p, int len, int parent) {
                 dom_put(d, 0);
             }
 
-            /* What this ends before it begins. */
+            /* Opening another optgroup closes both an omitted option
+               end tag and the preceding group, including disabled ones. */
+            if (tag==T_OTHER && name_at>=0 && w_same(d->arena+name_at,"optgroup")) {
+                if (z.depth>0 && dp_tag_top(&z)==T_OPTION) z.depth--;
+                if (z.depth>0 && dp_tag_top(&z)==T_OTHER) {
+                    int off=d->nodes[dp_top(&z)].text;
+                    if (off>=0 && w_same(d->arena+off,"optgroup")) z.depth--;
+                }
+            }
             while (z.depth > 0 && dom_closes(dp_tag_top(&z), tag)) z.depth--;
 
             /* The page's own <html> is the root the document began with, its
@@ -1054,6 +1062,84 @@ static inline int dom_checked(const ddoc *d,int i) {
     if (i<0 || i>=d->count) return 0;
     unsigned state=d->nodes[i].check_state;
     return state ? state==DOM_CHECKED : dom_attr(d,i,"checked")!=0;
+}
+
+/* The same byte stores selectedness for options. Reading a menu
+   must not create attributes or make its first option permanently
+   selected. An explicit empty selection suppresses the default. */
+static inline int dom_option_owner(const ddoc *d,int i) {
+    for (int k=d->nodes[i].parent;k>=0;k=d->nodes[k].parent) {
+        if (d->nodes[k].tag==T_SELECT) return k;
+        if (dom_other_is(d,k,"template")) break;
+    }
+    return -1;
+}
+
+static inline int dom_next_option(const ddoc *d,int el,int after) {
+    for (int i=dom_next(d,after,el);i>=0;i=dom_next(d,i,el))
+        if (d->nodes[i].tag==T_OPTION && dom_option_owner(d,i)==el) return i;
+    return -1;
+}
+
+static inline int dom_option_locked(const ddoc *d,int i) {
+    int group=d->nodes[i].parent;
+    return dom_attr(d,i,"disabled") ||
+           (dom_other_is(d,group,"optgroup") && dom_attr(d,group,"disabled"));
+}
+
+static inline int dom_option_marked(const ddoc *d,int i) {
+    int state=d->nodes[i].check_state;
+    return state ? state==DOM_CHECKED : dom_attr(d,i,"selected")!=0;
+}
+
+static inline int dom_selected_option(const ddoc *d,int el) {
+    int multiple=dom_attr(d,el,"multiple")!=0,first=-1,last=-1;
+    for (int i=el;(i=dom_next_option(d,el,i))>=0;) {
+        if (dom_option_marked(d,i)) {
+            if (multiple) return i;
+            last=i;
+        }
+        if (first<0 && !dom_option_locked(d,i)) first=i;
+    }
+    if (last>=0 || multiple || d->nodes[el].check_state==DOM_UNCHECKED) return last;
+    const char *size=dom_attr(d,el,"size");
+    int rows=0;
+    if (size) {
+        while (*size==' ' || *size=='\t') size++;
+        while (*size>='0' && *size<='9' && rows<2) rows=rows*10+(*size++-'0');
+    }
+    return rows>1 ? -1 : first;
+}
+
+static inline int dom_selected(const ddoc *d,int i) {
+    int el=dom_option_owner(d,i);
+    if (el<0 || dom_attr(d,el,"multiple")) return dom_option_marked(d,i);
+    return dom_selected_option(d,el)==i;
+}
+
+static inline int dom_option_index(const ddoc *d,int el,int option) {
+    if (option<0) return -1;
+    int index=0;
+    for (int i=el;(i=dom_next_option(d,el,i))>=0;index++) if (i==option) return index;
+    return -1;
+}
+
+static inline int dom_option_at(const ddoc *d,int el,int index) {
+    if (index<0) return -1;
+    for (int i=el;(i=dom_next_option(d,el,i))>=0;) if (!index--) return i;
+    return -1;
+}
+
+static inline void dom_select_one(ddoc *d,int el,int option) {
+    d->nodes[el].check_state=option<0 ? DOM_UNCHECKED : DOM_DEFAULT;
+    for (int i=el;(i=dom_next_option(d,el,i))>=0;)
+        d->nodes[i].check_state=i==option ? DOM_CHECKED : DOM_UNCHECKED;
+}
+
+static inline void dom_set_selected(ddoc *d,int i,int on) {
+    int el=dom_option_owner(d,i);
+    if (el>=0 && on && !dom_attr(d,el,"multiple")) dom_select_one(d,el,i);
+    else d->nodes[i].check_state=on ? DOM_CHECKED : DOM_UNCHECKED;
 }
 
 static inline int dom_form_owner(const ddoc *d,int i) {

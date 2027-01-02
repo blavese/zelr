@@ -1236,8 +1236,6 @@ static int jd_list_wants(const jlist *L, int el) {
         case JL_LINKS: return (x->tag == T_A || w_same(dom_tag_name(jd_doc, el), "area"))
                               && dom_attr(jd_doc, el, "href");
         case JL_SCRIPTS: return x->tag == T_SCRIPT;
-        case JL_OPTIONS: return x->tag == T_OPTION;
-        case JL_SELECTED: return x->tag == T_OPTION && dom_attr(jd_doc, el, "selected");
         case JL_ELEMENTS: return jd_is_form_control(el);
         case JL_ROWS: return x->tag == T_TR;
         case JL_CELLS: return x->tag == T_TD || x->tag == T_TH;
@@ -1258,6 +1256,18 @@ static void jd_list_gather(jlist *L) {
     L->version = jd_version;
     if (L->kind == JL_DOCKIDS) { if (jd_top() >= 0) jd_list_add(L, jd_top()); return; }
     int top = L->root;
+    if (L->kind==JL_OPTIONS || L->kind==JL_SELECTED) {
+        if (top<0) return;
+        /* Resolve the single winner once, even in very long lists. */
+        if (L->kind==JL_SELECTED && !dom_attr(jd_doc,top,"multiple")) {
+            int one=dom_selected_option(jd_doc,top);
+            if (one>=0) jd_list_add(L,one);
+        } else {
+            for (int i=top;(i=dom_next_option(jd_doc,top,i))>=0;)
+                if (L->kind==JL_OPTIONS || dom_option_marked(jd_doc,i)) jd_list_add(L,i);
+        }
+        return;
+    }
     if (L->kind == JL_CHILDREN || L->kind == JL_CHILDNODES) {
         if (top < 0) return;
         for (int c = jd_doc->nodes[top].first; c >= 0; c = jd_doc->nodes[c].next)
@@ -3830,20 +3840,25 @@ static void jd_reflect_bools(jctx *J, jobj *on, const char *names) {
  * reading it gets what is on the screen and a script writing it puts
  * something there. Checkboxes and radios keep their current selection
  * separately from the original HTML attribute (dom_checked). */
-static jval jd_option_value(int opt) {
-    const char *v = jd_attr(opt, "value");
-    if (v) return jd_str(v);
-    return jd_text_value(opt);
+static jval jd_option_text(int opt) {
+    jtext text={0};
+    jd_text_content(opt,&text);
+    if (text.b) {
+        text.b[text.n]=0;
+        text.n=dom_collapse(text.b,text.b,text.cap);
+    }
+    return js_from_str(jt_done(&jd_J,&text));
 }
 
-static int jd_selected_option(int sel) {
-    int first = -1;
-    for (int i = jd_walk_first(sel); i >= 0; i = jd_walk_next(i, sel)) {
-        if (jd_doc->nodes[i].kind != DN_ELEMENT || jd_doc->nodes[i].tag != T_OPTION) continue;
-        if (first < 0) first = i;
-        if (jd_attr(i, "selected")) return i;
-    }
-    return jd_attr(sel, "multiple") ? -1 : first;
+static jval nat_option_text(jctx *J,jval t,jval *a,int n) {
+    (void)J; (void)a; (void)n;
+    int el=jd_el_of(t);
+    return el<0 ? js_undef() : jd_option_text(el);
+}
+
+static jval jd_option_value(int opt) {
+    const char *v=jd_attr(opt,"value");
+    return v ? jd_str(v) : jd_option_text(opt);
 }
 
 static jval nat_value(jctx *J, jval t, jval *a, int n) {
@@ -3852,7 +3867,7 @@ static jval nat_value(jctx *J, jval t, jval *a, int n) {
     if (x < 0) return js_undef();
     int tag = jd_doc->nodes[x].tag;
     if (tag == T_SELECT) {
-        int o = jd_selected_option(x);
+        int o = dom_selected_option(jd_doc,x);
         return o >= 0 ? jd_option_value(o) : jd_str("");
     }
     if (tag == T_OPTION) return jd_option_value(x);
@@ -3873,12 +3888,13 @@ static jval nat_set_value(jctx *J, jval t, jval *a, int n) {
     jstr *s = v.t == JS_NULL ? js_str(J, "") : js_to_str(J, v);
     if (!s) return js_undef();
     if (jd_doc->nodes[x].tag == T_SELECT) {
-        for (int i = jd_walk_first(x); i >= 0; i = jd_walk_next(i, x)) {
-            if (jd_doc->nodes[i].kind != DN_ELEMENT || jd_doc->nodes[i].tag != T_OPTION) continue;
-            jval ov = jd_option_value(i);
-            if (ov.t == JS_STR && js_str_eq(ov.str, s)) jd_attr_set(i, "selected", "");
-            else jd_attr_remove(i, "selected");
+        int i=x;
+        while ((i=dom_next_option(jd_doc,x,i))>=0) {
+            jval ov=jd_option_value(i);
+            if (ov.t==JS_STR && js_str_eq(ov.str,s)) break;
         }
+        dom_select_one(jd_doc,x,i);
+        jd_touched();
         return js_undef();
     }
     jd_attr_set(x, "value", s->s);
@@ -3926,23 +3942,16 @@ static jval nat_selected_index(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    int k = 0, want = jd_selected_option(x);
-    for (int i = jd_walk_first(x); i >= 0; i = jd_walk_next(i, x)) {
-        if (jd_doc->nodes[i].kind != DN_ELEMENT || jd_doc->nodes[i].tag != T_OPTION) continue;
-        if (i == want) return js_num(k);
-        k++;
-    }
-    return js_num(-1);
+    return js_num(dom_option_index(jd_doc,x,dom_selected_option(jd_doc,x)));
 }
 
 static jval nat_set_selected_index(jctx *J, jval t, jval *a, int n) {
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    int want = (int)js_to_num(J, js_arg(a, n, 0)), k = 0;
-    for (int i = jd_walk_first(x); i >= 0; i = jd_walk_next(i, x)) {
-        if (jd_doc->nodes[i].kind != DN_ELEMENT || jd_doc->nodes[i].tag != T_OPTION) continue;
-        if (k++ == want) jd_attr_set(i, "selected", "");
-        else jd_attr_remove(i, "selected");
+    int want=js_d_to_i32(js_to_num(J,js_arg(a,n,0)));
+    if (J->sig==JS_OK && jd_doc->nodes[x].tag==T_SELECT) {
+        dom_select_one(jd_doc,x,dom_option_at(jd_doc,x,want));
+        jd_touched();
     }
     return js_undef();
 }
@@ -3996,25 +4005,15 @@ static jval nat_option_selected(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    int p = x;
-    while (p >= 0 && jd_doc->nodes[p].tag != T_SELECT) p = jd_doc->nodes[p].parent;
-    return js_bool(p >= 0 && !jd_attr(p, "multiple") ? jd_selected_option(p) == x : jd_attr(x, "selected") != 0);
+    return js_bool(dom_selected(jd_doc,x));
 }
 
 static jval nat_option_index(jctx *J, jval t, jval *a, int n) {
     (void)J; (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    int p = x;
-    while (p >= 0 && jd_doc->nodes[p].tag != T_SELECT) p = jd_doc->nodes[p].parent;
-    if (p < 0) return js_num(0);
-    int k = 0;
-    for (int i = jd_walk_first(p); i >= 0; i = jd_walk_next(i, p)) {
-        if (jd_doc->nodes[i].kind != DN_ELEMENT || jd_doc->nodes[i].tag != T_OPTION) continue;
-        if (i == x) return js_num(k);
-        k++;
-    }
-    return js_num(0);
+    int p=dom_option_owner(jd_doc,x);
+    return js_num(p<0 ? 0 : dom_option_index(jd_doc,p,x));
 }
 
 static jval nat_option_ctor(jctx *J, jval t, jval *a, int n) {
@@ -4027,7 +4026,8 @@ static jval nat_option_ctor(jctx *J, jval t, jval *a, int n) {
         if (s && s->len) { int tn = jd_new_text(s->s, (int)s->len); if (tn >= 0) dom_append(jd_doc, o, tn); }
     }
     if (n > 1 && a[1].t != JS_UNDEF) { jstr *s = js_to_str(J, a[1]); if (s) dom_attr_set(jd_doc, o, "value", s->s); }
-    if (n > 3 && js_to_bool(a[3])) dom_attr_set(jd_doc, o, "selected", "");
+    if (n > 2 && js_to_bool(a[2])) dom_attr_set(jd_doc, o, "selected", "");
+    dom_set_selected(jd_doc,o,n>3 && js_to_bool(a[3]));
     return jd_el_value(J, o);
 }
 
@@ -7284,8 +7284,10 @@ static jval nat_option_set_selected(jctx *J, jval t, jval *a, int n) {
     (void)J;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    if (js_to_bool(js_arg(a, n, 0))) jd_attr_set(x, "selected", "");
-    else jd_attr_remove(x, "selected");
+    if (jd_doc->nodes[x].tag==T_OPTION) {
+        dom_set_selected(jd_doc,x,js_to_bool(js_arg(a,n,0)));
+        jd_touched();
+    }
     return js_undef();
 }
 
@@ -7739,7 +7741,7 @@ static void jd_setup_html(jctx *J) {
     }
     if ((p = jd_iface("HTMLOptionElement"))) {
         jd_accessor(J, p, "value", nat_value, nat_set_value);
-        jd_accessor(J, p, "text", nat_text_content, nat_set_text_content);
+        jd_accessor(J, p, "text", nat_option_text, nat_set_text_content);
         jd_accessor(J, p, "selected", nat_option_selected, nat_option_set_selected);
         jd_reflect(J, p, "defaultSelected", "selected", JR_BOOL);
         jd_reflect_strs(J, p, "label");

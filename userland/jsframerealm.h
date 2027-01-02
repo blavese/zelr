@@ -523,7 +523,7 @@ static void jf_set_value(jframe *f,int i,const char *v) {
 
 static int jf_control(const ddoc *d,int i) {
     for (;i>0;i=d->nodes[i].parent) {
-        if (d->nodes[i].tag==T_BUTTON || jf_text_input(d,i)) return i;
+        if (d->nodes[i].tag==T_BUTTON || d->nodes[i].tag==T_SELECT || jf_text_input(d,i)) return i;
         if (d->nodes[i].tag==T_INPUT) {
             const char *type=dom_attr(d,i,"type");
             if (type && (w_same_fold(type,"checkbox") || w_same_fold(type,"radio") ||
@@ -629,6 +629,54 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     if (w_same(op,"for") && d->nodes[i].tag==T_LABEL) {
         int id=dom_label_control(d,i);
         return id<0 ? js_null() : js_num(id);
+    }
+    if (d->nodes[i].tag==T_OPTION) {
+        if (w_same(op,"selected")) {
+            if (n>2) { dom_set_selected(d,i,js_to_bool(a[2])); jf_change(f); }
+            return js_bool(dom_selected(d,i));
+        }
+        if (w_same(op,"index")) {
+            int owner=dom_option_owner(d,i);
+            return js_num(owner<0 ? 0 : dom_option_index(d,owner,i));
+        }
+    }
+    if (d->nodes[i].tag==T_SELECT) {
+        if (w_same(op,"options") || w_same(op,"selectedOptions")) {
+            int filtered=w_same(op,"selectedOptions"),many=dom_attr(d,i,"multiple")!=0;
+            int one=filtered && !many ? dom_selected_option(d,i) : -1;
+            int index=n>2 && a[2].t==JS_NUM ? js_d_to_i32(a[2].num) : -1,count=0;
+            for (int k=i;(k=dom_next_option(d,i,k))>=0 && js_tick(J);) {
+                if (filtered && (many ? !dom_option_marked(d,k) : k!=one)) continue;
+                if (index==count++) return js_num(k);
+            }
+            return index<0 ? js_num(count) : js_null();
+        }
+        if (w_same(op,"index")) {
+            if (n>2 && a[2].t==JS_NUM) {
+                dom_select_one(d,i,dom_option_at(d,i,js_d_to_i32(a[2].num)));
+                jf_change(f);
+                return js_undef();
+            }
+            return js_num(dom_option_index(d,i,dom_selected_option(d,i)));
+        }
+        if (w_same(op,"choose") && n>2 && a[2].t==JS_STR) {
+            int option=-1;
+            char *buf=0;
+            for (int k=i;(k=dom_next_option(d,i,k))>=0 && js_tick(J);) {
+                const char *value=dom_attr(d,k,"value");
+                if (!value) {
+                    if (!buf) buf=malloc(65536);
+                    if (!buf) return js_undef();
+                    dom_text_content(d,k,buf,65536);
+                    dom_collapse(buf,buf,65536);
+                    value=buf;
+                }
+                if (w_same(value,key)) { option=k; break; }
+            }
+            free(buf);
+            if (J->sig==JS_OK) { dom_select_one(d,i,option); jf_change(f); }
+            return js_undef();
+        }
     }
     if (w_same(op,"checked") && d->nodes[i].tag==T_INPUT) {
         if (n>=3) {
@@ -808,12 +856,13 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         free(value);
         return js_undef();
     }
-    if (w_same(op,"read")) {
+    if (w_same(op,"read") || w_same(op,"optionText")) {
         if (d->nodes[i].kind!=DN_ELEMENT)
             return js_from_str(js_str(J,dom_get(d,d->nodes[i].text)));
         char *s=(char *)malloc(65536);
         if (!s) return js_null();
         int len=dom_text_content(d,i,s,65536);
+        if (w_same(op,"optionText")) len=dom_collapse(s,s,65536);
         jval v=js_from_str(js_str_n(J,s,len));
         free(s);
         return v;
@@ -966,6 +1015,8 @@ static const char JF_PRELUDE[] =
     " list[Symbol.iterator]=function(){return Array.prototype.values.call(this)};"
     " if(op==='childNodes')list.forEach=function(fn,that){for(var k=0;k<this.length;k++)fn.call(that,item(k),k,this)};"
     " else list.namedItem=function(name){name=String(name);if(!name)return null;"
+    "  if(op==='options'||op==='selectedOptions'){for(var k=0,n=list.length;k<n;k++){var el=item(k);"
+    "   if(el&&(el.id===name||el.getAttribute('name')===name))return el}return null}"
     "  for(var x=wrap(dom('edge',i,'first',1));x;x=x.nextElementSibling)"
     "   if(x.id===name||x.getAttribute('name')===name)return x;return null};"
     " return new Proxy(list,{get:function(t,k){return typeof k==='string'&&String(k>>>0)===k?item(k)||undefined:t[k]}})}"
@@ -1033,6 +1084,34 @@ static const char JF_PRELUDE[] =
     " e.click=function(){click(i,0,0,false)};"
     " if(e.tagName==='LABEL'){Object.defineProperty(e,'htmlFor',attr('for'));"
     "  getter('control',function(){return wrap(dom('for',i))})}"
+    " function boolAttr(k){return {get:function(){return e.hasAttribute(k)},"
+    "  set:function(v){e.toggleAttribute(k,!!v)}}}"
+    " if(e.tagName==='SELECT'||e.tagName==='OPTION'||e.tagName==='OPTGROUP')"
+    "  Object.defineProperty(e,'disabled',boolAttr('disabled'));"
+    " if(e.tagName==='OPTION'){"
+    "  Object.defineProperty(e,'selected',{get:function(){return dom('selected',i)},"
+    "   set:function(v){dom('selected',i,!!v)}});"
+    "  Object.defineProperty(e,'defaultSelected',boolAttr('selected'));"
+    "  Object.defineProperty(e,'value',{get:function(){var v=e.getAttribute('value');"
+    "   return v===null?e.text:v},set:attr('value').set});"
+    "  Object.defineProperty(e,'label',{get:function(){return e.getAttribute('label')||e.text},"
+    "   set:attr('label').set});"
+    "  Object.defineProperty(e,'text',{get:function(){return dom('optionText',i)},set:txt.set});getter('index',function(){return dom('index',i)})}"
+    " if(e.tagName==='SELECT'){"
+    "  var options=liveList(i,'options'),selected=liveList(i,'selectedOptions');"
+    "  getter('options',function(){return options});getter('selectedOptions',function(){return selected});"
+    "  getter('length',function(){return options.length});getter('type',function(){return e.multiple?'select-multiple':'select-one'});"
+    "  Object.defineProperty(e,'name',attr('name'));Object.defineProperty(e,'multiple',boolAttr('multiple'));"
+    "  Object.defineProperty(e,'required',boolAttr('required'));"
+    "  Object.defineProperty(e,'selectedIndex',{get:function(){return dom('index',i)},"
+    "   set:function(v){dom('index',i,Number(v))}});"
+    "  Object.defineProperty(e,'value',{get:function(){var x=selected.item(0);return x?x.value:''},"
+    "   set:function(v){dom('choose',i,String(v))}});"
+    "  e.item=options.item;e.namedItem=options.namedItem;"
+    "  e.add=function(el,before){if(typeof before==='number')before=options.item(before);"
+    "   if(before)before.parentNode.insertBefore(el,before);else e.appendChild(el)};"
+    "  e.remove=function(n){if(!arguments.length)dom('detach',i);else{var o=options.item(n);if(o)o.remove()}};"
+    "  e.focus=function(){focus(i)};e.blur=function(){if(dom('active',0)===i)focus(0)}}"
     " if(e.tagName==='INPUT'||e.tagName==='BUTTON'){"
     "  Object.defineProperty(e,'disabled',{get:function(){return e.hasAttribute('disabled')},"
     "   set:function(v){e.toggleAttribute('disabled',!!v)}});"
@@ -1110,6 +1189,9 @@ static const char JF_PRELUDE[] =
     "d.createTextNode=function(v){return wrap(dom('text',0,String(v)))};"
     "d.getElementById=function(k){return wrap(dom('byId',0,String(k)))};"
     "d.createElement=function(k){return wrap(dom('new',0,String(k).toLowerCase()))};"
+    "g.Option=function Option(text,value,def,on){var o=d.createElement('option');"
+    " if(text!==undefined)o.text=String(text);if(value!==undefined)o.value=String(value);"
+    " o.defaultSelected=!!def;o.selected=!!on;return o};"
     "d.body=d.querySelector('body')||d.documentElement;d.head=d.querySelector('head');"
     "Object.defineProperty(d,'title',{get:function(){var e=d.querySelector('title');return e?e.textContent:''},"
     " set:function(v){var e=d.querySelector('title')||(d.head||d.documentElement).appendChild(d.createElement('title'));e.textContent=v}});"
@@ -1136,7 +1218,8 @@ static const char JF_PRELUDE[] =
     "  var toggled=ctl&&dom('toggle',ctl),ok=false,change=false;"
     "  try{ok=bubble(i,e)}finally{if(toggled)change=dom('commit',ctl,ok)}"
     "  if(change){bubble(ctl,new Event('input',{bubbles:true}));bubble(ctl,new Event('change',{bubbles:true}))}"
-    "  if(ok&&!ctl){var target=dom('label',i);if(target!==null)click(target,x,y,user)}"
+    "  if(ok&&!ctl){var target=dom('label',i);if(target!==null)return click(target,x,y,user)}"
+    "  return ok?ctl:0"
     " }finally{delete clicking[i]}}"
     "function notify(type,index,key,code,kc,shift,ctrl,kind){"
     " if(type==='keydown'||type==='keyup'||type==='beforeinput'||type==='input'||type==='change'){"
@@ -1219,8 +1302,8 @@ static void jf_execute(jframe *f,int node,const char *code,int len) {
     jw_after(f->slot);
     f->cpu+=ticks()-started;
 }
-static void jf_click(jframe *f,int node,int x,int y) {
-    if (!f->tree || node<0 || node>=f->tree->count) return;
+static int jf_click(jframe *f,int node,int x,int y) {
+    if (!f->tree || node<0 || node>=f->tree->count) return 0;
     if (f->slot<0 || !js_callable(f->click)) {
         int el=jf_control(f->tree,node);
         if (!el) {
@@ -1229,20 +1312,22 @@ static void jf_click(jframe *f,int node,int x,int y) {
         }
         jf_focus(f,el);
         if (el>0) jf_toggle(f,el,0);
-        return;
+        return el;
     }
     jctx *W=jw[f->slot].J;
-    if (!W || W->ran_out) return;
+    if (!W || W->ran_out) return 0;
     W->steps=0;
     W->sig=JS_OK;
     jval args[]={js_num(node),js_num(x),js_num(y),js_bool(1)};
-    js_call(W,f->click,js_undef(),args,4);
+    jval result=js_call(W,f->click,js_undef(),args,4);
+    int chosen=W->sig==JS_OK && result.t==JS_NUM ? js_d_to_i32(result.num) : 0;
     /* A script deadline can interrupt a nested activation. */
     while (f->nchoices) {
         dom_cancel_choice(f->tree,f->choices[--f->nchoices]);
         jf_change(f);
     }
     jw_after(f->slot);
+    return chosen>0 && chosen==jf_focused(f) ? chosen : 0;
 }
 
 /* Do not evaluate event dispatch as page source. The script can declare

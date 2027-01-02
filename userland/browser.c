@@ -1117,52 +1117,40 @@ TAB_STATE_END
 
 static int field_checked(int el) { return dom_checked(&doc,el); }
 
-/* Options are in document order, including those inside an optgroup.
-   Use the same selected attribute that the script bindings read. */
-static int next_option(int el, int after) {
-    for (int i = dom_next(&doc, after, el); i >= 0; i = dom_next(&doc, i, el))
-        if (doc.nodes[i].kind == DN_ELEMENT && doc.nodes[i].tag == T_OPTION) return i;
-    return -1;
-}
+/* A menu belongs to one document. Hold its generation rather than a
+   pointer into a child that a timer can replace while the list is open. */
+static int picker = -1, pick_frame = -1;
+static unsigned pick_serial;
+static void pick_open(int el,jframe *frame);
+static void pick_key(u32 key,int width);
 
-static int selected_option(int el) {
-    int first = next_option(el, el);
-    for (int i = first; i >= 0; i = next_option(el, i))
-        if (dom_attr(&doc, i, "selected")) return i;
-    return dom_attr(&doc, el, "multiple") ? -1 : first;
-}
-
-static int option_locked(int el, int i) {
-    for (; i >= 0 && i != el; i = doc.nodes[i].parent)
-        if (dom_attr(&doc, i, "disabled")) return 1;
-    return 0;
-}
-
-static const char *option_text(int i, int submit) {
+static const char *option_text(const ddoc *d,int i,int submit) {
     static char label[1024];
-    if (i < 0) return "";
-    const char *v = dom_attr(&doc, i, submit ? "value" : "label");
+    if (i<0) return "";
+    const char *v=dom_attr(d,i,submit ? "value" : "label");
     if (v && (submit || *v)) return v;
-    dom_text_content(&doc, i, label, sizeof(label));
+    dom_text_content(d,i,label,sizeof(label));
+    dom_collapse(label,label,sizeof(label));
     return label;
 }
 
-static int picker = -1;
+static const char *select_caption(const ddoc *d,int el) {
+    if (!dom_attr(d,el,"multiple")) return option_text(d,dom_selected_option(d,el),0);
+    static char labels[1024];
+    int n=0;
+    for (int i=el;(i=dom_next_option(d,el,i))>=0 && n<(int)sizeof(labels)-3;) {
+        if (!dom_option_marked(d,i)) continue;
+        const char *p=option_text(d,i,0);
+        if (n) { labels[n++]=','; labels[n++]=' '; }
+        while (*p && n<(int)sizeof(labels)-1) labels[n++]=*p++;
+        if (*p && ((u8)*p&192)==128) n=wt_prev(labels,n);
+    }
+    labels[n]=0;
+    return labels;
+}
 
 static const char *field_value(int el, int kind) {
-    if (kind == CTL_SELECT) {
-        if (!dom_attr(&doc, el, "multiple")) return option_text(selected_option(el), 0);
-        static char labels[1024];
-        int n = 0;
-        for (int i = el; (i = next_option(el, i)) >= 0 && n < (int)sizeof(labels)-3;) {
-            if (!dom_attr(&doc, i, "selected")) continue;
-            if (n) { labels[n++] = ','; labels[n++] = ' '; }
-            const char *p = option_text(i, 0);
-            while (*p && n < (int)sizeof(labels)-1) labels[n++] = *p++;
-        }
-        labels[n] = 0;
-        return labels;
-    }
+    if (kind==CTL_SELECT) return select_caption(&doc,el);
     return lay_control_label(&doc, el, kind);
 }
 
@@ -1596,14 +1584,14 @@ static int form_query(int form, int sender, char *out, int cap) {
             w_copy(keep, sizeof(keep), value ? value : "", sizeof(keep));
         } else if (ck == CTL_SELECT) {
             if (dom_attr(&doc, i, "multiple")) {
-                for (int j = i; (j = next_option(i, j)) >= 0;)
-                    if (dom_attr(&doc, j, "selected") && !option_locked(i, j))
-                        form_pair(out, cap, &at, name, option_text(j, 1));
+                for (int j = i; (j = dom_next_option(&doc,i,j)) >= 0;)
+                    if (dom_option_marked(&doc,j) && !dom_option_locked(&doc,j))
+                        form_pair(out, cap, &at, name, option_text(&doc,j,1));
                 continue;
             }
-            int option = selected_option(i);
-            if (option < 0 || option_locked(i, option)) continue;
-            w_copy(keep, sizeof(keep), option_text(option, 1), sizeof(keep));
+            int option = dom_selected_option(&doc,i);
+            if (option < 0 || dom_option_locked(&doc,option)) continue;
+            w_copy(keep, sizeof(keep), option_text(&doc,option,1), sizeof(keep));
         } else if (ck == CTL_CHECK || ck == CTL_RADIO) {
             const char *vv = dom_attr(&doc, i, "value");
             w_copy(keep, sizeof(keep), vv && *vv ? vv : "on", sizeof(keep));
@@ -6647,7 +6635,8 @@ static void frame_control(surface *s,jframe *f,const litem *it,int y) {
     if (ck==CTL_CHECK || ck==CTL_RADIO) return;
     int first=0;
     jf_field *e=focused && jf_text_input(d,i) ? jf_editor(f,i,0) : 0;
-    const char *val=ck==CTL_BUTTON ? lay_control_label(d,i,ck) : jf_value(f,i);
+    const char *val=ck==CTL_BUTTON ? lay_control_label(d,i,ck) :
+                    ck==CTL_SELECT ? select_caption(d,i) : jf_value(f,i);
     field_caption(s,d,it,ck,it->x,y,bg,val,focused,e?e->cursor:0,e?e->anchor:-1,e?&e->first:&first);
 }
 
@@ -6782,7 +6771,9 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
    against a stale raster instead of sending it to a replacement node. */
 static int frame_click(int node,int x,int y) {
     jframe *f=jf_get(node);
-    if (!f || !f->tree) return f && (f->request || f->waiting || f->unavailable);
+    if (!f || (!f->tree && !(f->request || f->waiting || f->unavailable))) return 0;
+    focus_control(-1);
+    if (!f->tree) return 1;
     frame_raster *r=f->paint;
     if (!r || r->revision!=f->revision || r->scroll_y!=f->scroll_y) return 1;
     for (int k=0;k<page.nitems;k++) {
@@ -6816,7 +6807,9 @@ static int frame_click(int node,int x,int y) {
                 }
             }
         }
-        jf_click(f,target,cx,cy);
+        int control=jf_click(f,target,cx,cy);
+        if (control>0 && control==jf_focused(f) && f->tree->nodes[control].tag==T_SELECT)
+            pick_open(control,f);
         break;
     }
     return 1;
@@ -6911,6 +6904,22 @@ static int frame_key(u32 key,int shift) {
     int pg=f->height>56 ? f->height-32 : f->height;
     int active=jf_focused(f),code=KEY_CODE(key);
     if (!KEY_CTRL(key) && code=='\t') return frame_tab(f,shift);
+    if (active && f->tree->nodes[active].tag==T_SELECT && !KEY_CTRL(key)) {
+        jd_keyinfo ki;
+        jd_key_info(key,&ki);
+        ki.shift|=shift;
+        if (!jf_key_event(f,active,"keydown",&ki,0) && active==jf_focused(f)) {
+            if (code==27) jf_leave(f,0);
+            else if (code==' ' || code=='\n' || code==KEY_HOME || code==KEY_END ||
+                     code==KEY_DOWN || code==KEY_UP || code==KEY_LEFT || code==KEY_RIGHT ||
+                     (code>=33 && code<=126)) {
+                pick_open(active,f);
+                if (code!=' ' && code!='\n') pick_key(code,0);
+            }
+        }
+        if (active==jf_focused(f)) jf_key_event(f,active,"keyup",&ki,0);
+        return 1;
+    }
     if (active && jf_text_input(f->tree,active)) {
         frame_edit(f,active,key,shift);
         return 1;
@@ -7746,18 +7755,54 @@ static void edit_focus(int host, int an, int ao, int fn, int fo) {
 static int pick_x, pick_y, pick_w, pick_rows, pick_count, pick_top, pick_at;
 static int pick_options[PICK_ROWS];
 
+static ddoc *pick_document(void) {
+    if (picker<0) return 0;
+    ddoc *d=&doc;
+    if (pick_frame>=0) {
+        jframe *f=jf_get(pick_frame);
+        if (!f || f->serial!=pick_serial || !f->tree || !f->interacting ||
+            jsdom_active()!=pick_frame || jf_focused(f)!=picker) return 0;
+        d=f->tree;
+    } else if (picker!=focus_node) return 0;
+    if (picker>=d->count || d->nodes[picker].tag!=T_SELECT || dom_attr(d,picker,"disabled") ||
+        !dom_contains(d,d->root,picker)) return 0;
+    return d;
+}
+
 static int pick_layout(int vx, int vy, int vw, int vh) {
-    if (picker < 0 || picker != focus_node || lay_control_kind(&doc, picker) != CTL_SELECT ||
-        dom_attr(&doc, picker, "disabled")) return 0;
-    const litem *box = 0;
-    for (int j = 0; j < page.nitems; j++)
-        if (page.items[j].kind == LK_FIELD && page.items[j].node == picker) {
-            box = &page.items[j];
+    const ddoc *d=pick_document();
+    if (!d || vh<UI_ROW+2*UI_GAP) return 0;
+    int embedded=pick_frame>=0;
+    int node=embedded ? pick_frame : picker;
+    const litem *box=0;
+    for (int j=0;j<page.nitems;j++)
+        if (page.items[j].kind==(embedded ? LK_IMAGE : LK_FIELD) && page.items[j].node==node) {
+            box=page.items+j;
             break;
         }
-    if (!box || vh < UI_ROW+2*UI_GAP) return 0;
+    if (!box) return 0;
+    int left=vx+UI_PAD+box->x,top=vy+box->y-scroll,bw=box->w,bh=box->h;
+    if (embedded) {
+        jframe *f=jf_get(pick_frame);
+        if (!f || picker>=f->nboxes) return 0;
+        const jf_box *child=f->boxes+picker;
+        int y=child->y-f->scroll_y;
+        if (!child->kind || child->w<=0 || child->h<=0 || y>=bh || y+child->h<=0 ||
+            child->x>=bw || child->x+child->w<=0) return 0;
+        /* Draw and hit-test in the intersection of both viewports. */
+        int right=left+bw, bottom=top+bh;
+        if (right>vx+vw) right=vx+vw;
+        if (bottom>vy+vh) bottom=vy+vh;
+        if (vx<left) vx=left;
+        if (vy<top) vy=top;
+        vw=right-vx; vh=bottom-vy;
+        left+=child->x; top+=y;
+        bw=child->w; bh=child->h;
+        if (vw<48 || vh<UI_ROW+2*UI_GAP || top+bh<=vy || top>=bottom ||
+            left+bw<=vx || left>=right) return 0;
+    }
     pick_count = 0;
-    for (int i = picker; (i = next_option(picker, i)) >= 0;) pick_count++;
+    for (int i = picker; (i = dom_next_option(d,picker,i)) >= 0;) pick_count++;
     if (!pick_count) return 0;
     pick_rows = (vh-2*UI_GAP)/UI_ROW;
     if (pick_rows > PICK_ROWS) pick_rows = PICK_ROWS;
@@ -7767,30 +7812,30 @@ static int pick_layout(int vx, int vy, int vw, int vh) {
     if (pick_top < 0) pick_top = 0;
     int i = picker;
     for (int j = 0; j < pick_top+pick_rows; j++) {
-        i = next_option(picker, i);
+        i = dom_next_option(d,picker,i);
         if (j >= pick_top) pick_options[j-pick_top] = i;
     }
-    pick_w = box->w < 180 ? 180 : box->w;
+    pick_w = bw < 180 ? 180 : bw;
     if (pick_w > vw) pick_w = vw;
-    pick_x = vx+UI_PAD+box->x;
+    pick_x = left;
     if (pick_x > vx+vw-pick_w) pick_x = vx+vw-pick_w;
     if (pick_x < vx) pick_x = vx;
     int height = pick_rows*UI_ROW+UI_GAP*2;
-    int top = vy+box->y-scroll;
-    pick_y = top+box->h;
+    pick_y = top+bh;
     if (pick_y+height > vy+vh) pick_y = top-height;
     if (pick_y < vy) pick_y = vy;
     if (pick_y+height > vy+vh) pick_y = vy+vh-height;
     return 1;
 }
 
-static void pick_open(int el) {
-    picker = el;
-    int selected = selected_option(el);
-    pick_at = 0;
-    if (selected >= 0)
-        for (int i = el; (i = next_option(el, i)) >= 0 && i != selected;) pick_at++;
-    pick_top = pick_at;
+static void pick_open(int el,jframe *frame) {
+    const ddoc *d=frame ? frame->tree : &doc;
+    picker=el;
+    pick_frame=frame ? frame->el : -1;
+    pick_serial=frame ? frame->serial : 0;
+    pick_at=dom_option_index(d,el,dom_selected_option(d,el));
+    pick_top=pick_at<0 ? 0 : pick_at;
+    pick_rows=1;
 }
 
 static void remove_page_attr(int i, const char *name) {
@@ -7806,36 +7851,40 @@ static void remove_page_attr(int i, const char *name) {
 }
 
 static void pick_commit(int option, int width) {
-    int el = picker;
-    if (el < 0 || option < 0 || option_locked(el, option)) return;
-    int multiple = dom_attr(&doc, el, "multiple") != 0;
+    ddoc *d=pick_document();
+    int el=picker;
+    if (!d || option<0 || option>=d->count || d->nodes[option].tag!=T_OPTION ||
+        dom_option_owner(d,option)!=el || dom_option_locked(d,option)) return;
+    int multiple=dom_attr(d,el,"multiple")!=0;
     if (!multiple) {
-        picker = -1;
-        if (option == selected_option(el)) return;
+        picker=-1;
+        if (option==dom_selected_option(d,el)) return;
     }
-    if (multiple && dom_attr(&doc, option, "selected")) remove_page_attr(option, "selected");
-    else {
-        if (jsdom_live()) jd_attr_set(option, "selected", "");
-        else dom_attr_set(&doc, option, "selected", "");
-        if (!dom_attr(&doc, option, "selected")) return;
-        if (!multiple)
-            for (int i = el; (i = next_option(el, i)) >= 0;)
-                if (i != option && dom_attr(&doc, i, "selected")) remove_page_attr(i, "selected");
+    dom_set_selected(d,option,!multiple || !dom_option_marked(d,option));
+    if (pick_frame>=0) {
+        jframe *f=jf_get(pick_frame);
+        jf_change(f);
+        jf_key_event(f,el,"input",0,0);
+        if (!f->stale && dom_contains(d,d->root,el)) jf_key_event(f,el,"change",0,0);
+        return;
     }
     lay_hits_forget();
+    if (jsdom_live()) jd_touched();
     jsdom_toggled(el);
     relayout(width);
 }
 
 static void pick_key(u32 key, int width) {
-    if (key == '\n' && dom_attr(&doc, picker, "multiple")) {
+    const ddoc *d=pick_document();
+    if (!d) { picker=-1; return; }
+    if (key == '\n' && dom_attr(d, picker, "multiple")) {
         picker = -1;
         return;
     }
     int chosen = -1, at = 0, index = -1;
     int up = key == KEY_UP || key == KEY_LEFT, down = key == KEY_DOWN || key == KEY_RIGHT;
-    for (int i = picker; (i = next_option(picker, i)) >= 0; at++) {
-        if (option_locked(picker, i)) continue;
+    for (int i = picker; (i = dom_next_option(d,picker,i)) >= 0; at++) {
+        if (dom_option_locked(d,i)) continue;
         if (key == '\n' || key == ' ') {
             if (at == pick_at) { pick_commit(i, width); return; }
             continue;
@@ -7843,7 +7892,7 @@ static void pick_key(u32 key, int width) {
         if ((up && at >= pick_at) || (down && at <= pick_at)) continue;
         if (!up && !down && key != KEY_HOME && key != KEY_END) {
             if (key < 33 || key > 126) return;
-            const char *label = option_text(i, 0);
+            const char *label = option_text(d,i,0);
             if (!*label || w_lower(*label) != w_lower((char)key)) continue;
             if (at <= pick_at && chosen >= 0) continue;
         }
@@ -7858,25 +7907,27 @@ static void pick_key(u32 key, int width) {
 }
 
 static void pick_draw(surface *s, const ui_theme *t, ui_input *in) {
+    const ddoc *d=pick_document();
+    if (!d) return;
     int height = pick_rows*UI_ROW+2*UI_GAP;
     ui_round_outline(s, pick_x, pick_y, pick_w, height, 8, t->panel, t->stroke);
     for (int j = 0; j < pick_rows; j++) {
         int y = pick_y+UI_GAP+j*UI_ROW, i = pick_options[j];
-        int locked = option_locked(picker, i);
+        int locked = dom_option_locked(d,i);
         int active = !locked && pick_top+j == pick_at;
         int hover = !locked && ui_hit(in, pick_x, y, pick_w, UI_ROW);
         if (active || hover)
             round_rect(s, pick_x+4, y, pick_w-10, UI_ROW, 5,
                        active ? t->accent : mix(t->panel, t->accent, 55));
-        int multiple = dom_attr(&doc, picker, "multiple") != 0;
+        int multiple = dom_attr(d, picker, "multiple") != 0;
         if (multiple) {
-            int on = dom_attr(&doc, i, "selected") != 0;
+            int on = dom_option_marked(d,i);
             ui_round_outline(s, pick_x+10, y+7, 12, 12, 3,
                              on ? (active ? 0xffffff : t->accent) : t->well, t->stroke);
             if (on) rect(s, pick_x+14, y+11, 4, 4, active ? t->accent : 0xffffff);
         }
         face_draw_clip(s, pick_x+(multiple ? 28 : 10), y+(UI_ROW-face_h(UI_FACE_BODY))/2, pick_x+6,
-                       pick_x+pick_w-10, option_text(i, 0),
+                       pick_x+pick_w-10, option_text(d,i,0),
                        locked ? t->dim : active ? 0xffffff : t->fg, UI_FACE_BODY);
     }
     if (pick_count > pick_rows) {
@@ -10018,9 +10069,10 @@ int main(int argc, char **argv) {
                     int row = in.my-pick_y-UI_GAP;
                     if (in.mx >= pick_x && in.mx < pick_x+pick_w && row >= 0 && row < pick_rows*UI_ROW) {
                         int option = pick_options[row/UI_ROW];
-                        if (!option_locked(picker, option)) {
-                            pick_at = pick_top+row/UI_ROW;
-                            pick_commit(option, view_w-2*UI_PAD);
+                        const ddoc *owner=pick_document();
+                        if (owner && !dom_option_locked(owner,option)) {
+                            pick_at=pick_top+row/UI_ROW;
+                            pick_commit(option,view_w-2*UI_PAD);
                         }
                     } else picker = -1;
                 }
@@ -10130,7 +10182,7 @@ int main(int argc, char **argv) {
             }
             if (picker >= 0) {
                 dirty = 1;
-                if (KEY_CTRL(raw) || k == '\t' || picker != focus_node) picker = -1;
+                if (KEY_CTRL(raw) || k == '\t' || !pick_document()) picker = -1;
                 else {
                     if (k == 27) picker = -1;
                     else pick_key(k, view_w-2*UI_PAD);
@@ -10396,7 +10448,7 @@ int main(int argc, char **argv) {
                     give_focus(-1);
                 } else if (ck == CTL_SELECT) {
                     if (!KEY_CTRL(raw)) {
-                        pick_open(focus_node);
+                        pick_open(focus_node,0);
                         if (!pick_layout(view_x, view_y, view_w, view_h)) picker = -1;
                         else if (k != ' ' && k != '\n') pick_key(k, view_w-2*UI_PAD);
                     }
@@ -11079,7 +11131,6 @@ int main(int argc, char **argv) {
         if (in.released && !reading && node_under>=0 && doc.nodes[node_under].tag==T_IFRAME &&
             frame_click(node_under,dx,dy)) {
             bar.focused=0;
-            focus_control(-1);
             jsdom_focused(node_under);
             page_active=jsdom_active();
             in.released=0;
@@ -11193,7 +11244,7 @@ int main(int argc, char **argv) {
                     if (toggled) jsdom_toggled(node_under);
                 } else if (ck == CTL_SELECT) {
                     give_focus(node_under);
-                    pick_open(node_under);
+                    pick_open(node_under,0);
                 } else if (ck == CTL_BUTTON) {
                     give_focus(node_under);
                     button_default(node_under);

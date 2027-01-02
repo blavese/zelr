@@ -256,6 +256,7 @@ void tcp_pump(void) {
 
 static void ack_arrived(tcpc *c, u32 ack) {
     /* Sequence numbers wrap, so compare as a signed difference. */
+    if ((i32)(ack - c->snd_nxt) > 0) return;
     if ((i32)(ack - c->snd_una) > 0) c->snd_una = ack;
     if (c->rt_pending) {
         u32 covers = c->rt_seq + c->rt_len;
@@ -610,6 +611,20 @@ int tcp_open(ipv4_t ip, u16 port, u32 timeout_ms) {
     return await_open(c, h, timeout_ms);
 }
 
+static bool await_payload(tcpc *c, u32 end) {
+    /* A short reply and FIN may arrive in one net_poll. fin_arrived
+       then reuses the retransmit slot for our FIN before the sender
+       wakes up. Test the acknowledgement of these bytes independently
+       of that slot, including when the sequence number wraps. */
+    u64 deadline = timer_ticks() + (timer_hz() * 8);
+    while ((i32)(c->snd_una - end) < 0 && c->state == T_OPEN && timer_ticks() < deadline) {
+        net_poll();
+        tcp_pump();
+        if ((i32)(c->snd_una - end) < 0 && c->state == T_OPEN) net_wait();
+    }
+    return (i32)(c->snd_una - end) >= 0;
+}
+
 bool tcp_send(int h, const void *data, u16 len) {
     tcpc *c = slot(h);
     if (!c || c->state != T_OPEN) return false;
@@ -621,15 +636,7 @@ bool tcp_send(int h, const void *data, u16 len) {
         return false;
     }
 
-    /* One segment in flight: wait for it before returning, so a caller that
-       sends twice cannot overwrite the copy kept for retransmission. */
-    u64 deadline = timer_ticks() + (timer_hz() * 8);
-    while (c->rt_pending && c->state == T_OPEN && timer_ticks() < deadline) {
-        net_poll();
-        tcp_pump();
-        if (c->rt_pending) net_wait();
-    }
-    return !c->rt_pending;
+    return await_payload(c,seq+len);
 }
 
 /* Hands over what has arrived and takes it out of the buffer.
@@ -772,6 +779,33 @@ void tcp_test_segment(int h, u32 off, const char *data, u16 len, bool fin) {
     t->flags = (u8)(TH_PSH | (fin ? TH_FIN : 0));
     if (len) memcpy(seg + sizeof(tcp_t), data, len);
     tcp_input(c->peer_ip, seg, (u16)(sizeof(tcp_t) + len));
+}
+
+/* The peer can acknowledge a short request and close in the same
+   receive pass. Use a quiet connection and cross the sequence wrap. */
+bool tcp_test_fast_close(bool complete) {
+    int h = tcp_test_open();
+    if (h < 0) return false;
+    tcpc *c = slot(h);
+    u32 end = TEST_BASE + 10;
+    c->snd_una = TEST_BASE;
+    c->snd_nxt = end;
+    bool sent = send_reliable(c, TEST_BASE, TH_PSH | TH_ACK, "0123456789", 10);
+    u8 packet[sizeof(tcp_t) + 2] = {0};
+    tcp_t *t = (tcp_t *)packet;
+    t->sport = np_hs(c->peer_port);
+    t->dport = np_hs(c->local_port);
+    t->seq = np_hl(TEST_BASE);
+    t->ack = np_hl(complete ? end : end - 1);
+    t->offset = 5 << 4;
+    t->flags = TH_ACK | TH_FIN;
+    memcpy(packet + sizeof(tcp_t), "OK", 2);
+    tcp_input(c->peer_ip, packet, sizeof(packet));
+    bool ok = sent && c->state == T_CLOSING && c->rt_pending && (c->rt_flags & TH_FIN)
+           && c->rxlen == 2 && !memcmp(c->rxbuf, "OK", 2)
+           && await_payload(c,end) == complete;
+    tcp_test_close(h);
+    return ok;
 }
 
 u32 tcp_test_next(int h) {
