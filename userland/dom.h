@@ -99,6 +99,7 @@ typedef struct {
        some very large sites still depend on it: a table there does not
        take the centring of a <center> it sits in (layout.h, lay_hints). */
     int   standards;
+    int   target;                /* fragment target plus one, or zero */
 } ddoc;
 
 /* --- the arena ----------------------------------------------------------- */
@@ -869,6 +870,7 @@ static inline void dom_parse(ddoc *d, const char *p, int len) {
     d->count = 0; d->nattrs = 0; d->used = 0; d->npop = 0;
     d->title = -1; d->overflowed = 0;
     d->root = d->body = d->head = -1;
+    d->target = 0;
     d->standards = 0;
     d->root = dom_new(d, DN_ELEMENT, T_HTML);
 
@@ -946,6 +948,31 @@ static inline int dom_by_id(const ddoc *d, const char *id) {
         if (v && w_same(v, id)) return i;
     }
     return -1;
+}
+
+/* A fragment names the first connected element with that id, or the
+   first legacy anchor of that name. '+' is literal outside a query.
+   Return -2 for the top of the document and -1 for a missing target. */
+static inline int dom_fragment(const ddoc *d,const char *hash) {
+    if (!hash || *hash!='#') return -1;
+    hash++;
+    if (!*hash) return -2;
+    char id[URL_TEXT];
+    int n=w_len(hash);
+    if (n>=URL_TEXT) return -1;
+    int used=w_unescape(hash,n,id,sizeof(id),0);
+    if (used!=w_len(id)) return -1;
+    int anchor=-1;
+    for (int i=d->root;i>=0;i=dom_next(d,i,d->root)) {
+        if (d->nodes[i].kind!=DN_ELEMENT) continue;
+        const char *v=dom_attr(d,i,"id");
+        if (v && w_same(v,id)) return i;
+        if (anchor<0 && d->nodes[i].tag==T_A) {
+            v=dom_attr(d,i,"name");
+            if (v && w_same(v,id)) anchor=i;
+        }
+    }
+    return anchor<0 && w_same_fold(id,"top") ? -2 : anchor;
 }
 
 /* Labels often hold only a menu icon. The associated checkbox can
@@ -1357,6 +1384,7 @@ static inline int dom_flat(ddoc *out, const ddoc *d, const int *hosts, const int
     out->head = d->head;
     out->title = d->title;
     out->overflowed = d->overflowed;
+    out->target = d->target;
     out->standards = d->standards;
 
     /* The marks first, while the copy is still the page's shape. */

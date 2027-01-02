@@ -3309,6 +3309,8 @@ static JS_NOINLINE jsignal js_exec_for(jctx *J, int node, jscope *sc, jval this_
         jsignal s = js_exec(J, init, ls, this_val);
         if (s != JS_OK) return s;
     }
+    if (init<0 && step<0 && !scoped && (test<0 || J->nodes[test].kind==N_TRUE) &&
+        jn_scan_loop(J,sc,body,test>=0)) return J->sig;
     if ((!scoped || !ls->escaped) && js_counted_loop(J, ls, test, step, body)) {
         if (scoped && !ls->escaped && ls != sc) js_scope_free(J, ls);
         return J->sig;
@@ -3481,6 +3483,7 @@ static JS_NOINLINE jsignal js_exec_misc(jctx *J, int node, jscope *sc, jval this
             jstr *mine = J->pending_label;
             J->pending_label = 0;
             int a = J->nodes[node].a, b = J->nodes[node].b;
+            if (a>=0 && J->nodes[a].kind==N_TRUE && jn_scan_loop(J,sc,b,1)) return J->sig;
             jsignal out = JS_OK;
             for (;;) {
                 jval t = js_eval(J, a, sc, this_val);

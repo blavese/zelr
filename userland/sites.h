@@ -431,29 +431,6 @@ static inline int site_ident(const char *in, char *out, int cap, const char *als
     return o;
 }
 
-static inline int site_hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-/* %xx undone, and + as a space when it is a query's. */
-static inline int site_unescape(const char *in, int n, char *out, int cap, int plus) {
-    int o = 0;
-    for (int i = 0; i < n && in[i] && o < cap - 1; i++) {
-        if (plus && in[i] == '+') { out[o++] = ' '; continue; }
-        if (in[i] == '%' && i + 2 < n && site_hexval(in[i + 1]) >= 0 && site_hexval(in[i + 2]) >= 0) {
-            out[o++] = (char)(site_hexval(in[i + 1]) * 16 + site_hexval(in[i + 2]));
-            i += 2;
-            continue;
-        }
-        out[o++] = in[i];
-    }
-    out[o] = 0;
-    return o;
-}
-
 /* A query string's value for a name, decoded (%xx and +). */
 static inline int site_param(const char *path, const char *name, char *out, int cap) {
     out[0] = 0;
@@ -470,7 +447,7 @@ static inline int site_param(const char *path, const char *name, char *out, int 
             q += nl + 1;
             int len = 0;
             while (q[len] && q[len] != '&') len++;
-            return site_unescape(q, len, out, cap, 1);
+            return w_unescape(q, len, out, cap, 1);
         }
         while (*q && *q != '&') q++;
         if (*q == '&') q++;
@@ -511,7 +488,7 @@ static inline int site_unentity(const char *in, int n, char *out, int cap) {
                 int hex = t[1] == 'x' || t[1] == 'X', k = hex ? 2 : 1;
                 got = k < tl;
                 for (; k < tl && got; k++) {
-                    int d = hex ? site_hexval(t[k]) : (t[k] >= '0' && t[k] <= '9') ? t[k] - '0' : -1;
+                    int d = hex ? w_hexval(t[k]) : (t[k] >= '0' && t[k] <= '9') ? t[k] - '0' : -1;
                     if (d < 0 || cp > 0x10FFFF) got = 0;
                     else cp = cp * (hex ? 16 : 10) + (u32)d;
                 }
@@ -1984,7 +1961,7 @@ static inline int twitch_query(const url_t *u, char *query, int cap, char *name,
     }
     if (w_starts_fold(path, "/directory/game/") || w_starts_fold(path, "/directory/category/")) {
         const char *raw = path + (w_starts_fold(path, "/directory/game/") ? 16 : 20);
-        site_unescape(raw, w_len(raw), decoded, sizeof(decoded), 0);
+        w_unescape(raw, w_len(raw), decoded, sizeof(decoded), 0);
         twitch_quote(decoded, name, ncap);
         if (!name[0]) return TW_NONE;
         twitch_join(query, cap, "query{game(name:\"", name, minimal

@@ -6303,6 +6303,14 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
 
     int ml = st.ml == CSS_AUTO_OFF ? 0 : st.ml;
     int mr = st.mr == CSS_AUTO_OFF ? 0 : st.mr;
+    /* In a narrow flex row a square mask sized to cover can be cropped
+       down to two dots. Use its symmetric spacing before losing the
+       middle of the icon, keeping the same total footprint. */
+    if (!L->measuring && L->flex_sized==node &&
+        (parent->display==D_FLEX || parent->display==D_INLINE_FLEX) &&
+        st.bg_mask && st.bg_fit==1 && st.width>0 && st.width==st.height &&
+        ml>0 && ml==mr && avail-ml-mr<st.width && L->d->nodes[node].first<0)
+        ml=mr=avail>st.width ? (avail-st.width)/2 : 0;
     int box_w = avail - ml - mr;
 
     /* What a width means.

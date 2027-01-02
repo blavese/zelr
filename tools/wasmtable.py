@@ -38,6 +38,24 @@ if(reads!==2)throw Error('Repeated limit getter');
 link(openPages,unbounded,true);
 link(needPages,unbounded,false);
 link(needSlots,new W.Table({element:'externref',initial:0}),false);
+// Calling a borrowed method on the wrong receiver must not execute
+// user conversion hooks. The wasm32 API also rejects BigInt indices.
+let coerced=0;
+const arg={valueOf(){coerced++;return 0}};
+function refuses(fn){
+    try{fn()}catch(e){if(e instanceof TypeError)return;throw e}
+    throw Error('Expected a TypeError')
+}
+refuses(()=>W.Memory.prototype.grow.call({},arg));
+refuses(()=>W.Table.prototype.get.call({},arg));
+refuses(()=>W.Table.prototype.set.call({},arg,1));
+const small=new W.Table({element:'externref',initial:1});
+refuses(()=>small.grow(1n));
+refuses(()=>small.get({valueOf(){return 0n}}));
+refuses(()=>unbounded.grow(1n));
+small.set(-0.75,'zero');
+if(coerced || small.get(0.9)!=='zero' || small.length!==1 || unbounded.buffer.byteLength)
+    throw Error('Incorrect index conversion');
 const start=performance.now();
 for(let i=0;i<4;i++) {
     const table=new W.Table({element:'externref',initial:1,maximum:16384});
@@ -139,6 +157,7 @@ def main():
             print([line for line in vm.serial().splitlines() if "table.htm" in line][-1:])
             if not ok:
                 raise SystemExit("FAIL WebAssembly table growth " + shot)
+            print("PASS wasm32 index conversion and receiver checks before user callbacks")
             print("PASS memory and table imports distinguish missing and explicit maximum sizes")
             print("PASS WebAssembly large tables, references and size limits")
             print("PASS computed element offsets and out-of-range trap")

@@ -896,6 +896,29 @@ int main(void) {
            "while(p<input.length){let sum=0;for(;;){let c=input.charCodeAt(p++);if(c===44)break;"
            "if(c<48||c>57)throw Error();let digit=c-48;sum*=10;sum+=digit}out[n++]=sum}"
            "return [n,p,out[0],out[1000],out[2999]].join()})()","3000,8000,12,3,48");
+    expect("scanner loops reset lexical bindings and keep compound arithmetic",
+           "(function(){let t='34;17;',p=0,v=0,n=0;while(true){const c=t.charCodeAt(p++);"
+           "let digit=c-48,mark=false;if(c===59){mark=true;n++}if(mark){if(n===2)break;v*=10}"
+           "if(c<59){v*=10;v+=digit}}return [p,n,v].join()})()","6,2,34017");
+    expect("scanner fallback restores speculative increments before a callback",
+           "(function(){let t='aab',p=0,sum=0,out=[];function seen(){out.push(p,sum)}"
+           "for(;;){let c=t.charCodeAt(p++);sum+=c;if(c===98){seen();break}}"
+           "return [p,sum,out].join()})()","3,292,3,292");
+    expect("scanner fallback reads wide strings, end of input and a replaced method once",
+           "(function(){let p=0,old=String.prototype.charCodeAt,s='A\\u00e9',v=0,n=0;"
+           "try{String.prototype.charCodeAt=function(i){n++;return old.call(this,i)};"
+           "while(true){let c=s.charCodeAt(p++);if(c!==c)break;v+=c}}"
+           "finally{String.prototype.charCodeAt=old}return [p,v,n].join()})()","3,298,3");
+    expect("scanner fallback preserves an uninitialized binding and constant assignment errors",
+           "(function(){let out=[],x=8;try{for(;;){let q=x;let x=3;break}}catch(e){out.push(e.name)}"
+           "try{for(;;){const c=4;x++;c--;break}}catch(e){out.push(e.name)}return [out,x].join()})()",
+           "ReferenceError,TypeError,9");
+    expect("scanner fallback honors a labeled break and argument evaluation order",
+           "(function(){let p=0,n=4,src='23';outer:for(;;){for(;;){let a=src.charCodeAt(p++);"
+           "n+=n++;if(a===51)break outer}n=0}return [p,n].join()})()","2,16");
+    expect("scanner fallback cannot reuse the preceding iteration's cells",
+           "(function(){let src='abc',p=0,sum=0,read;for(;;){let a=src.charCodeAt(p++);sum+=a;"
+           "if(p===2){read=()=>a}if(p===3)break}return [read(),sum,p].join()})()","98,294,3");
     expect("a call five thousand deep comes back, as a browser's does",
            "(function(){ function r(n){ return n ? r(n - 1) + 1 : 0; } return r(5000); })()", "5000");
     expect("a call too deep is a RangeError",

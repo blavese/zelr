@@ -3166,13 +3166,13 @@ static int computed_style(int node, cstyle *out) {
         cstyle style;
         const char *arena;
         unsigned dom, css, generation, load_id;
-        int node, width, height, root, hover, focus, scope;
+        int node, width, height, root, hover, focus, scope, target;
     } cache;
     unsigned dv=jsdom_dom_version(), cv=jsdom_css_version();
     if (cache.arena && cache.arena==doc.arena && cache.generation==lay_gen && cache.load_id==page_loads &&
         cache.dom==dv && cache.css==cv && cache.node==node && cache.width==css_view_w &&
         cache.height==css_view_h && cache.root==root_px && cache.hover==match.hover &&
-        cache.focus==match.focus && cache.scope==match.scope) {
+        cache.focus==match.focus && cache.scope==match.scope && cache.target==doc.target) {
         lay_cs(out,&cache.style);
         return 1;
     }
@@ -3186,7 +3186,7 @@ static int computed_style(int node, cstyle *out) {
     cache.arena=doc.arena; cache.load_id=page_loads;
     cache.generation=lay_gen; cache.dom=dv; cache.css=cv; cache.node=node;
     cache.width=css_view_w; cache.height=css_view_h; cache.root=root_px;
-    cache.hover=match.hover; cache.focus=match.focus; cache.scope=match.scope;
+    cache.hover=match.hover; cache.focus=match.focus; cache.scope=match.scope; cache.target=doc.target;
     lay_cs(&cache.style,out);
     return 1;
 }
@@ -3456,7 +3456,7 @@ static void relayout(int width) {
     unsigned hp = 2166136261u;
     unsigned parts[] = { page_loads, jsdom_live() ? jsdom_dom_version() : 0, jsdom_live() ? jsdom_css_version() : 0,
                          styles_made, (unsigned)sheet.nrules, (unsigned)sheet.ndecls, (unsigned)d->count,
-                         (unsigned)(u64)d, (unsigned)width, (unsigned)css_view_h, (unsigned)match.hover, (unsigned)match.focus };
+                         (unsigned)(u64)d, (unsigned)width, (unsigned)css_view_h, (unsigned)match.hover, (unsigned)match.focus, (unsigned)d->target };
     for (unsigned k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) hp = (hp ^ parts[k]) * 16777619u;
     lay_hits_keep = hp == hit_print;
     hit_print = hp;
@@ -4357,6 +4357,10 @@ static void build_document(const char *html, int len, int width, int want_sheets
     jf_picture_take=frame_image_decode;
     jf_ask_poll=frame_poll;
     jsdom_at(at);
+    int frag=0;
+    while (at[frag] && at[frag]!='#') frag++;
+    int target=dom_fragment(&doc,at+frag);
+    doc.target=target>=0 ? target+1 : 0;
     jsdom_referrer(page_referrer);
     jsdom_view(width, css_view_h, 0);
     if (jsdom_open_timed(&doc, &sheet, started, received)) {
@@ -6327,7 +6331,7 @@ typedef struct {
 static void frame_measure(jframe *f,const litem *items,int count,int w,int h) {
     const ddoc *d=f->tree;
     if (d->count<1 || d->count>8192) return;
-    if (f->slot<0) {
+    if (f->slot<0 && !d->target) {
         int i=0;
         while (i<count && items[i].kind!=LK_FIELD) i++;
         if (i==count) return;
@@ -8107,21 +8111,22 @@ static void attach_hash(char *url, const char *href) {
 }
 
 static void scroll_to_hash(const char *hash) {
-    if (*hash != '#') return;
-    hash++;
-    if (!*hash) { scroll = 0; return; }
-    char id[URL_TEXT];
-    site_unescape(hash, w_len(hash), id, sizeof(id), 0);
-    int el = dom_by_id(&doc, id);
-    if (el < 0) {
-        for (int i = 0; i < doc.count; i++) if (doc.nodes[i].tag == T_A) {
-            const char *name = dom_attr(&doc, i, "name");
-            if (name && w_same(id, name)) { el = i; break; }
-        }
-    }
-    int x, y, w, h;
-    if (el >= 0 && box_of(el, &x, &y, &w, &h)) script_scroll(y);
-    else if (w_same_fold(id, "top")) scroll = 0;
+    int el=dom_fragment(&doc,hash);
+    int x,y,w,h;
+    if (el==-2) scroll=0;
+    else if (el>=0 && box_of(el,&x,&y,&w,&h)) script_scroll(y);
+}
+
+/* A fragment can reveal its own destination via :target. Recompute
+   those boxes before scrolling. Plain jumps keep the current layout. */
+static void target_changed(const char *hash) {
+    int el=dom_fragment(&doc,hash), next=el>=0 ? el+1 : 0;
+    if (next==doc.target) return;
+    doc.target=next;
+    for (int i=0;i<sheet.nsels;i++)
+        if (sheet.sels[i].pseudo==PS_TARGET) { relayout(css_view_w); return; }
+    for (int i=0;i<sheet.nnegs;i++)
+        if (sheet.negs[i].pseudo==PS_TARGET) { relayout(css_view_w); return; }
 }
 
 static void history_event_due(jval state) {
@@ -8136,6 +8141,7 @@ static void restore_location(const char *old, const char *next, int traversal) {
     url_t u;
     if (url_parse(next, &u)) { url_copy(&here, &u); base_take(); }
     jsdom_at(next);
+    target_changed(hash_part(next));
     address_moved = 1;
     if (!jsdom_live() || jd_spent()) return;
     if (traversal) {

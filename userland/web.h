@@ -42,6 +42,29 @@ typedef struct {
  * leave a string unterminated, and both of those are easier to see in four
  * lines than to look up. */
 
+static inline int w_hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* %xx undone, and + as a space when it is a query's. */
+static inline int w_unescape(const char *in, int n, char *out, int cap, int plus) {
+    int o = 0;
+    for (int i = 0; i < n && in[i] && o < cap - 1; i++) {
+        if (plus && in[i] == '+') { out[o++] = ' '; continue; }
+        if (in[i] == '%' && i + 2 < n && w_hexval(in[i + 1]) >= 0 && w_hexval(in[i + 2]) >= 0) {
+            out[o++] = (char)(w_hexval(in[i + 1]) * 16 + w_hexval(in[i + 2]));
+            i += 2;
+            continue;
+        }
+        out[o++] = in[i];
+    }
+    out[o] = 0;
+    return o;
+}
+
 static inline int w_len(const char *s) {
     int n = 0;
     while (s[n]) n++;

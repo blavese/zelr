@@ -437,7 +437,7 @@ static inline void jf_scroll_layout(jframe *f,int height,int extent) {
     int first=!f->content_h;
     f->height=height;
     f->content_h=extent>height ? extent : height;
-    if (first && f->scroll_node) jf_reveal(f,f->scroll_node-1,f->scroll_align);
+    if (f->scroll_node) jf_reveal(f,f->scroll_node-1,f->scroll_align);
     else jf_scroll_to(f,first ? f->scroll_pending : f->scroll_y);
     f->scroll_pending=f->scroll_node=0;
 }
@@ -597,6 +597,25 @@ static int jf_toggle(jframe *f,int i,dom_choice *save) {
     return 1;
 }
 
+/* Only a reference within this document can scroll it. Follow the
+   current link after dispatch so cancellation and href edits take effect.
+   A hidden target may need a fresh layout before it has a box. */
+static const char *jf_fragment(jframe *f,int i) {
+    ddoc *d=f->tree;
+    if (!dom_contains(d,d->root,i)) return 0;
+    while (i>=0 && d->nodes[i].tag!=T_A) i=d->nodes[i].parent;
+    if (i<0 || dom_attr(d,i,"download")) return 0;
+    const char *href=dom_attr(d,i,"href"), *where=dom_attr(d,i,"target");
+    if (!href || *href!='#' || (where && *where && !w_same_fold(where,"_self"))) return 0;
+    int el=dom_fragment(d,href);
+    d->target=el>=0 ? el+1 : 0;
+    if (el==-2) jf_scroll_to(f,0);
+    f->scroll_node=d->target;
+    f->scroll_align=0;
+    jf_change(f);
+    return href;
+}
+
 static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     (void)t;
     jframe *f=jf_realm(J);
@@ -610,6 +629,10 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     if (w_same(op,"active")) return js_num(jf_focused(f));
     if (w_same(op,"focus")) { jf_focus(f,i); return js_num(jf_focused(f)); }
     if (w_same(op,"control")) return js_num(jf_control(d,i));
+    if (w_same(op,"fragment")) {
+        const char *hash=jf_fragment(f,i);
+        return hash ? js_from_str(js_str(J,hash)) : js_null();
+    }
     if (w_same(op,"editing")) return js_bool(jf_text_input(d,i));
     if (w_same(op,"finish")) return js_bool(jf_commit_edit(f,i));
     if (w_same(op,"value") && jf_text_input(d,i)) {
@@ -1229,7 +1252,13 @@ static const char JF_PRELUDE[] =
     "  var toggled=ctl&&dom('toggle',ctl),ok=false,change=false;"
     "  try{ok=bubble(i,e)}finally{if(toggled)change=dom('commit',ctl,ok)}"
     "  if(change){bubble(ctl,new Event('input',{bubbles:true}));bubble(ctl,new Event('change',{bubbles:true}))}"
-    "  if(ok&&!ctl){var target=dom('label',i);if(target!==null)return click(target,x,y,user)}"
+    "  if(ok&&!ctl){var hash=dom('fragment',i);if(hash!==null){"
+    "    var old=d.URL,next=old.split('#')[0]+hash;"
+    "    if(old!==next){d.URL=g.location.href=next;g.location.hash=hash==='#'?'':hash;"
+    "      g.setTimeout(function(){var ev=new Event('hashchange');ev.oldURL=old;ev.newURL=next;"
+    "        g.dispatchEvent(ev)},0)}"
+    "    return 0}"
+    "   var target=dom('label',i);if(target!==null)return click(target,x,y,user)}"
     "  return ok?ctl:0"
     " }finally{delete clicking[i]}}"
     "function notify(type,index,key,code,kc,shift,ctrl,kind){"
@@ -1317,6 +1346,7 @@ static int jf_click(jframe *f,int node,int x,int y) {
     if (!f->tree || node<0 || node>=f->tree->count) return 0;
     if (f->slot<0 || !js_callable(f->click)) {
         int el=jf_control(f->tree,node);
+        if (!el && jf_fragment(f,node)) { jf_focus(f,0); return 0; }
         if (!el) {
             int label=dom_label_target(f->tree,node);
             if (label>0) el=jf_control(f->tree,label);

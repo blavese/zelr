@@ -396,7 +396,7 @@ enum { PS_NONE = 0, PS_HOVER, PS_LINK, PS_VISITED, PS_FIRST_CHILD, PS_ROOT,
        PS_LAST_CHILD, PS_ONLY_CHILD, PS_FIRST_OF_TYPE, PS_LAST_OF_TYPE, PS_ONLY_OF_TYPE,
        PS_EMPTY, PS_CHECKED, PS_DISABLED, PS_ENABLED, PS_NEVER,
        PS_SCOPE, PS_FOCUS, PS_FOCUS_WITHIN, PS_OPEN, PS_POPOVER, PS_REQUIRED, PS_OPTIONAL, PS_HAS,
-       PS_NTH_CHILD, PS_NTH_OF_TYPE, PS_NTH_LAST_CHILD };
+       PS_NTH_CHILD, PS_NTH_OF_TYPE, PS_NTH_LAST_CHILD, PS_TARGET };
 
 typedef struct {
     short prop;
@@ -1521,6 +1521,7 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
             else if (css_named(nm, l, "disabled")) ps = PS_DISABLED;
             else if (css_named(nm, l, "enabled")) ps = PS_ENABLED;
             else if (css_named(nm, l, "scope")) ps = PS_SCOPE;
+            else if (css_named(nm, l, "target")) ps = PS_TARGET;
             else if (css_named(nm, l, "focus")) ps = PS_FOCUS;
             else if (css_named(nm, l, "focus-within")) ps = PS_FOCUS_WITHIN;
             else if (css_named(nm, l, "open")) ps = PS_OPEN;
@@ -1529,7 +1530,7 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
             else if (css_named(nm, l, "optional")) ps = PS_OPTIONAL;
             else if (css_named(nm, l, "defined")) ps = PS_NONE;
             /* Everything else is a state nothing is in when a page is first
-               drawn -- pressed, the target of the address, invalid,
+               drawn -- pressed, invalid,
                full screen -- or one this cannot know. They were read
                past as if they were not there, so `:focus` outlines and
                `:checked ~ .menu {display:block}` applied all the time. */
@@ -3547,6 +3548,7 @@ static inline int css_part_matches(const csheet *s, const ddoc *d, int el,
            Falling through from :link used to style every link as visited. */
         case PS_VISITED: return 0;
         case PS_SCOPE: if (el != (m && m->scope ? m->scope - 1 : d->root)) return 0; break;
+        case PS_TARGET: if (d->target!=el+1) return 0; break;
         case PS_FOCUS: if (!m || m->focus != el + 1) return 0; break;
         case PS_FOCUS_WITHIN: {
             int f = m ? m->focus - 1 : -1;
@@ -4102,6 +4104,9 @@ static inline void css_bg_layer(const char *v, cstyle *st, int mask, int root_px
     } else {
         if (!st->bg_mask) st->bg_img = u;
         st->bg_grad = css_grad_in(v);
+        /* A background shorthand supplies the icon color. Its defaults
+           must not overwrite the active mask's size or position. */
+        if (st->bg_mask) return;
     }
     st->bg_rep = (unsigned char)rep;
     css_bg_pos(pos, np, st, root_px);

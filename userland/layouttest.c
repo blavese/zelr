@@ -256,6 +256,15 @@ int main(void) {
         const litem *icon_box=box_of(by_id("icon"));
         okn("a shrinking masked separator keeps ink inside its margins",
             icon_box && icon_box->w==8,icon_box ? icon_box->w : -1);
+        lay("<style>.r{display:flex;width:40px;font-size:16px}.mark{width:20px;height:20px;"
+            "margin:0 4px;mask-image:url(arrow.svg);mask-size:cover;background:red}"
+            ".fixed{width:24px;flex-shrink:0;background:blue}</style>"
+            "<div class=r><span id=before class=fixed></span><span id=icon class=mark></span></div>",700);
+        icon_box=box_of(by_id("icon"));
+        const litem *before_icon=box_of(by_id("before"));
+        okn("a squeezed cover mask uses symmetric space without crossing its neighbor",
+            icon_box && before_icon && icon_box->w==16 && icon_box->x==before_icon->x+24,
+            icon_box ? icon_box->w : -1);
         lay("<style>.bar{display:grid;grid-template-columns:45px auto;width:480px;word-break:break-word}"
             ".badge{display:flex;margin-right:10px;background:red}"
             ".dot{width:5px;height:5px;margin-right:5px;background:blue}"
