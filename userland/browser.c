@@ -1331,7 +1331,7 @@ static void field_click(int el, int x, int shift) {
         while (j < focus_field.len) {
             unsigned cp;
             int step = wt_next(focus_buf+j,focus_field.len-j,&cp);
-            int advance = focus_field.secret ? step*tface_wn("*",1,it->face) : wt_advance(tface_of(it->face),cp);
+            int advance = focus_field.secret ? step*tface_wn("*",1,it->face) : tface_advance(it->face,cp);
             if (used + advance > it->w-10 || offset < used + (advance+1)/2) break;
             used += advance;
             j += step;
@@ -2670,7 +2670,7 @@ static void asks_tidy(void) { asks_hang_up_idle(0); }
 
 typedef struct {
     const char *source, *accept, *destination;
-    int policy;
+    int policy, resource;
 } frame_fetch;
 
 static int ask_begin_as(const char *method, const char *url, const char *body, int blen,
@@ -2718,6 +2718,7 @@ static int ask_begin_as(const char *method, const char *url, const char *body, i
         a->used = 0;
         return rc < -1 ? rc : -2;
     }
+    a->job.stay_on_origin=frame && frame->resource;
     ASK_SEEN(a->method, url, 0);
     return pick;
 }
@@ -2736,11 +2737,13 @@ static int frame_start(jframe *f,const char *url,int kind,int node,int max) {
     if (policy<0) policy=child ? REF_STRICT_CROSS : web_referrer_policy;
     frame_fetch frame={
         child ? f->url : web_referrer_from,
+        kind==JF_IMAGE ? "image/webp,image/png,image/jpeg,image/gif,image/svg+xml" :
         kind==JF_SCRIPT ? "*/*" : kind==JF_STYLE ? "text/css,*/*;q=0.1" : "text/html,*/*;q=0.8",
+        kind==JF_IMAGE ? "Sec-Fetch-Dest: image\r\nSec-Fetch-Mode: no-cors\r\n" :
         kind==JF_SCRIPT ? "Sec-Fetch-Dest: script\r\nSec-Fetch-Mode: no-cors\r\n" :
         kind==JF_STYLE ? "Sec-Fetch-Dest: style\r\nSec-Fetch-Mode: no-cors\r\n" :
                          "Sec-Fetch-Dest: iframe\r\nSec-Fetch-Mode: navigate\r\n",
-        policy
+        policy,kind!=0
     };
     return ask_begin_as("GET",url,0,0,0,0,max,1,&frame);
 }
@@ -3708,22 +3711,12 @@ static void pic_drop(int k) {
         }
 }
 
-/* A picture's bytes made into what is drawn for the element: 1 when they
-   could be. */
-static int pic_take(int i, const u8 *body, int len) {
-    /* Retain the current image until its responsive replacement decodes. */
-    int old = -1;
-    for (int k = 0; k < npics; k++)
-        if (pics[k].node == i) { old = k; break; }
-    if ((npics>=PICS_MAX || npic_sizes>=PICS_MAX) && old<0) return 0;
+/* Decode into a caller-owned image. The node and the SVG size
+   attributes must come from the document that requested it. */
+static int pic_decode(const ddoc *tree,int i,const u8 *body,int len,int keep,shown *s) {
     long long room=free_memory();
-    if (room>=0 && room<6LL*1024*1024 && len>65536) { pics_skipped++; return 0; }
-    shown fresh = {0};
-    shown *s = &fresh;
-    s->key = 0;
-    s->node = i;
-    s->alpha = 0;
-
+    if (room>=0 && room<6LL*1024*1024 && len>65536) return 0;
+    s->node=i;
     /* Which kind it is, from the bytes rather than from what the
        server said it was. A server that labels a PNG as an octet stream
        is common; a PNG that does not start with the PNG signature is
@@ -3764,8 +3757,8 @@ static int pic_take(int i, const u8 *body, int len) {
             /* What the page asked for, so a drawing lands at the size
                the layout is about to leave for it rather than at
                whatever size it happens to describe. */
-            const char *aw = dom_attr(&doc, i, "width");
-            const char *ah = dom_attr(&doc, i, "height");
+            const char *aw = dom_attr(tree, i, "width");
+            const char *ah = dom_attr(tree, i, "height");
             int want_w = aw ? lay_number(aw) : 0;
             int want_h = ah ? lay_number(ah) : 0;
             ok = svg_render_alpha((const char *)body, len, want_w, want_h,
@@ -3776,18 +3769,63 @@ static int pic_take(int i, const u8 *body, int len) {
 
     if (ok && clear && white.rgb) ok = pic_merge(&s->pic, &white, &s->alpha);
     else if (white.rgb) picture_free(&white);
-    if (!ok) { picture_free(&s->pic); pics_skipped++; return 0; }
+    if (!ok) { picture_free(&s->pic); return 0; }
     s->nat_w = s->pic.w;
     s->nat_h = s->pic.h;
     int side = s->pic.w > s->pic.h ? s->pic.w : s->pic.h;
     /* Keep intrinsic dimensions for layout. Under pressure reduce only
        the backing bitmap, leaving space for scripts and the next image. */
     long long available=free_memory();
-    int keep=PIC_KEEP;
-    if (available>=0 && available<48LL*1024*1024) keep=768;
-    if (available>=0 && available<20LL*1024*1024) keep=384;
+    if (keep>768 && available>=0 && available<48LL*1024*1024) keep=768;
+    if (keep>384 && available>=0 && available<20LL*1024*1024) keep=384;
     if (side>keep) pic_shrink(&s->pic,&s->alpha,(side+keep-1)/keep);
 
+    return 1;
+}
+
+static int frame_image_decode(jframe *f,jf_picture *pic,const char *data,int len) {
+    char *raw=0;
+    if (!data) {
+        const char *uri=f->tree->arena+pic->source;
+        int cap=w_len(uri)+1;
+        if (cap>JF_BYTES-f->bytes+1 || cap<2) return 0;
+        raw=malloc(cap);
+        if (!raw) return 0;
+        len=pic_data_uri(uri,raw,cap);
+        data=raw;
+        f->bytes+=len;
+    }
+    shown image={0};
+    int ok=len>0 && pic_decode(f->tree,pic->node,(const u8 *)data,len,384,&image);
+    free(raw);
+    if (!ok) return 0;
+    /* A shrink can fail for lack of space. Never keep a large original
+       in a child when that happens. */
+    if (image.pic.w>384 || image.pic.h>384) {
+        picture_free(&image.pic);
+        free(image.alpha);
+        return 0;
+    }
+    pic->rgb=image.pic.rgb;
+    pic->alpha=image.alpha;
+    pic->w=image.pic.w;
+    pic->h=image.pic.h;
+    pic->natural_w=image.nat_w;
+    pic->natural_h=image.nat_h;
+    return 1;
+}
+
+/* A picture's bytes made into what is drawn for the element: 1 when they
+   could be. */
+static int pic_take(int i, const u8 *body, int len) {
+    /* Retain the current image until its responsive replacement decodes. */
+    int old = -1;
+    for (int k = 0; k < npics; k++)
+        if (pics[k].node == i) { old = k; break; }
+    if ((npics>=PICS_MAX || npic_sizes>=PICS_MAX) && old<0) return 0;
+    shown fresh={0};
+    shown *s=&fresh;
+    if (!pic_decode(&doc,i,body,len,PIC_KEEP,s)) { pics_skipped++; return 0; }
     if (old >= 0) pic_drop(old);
     if (npic_sizes>=PICS_MAX) {
         picture_free(&s->pic);
@@ -4349,6 +4387,7 @@ static void build_document(const char *html, int len, int width, int want_sheets
     lay_frame_available=frame_available;
     jf_player=lay_frame_player;
     jf_fetch_start=frame_start;
+    jf_picture_take=frame_image_decode;
     jf_ask_poll=frame_poll;
     jsdom_at(at);
     jsdom_referrer(page_referrer);
@@ -6174,6 +6213,32 @@ static void glyph_blur(u8 *mask, int w, int h, int r) {
     }
 }
 
+/* Enlarge only visible glyphs. Interpolate coverage between neighbouring
+   sample centres and retain a single scratch tile instead of another font. */
+static int glyph_sample(int i,int src,int dst) {
+    int pos=((2*i+1)*src*128)/dst-128;
+    return pos<0 ? 0 : pos>(src-1)*256 ? (src-1)*256 : pos;
+}
+
+static void glyph_enlarge(const u8 **pixels,const u32 **colours,int w,int h,int dw,int dh) {
+    static u8 mask[160*160];
+    static u32 ink[160*160];
+    int xs[160];
+    for (int i=0;i<dw;i++) xs[i]=glyph_sample(i,w,dw);
+    for (int j=0;j<dh;j++) {
+        int y=glyph_sample(j,h,dh), y0=y>>8, y1=y0+1<h ? y0+1 : y0, v=y&255;
+        const u8 *a=*pixels+y0*w, *b=*pixels+y1*w;
+        for (int i=0;i<dw;i++) {
+            int x=xs[i], x0=x>>8, x1=x0+1<w ? x0+1 : x0, u=x&255;
+            int top=a[x0]*(256-u)+a[x1]*u, bottom=b[x0]*(256-u)+b[x1]*u;
+            mask[j*dw+i]=(top*(256-v)+bottom*v+32768)>>16;
+            if (*colours) ink[j*dw+i]=(*colours)[((y+128)>>8)*w+((x+128)>>8)];
+        }
+    }
+    *pixels=mask;
+    if (*colours) *colours=ink;
+}
+
 static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int which, int spacing,
                       int blur, const litem *gradient_text, int italic, int shadow) {
     const lbg *gradient = gradient_text ? &page.bgs[gradient_text->bgi] : 0;
@@ -6184,7 +6249,8 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
     if (!alpha) return;
     u32 fg = rgba & 0xffffff;
     const face_t *f = tface_of(which);
-    int baseline = y + (f->size * 4) / 5;
+    int height=tface_h(which);
+    int baseline = y + (height * 4) / 5;
     int r = blur > 18 ? 6 : (blur+2)/3;
     int length = w_len(str);
     for (int at = 0; at < length;) {
@@ -6195,9 +6261,19 @@ static void glyph_run(surface *s, int x, int y, const char *str, u32 rgba, int w
         const face_glyph *g = wt_glyph_colour(f,cp,&px,shadow ? 0 : &colours);
         int gx = x+g->left, gy = baseline-g->top;
         int gw = g->w, gh = g->h;
-        x += g->advance+spacing;
+        if (height!=f->size) {
+            gx=x+tface_scale(g->left,height,f->size);
+            gy=baseline-tface_scale(g->top,height,f->size);
+            gw=tface_scale(gw,height,f->size);
+            gh=tface_scale(gh,height,f->size);
+            x+=tface_scale(g->advance,height,f->size)+spacing;
+        } else x+=g->advance+spacing;
         if (!gw || !gh || gx+gw+2*r <= 0 || gx-2*r >= s->w || gy+gh+2*r <= 0 || gy-2*r >= s->h) continue;
-        if (r && gw+4*r <= 96 && gh+4*r <= 96) {
+        if (height!=f->size) {
+            if (gw>160 || gh>160) continue;
+            glyph_enlarge(&px,&colours,g->w,g->h,gw,gh);
+        }
+        if (r && !colours && gw+4*r <= 96 && gh+4*r <= 96) {
             static u8 mask[96*96];
             int stride = gw+4*r;
             memset(mask, 0, stride*(gh+4*r));
@@ -6238,7 +6314,7 @@ static int web_label(surface *s, const char *text, int x, int y, int room, u32 i
     int dots = full > room || len >= (int)sizeof(fit) ? tface_w("...",face) : 0;
     while (end < len) {
         unsigned cp;
-        int step = wt_next(text+end,len-end,&cp), advance = wt_advance(tface_of(face),cp);
+        int step = wt_next(text+end,len-end,&cp), advance = tface_advance(face,cp);
         if (used+advance+dots > room || end+step > (int)sizeof(fit)-1-(dots ? 3 : 0)) break;
         for (int i=0;i<step;i++) { fit[end] = text[end]; end++; }
         used += advance;
@@ -6394,8 +6470,32 @@ static int frame_nested_available(int node) {
     return 1;
 }
 
+static void web_draw_image(surface *s,const litem *it,const picture *p,const u8 *alpha,
+                           int nw,int nh,int x,int sy,int ox,int oy,int vw,int vh,int *blur_budget);
+
+static void frame_image(surface *s,const jframe *f,const litem *it,int y,int *blur,int *vectors) {
+    if (it->w<=0 || it->h<=0) return;
+    if (f->tree->nodes[it->node].tag==T_SVG) {
+        /* Use only this child's tree, never the parent's drawing cache. */
+        if (*vectors<=0 || it->w>768 || it->h>768) return;
+        (*vectors)--;
+        picture p={0};
+        u8 *alpha=0;
+        if (svg_render_tree_alpha(f->tree,it->node,it->w,it->h,&p,0,it->color,&alpha)==SVG_OK && p.rgb)
+            web_draw_image(s,it,&p,alpha,p.w,p.h,it->x,y,0,0,s->w,s->h,blur);
+        picture_free(&p);
+        free(alpha);
+        return;
+    }
+    const jf_picture *img=jf_picture_of(f,it->node);
+    if (!img || !img->rgb) return;
+    picture p={.w=img->w,.h=img->h,.rgb=img->rgb};
+    web_draw_image(s,it,&p,img->alpha,img->natural_w,img->natural_h,it->x,y,0,0,s->w,s->h,blur);
+}
+
 static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
     int w=cache->w,h=cache->h,pos=f->scroll_y;
+    int blur=512*1024,vectors=12;
     cache->scroll_y=pos;
     cache->nhit=0;
     const ddoc *d=f->tree;
@@ -6414,6 +6514,9 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
             const char *src=dom_attr(d,it->node,"src");
             if (dom_attr(d,it->node,"srcdoc") || (src && *src && !w_same_fold(src,"about:blank")))
                 frame_notice(&child,it->x,y,it->w,it->h,-3);
+        } else if (it->kind==LK_IMAGE && it->node>=0 && it->node<d->count) {
+            if (it->has_bg || it->bgi>=0) frame_box(&child,v,it,y);
+            frame_image(&child,f,it,y,&blur,&vectors);
         } else if (it->kind==LK_TEXT && it->at>=0 && (it->text_rgba>>24)) {
             glyph_run(&child,it->x,y,v->text+it->at,it->text_rgba,it->face,it->ls,0,0,it->italic,0);
             if (it->under) rect(&child,it->x,y+it->h-1,it->w,1,it->color);
@@ -6424,7 +6527,9 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
     for (int k=v->nitems-1;k>=0 && cache->nhit<512;k--) {
         const litem *it=v->items+(v->order ? v->order[k] : k);
         int n=it->node,y=it->y-pos;
-        if (n<0 || n>=d->count || (it->kind!=LK_BOX && it->kind!=LK_TEXT && it->kind!=LK_EDGE)) continue;
+        if (n<0 || n>=d->count) continue;
+        if (it->kind!=LK_BOX && it->kind!=LK_TEXT && it->kind!=LK_EDGE &&
+            !(it->kind==LK_IMAGE && (d->nodes[n].tag==T_IMG || d->nodes[n].tag==T_SVG))) continue;
         if (d->nodes[n].kind==DN_TEXT) n=d->nodes[n].parent;
         if (n<0 || it->w<=0 || it->h<=0 || it->x>=w || y>=h) continue;
         int right=it->x+it->w, bottom=y+it->h;
@@ -6488,7 +6593,14 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     /* A node in a child document cannot index the parent's frame list. */
     int (*available)(int)=lay_frame_available;
     lay_frame_available=frame_nested_available;
-    lay_run(p,d,rules,&work->idx,&child_state,work->inline_rules,0,0,w,16);
+    limage sizes[JF_PICTURES];
+    int found=0;
+    for (int i=0;i<f->nimages;i++) {
+        const jf_picture *img=f->images+i;
+        if (img->rgb && jf_picture_current(f,img))
+            sizes[found++]=(limage){img->node,img->natural_w,img->natural_h};
+    }
+    lay_run(p,d,rules,&work->idx,&child_state,work->inline_rules,sizes,found,w,16);
     lay_frame_available=available;
     lay_hits_forget();
     lay_hits_keep=keep;
@@ -6929,7 +7041,7 @@ static int edit_at_x(const litem *it, int dx) {
     while (k < n) {
         unsigned cp;
         int step = wt_next(s+k,n-k,&cp);
-        int w = wt_advance(tface_of(it->face),cp)+it->ls;
+        int w = tface_advance(it->face,cp)+it->ls;
         if (dx < pen + (w+1)/2) break;
         pen += w;
         k += step;
@@ -7025,6 +7137,100 @@ static int edit_keyboard(u32 raw, int shift) {
     return jsdom_edit_key(KEY_CODE(raw),shift,letter,letter == 'v' ? buf : 0);
 }
 
+static void web_draw_image(surface *s,const litem *it,const picture *p,const u8 *alpha,
+                           int nw,int nh,int x,int sy,int ox,int oy,int vw,int vh,int *blur_budget) {
+    /* Nearest neighbour, chosen rather than settled for. A
+       picture on a page is usually drawn at or near its own
+       size, where every filter agrees; where it is not, the
+       difference is a page that draws now against one that
+       draws in a moment.
+
+       Drawn at tw by th inside the box, sized as object-fit
+       says: stretched to it; its shape kept and all of it
+       showing (contain) or all of the box covered (cover); its
+       own size; or the smaller of that and contain. Stretched,
+       every card's thumbnail was a squashed picture. */
+    int tw = it->w, th = it->h;
+    if (it->ofit && nw > 0 && nh > 0) {
+        long long fx = (long long)it->w * 65536 / nw, fy = (long long)it->h * 65536 / nh;
+        long long f = it->ofit == 2 ? (fx > fy ? fx : fy) : (fx < fy ? fx : fy);
+        if (it->ofit == 3 || (it->ofit == 4 && f > 65536)) f = 65536;
+        tw = (int)((nw * f) >> 16);
+        th = (int)((nh * f) >> 16);
+        if (tw < 1) tw = 1;
+        if (th < 1) th = 1;
+    }
+    int bw = 0, bh = 0;
+    if (it->image_blur && p->w > 0 && p->h > 0 && (long long)p->w*p->h <= *blur_budget) {
+        *blur_budget -= p->w*p->h;
+        bw = 1 + (tw-1)/it->image_blur;
+        bh = 1 + (th-1)/it->image_blur;
+        if (bw > WEB_GRID_W) bw = WEB_GRID_W;
+        if (bh > WEB_GRID_H) bh = WEB_GRID_H;
+        if (bw > p->w) bw = p->w;
+        if (bh > p->h) bh = p->h;
+        web_blur_grid(p, alpha, bw, bh);
+    }
+    cposition pos = it->obj_pos;
+    int x0 = pos.xp ? (int)((long long)(it->w-tw)*pos.x/100) : pos.x;
+    int y0 = pos.yp ? (int)((long long)(it->h-th)*pos.y/100) : pos.y;
+    int rad = it->radius;
+    if (rad * 2 > it->w) rad = it->w / 2;
+    if (rad * 2 > it->h) rad = it->h / 2;
+    /* Clip once before resampling. Oversized images often
+       contribute only a sliver to a scrolled viewport. */
+    int left=ox>0?ox:0, top=oy>0?oy:0;
+    int right=ox+vw<s->w?ox+vw:s->w, bottom=oy+vh<s->h?oy+vh:s->h;
+    int x1=left>x?left-x:0, x2=right-x<it->w?right-x:it->w;
+    int y1=top>sy?top-sy:0, y2=bottom-sy<it->h?bottom-sy:it->h;
+    if (x2<=x1 || y2<=y1) return;
+    for (int row = y1; row < y2; row++) {
+        int dy = sy + row;
+        int ty = row - y0;
+        if (ty < 0 || ty >= th) continue;
+        int src_y = (int)((long long)ty * p->h / th);
+        if (bw) {
+            int fy = web_grid_pos(ty, th, bh), iy = fy >> 8;
+            const web_sample *a = web_grid + iy*bw, *b = iy+1 < bh ? a+bw : a;
+            for (int j = 0; j < bw; j++) web_line[j] = web_lerp(a[j], b[j], fy&255);
+        }
+        for (int col = x1; col < x2; col++) {
+            int dx = x + col;
+            int tx = col - x0;
+            if (tx < 0 || tx >= tw) continue;
+            if (rad > 0) {
+                /* Outside a rounded corner is not the picture. */
+                int cx = col < rad ? rad - col : col >= it->w - rad ? col - (it->w - rad - 1) : 0;
+                int cy = row < rad ? rad - row : row >= it->h - rad ? row - (it->h - rad - 1) : 0;
+                if (cx && cy && cx * cx + cy * cy > rad * rad) continue;
+            }
+            int at = src_y * p->w + (int)((long long)tx * p->w / tw);
+            const u8 *q = p->rgb + at * 3;
+            u32 *d = &s->px[(u32)dy * s->w + dx];
+            int al = alpha ? alpha[at] : 255;
+            web_sample sample;
+            if (bw) {
+                int fx = web_grid_pos(tx, tw, bw), ix = fx >> 8;
+                sample = web_lerp(web_line[ix], web_line[ix+1 < bw ? ix+1 : ix], fx&255);
+                q = (const u8 *)&sample;
+                al = sample.a;
+            }
+            if (al == 255) {
+                *d = ((u32)q[0] << 16) | ((u32)q[1] << 8) | q[2];
+            } else if (al) {
+                /* Colour times alpha, and what is behind
+                   through what it does not cover. */
+                int back = 255 - al;
+                int r2 = q[0] + (int)((*d >> 16) & 255) * back / 255;
+                int g2 = q[1] + (int)((*d >> 8) & 255) * back / 255;
+                int b2 = q[2] + (int)(*d & 255) * back / 255;
+                *d = ((u32)(r2 > 255 ? 255 : r2) << 16)
+                   | ((u32)(g2 > 255 ? 255 : g2) << 8) | (u32)(b2 > 255 ? 255 : b2);
+            }
+        }
+    }
+}
+
 static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
     jrange edit = {0};
     int host = reading ? -1 : jd_edit_active();
@@ -7050,7 +7256,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         int sy = oy + y;
         if (x + it->w + margin < draw_x0 || x - margin > draw_x1) continue;
 
-        if (it->kind == LK_BOX) {
+        if (it->kind == LK_BOX || (it->kind == LK_IMAGE && (it->has_bg || it->bgi>=0))) {
             int w = it->w, h = it->h;
             if (w > vw) w = vw;
             if (it->shadow.rgba >> 24) web_shadow(s, it, x, sy, w, oy, oy+vh);
@@ -7070,7 +7276,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             if (it->bb) rect(s, x, sy + h - it->bb, w, it->bb, it->border);
             if (it->bl) rect(s, x, sy, it->bl, h, it->border);
             if (it->br) rect(s, x + w - it->br, sy, it->br, h, it->border);
-            continue;
+            if (it->kind==LK_BOX) continue;
         }
 
         if (it->kind == LK_IMAGE && it->node >= 0 && it->node < doc.count && doc.nodes[it->node].tag == T_IFRAME) {
@@ -7088,93 +7294,9 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             if (!p && it->node >= 0 && it->node < doc.count && doc.nodes[it->node].tag == T_CANVAS)
                 p = canvas_of(it->node, &alpha);
             if (p && p->rgb && it->w > 0 && it->h > 0) {
-                /* Nearest neighbour, chosen rather than settled for. A
-                   picture on a page is usually drawn at or near its own
-                   size, where every filter agrees; where it is not, the
-                   difference is a page that draws now against one that
-                   draws in a moment.
-
-                   Drawn at tw by th inside the box, sized as object-fit
-                   says: stretched to it; its shape kept and all of it
-                   showing (contain) or all of the box covered (cover); its
-                   own size; or the smaller of that and contain. Stretched,
-                   every card's thumbnail was a squashed picture. */
-                int tw = it->w, th = it->h, nw, nh;
-                pic_natural(it->node, p, &nw, &nh);
-                if (it->ofit && nw > 0 && nh > 0) {
-                    long long fx = (long long)it->w * 65536 / nw, fy = (long long)it->h * 65536 / nh;
-                    long long f = it->ofit == 2 ? (fx > fy ? fx : fy) : (fx < fy ? fx : fy);
-                    if (it->ofit == 3 || (it->ofit == 4 && f > 65536)) f = 65536;
-                    tw = (int)((nw * f) >> 16);
-                    th = (int)((nh * f) >> 16);
-                    if (tw < 1) tw = 1;
-                    if (th < 1) th = 1;
-                }
-                int bw = 0, bh = 0;
-                if (it->image_blur && p->w > 0 && p->h > 0 && (long long)p->w*p->h <= blur_budget) {
-                    blur_budget -= p->w*p->h;
-                    bw = 1 + (tw-1)/it->image_blur;
-                    bh = 1 + (th-1)/it->image_blur;
-                    if (bw > WEB_GRID_W) bw = WEB_GRID_W;
-                    if (bh > WEB_GRID_H) bh = WEB_GRID_H;
-                    if (bw > p->w) bw = p->w;
-                    if (bh > p->h) bh = p->h;
-                    web_blur_grid(p, alpha, bw, bh);
-                }
-                cposition pos = it->obj_pos;
-                int x0 = pos.xp ? (int)((long long)(it->w-tw)*pos.x/100) : pos.x;
-                int y0 = pos.yp ? (int)((long long)(it->h-th)*pos.y/100) : pos.y;
-                int rad = it->radius;
-                if (rad * 2 > it->w) rad = it->w / 2;
-                if (rad * 2 > it->h) rad = it->h / 2;
-                for (int row = 0; row < it->h; row++) {
-                    int dy = sy + row;
-                    if (dy < oy || dy >= oy + vh || dy < 0 || dy >= s->h) continue;
-                    int ty = row - y0;
-                    if (ty < 0 || ty >= th) continue;
-                    int src_y = (int)((long long)ty * p->h / th);
-                    if (bw) {
-                        int fy = web_grid_pos(ty, th, bh), iy = fy >> 8;
-                        const web_sample *a = web_grid + iy*bw, *b = iy+1 < bh ? a+bw : a;
-                        for (int j = 0; j < bw; j++) web_line[j] = web_lerp(a[j], b[j], fy&255);
-                    }
-                    for (int col = 0; col < it->w; col++) {
-                        int dx = x + col;
-                        if (dx < ox || dx >= ox + vw) continue;
-                        if (dx < 0 || dx >= s->w) continue;
-                        int tx = col - x0;
-                        if (tx < 0 || tx >= tw) continue;
-                        if (rad > 0) {
-                            /* Outside a rounded corner is not the picture. */
-                            int cx = col < rad ? rad - col : col >= it->w - rad ? col - (it->w - rad - 1) : 0;
-                            int cy = row < rad ? rad - row : row >= it->h - rad ? row - (it->h - rad - 1) : 0;
-                            if (cx && cy && cx * cx + cy * cy > rad * rad) continue;
-                        }
-                        int at = src_y * p->w + (int)((long long)tx * p->w / tw);
-                        const u8 *q = p->rgb + at * 3;
-                        u32 *d = &s->px[(u32)dy * s->w + dx];
-                        int al = alpha ? alpha[at] : 255;
-                        web_sample sample;
-                        if (bw) {
-                            int fx = web_grid_pos(tx, tw, bw), ix = fx >> 8;
-                            sample = web_lerp(web_line[ix], web_line[ix+1 < bw ? ix+1 : ix], fx&255);
-                            q = (const u8 *)&sample;
-                            al = sample.a;
-                        }
-                        if (al == 255) {
-                            *d = ((u32)q[0] << 16) | ((u32)q[1] << 8) | q[2];
-                        } else if (al) {
-                            /* Colour times alpha, and what is behind
-                               through what it does not cover. */
-                            int back = 255 - al;
-                            int r2 = q[0] + (int)((*d >> 16) & 255) * back / 255;
-                            int g2 = q[1] + (int)((*d >> 8) & 255) * back / 255;
-                            int b2 = q[2] + (int)(*d & 255) * back / 255;
-                            *d = ((u32)(r2 > 255 ? 255 : r2) << 16)
-                               | ((u32)(g2 > 255 ? 255 : g2) << 8) | (u32)(b2 > 255 ? 255 : b2);
-                        }
-                    }
-                }
+                int nw,nh;
+                pic_natural(it->node,p,&nw,&nh);
+                web_draw_image(s,it,p,alpha,nw,nh,x,sy,ox,oy,vw,vh,&blur_budget);
             }
             continue;
         }
@@ -7275,7 +7397,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                 while (from < field_first) {
                     unsigned cp;
                     int step = wt_next(shown+from,caret-from,&cp);
-                    before -= wt_advance(tface_of(it->face),cp);
+                    before -= tface_advance(it->face,cp);
                     from += step;
                 }
             }
@@ -7283,7 +7405,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             while (end < n) {
                 unsigned cp;
                 int step = wt_next(shown+end,n-end,&cp);
-                int advance = wt_advance(tface_of(it->face),cp);
+                int advance = tface_advance(it->face,cp);
                 if (used+advance > room) break;
                 used += advance;
                 end += step;

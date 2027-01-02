@@ -861,6 +861,14 @@ int main(void) {
     oks("WebAssembly table.grow uses a declared function and returns minus one at the maximum",
         titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,16,2,4,0,65,42,11,9,0,210,0,65,2,252,15,0,11]));"
                "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;document.title=[f(),f(),t.length,t.get(3)()].join()</script>"),"2,-1,4,42");
+    oks("WebAssembly large table growth retains the previous entries and the exact object",
+        titled("<script>var t=new WebAssembly.Table({element:'externref',initial:1,maximum:16384}),o={},hit=false;"
+               "t.set(0,42);var prev=t.grow(16383,o);try{t.grow(1)}catch(e){hit=e instanceof RangeError}"
+               "document.title=[prev,t.grow(0),hit,t.get(0),t.get(1)===o,t.get(8192)===o,t.get(16383)===o].join()</script>"),"1,16384,true,42,true,true,true");
+    oks("WebAssembly table.copy overlaps cached and explicit references and supports grown slots",
+        titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,4,8,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,34,2,4,0,65,42,11,27,0,65,1,65,0,65,3,252,14,0,0,65,3,65,1,65,3,252,14,0,0,65,3,17,0,0,11]));"
+               "var p=new W.Instance(m).exports,t=p.t,z=t.get(0);t.set(1,p.f);t.grow(2,z);"
+               "document.title=[p.f(),t.get(1)===z,t.get(2)===p.f,t.get(3)===z,t.get(4)===p.f,t.get(5)===null].join()</script>"),"42,true,true,true,true,true");
     oks("WebAssembly table.fill checks the full range before changing cached entries",
         titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,23,2,4,0,65,42,11,16,0,65,0,208,112,65,3,252,17,0,65,0,37,0,209,11]));"
                "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;var caught=false;try{f()}catch(e){caught=e instanceof W.RuntimeError}var v=t.get(0)(); t.grow(1);document.title=[caught,v,f(),t.get(0)===null].join()</script>"),"true,42,1,true");

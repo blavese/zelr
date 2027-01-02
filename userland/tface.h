@@ -34,16 +34,46 @@ static inline int face_pick(int px, int bold, int mono) {
     return best;
 }
 
+/* Store a larger CSS text size above the packed face index. Canvas uses
+   its own transform and keeps the unscaled face_pick result. Layout,
+   caret hit testing and rasterization all round individual advances alike. */
+_Static_assert(TFACE_SIZES<=64,"face index no longer fits six bits");
+static inline int tface_text(int px,int bold,int mono) {
+    int face=face_pick(px,bold,mono);
+    if (px>tface_faces[face].size && px>15 && face_pick(1000,bold,mono)==face)
+        return face | ((px>96 ? 96 : px)<<6);
+    return face;
+}
+
 static inline const face_t *tface_of(int which) {
+    if (which>=64) which&=63;
     if (which < 0 || which >= TFACE_SIZES) which = 0;
     return &tface_faces[which];
 }
 
-static inline int tface_h(int which) { return tface_of(which)->size; }
+static inline int tface_h(int which) { return which>=64 ? which>>6 : tface_of(which)->size; }
+
+static inline int tface_scale(int value,int px,int base) {
+    return (value*px+(value<0 ? -base/2 : base/2))/base;
+}
+
+static inline int tface_advance(int which,unsigned cp) {
+    const face_t *f=tface_of(which);
+    int advance=wt_advance(f,cp);
+    return which>=64 ? tface_scale(advance,which>>6,f->size) : advance;
+}
 
 static inline int tface_wn(const char *s, int n, int which) {
     const face_t *f = tface_of(which);
     int w = 0;
+    if (which>=64) {
+        for (int i=0;i<n;) {
+            unsigned cp;
+            i+=wt_next(s+i,n-i,&cp);
+            w+=tface_advance(which,cp);
+        }
+        return w;
+    }
     for (int i = 0; i < n;) {
         unsigned cp = (u8)s[i];
         if (cp < 128) {

@@ -531,7 +531,8 @@ static inline litem *lay_item(lctx *L) {
     it->kind = LK_TEXT; it->under = it->strike = it->radius = 0;
     it->bt = it->br = it->bb = it->bl = 0;
     it->has_bg = 0;
-    it->ofit = 0;
+    it->ofit = it->image_blur = 0;
+    it->obj_pos = (cposition){0};
     it->shadow = (cshadow){0};
     it->bgt = 0;
     it->bgi = -1;
@@ -827,7 +828,7 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
             unsigned cp;
             i += wt_next(s + i, n - i, &cp);
             if (!wth_mark(cp)) part = 0;
-            part += wt_advance(tface_of(face), cp) + st->lspace;
+            part += tface_advance(face, cp) + st->lspace;
             if (part > w) w = part;
         }
     } else w = lay_word_w(s, n, face, st->lspace);
@@ -858,7 +859,7 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
         for (int k = 0; k < n;) {
             unsigned cp;
             int bytes = wt_next(s+k,n-k,&cp);
-            int step = wt_advance(tface_of(face),cp) + st->lspace;
+            int step = tface_advance(face,cp) + st->lspace;
             if (k > start && used + step > L->line_width && !wth_mark(cp)) {
                 lay_word(L, s+start, k-start, st, y, face, source < 0 ? -1 : source+start);
                 int left = L->cont_left, width = L->cont_width, al = L->align;
@@ -993,7 +994,7 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
         unsigned cp=lay_icon(s);
         if (cp) { symbol[html_utf8(cp,symbol)]=0; s=symbol; source=-1; }
     }
-    int face = face_pick(st->font_px, st->bold, st->mono);
+    int face = tface_text(st->font_px, st->bold, st->mono);
     if (st->white == WS_PRE) {
         int i = 0;
         for (;;) {
@@ -2196,7 +2197,7 @@ static void lay_inline_piece(lctx *L, int at, const cstyle *parent, int pin, int
 
         int sp = 0;
         if (L->pending_space && L->pen > L->line_left)
-            sp = tface_wn(" ", 1, face_pick(parent->font_px, parent->bold, parent->mono));
+            sp = tface_wn(" ", 1, tface_text(parent->font_px, parent->bold, parent->mono));
         /* A line that may not break keeps its boxes on it, as words are
            kept, and a box hiding its overflow cuts what runs past it (a row
            of tags or a breadcrumb). Not in a row that would scroll, which is
@@ -3257,6 +3258,15 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                         it->link = L->cur_link;
                         /* How it fills a box of another shape, and its
                            corners: the browser draws both. */
+                        /* A replaced image has no separate block paint
+                           record. Its own background still shows through
+                           transparency and the gaps left by object-fit. */
+                        if (st.has_bg && !st.masked) {
+                            it->has_bg=1;
+                            it->bg=st.bg_a<255 ? st.bg_raw : st.background;
+                            it->bgt=255-st.bg_a;
+                        }
+                        if (!st.masked && (st.bg_grad || st.bg_img)) it->bgi=(short)lay_bg(L,&st);
                         it->image_blur = st.image_blur; it->ofit = st.obj_fit; it->obj_pos = st.obj_pos;
                         it->radius = (unsigned char)(st.radius > 255 ? 255 : st.radius < 0 ? 0 : st.radius);
                         L->pen += iw;
@@ -3321,7 +3331,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                 }
             } else if (lay_control_kind(d, at) != CTL_NONE) {
                 int ck = lay_control_kind(d, at);
-                int face = face_pick(st.font_px, st.bold, st.mono);
+                int face = tface_text(st.font_px, st.bold, st.mono);
                 int fw = 0, fh = tface_h(face) + 10;
 
                 if (ck == CTL_CHECK || ck == CTL_RADIO) {
@@ -4126,14 +4136,14 @@ static void lay_flex(lctx *L, int node, const cstyle *st, int cx, int cw,
     int gap = st->gap > 0 ? st->gap : 0;
     int rgap = st->row_gap > 0 ? st->row_gap : 0;
 
-    /* --- down the page is nearly what already happens ---------------------
-     *
-     * A column of flex items is a stack of blocks with a gap between them
-     * and a chance to be reversed. The one thing worth doing properly is
-     * the gap, because a page that asked for one and did not get it has
-     * everything touching. */
     if (column) {
+        /* Lay out in visual order first, including wrapping and row gaps.
+           Use actual heights for the remaining space. Absolutely positioned
+           children were placed above and do not share in it. */
+        int first[LAY_FLEX_MAX+1], autos=0;
+        u8 auto_y[LAY_FLEX_MAX];
         for (int i = 0; i < n; i++) {
+            first[i]=L->out->nitems;
             int ki = reverse ? n - 1 - i : i;
             cstyle pbuf;
             const cstyle *ps = lay_item_parent(L, st, par[ki], cw, &pbuf);
@@ -4148,6 +4158,9 @@ static void lay_flex(lctx *L, int node, const cstyle *st, int cx, int cw,
             lay_style(L, kid[ki], ps, &own, cw);
             int al = own.align_self >= 0 ? own.align_self : st->align_items;
             int aml = own.ml == CSS_AUTO_OFF, amr = own.mr == CSS_AUTO_OFF;
+            int above=own.mt==CSS_AUTO_OFF, below=own.mb==CSS_AUTO_OFF;
+            auto_y[i]=above | (below<<1);
+            autos+=above+below;
             if (d->nodes[kid[ki]].kind == DN_ELEMENT
                 && (al == AI_START || al == AI_CENTER || al == AI_END || aml || amr)) {
                 int h = 0, w;
@@ -4174,6 +4187,27 @@ static void lay_flex(lctx *L, int node, const cstyle *st, int cx, int cw,
                 L->flex_sized = -1;
             } else {
                 lay_block(L, kid[ki], ps, cx, cw, y);
+            }
+        }
+        first[n]=L->out->nitems;
+        int room=lay_inner_height(st)-(*y-top);
+        if (room>0 && extra<0 && !L->measuring) {
+            int used=0;
+            for (int i=0;i<n;i++) {
+                int dy=0;
+                /* Auto margins consume space before justification. Compute
+                   cumulative offsets to keep the final edge exact even
+                   when the pixels do not divide evenly. */
+                if (autos) {
+                    used+=auto_y[i]&1;
+                    dy=room*used/autos;
+                    used+=auto_y[i]>>1;
+                } else if (st->justify==JC_CENTER) dy=room/2;
+                else if (st->justify==JC_AROUND) dy=room*(2*i+1)/(2*n);
+                else if (st->justify==JC_EVENLY) dy=room*(i+1)/(n+1);
+                else if (st->justify==JC_BETWEEN && n>1) dy=room*i/(n-1);
+                else if ((st->justify==JC_END)!=reverse) dy=room;
+                if (dy) for (int k=first[i];k<first[i+1];k++) L->out->items[k].y+=dy;
             }
         }
     } else {
@@ -4871,7 +4905,7 @@ static int lay_centres_table(const ddoc *d, int table) {
 #define LAY_GRID_COLS 32
 
 /* Auto columns take their measured width beside flexible tracks. */
-enum { GT_PX = 0, GT_PCT, GT_FR, GT_CAP, GT_EMPTY, GT_AUTO, GT_MIN_FR };
+enum { GT_PX = 0, GT_PCT, GT_FR, GT_CAP, GT_EMPTY, GT_AUTO, GT_MIN_FR, GT_MIN_CONTENT, GT_MAX_CONTENT };
 
 /* A line of a grid by name: grid-template-columns can name the lines
    between its tracks, [content-start] 1fr [content-end], and an item be
@@ -4939,6 +4973,8 @@ static const char *lay_grid_component(const char *p, const cstyle *st, int root_
     if (lay_same_fold(tok, "auto") || lay_same_fold(tok, "min-content")
         || lay_same_fold(tok, "max-content")) {
         *kind = nested && !rows ? GT_FR : GT_AUTO;
+        if (!nested && !rows && !lay_same_fold(tok,"auto"))
+            *kind = lay_same_fold(tok,"min-content") ? GT_MIN_CONTENT : GT_MAX_CONTENT;
         *v = 100;
         return p;
     }
@@ -5042,15 +5078,16 @@ static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items
         if (p == was) p++;
     }
     if (st->gflow_col && items > n) {
-        int ak = GT_FR, av = 100, am = 0;
+        int ak = rows ? GT_FR : GT_AUTO, av = 100, am = 0;
         if (st->grid_auto) lay_grid_track(st->grid_auto, st, L->root_px, cw, 0, &ak, &av, &am);
         while (n < items && n < LAY_GRID_COLS) { kind[n] = ak; val[n] = av; mins[n] = am; n++; }
     }
     /* Auto rows use their measured heights. Treating them as 1fr takes
        space away from the rows that actually requested a fraction. */
-    if (!names || n < 2) {
+    if (!names) {
         for (int j = 0; j < n; j++)
-            if ((!rows && kind[j] == GT_AUTO) || kind[j] == GT_MIN_FR) kind[j] = GT_FR;
+            if ((!rows && (kind[j]==GT_AUTO || kind[j]==GT_MIN_CONTENT ||
+                           kind[j]==GT_MAX_CONTENT)) || kind[j]==GT_MIN_FR) kind[j]=GT_FR;
     }
     return n;
 }
@@ -5674,7 +5711,14 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
     u32 empty = 0;
     int ncols = lay_grid_tracks(L, st, cw, gap, nitems, 0, kind, val, base, names, &nnames, &empty);
     if (ncols == 0) { ncols = 1; kind[0] = GT_PX; val[0] = cw; base[0] = 0; }
-    if (ncols > 1) {
+    if (ncols==1 && kind[0]==GT_MIN_FR) kind[0]=GT_FR;
+    /* A floated badge or a tightly packed group of controls gets its
+       width from its contents. Spreading its columns across the trial
+       width before measuring it reserves half a line for a small icon. */
+    int packed=st->justify==JC_CENTER || st->justify==JC_END ||
+               (L->measuring && st->width<0);
+    if (ncols>1 || kind[0]==GT_MIN_CONTENT || kind[0]==GT_MAX_CONTENT ||
+        (packed && kind[0]==GT_AUTO)) {
         int preferred[LAY_GRID_COLS];
         for (int c = 0; c < ncols; c++) preferred[c] = 0;
         int col = 0, most = 0;
@@ -5701,15 +5745,17 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
             }
             if (span == 1) {
                 int m = lay_grid_least(L, k, ps, &own, cw);
-                if ((kind[col] == GT_FR || kind[col] == GT_AUTO) && m > base[col]) base[col] = m;
+                int track=kind[col];
+                if ((track==GT_FR || track==GT_AUTO || track==GT_MIN_CONTENT ||
+                     track==GT_MAX_CONTENT) && m>base[col]) base[col]=m;
                 /* A clipped item's automatic minimum is zero. Its preferred
                    width still counts in an auto track alongside 1fr. Give
                    it available room up to its content width before sharing
                    the rest; keep the minimum so narrow grids can shrink. */
-                if (kind[col] == GT_AUTO && own.clip) {
+                if (track==GT_MAX_CONTENT || (track==GT_AUTO && (own.clip || packed))) {
                     int h, saved = L->flex_sized;
                     if (own.width_pct) L->flex_sized = k;
-                    int fit = lay_measure(L, k, ps, cw, &h);
+                    int fit = lay_measure(L,k,ps,track==GT_MAX_CONTENT ? 16384 : cw,&h);
                     L->flex_sized = saved;
                     if (fit > preferred[col]) preferred[col] = fit;
                 }
@@ -5721,10 +5767,13 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
         for (int c = 0; c < ncols; c++) {
             if (kind[c] == GT_MIN_FR) kind[c] = GT_FR;
             if (empty & (1u << c)) kind[c] = GT_EMPTY;
-            else if (kind[c] == GT_FR) fractional = 1;
+            else if (kind[c]==GT_MIN_CONTENT || kind[c]==GT_MAX_CONTENT) {
+                val[c]=kind[c]==GT_MAX_CONTENT && preferred[c]>base[c] ? preferred[c] : base[c];
+                kind[c]=GT_PX;
+            } else if (kind[c] == GT_FR) fractional = 1;
         }
         for (int c = 0; c < ncols; c++) if (kind[c] == GT_AUTO) {
-            if (!fractional) kind[c] = GT_FR;
+            if (!fractional && !packed) kind[c] = GT_FR;
             else if (preferred[c] > base[c]) { kind[c] = GT_CAP; val[c] = preferred[c]; }
             else { kind[c] = GT_PX; val[c] = base[c]; }
         }
@@ -5749,12 +5798,21 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
             }
         }
     } else {
+        if (kind[0]==GT_AUTO) kind[0]=GT_FR;
         lay_grid_share(cw, gap, ncols, kind, val, base, width);
     }
     int colx[LAY_GRID_COLS + 1];
     colx[0] = cx;
     for (int c = 0; c < ncols; c++)
         colx[c + 1] = colx[c] + (kind[c] == GT_EMPTY ? 0 : width[c] + gap);
+
+    if (!L->measuring && (st->justify==JC_CENTER || st->justify==JC_END)) {
+        int spare=cw-(colx[ncols]-cx-gap);
+        if (spare>0) {
+            int shift=st->justify==JC_CENTER ? spare/2 : spare;
+            for (int c=0;c<=ncols;c++) colx[c]+=shift;
+        }
+    }
 
     /* An item that names its row needs the grid placed properly; without
        one, row by row in order is the same answer at half the work. */

@@ -5,6 +5,15 @@
 #define JF_MAX 4
 #define JF_SCRIPTS 24
 #define JF_BYTES (512*1024)
+#define JF_PICTURES 8
+
+/* Positions in the child's arena identify the source used for a request.
+   A detached or replaced image must never receive an old response. */
+typedef struct {
+    int node, source, complete;
+    int natural_w, natural_h, w, h;
+    u8 *rgb, *alpha;
+} jf_picture;
 
 /* Local border box from the last completed child layout. No pointers
    into the renderer or the parent document enter the child JS heap. */
@@ -23,6 +32,8 @@ typedef struct {
     int phase, active_script, requested_script;
     int deferred[JF_SCRIPTS], ndeferred, next_deferred;
     char *sheets[4];
+    jf_picture images[JF_PICTURES];
+    int nimages, image_cursor, image_due, dom_ready;
     jobj *proxy;
     jval click, notify;
     char url[URL_TEXT], origin[URL_TEXT], parent[URL_TEXT];
@@ -38,6 +49,19 @@ typedef struct {
 static jframe jf_list[JF_MAX];
 static unsigned jf_seq;
 static int jf_repaint;
+static int (*jf_picture_take)(jframe *f,jf_picture *pic,const char *data,int len);
+
+static int jf_picture_current(const jframe *f,const jf_picture *pic) {
+    const ddoc *d=f->tree;
+    return d && pic->source>=0 && pic->node>=0 && pic->node<d->count &&
+           dom_attr(d,pic->node,"src")==d->arena+pic->source;
+}
+
+static const jf_picture *jf_picture_of(const jframe *f,int node) {
+    for (int k=0;k<f->nimages;k++)
+        if (f->images[k].node==node && jf_picture_current(f,&f->images[k])) return &f->images[k];
+    return 0;
+}
 static char jf_policy[4096];
 static int jf_restrict;
 
@@ -174,6 +198,10 @@ static void jf_drop(jframe *f) {
     if (f->mapped) unmap(f->tree,sizeof(ddoc));
     else free(f->tree);
     for (int i=0;i<f->nsheets;i++) free(f->sheets[i]);
+    for (int i=0;i<f->nimages;i++) {
+        free(f->images[i].rgb);
+        free(f->images[i].alpha);
+    }
     free(f->paint);
     free(f->scene);
     free(f->boxes);
@@ -258,6 +286,26 @@ static jval nat_frame_post(jctx *J, jval t, jval *a, int n) {
     return js_undef();
 }
 
+static void jf_picture_due(jval arg);
+static void jf_picture_changed(jframe *f) {
+    if (!f->dom_ready || !jf_picture_take || f->inline_only || f->nimages>=JF_PICTURES) return;
+    /* Coalesce edits. The in-flight response or the initial parser loop
+       will resume the scan if either is still running. */
+    f->image_cursor=0;
+    if (f->phase==2 && !f->request && !f->image_due)
+        f->image_due=jd_later_native(jf_picture_due,js_num(f->serial),1);
+}
+
+static void jf_picture_forget(jframe *f,int node) {
+    for (int i=0;i<f->nimages;i++) {
+        jf_picture *img=&f->images[i];
+        if (img->node!=node) continue;
+        img->source=-1;
+        free(img->rgb); img->rgb=0;
+        free(img->alpha); img->alpha=0;
+    }
+}
+
 /* Parse into a detached node first. Roll back the new nodes and strings
    on overflow, leaving both the old content and cached node handles intact.
    New scripts lie past parser_end and are never queued by jf_run. */
@@ -305,6 +353,7 @@ static jval jf_markup_edit(jctx *J, jframe *f, int el, const char *where, jstr *
     while (temp>=0 && d->nodes[temp].first>=0)
         dom_insert_before(d,parent,d->nodes[temp].first,before);
     if (outer) dom_unlink(d,el);
+    jf_picture_changed(f);
     f->revision++;
     jd_dirty=1;
     return js_undef();
@@ -413,6 +462,14 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     const char *op=a[0].str->s;
     const char *key=n>=3 && a[2].t==JS_STR ? a[2].str->s : "";
     if (w_same(op,"phase")) return js_num(f->phase);
+    if (w_same(op,"image") && d->nodes[i].tag==T_IMG) {
+        const jf_picture *pic=jf_picture_of(f,i);
+        if (w_same(key,"complete")) {
+            const char *src=dom_attr(d,i,"src");
+            return js_bool(!src || !*src || (pic && pic->complete));
+        }
+        return js_num(pic ? (w_same(key,"width") ? pic->natural_w : pic->natural_h) : 0);
+    }
     if (w_same(op,"scrollY")) return js_num(f->scroll_y);
     if (w_same(op,"extent")) return js_num(f->content_h);
     if (w_same(op,"scroll") && n>=3 && a[2].t==JS_NUM) {
@@ -594,7 +651,9 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
             if (d->nodes[before].parent!=i) return js_null();
         }
         dom_insert_before(d,i,child,before);
+        if (d->nodes[child].kind==DN_ELEMENT) jf_picture_changed(f);
     } else if (w_same(op,"unset") && *key) {
+        if (w_same_fold(key,"src") && d->nodes[i].tag==T_IMG) jf_picture_forget(f,i);
         dnode *node=&d->nodes[i];
         int k=0;
         for (;k<node->attr_n;k++)
@@ -619,7 +678,14 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
             }
         }
     } else if (w_same(op,"set") && *key && n>=4 && a[3].t==JS_STR && a[3].str->len<65536) {
-        dom_attr_set(d,i,key,a[3].str->s);
+        /* dom_attr_set may reuse the previous arena bytes. */
+        const char *old=dom_attr(d,i,key);
+        int replaced=d->nodes[i].tag==T_IMG && w_same(key,"src") &&
+                     (!old || !w_same(old,a[3].str->s));
+        if (dom_attr_set(d,i,key,a[3].str->s) && replaced) {
+            jf_picture_forget(f,i);
+            jf_picture_changed(f);
+        }
     } else return js_null();
     f->revision++;
     jd_dirty=1;
@@ -790,9 +856,14 @@ static const char JF_PRELUDE[] =
     "  dom('markup',i,p,String(value))};"
     " function attr(k){return {get:function(){return e.getAttribute(k)||''},set:function(v){e.setAttribute(k,v)}}}"
     " Object.defineProperty(e,'id',attr('id'));Object.defineProperty(e,'className',attr('class'));"
-    " if(e.tagName==='SCRIPT'){"
+    " if(e.tagName==='SCRIPT'||e.tagName==='IMG'){"
     "  Object.defineProperty(e,'src',{get:function(){var v=e.getAttribute('src');if(v===null)return '';"
     "   try{return new URL(v,d.URL).href}catch(x){return v}},set:function(v){e.setAttribute('src',v)}});"
+    "  if(e.tagName==='IMG'){Object.defineProperty(e,'alt',attr('alt'));"
+    "   getter('naturalWidth',function(){return dom('image',i,'width')});"
+    "   getter('naturalHeight',function(){return dom('image',i,'height')});"
+    "   getter('complete',function(){return dom('image',i,'complete')})}}"
+    " if(e.tagName==='SCRIPT'){"
     "  function flag(k){Object.defineProperty(e,k,{get:function(){return e.hasAttribute(k)},"
     "   set:function(v){e.toggleAttribute(k,!!v)}})}flag('async');flag('defer')}"
     " e.hasAttribute=function(k){return e.getAttribute(k)!==null};"
@@ -846,9 +917,9 @@ static int jf_resource_origin(jframe *f,const char *url) {
     free(u);
     return ok;
 }
-enum { JF_SCRIPT=1, JF_STYLE=2 };
+enum { JF_SCRIPT=1, JF_STYLE=2, JF_IMAGE=3 };
 static int jf_resource_begin(jframe *f,const char *src,int kind,int node) {
-    if (f->inline_only || (kind==JF_SCRIPT ? f->files>=6 : f->nsheets>=4) ||
+    if (f->inline_only || (kind==JF_SCRIPT && f->files>=6) || (kind==JF_STYLE && f->nsheets>=4) ||
         f->bytes>=JF_BYTES || !jd_ask_start || !jd_ask_poll || !jd_ask_end) return 0;
     jurl *base_url=(jurl *)malloc(sizeof(jurl)), *url=(jurl *)malloc(sizeof(jurl));
     const char *base=jf_network_ok(f->url)?f->url:jd_base();
@@ -864,7 +935,7 @@ static int jf_resource_begin(jframe *f,const char *src,int kind,int node) {
     if (kind==JF_SCRIPT) {
         f->files++;
         f->requested_script=node;
-    } else f->sheet_at[f->nsheets++]=node;
+    } else if (kind==JF_STYLE) f->sheet_at[f->nsheets++]=node;
     f->request=id+1;
     f->external=kind;
     return 1;
@@ -948,6 +1019,53 @@ static int jf_inert(ddoc *d,int node) {
     return !dom_contains(d,d->root,node);
 }
 
+static void jf_picture_finish(jframe *f,jf_picture *pic,int loaded) {
+    pic->complete=1;
+    if (!jf_picture_current(f,pic)) return;
+    if (jf_inert(f->tree,pic->node)) { jf_picture_forget(f,pic->node);return; }
+    if (loaded) {
+        f->revision++;
+        jd_dirty=1;
+    }
+    jf_notify(f,loaded ? "load" : "error",pic->node);
+}
+
+/* Images should not block parser scripts or DOMContentLoaded. Serialize
+   them before window load, sharing the frame byte and connection limits.
+   Do not grant a network origin to opaque sandboxed documents. */
+static int jf_pictures(jframe *f) {
+    ddoc *d=f->tree;
+    if (!jf_picture_take || f->inline_only) return 0;
+    while (f->image_cursor<d->count && f->nimages<JF_PICTURES) {
+        int i=f->image_cursor++;
+        if (d->nodes[i].tag!=T_IMG || jf_picture_of(f,i) || jf_inert(d,i)) continue;
+        const char *src=dom_attr(d,i,"src");
+        if (!src || !*src) continue;
+        jf_picture *pic=&f->images[f->nimages++];
+        pic->node=i;
+        pic->source=src-d->arena;
+        int ok=0;
+        if (!dom_attr(d,i,"integrity") && f->bytes<JF_BYTES) {
+            if (w_starts_fold(src,"data:image/")) ok=jf_picture_take(f,pic,0,0);
+            else if (!f->opaque && !dom_attr(d,i,"crossorigin") &&
+                     jf_resource_begin(f,src,JF_IMAGE,i)) return 1;
+        }
+        jf_picture_finish(f,pic,ok);
+    }
+    return 0;
+}
+
+static void jf_picture_due(jval arg) {
+    for (int i=0;i<JF_MAX;i++) {
+        jframe *f=jf_list+i;
+        if (!f->image_due || f->serial!=(unsigned)arg.num || f->stale) continue;
+        f->image_due=0;
+        if (!jd_connected_deep(f->el)) {jf_drop(f);return;}
+        if (!f->request) jf_pictures(f);
+        return;
+    }
+}
+
 static void jf_run(jframe *f) {
     if (f->phase==2) return;
     ddoc *d=f->tree;
@@ -995,7 +1113,11 @@ static void jf_run(jframe *f) {
         if (!src || !*src || jf_inert(d,i) || dom_attr(d,i,"integrity")) continue;
         if (jf_resource_begin(f,src,JF_SCRIPT,i)) return;
     }
-    jf_notify(f,"DOMContentLoaded",-1);
+    if (!f->dom_ready) {
+        f->dom_ready=1;
+        jf_notify(f,"DOMContentLoaded",-1);
+    }
+    if (jf_pictures(f)) return;
     f->phase=2;
     jf_notify(f,"readystatechange",-1);
     jf_notify(f,"load",-1);
@@ -1144,7 +1266,13 @@ static void jf_poll(jval arg) {
         if (done>0 && !f->external) jf_accept(f,&r);
         else if (done>0 && r.status==200 && r.body && r.len>0 && r.len<=JF_BYTES-f->bytes &&
                  r.type && jf_resource_origin(f,r.url)) {
-            if (f->external==JF_STYLE) {
+            if (f->external==JF_IMAGE) {
+                jf_picture *pic=&f->images[f->nimages-1];
+                f->bytes+=r.len;
+                if (w_starts_fold(r.type,"image/") && jf_picture_current(f,pic) &&
+                    !jf_inert(f->tree,pic->node))
+                    loaded=jf_picture_take(f,pic,r.body,r.len);
+            } else if (f->external==JF_STYLE) {
                 if (w_starts_fold(r.type,"text/css") && (!r.type[8] || r.type[8]==';' || r.type[8]==' ')) {
                     char *text=malloc(r.len+1);
                     if (text) {
@@ -1178,7 +1306,13 @@ static void jf_poll(jval arg) {
         jd_ask_end(f->request-1);
         f->request=0;
         if (f->external==JF_SCRIPT) jf_notify(f,loaded?"load":"error",f->requested_script);
+        if (f->external==JF_IMAGE) jf_picture_finish(f,&f->images[f->nimages-1],loaded);
         f->external=0;
+        if (f->phase==2) {
+            /* A later image change must not fire another document load. */
+            jf_pictures(f);
+            return;
+        }
         if (f->parser_end) jf_run(f);
         if (!f->request) jd_frame_ready(f->el);
         return;

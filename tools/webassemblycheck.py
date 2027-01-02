@@ -59,15 +59,23 @@ def main():
             time.sleep(5)
 
             vm.type("browser /home/module.htm\n")
-            w, _, px, shot, ok = mon.wait_screen("webassembly",
-                lambda w, h, px: count_in(px, w, PAGE, SUCCESS) > 8000, timeout=20)
-            if not ok:
+            # A screen grab may catch the first paint partway down the
+            # window. Wait for the module and the last row of icons before
+            # counting individual colors on the same frame.
+            colors = [("smile", (255, 223, 73)), ("heart", (250, 48, 74)),
+                      ("blue heart", (39, 135, 255)), ("check", (25, 180, 92)),
+                      ("frog", (116, 217, 79)), ("doughnut", (255, 117, 168)),
+                      ("flower", (255, 158, 201)), ("cat", (246, 160, 61))]
+
+            def painted(w, h, px):
+                return (count_in(px, w, PAGE, SUCCESS) > 8000 and
+                        count_in(px, w, PAGE, (255, 117, 168)) >= 25)
+
+            w, _, px, shot, ok = mon.wait_screen("webassembly", painted, timeout=20)
+            if not ok and count_in(px, w, PAGE, SUCCESS) <= 8000:
                 raise SystemExit("FAIL missing module result " + shot)
             print("PASS WebAssembly promise, 64-bit addition and DOM update")
-            for name, colour in [("smile", (255, 223, 73)), ("heart", (250, 48, 74)),
-                                 ("blue heart", (39, 135, 255)), ("check", (25, 180, 92)),
-                                 ("frog", (116, 217, 79)), ("doughnut", (255, 117, 168)),
-                                 ("flower", (255, 158, 201)), ("cat", (246, 160, 61))]:
+            for name, colour in colors:
                 pixels = count_in(px, w, PAGE, colour)
                 if pixels < 25:
                     raise SystemExit(f"FAIL {name} {pixels} pixels in {shot}")

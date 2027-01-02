@@ -1736,6 +1736,30 @@ int main(void) {
             a ? a->w : -1);
     }
 
+    {
+        lay("<style>body{margin:0}.g{display:grid;grid-template-columns:min-content max-content;"
+            "gap:9px;justify-content:center}.g div{background:#eeeeee}</style>"
+            "<div class=g><div id=a>one two</div><div id=b>three four</div></div>",600);
+        const litem *a=box_of(by_id("a")), *b=box_of(by_id("b"));
+        const litem *one=word("one"), *two=word("two"), *three=word("three"), *four=word("four");
+        ok("min-content wraps at words, max-content keeps the whole phrase on one line",
+           a && b && one && two && three && four && one->y<two->y && three->y==four->y &&
+           b->x==a->x+a->w+9 && b->w>a->w);
+        ok("a centered pair of intrinsic grid tracks leaves equal space either side",
+           a && b && a->x>150 && 600-(b->x+b->w)-a->x>=0 && 600-(b->x+b->w)-a->x<=1);
+        lay("<style>body{margin:0}.badge{float:left;display:grid;grid-auto-flow:column;"
+            "gap:4px;justify-content:center;margin-right:6px}.badge b{width:21px}</style>"
+            "<div class=badge><b>Q</b><span>Live</span></div>Story",690);
+        a=word("Q"); b=word("Live");
+        const litem *c=word("Story");
+        ok("a floated auto grid takes the width of its icon and label",
+           a && b && c && b->x-a->x==25 && c->x-b->x-b->w==6);
+        lay("<style>body{margin:0}.g{display:grid;grid-template-columns:max-content;"
+            "justify-content:end}</style><div class=g><span>End</span></div>",500);
+        a=word("End");
+        ok("a single content-sized grid track can align to the end",a && a->x+a->w==500);
+    }
+
     /* --- a grid of named areas ------------------------------------------------ */
     {
         lay("<style>.g{display:grid;grid-template-columns:150px 1fr;"
@@ -2621,6 +2645,49 @@ int main(void) {
     ok("malformed calculations are rejected",
        css_len_at("clamp(1px, 2px)",16,16,100).unit == U_AUTO &&
        css_len_at("min(2, 3px)",16,16,100).unit == U_AUTO);
+
+    {
+        lay("<style>body{margin:0}div{font-size:96px;line-height:1;font-weight:bold}"
+            "article{font:64px/1 monospace}</style><div>Large<br>Title</div>"
+            "<article>Mono</article>",700);
+        const litem *a=word("Large"), *b=word("Title"), *mono=word("Mono");
+        ok("oversize headings get their requested line boxes and measured ink advances",
+           a && b && a->h==96 && b->y-a->y==96 && a->w==tface_w("Large",a->face) &&
+           a->w>2*tface_w("Large",face_pick(42,1,0)) && tface_of(a->face)->bold);
+        ok("large monospace text measures and lays out using the same scaled advances",
+           mono && mono->h==64 && tface_of(mono->face)->mono &&
+           mono->w==4*tface_advance(mono->face,'M') && mono->y>=b->y+b->h);
+        int face=tface_text(84,0,0);
+        ok("a scaled accent and an emoji use the same advances as the rest of their line",
+           tface_h(face)==84 && tface_w("A\xc3\xa9\xf0\x9f\x98\x83",face)==
+           tface_advance(face,'A')+tface_advance(face,0xe9)+tface_advance(face,0x1f603));
+        ok("scaled headings keep their weight without changing canvas face selection",
+           tface_h(tface_text(72,1,0))==72 && tface_h(face_pick(72,1,0))==42 &&
+           tface_text(16,0,0)==face_pick(16,0,0));
+    }
+
+    {
+        lay("<style>body{margin:0}div{display:flex;flex-direction:column;justify-content:space-between;"
+            "height:151px;row-gap:8px}span{font-size:16px;line-height:1;height:16px}</style>"
+            "<div><span>one</span><span>two</span><span>three</span></div>",400);
+        const litem *one=word("one"), *two=word("two"), *three=word("three");
+        ok("a flex column distributes spare space after gaps without losing rounding pixels",
+            one && two && three && two->y-one->y==67 && three->y-one->y==135);
+        lay("<style>body{margin:0}section{display:flex;flex-direction:column;min-height:120px;"
+            "box-sizing:border-box;padding:10px 0;justify-content:center}"
+            "span{font-size:16px;line-height:1;height:16px}</style>"
+            "<section><span>centered</span></section><section><span>upper</span>"
+            "<span style='margin-top:auto'>lower</span></section>",400);
+        const litem *center=word("centered"), *upper=word("upper"), *lower=word("lower");
+        ok("a column centers within its padded minimum height",
+            center && center->y==52);
+        ok("a vertical auto margin takes priority over column justification",
+            upper && lower && upper->y==130 && lower->y-upper->y==84);
+        lay("<style>body{margin:0}div{display:flex;flex-direction:column-reverse;height:100px}"
+            "span{font-size:16px;line-height:1}</style><div><span>bottom</span><span>before</span></div>",400);
+        ok("reversed columns start at the bottom and retain reverse order",
+            word("bottom") && word("before") && word("before")->y==68 && word("bottom")->y==84);
+    }
 
     /* --- line-height with calc() ------------------------------------------------ */
     {

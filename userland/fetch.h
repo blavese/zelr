@@ -1378,7 +1378,7 @@ typedef struct {
     /* A delayed connection or redirect still belongs to the original
        document. Reapply its policy to each destination, not the old header. */
     char source[URL_TEXT];
-    int policy;
+    int policy, stay_on_origin;
     int   blen;
     response_t r;
 } web_job;
@@ -1472,6 +1472,7 @@ static inline int web_job_start(web_job *j, const url_t *u, const char *method, 
     url_copy(&j->u, u);
     w_copy(j->source,sizeof(j->source),source,sizeof(j->source));
     j->policy=policy;
+    j->stay_on_origin=0;
     j->method = method && !w_same_fold(method, "GET") ? method : 0;
     j->body = body;
     j->blen = blen;
@@ -1605,6 +1606,15 @@ static inline int web_job_step(web_job *j) {
     /* Redirects, as web_send_hops follows them. */
     url_t next;
     if (j->hops < WEB_MAX_HOPS - 1 && web_follow(&j->u, &j->r, j->method, j->body, &next)) {
+        /* A child resource may only use its own origin. Check before
+           opening the next connection, even on an intermediate redirect. */
+        if (j->stay_on_origin && (j->u.secure!=next.secure || j->u.port!=next.port ||
+                                  !w_same_fold(j->u.host,next.host))) {
+            web_job_hangup(j);
+            j->state=WJ_FAILED;
+            j->err=WEB_ERR_SCHEME;
+            return j->err;
+        }
         url_copy(&j->u, &next);
         j->hops++;
         if (j->body && (rc == 301 || rc == 302 || rc == 303)) j->body = 0;
