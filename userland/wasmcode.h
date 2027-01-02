@@ -204,8 +204,23 @@ static int wc_lane_op(u32 op) {
 static int wc_simd(wc_decoder *r, wc_ins *i) {
     u32 op=wc_u(r);
     wc_mod *m=r->m;
-    if (op>255) return 0;
+    /* Relaxed SIMD permits the ordinary, deterministic operation for
+       swizzle, saturating truncation, bit selection and Q15 multiply.
+       Lower these at decode time so the stack and bounds checks agree.
+       Pseudo-min/max select one input even for NaNs and signed zeros. */
+    if (op>0x113) return 0;
+    if (op==0x100) op=14;
+    else if (op>=0x101 && op<=0x104) op=op<0x103?248+op-0x101:252+op-0x103;
+    else if (op>=0x109 && op<=0x10c) op=82;
+    else if (op>=0x10d && op<=0x110) op=op<0x10f?234+op-0x10d:246+op-0x10f;
+    else if (op==0x111) op=130;
     i->op=256+op;
+    if (op>255) {
+        if (op!=0x112) wc_pop(r,WC_V);
+        wc_pop(r,WC_V); wc_pop(r,WC_V);
+        wc_push(r,WC_V);
+        return !r->bad;
+    }
     if (op<=11 || (op>=84 && op<=93)) {
         u32 align=op==0||op==11?4:op<=6?3:op<11?op-7:op<92?(op-84)%4:op-90;
         if (!r->memory || wc_u(r)>align) return 0;
@@ -707,6 +722,42 @@ static void wc_vector(wc_ins *ins, wc_value *v, u32 *sp, wc_ins **pc) {
     if (op==12) {
         memcpy(&v[(*sp)++],*pc,16);
         *pc+=2;
+        return;
+    }
+    if (op>=0x105) {
+        wc_value add={0};
+        if (op!=0x112) add=v[--*sp];
+        wc_value rhs=v[--*sp];
+        wc_value *dst=&v[*sp-1];
+        if (op<=0x108) {
+            /* Use two roundings on every CPU. The negative variant
+               negates the product before adding the third operand. */
+            int neg=op==0x106 || op==0x108;
+            if (op<=0x106) {
+                for (int j=0;j<4;j++) {
+                    float product=dst->floats[j]*rhs.floats[j];
+                    dst->floats[j]=(neg?-product:product)+add.floats[j];
+                }
+            } else {
+                for (int j=0;j<2;j++) {
+                    double product=dst->doubles[j]*rhs.doubles[j];
+                    dst->doubles[j]=(neg?-product:product)+add.doubles[j];
+                }
+            }
+        } else {
+            /* Treat both bytes as signed and wrap the intermediate
+               pairs to 16 bits. Accumulation wraps modulo 2^32. */
+            for (int j=0;j<8;j++) {
+                int i=2*j;
+                int pair=(signed char)dst->bytes[i]*(signed char)rhs.bytes[i]
+                        +(signed char)dst->bytes[i+1]*(signed char)rhs.bytes[i+1];
+                dst->halves[j]=(u16)pair;
+            }
+            if (op==0x113) for (int j=0;j<4;j++) {
+                int sum=(short)dst->halves[2*j]+(short)dst->halves[2*j+1];
+                dst->words[j]=add.words[j]+(u32)sum;
+            }
+        }
         return;
     }
     wc_value b=v[*sp-1], c={0};

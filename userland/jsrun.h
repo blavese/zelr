@@ -4043,11 +4043,9 @@ static void js_done(jctx *J) {
     js_free_all(J);
 }
 
-/* Runs a script. Returns 1 when it finished, 0 when it did not, with the
-   reason in J->error and the line in J->error_line either way. The jobs it
-   left behind -- promise reactions, an async function's next step -- run
-   before this returns, which is when a browser runs them. */
-static int js_run(jctx *J, const char *src, u32 len) {
+/* A parsed program is an index, never a pointer into the growable node
+   array. The page owns the syntax tree until its JS context closes. */
+static int js_prepare_script(jctx *J, const char *src, u32 len) {
     J->sig = JS_OK;
     J->steps = 0;
     J->error[0] = 0;
@@ -4057,9 +4055,18 @@ static int js_run(jctx *J, const char *src, u32 len) {
     if (prog < 0 || J->sig == JS_FAILED) {
         J->sig = JS_FAILED;
         J->nest--;
-        return 0;
+        return -1;
     }
+    J->nest--;
+    return prog;
+}
 
+/* As for a fresh script, jobs run before control returns to the page. */
+static int js_execute_script(jctx *J, int prog) {
+    J->sig = JS_OK;
+    J->steps = 0;
+    J->error[0] = 0;
+    js_enter(J);
     /* At the top of a script `this` is the global object. It was undefined,
        so the wrapper nearly every library ships in -- (function(root){
        root.lib = ...; })(this) -- stopped at its first line with "cannot set
@@ -4073,6 +4080,11 @@ static int js_run(jctx *J, const char *src, u32 len) {
     if (J->sig == JS_FAILED) return 0;
     J->sig = JS_OK;
     return 1;
+}
+
+static int js_run(jctx *J, const char *src, u32 len) {
+    int prog=js_prepare_script(J,src,len);
+    return prog>=0 && js_execute_script(J,prog);
 }
 
 /* A module's body, read with js_parse_module and hoisted into its scope by

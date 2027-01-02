@@ -6311,8 +6311,47 @@ static int jd_script_wanted(int i) {
     return 1;
 }
 
-/* One script's text, run. 1 when it finished. */
-static int jd_run_text(int node, const char *src, const char *text, u32 len) {
+/* Some publishing tools defer a library but leave its immediate setup
+   call or property assignment in the parser pass. Only move a consumer
+   when its FIRST executable statement unconditionally uses a missing
+   global or namespace. Never run a statement twice, invoke a getter to
+   probe a dependency, or reorder guarded, optional or computed access. */
+static int jd_needs_library(jctx *J, int prog) {
+    jnode *v=J->nodes;
+    int cell=v[prog].a;
+    while (cell>=0 && v[cell].a>=0 && v[v[cell].a].kind==N_FUNCDECL) cell=v[cell].b;
+    if (cell<0 || v[cell].a<0 || v[v[cell].a].kind!=N_EXPRSTMT) return 0;
+    int expr=v[v[cell].a].a;
+    if (expr<0 || (v[expr].kind!=N_CALL && v[expr].kind!=N_ASSIGN)) return 0;
+    int root=expr, near=-1, depth=0;
+    while (root>=0 && (v[root].kind==N_CALL || v[root].kind==N_MEMBER || root==expr)) {
+        if ((v[root].flags & (NF_OPT|NF_PRIVATE)) || ++depth>12) return 0;
+        near=root;
+        root=v[root].a;
+    }
+    if (root<0 || v[root].kind!=N_IDENT || (near==expr && v[expr].kind==N_ASSIGN)) return 0;
+    jstr *name=v[root].str;
+    for (int c=v[prog].a;c>=0;c=v[c].b) {
+        int st=v[c].a;
+        if (st>=0 && v[st].kind==N_FUNCDECL && v[st].str && js_str_eq(name,v[st].str)) return 0;
+    }
+    if (v[prog].c>=0) return 0;
+    jprop *p=js_lookup(J->global_lex,name);
+    if (!p) {
+        for (jobj *o=J->global_obj;o;o=o->proto) if (js_find(o,name)) return 0;
+        return 1;
+    }
+    if (depth<3 || v[near].kind!=N_MEMBER || !js_is_obj(p->v) || p->v.obj->kind!=JO_PLAIN) return 0;
+    for (jobj *o=p->v.obj;o;o=o->proto) if (js_find(o,v[near].str)) return 0;
+    return 1;
+}
+
+typedef struct { int node, prog; u32 len; } jd_pending_setup;
+
+/* A queued script is parsed once, before any of its code has run.
+   No fetch buffer or copied source needs to outlive this call. */
+static int jd_run_prepared(int node, const char *src, const char *text, u32 len,
+                           int prog, jd_pending_setup *pending) {
     int was = jd_current_script;
     int outer_tail = jd_write_tail;
     jd_current_script = node;
@@ -6329,15 +6368,22 @@ static int jd_run_text(int node, const char *src, const char *text, u32 len) {
         u32 mb=(len-1)/(1024*1024)+1;
         jd_J.time_cap+=200*(int)(mb<10 ? mb : 10);
     }
-    int good = js_run(&jd_J, text, len);
+    if (prog<0) prog=js_prepare_script(&jd_J,text,len);
+    int wait=pending && prog>=0 && jd_needs_library(&jd_J,prog);
+    if (wait) *pending=(jd_pending_setup){node,prog,len};
+    int good=!wait && prog>=0 && js_execute_script(&jd_J,prog);
     jd_J.time_cap=ordinary;
-    if (!good) jd_note_error();
-    if (jd_script_done) jd_script_done(node, src, len, good ? "" : jd_J.error);
+    if (!wait && !good) jd_note_error();
+    if (!wait && jd_script_done) jd_script_done(node, src, len, good ? "" : jd_J.error);
     jd_J.sig = outer;
     jd_J.ret = outer_ret;
     jd_current_script = was;
     jd_write_tail = outer_tail;
     return good;
+}
+
+static int jd_run_text(int node, const char *src, const char *text, u32 len) {
+    return jd_run_prepared(node,src,text,len,-1,0);
 }
 
 /* --- data: addresses ------------------------------------------------------------------------
@@ -6546,7 +6592,7 @@ static void jd_note_text(const char *msg) {
 
 /* A script element run, from wherever its text comes. 0 when there was no
    text to run. */
-static int jd_run_script_el(int i) {
+static int jd_try_script_el(int i, jd_pending_setup *pending) {
     const char *text, *src;
     char *owned;
     u32 len = jd_script_text(i, &text, &src, &owned);
@@ -6555,10 +6601,12 @@ static int jd_run_script_el(int i) {
         if (jd_script_done) jd_script_done(i, src, 0, "too large for this machine's memory");
         len = 0;
     }
-    if (len) jd_run_text(i, src, text, len);
+    if (len) jd_run_prepared(i,src,text,len,-1,pending);
     if (owned) free(owned);
     return len != 0;
 }
+
+static int jd_run_script_el(int i) { return jd_try_script_el(i,0); }
 
 /* Scripts document.write put in, run in the order they were written, as
    soon as the script that wrote them has finished. */
@@ -6651,21 +6699,36 @@ static int jsdom_scripts(char *err, int errcap) {
        sets up the settings it reads. Between the parser's turn and the rest,
        the document is read: it is interactive, and a script run after that
        cannot write into it, as in a browser. */
+    jd_pending_setup setups[32];
+    int nsetup=0, next=0, delayed=0;
     for (int turn = JR_NOW; turn <= JR_ARRIVES && !jd_spent(); turn++) {
         if (turn == JR_AFTER) {
             jd_nav_mark(NV_INTERACTIVE);
             jd_ready_change(1);
         }
         for (int i = 0; i < jd_parsed && i < jd_doc->count && !jd_spent(); i++) {
+            if (turn==JR_AFTER && next<nsetup && setups[next].node==i) {
+                jd_pending_setup *p=&setups[next++];
+                if (jd_connected(i)) {
+                    jd_run_prepared(i,jd_attr(i,"src"),0,p->len,p->prog,0);
+                    ran++;
+                }
+                continue;
+            }
             int module = jd_module_wanted(i);
             if (!module && !jd_script_wanted(i)) continue;
-            if (jd_script_when(i, module) != turn) continue;
+            int when=jd_script_when(i,module);
+            if (turn==JR_NOW && !module && when==JR_AFTER) delayed=1;
+            if (when!=turn) continue;
             jd_mark_started(i);
             if (module) {
                 if (jd_run_module_el(i)) ran++;
                 continue;
             }
-            if (!jd_run_script_el(i)) continue;
+            jd_pending_setup *slot=turn==JR_NOW && delayed && nsetup<32 ? &setups[nsetup] : 0;
+            if (slot) slot->node=-1;
+            if (!jd_try_script_el(i,slot)) continue;
+            if (slot && slot->node==i) { nsetup++; continue; }
             ran++;
             jd_run_written();
         }

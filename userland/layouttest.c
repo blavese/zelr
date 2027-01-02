@@ -1044,6 +1044,23 @@ int main(void) {
             cells++;
         }
         okn("box lines, shaded blocks and braille use 416 aligned cells",cells==416 && faults==0,faults);
+        int markers=0, broken=0;
+        for (unsigned cp=0x2460;cp<=0x2793;cp++) {
+            if (cp>0x24ff && cp<0x2776) continue;
+            char src[8], text[16];
+            int bytes=html_utf8(cp,src);
+            unsigned decoded=0;
+            int kept=wt_prepare(src,bytes,text,sizeof(text));
+            if (kept) wt_next(text,kept,&decoded);
+            const u8 *mask;
+            const face_glyph *g=wt_glyph(font,cp,&mask);
+            int ink=0;
+            for (int j=0;j<g->w*g->h;j++) ink+=mask[j]>63;
+            if (!ink || decoded!=cp || g->advance!=font->size || wt_advance(font,cp)!=g->advance) broken++;
+            markers++;
+        }
+        okn("190 enclosed list markers retain their Unicode identity, ink and advance",
+            markers==190 && broken==0,broken);
         unsigned sounds[]={0x251,0x252,0x254,0x259,0x25b,0x25c,0x261,0x26a,0x279,0x283,0x28a,0x28c,
                            0x292,0x2c8,0x2cc,0x2d0,0x2d1};
         int pronounced=0;
@@ -2183,6 +2200,20 @@ int main(void) {
         const litem *kb = box_of(by_id("k")), *ob = box_of(by_id("o"));
         okn("flex-shrink: 0 keeps its width, and the other gives way", kb && ob && kb->w == 200 && ob->w == 100,
             ob ? ob->w : -1);
+
+        lay("<style>.row{display:flex;gap:6px}.row div{height:36px;aspect-ratio:1;flex-shrink:0;"
+            "padding:4px;background:#ddd}#r2{aspect-ratio:2/1;max-height:28px;box-sizing:border-box}"
+            "#r3{width:50px}#r4{flex-basis:60px}</style><div class=row><div id=r1></div>"
+            "<div id=r2></div><div id=r3></div><div id=r4></div></div>", 500);
+        const litem *r1=box_of(by_id("r1")), *r2=box_of(by_id("r2"));
+        const litem *r3=box_of(by_id("r3")), *r4=box_of(by_id("r4"));
+        ok("a square flex control reserves its height, padding and following gap",
+           r1 && r2 && r1->w==44 && r2->w==56 && r2->x-r1->x==50);
+        ok("a specified width or flex basis takes precedence over a preferred ratio",
+           r3 && r4 && r3->w==58 && r4->w==68);
+        lay("<style>#tile{height:90px;aspect-ratio:16/9;background:#ddd}</style><div id=tile></div>",500);
+        const litem *ratio_box=box_of(by_id("tile"));
+        ok("an auto-width block can get its width from its height",ratio_box && ratio_box->w==160);
 
         lay("<style>.b{width:200px;aspect-ratio:2 / 1;background:#eeeeee}.v{width:160px;aspect-ratio:16/9;"
             "background:#eeeeee}</style><div class=b id=b></div><div class=v id=v></div>", 600);

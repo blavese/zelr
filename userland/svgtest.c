@@ -65,6 +65,28 @@ int main(void) {
     }
 
     {
+        int rc = draw("<svg width='100%' height='100%'><circle cx='90%' cy='50%' r='4%' fill='red'/></svg>", 200, 40);
+        ok("percentage geometry covers a wide viewport without a viewBox",
+           rc == SVG_OK && isred(at(180,20)) && isred(at(184,20)) && iswhite(at(190,20)) && iswhite(at(100,20)));
+        picture_free(&p);
+        rc = draw("<svg viewBox='0 0 10 10' preserveAspectRatio='none'>"
+                  "<rect width='50%' height='100%' fill='red'/></svg>", 100, 20);
+        ok("unconstrained SVG scales the two axes independently",
+           rc == SVG_OK && isred(at(1,18)) && isred(at(48,1)) && iswhite(at(52,10)));
+        picture_free(&p);
+        rc = draw("<svg viewBox='0 0 10 10' preserveAspectRatio='xMinYMax slice'>"
+                  "<rect y='8' width='10' height='1' fill='red'/></svg>", 100, 20);
+        ok("slice aligns the cropped drawing to the requested edge",
+           rc == SVG_OK && isred(at(89,5)) && iswhite(at(89,15)));
+        picture_free(&p);
+        rc = draw("<svg><svg x='50%' width='50%' height='100%' viewBox='0 0 10 10' preserveAspectRatio='xMaxYMid meet'>"
+                  "<rect width='50%' height='100%' fill='red'/></svg></svg>", 120, 40);
+        ok("nested SVG establishes its own percentage basis",
+           rc == SVG_OK && isred(at(90,20)) && iswhite(at(70,20)) && iswhite(at(110,20)));
+        picture_free(&p);
+    }
+
+    {
         const char *xml = "<svg width='40' height='20'>"
             "<rect width='20' height='20' fill='red' fill-opacity='0.5'/>"
             "<rect x='10' width='20' height='20' fill='blue' fill-opacity='0.5'/></svg>";

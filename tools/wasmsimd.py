@@ -40,6 +40,7 @@ def operations():
         if op not in holes:
             yield op
     yield from range(252, 256)
+    yield from range(256, 276)
 
 
 def module():
@@ -57,7 +58,30 @@ def module():
              202, 252, 253, 254, 255}
     for j, op in enumerate(operations()):
         body += addr
-        if op <= 6:
+        if op >= 256:
+            # Keep the inputs within each operation's portable subset so
+            # the result agrees even across hosts with different rounding.
+            x, y, z = a, bytes(range(15, -1, -1)), bytes(16)
+            if op in (257, 258, 261, 262, 269, 270):
+                x = struct.pack('<ffff', 7.75, 2.5, 0.5, 3.5)
+                y = struct.pack('<ffff', 4, -5, 2, 6)
+                z = struct.pack('<ffff', -2, 7.5, 6, 0.25)
+            elif op in (259, 260, 263, 264, 271, 272):
+                x, y, z = struct.pack('<dd', 2.5, 6.125), doubles, struct.pack('<dd', -7, 3.25)
+            elif 265 <= op <= 268:
+                y = b
+                z = bytes([255])*8 + bytes(8)
+            elif op == 273:
+                y = struct.pack('<8h', 32, 15000, -3, 9400, 9, 800, -2, 30000)
+            elif op >= 274:
+                z = struct.pack('<IIII', 7, 500, 0xfffffffe, 0x80000000)
+            body += simd(12) + x
+            if op not in (257, 258, 259, 260):
+                body += simd(12) + y
+            if 261 <= op <= 268 or op == 275:
+                body += simd(12) + z
+            body += simd(op)
+        elif op <= 6:
             body += addr + simd(op) + b'\x00\x01'
         else:
             x = a
@@ -237,6 +261,26 @@ EXPECTED = (
     '00000000ffffffff0000000000000000'  # 253
     '00000000e0ffdf4100000001febfcfc1'  # 254
     '00000000e0ffdf410000c07f0010e841'  # 255
+    '00007ffffdfe0011c08003fe7fff8000'  # 256
+    '07000000020000000000000003000000'  # 257
+    '07000000020000000000000003000000'  # 258
+    '02000000060000000000000000000000'  # 259
+    '02000000060000000000000000000000'  # 260
+    '0000e8410000a0c00000e0400000aa41'  # 261
+    '000004c20000a0410000a0400000a6c1'  # 262
+    '0000000000a02dc000c0920900801842'  # 263
+    '000000000000ea3f00c07809008018c2'  # 264
+    '0080ff7ffe0380c011017f05ffff8002'  # 265
+    '0080ff7ffe0380c011017f05ffff8002'  # 266
+    '0080ff7ffe0380c011017f05ffff8002'  # 267
+    '0080ff7ffe0380c011017f05ffff8002'  # 268
+    '000080400000a0c00000003f00006040'  # 269
+    '0000f84000002040000000400000c040'  # 270
+    '00000000000009c00000000000801840'  # 271
+    '0000000000000440000038060000f041'  # 272
+    'e0ff983a0000c9ed0000f3fffeff0000'  # 273
+    '00f9e705080080f97700eafffb000000'  # 274
+    'eefeffff7cfbffff5f000000fb000080'  # 275
 )
 HTML = """<!doctype html><title>SIMD</title>
 <body><h1>WebAssembly SIMD</h1>
@@ -282,7 +326,7 @@ def main():
                 lambda w, h, px: count_in(px, w, PAGE, SUCCESS) > 8000, timeout=55)
             if not ok:
                 raise SystemExit("FAIL missing module result " + shot)
-            print("PASS 153 SIMD operations, 2448 result bytes")
+            print("PASS 173 SIMD operations, 2768 result bytes")
             print([line for line in vm.serial().splitlines() if "instructions matched" in line][-1:])
         finally:
             vm.stop()

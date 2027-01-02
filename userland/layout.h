@@ -4042,6 +4042,19 @@ static void lay_flex_static(lctx *L, int node, const cstyle *st, int first, int 
     }
 }
 
+/* A definite height transfers through aspect-ratio before a flex row
+   distributes space. Use the same box as the specified height. The caller
+   adds borders and padding just as it would for a specified width. */
+static inline int lay_ratio_width(const cstyle *st) {
+    if (st->height < 0 || st->height_pct || st->ratio_w <= 0 || st->ratio_h <= 0) return -1;
+    int h = st->height;
+    if (st->max_height >= 0 && h > st->max_height) h = st->max_height;
+    if (h < st->min_height) h = st->min_height;
+    long long w = ((long long)h * st->ratio_w + st->ratio_h/2) / st->ratio_h;
+    if (st->max_width >= 0 && w > st->max_width) w = st->max_width;
+    return w > 32767 ? 32767 : (int)w;
+}
+
 static void lay_flex(lctx *L, int node, const cstyle *st, int cx, int cw,
                      int *y) {
     const ddoc *d = L->d;
@@ -4144,8 +4157,9 @@ static void lay_flex(lctx *L, int node, const cstyle *st, int cx, int cw,
             cstyle own;
             lay_style(L, kid[i], ps, &own, cw);
             if (lay_pct_cyclic(L, kid[i], &own, st)) own.width = -1;
-            if (own.width >= 0)
-                w = own.width + (own.border_box ? 0 : own.pl + own.pr + own.bl + own.br)
+            int pref = own.width >= 0 ? own.width : lay_ratio_width(&own);
+            if (pref >= 0)
+                w = pref + (own.border_box ? 0 : own.pl + own.pr + own.bl + own.br)
                   + (own.ml > 0 ? own.ml : 0) + (own.mr > 0 ? own.mr : 0);
             /* A basis is where it starts from, whatever its width says. A
                percentage of a row whose width is still being worked out is
@@ -6157,6 +6171,7 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
        grow stayed its own size, and one shrunk to fit ran over the next --
        and a percentage was a percentage of the share it had been given. */
     int flex_sized = L->flex_sized == node;
+    if (want < 0 && !flex_sized && st.display != D_TABLE) want = lay_ratio_width(&st);
     if (flex_sized) {
         want = -1;
         L->flex_sized = -1;

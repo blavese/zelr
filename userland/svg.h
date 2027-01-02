@@ -763,36 +763,59 @@ static inline int sv_unpainted(const ddoc *d, int el) {
         || w_same_fold(t, "symbol") || w_same_fold(t, "pattern") || w_same_fold(t, "marker");
 }
 
-static inline float sv_attr_num(const ddoc *d, int el, const char *name,
-                                float dflt) {
-    const char *v = dom_attr(d, el, name);
-    if (!v || !*v) return dflt;
-    const char *at = v;
-    return sv_number(&at);
+static inline float sv_units(const char *v, float scale, float fallback) {
+    if (!v) return fallback;
+    float n = sv_number(&v);
+    if (!(n >= -1e8f && n <= 1e8f)) return fallback;
+    return *v == '%' ? .01f*n*scale : n;
 }
 
-/* transform="translate(4 8) scale(2) rotate(30)", applied left to right. */
+/* Fit a viewBox to an image, a nested viewport or a referenced symbol.
+   Slice leaves negative offsets. The canvas clips the excess. */
+static inline svmat sv_fit(const ddoc *d, int el, float x, float y, float bw, float bh, float w, float h) {
+    const char *p = dom_attr_fold(d, el, "preserveAspectRatio");
+    if (!p) p = "";
+    while (sv_space(*p)) p++;
+    if (w_starts_fold(p, "defer") && sv_space(p[5])) {
+        p += 5;
+        while (sv_space(*p)) p++;
+    }
+    float sx = w/bw, sy = h/bh, ax = .5f, ay = .5f;
+    if (!w_starts_fold(p, "none")) {
+        if (w_starts_fold(p, "xmin")) ax = 0;
+        else if (w_starts_fold(p, "xmax")) ax = 1;
+        if (w_starts_fold(p, "xmin") || w_starts_fold(p, "xmid") || w_starts_fold(p, "xmax")) {
+            if (w_starts_fold(p+4, "ymin")) ay = 0;
+            else if (w_starts_fold(p+4, "ymax")) ay = 1;
+        }
+        while (*p && !sv_space(*p)) p++;
+        while (sv_space(*p)) p++;
+        int slice = w_starts_fold(p, "slice");
+        sx = sy = (slice ? sx > sy : sx < sy) ? sx : sy;
+    }
+    return (svmat){sx, 0, 0, sy, (w-bw*sx)*ax-x*sx, (h-bh*sy)*ay-y*sy};
+}
+
 /* An <svg> inside the drawing is a viewport of its own: placed at its x and
    y, its viewBox fitted into its width and height as the outer one's is.
    Wikipedia's sprite is a sheet of icons, each a nested svg at its own y
    with its own viewBox; drawn in the sheet's coordinates, the first, a
    logo whose viewBox is 612 wide, covered the whole sheet. */
-static inline svmat sv_viewport(const ddoc *d, int el, svmat parent) {
+static inline svmat sv_viewport(const ddoc *d, int el, svmat parent, float *pw, float *ph) {
     svmat at = sv_identity();
-    at.e = sv_attr_num(d, el, "x", 0);
-    at.f = sv_attr_num(d, el, "y", 0);
+    at.e = sv_units(dom_attr(d, el, "x"), *pw, 0);
+    at.f = sv_units(dom_attr(d, el, "y"), *ph, 0);
     svmat m = sv_mul(parent, at);
+    float w = sv_units(dom_attr(d, el, "width"), *pw, *pw);
+    float h = sv_units(dom_attr(d, el, "height"), *ph, *ph);
+    if (!(w > 0 && h > 0)) return m;
+    *pw = w; *ph = h;
     const char *vb = dom_attr_fold(d, el, "viewBox");
     if (!vb || !*vb) return m;
     float bx = sv_number(&vb), by = sv_number(&vb), bw = sv_number(&vb), bh = sv_number(&vb);
-    float vw = sv_attr_num(d, el, "width", bw), vh = sv_attr_num(d, el, "height", bh);
-    if (bw <= 0 || bh <= 0 || vw <= 0 || vh <= 0) return m;
-    float k = vw / bw < vh / bh ? vw / bw : vh / bh;
-    svmat fit = sv_identity();
-    fit.a = k; fit.d = k;
-    fit.e = -bx * k + (vw - bw * k) / 2;
-    fit.f = -by * k + (vh - bh * k) / 2;
-    return sv_mul(m, fit);
+    if (!(bw > 0 && bh > 0)) return m;
+    *pw = bw; *ph = bh;
+    return sv_mul(m, sv_fit(d, el, bx, by, bw, bh, w, h));
 }
 
 static inline svmat sv_transform_list(const char *v, svmat parent) {
@@ -862,13 +885,13 @@ static inline svmat sv_transform_list(const char *v, svmat parent) {
     return m;
 }
 
-static inline svmat sv_transform(const ddoc *d, int el, svmat parent) {
-    if (w_same_fold(dom_tag_name(d, el), "svg")) parent = sv_viewport(d, el, parent);
+static inline svmat sv_transform(const ddoc *d, int el, svmat parent, float *pw, float *ph) {
+    if (w_same_fold(dom_tag_name(d, el), "svg")) parent = sv_viewport(d, el, parent, pw, ph);
     return sv_transform_list(dom_attr(d, el, "transform"), parent);
 }
 
 /* One shape, whichever kind it is, as a path. */
-static inline int sv_shape(const ddoc *d, int el, svmat m, svpath *path) {
+static inline int sv_shape(const ddoc *d, int el, svmat m, svpath *path, float vw, float vh) {
     const char *name = dom_tag_name(d, el);
     path->n = 0;
     path->nsub = 0;
@@ -881,14 +904,14 @@ static inline int sv_shape(const ddoc *d, int el, svmat m, svpath *path) {
     }
 
     if (w_same_fold(name, "rect")) {
-        float x = sv_attr_num(d, el, "x", 0), y = sv_attr_num(d, el, "y", 0);
-        float w = sv_attr_num(d, el, "width", 0);
-        float h = sv_attr_num(d, el, "height", 0);
+        float x = sv_units(dom_attr(d, el, "x"), vw, 0), y = sv_units(dom_attr(d, el, "y"), vh, 0);
+        float w = sv_units(dom_attr(d, el, "width"), vw, 0);
+        float h = sv_units(dom_attr(d, el, "height"), vh, 0);
         if (w <= 0 || h <= 0) return 0;
         /* Rounded corners: rx and ry, each the other when one is left out,
            no more than half the side. They were drawn square. */
         const char *rxs = dom_attr(d, el, "rx"), *rys = dom_attr(d, el, "ry");
-        float rx = rxs ? sv_attr_num(d, el, "rx", 0) : -1, ry = rys ? sv_attr_num(d, el, "ry", 0) : -1;
+        float rx = rxs ? sv_units(dom_attr(d, el, "rx"), vw, 0) : -1, ry = rys ? sv_units(dom_attr(d, el, "ry"), vh, 0) : -1;
         if (rx < 0) rx = ry;
         if (ry < 0) ry = rx;
         if (rx > w / 2) rx = w / 2;
@@ -920,13 +943,13 @@ static inline int sv_shape(const ddoc *d, int el, svmat m, svpath *path) {
     }
 
     if (w_same_fold(name, "circle") || w_same_fold(name, "ellipse")) {
-        float cx = sv_attr_num(d, el, "cx", 0), cy = sv_attr_num(d, el, "cy", 0);
+        float cx = sv_units(dom_attr(d, el, "cx"), vw, 0), cy = sv_units(dom_attr(d, el, "cy"), vh, 0);
         float rx, ry;
         if (w_same_fold(name, "circle")) {
-            rx = ry = sv_attr_num(d, el, "r", 0);
+            rx = ry = sv_units(dom_attr(d, el, "r"), sv_sqrt((vw*vw + vh*vh)*.5f), 0);
         } else {
-            rx = sv_attr_num(d, el, "rx", 0);
-            ry = sv_attr_num(d, el, "ry", 0);
+            rx = sv_units(dom_attr(d, el, "rx"), vw, 0);
+            ry = sv_units(dom_attr(d, el, "ry"), vh, 0);
         }
         if (rx <= 0 || ry <= 0) return 0;
 
@@ -948,8 +971,8 @@ static inline int sv_shape(const ddoc *d, int el, svmat m, svpath *path) {
 
     if (w_same_fold(name, "line")) {
         sv_begin(path);
-        sv_add(path, m, sv_attr_num(d, el, "x1", 0), sv_attr_num(d, el, "y1", 0));
-        sv_add(path, m, sv_attr_num(d, el, "x2", 0), sv_attr_num(d, el, "y2", 0));
+        sv_add(path, m, sv_units(dom_attr(d, el, "x1"), vw, 0), sv_units(dom_attr(d, el, "y1"), vh, 0));
+        sv_add(path, m, sv_units(dom_attr(d, el, "x2"), vw, 0), sv_units(dom_attr(d, el, "y2"), vh, 0));
         return 1;
     }
 
@@ -1010,13 +1033,6 @@ static inline int sv_ramp_id(const ddoc *d, const char *id, int n) {
         if (j == n && !v[j]) return sv_ramps[i];
     }
     return -1;
-}
-
-static inline float sv_units(const char *v, float scale, float fallback) {
-    if (!v) return fallback;
-    float n = sv_number(&v);
-    if (!(n >= -1e8f && n <= 1e8f)) return fallback;
-    return *v == '%' ? .01f*n*scale : n;
 }
 
 static inline int sv_inverse(svmat m, svmat *out) {
@@ -1163,22 +1179,18 @@ static inline int sv_use(const ddoc *doc, int use, int root, svmat m, svpath *pa
     for (int a = use; a >= 0; a = doc->nodes[a].parent) if (a == target) return 0;
 
     svmat at = sv_identity();
-    at.e = sv_attr_num(doc, use, "x", 0);
-    at.f = sv_attr_num(doc, use, "y", 0);
+    at.e = sv_units(dom_attr(doc, use, "x"), vw, 0);
+    at.f = sv_units(dom_attr(doc, use, "y"), vh, 0);
     m = sv_mul(m, at);
     int symbol = w_same_fold(dom_tag_name(doc, target), "symbol");
     if (symbol) {
         const char *vb = dom_attr_fold(doc, target, "viewBox");
         if (vb && *vb) {
             float bx = sv_number(&vb), by = sv_number(&vb), bw = sv_number(&vb), bh = sv_number(&vb);
-            float uw = sv_attr_num(doc, use, "width", vw), uh = sv_attr_num(doc, use, "height", vh);
+            float uw = sv_units(dom_attr(doc, use, "width"), vw, vw), uh = sv_units(dom_attr(doc, use, "height"), vh, vh);
             if (bw > 0 && bh > 0 && uw > 0 && uh > 0) {
-                float k = uw / bw < uh / bh ? uw / bw : uh / bh;
-                svmat fit = sv_identity();
-                fit.a = k; fit.d = k;
-                fit.e = -bx * k + (uw - bw * k) / 2;
-                fit.f = -by * k + (uh - bh * k) / 2;
-                m = sv_mul(m, fit);
+                m = sv_mul(m, sv_fit(doc, target, bx, by, bw, bh, uw, uh));
+                vw = bw; vh = bh;
             }
         }
     }
@@ -1197,10 +1209,11 @@ static inline int sv_use(const ddoc *doc, int use, int root, svmat m, svpath *pa
             hidden = !(symbol && chain[i] == target) && sv_unpainted(doc, chain[i]);
         if (hidden) continue;
         svmat em = m;
+        float pw = vw, ph = vh;
         for (int i = n - 1; i >= 0; i--)
-            if (!(symbol && chain[i] == target)) em = sv_transform(doc, chain[i], em);
+            if (!(symbol && chain[i] == target)) em = sv_transform(doc, chain[i], em, &pw, &ph);
         if (w_same_fold(dom_tag_name(doc, el), "use")) continue;
-        if (!sv_shape(doc, el, em, path)) continue;
+        if (!sv_shape(doc, el, em, path, pw, ph)) continue;
         drawn += sv_paint(doc, el, root, path, cv, em);
     }
     sv_use_top = sv_use_at = -1;
@@ -1233,10 +1246,14 @@ static inline int svg_render_tree_alpha(const ddoc *doc, int root, int want_w, i
         vx = sv_number(&vb); vy = sv_number(&vb);
         vw = sv_number(&vb); vh = sv_number(&vb);
     }
-    float own_w = sv_attr_num(doc, root, "width", 0);
-    float own_h = sv_attr_num(doc, root, "height", 0);
-    if (vw <= 0 || vh <= 0) { vw = own_w; vh = own_h; }
-    if (vw <= 0 || vh <= 0) { vw = 100; vh = 100; }
+    float own_w = sv_units(dom_attr(doc, root, "width"), want_w > 0 ? want_w : vw, 0);
+    float own_h = sv_units(dom_attr(doc, root, "height"), want_h > 0 ? want_h : vh, 0);
+    /* With no intrinsic dimensions or viewBox, a unit is a viewport
+       pixel. A wide decorative background must not shrink to a square. */
+    if (!(vw > 0 && vh > 0)) {
+        vw = own_w > 0 ? own_w : want_w > 0 ? want_w : 100;
+        vh = own_h > 0 ? own_h : want_h > 0 ? want_h : 100;
+    }
 
     int w = want_w > 0 ? want_w : (own_w > 0 ? (int)own_w : (int)vw);
     int h = want_h > 0 ? want_h : (own_h > 0 ? (int)own_h : (int)vh);
@@ -1259,16 +1276,7 @@ static inline int svg_render_tree_alpha(const ddoc *doc, int root, int want_w, i
     cv.coverage = alpha ? (u8 *)calloc((u32)(w*h)) : 0;
     if (alpha && !cv.coverage) { free(rgb); return SVG_TOO_BIG; }
 
-    /* The one transform every shape starts from: the viewBox, scaled to
-       what was asked for, keeping the drawing's proportions and centring
-       what is left over — which is what preserveAspectRatio means by
-       default, and what a logo squashed to a square looks wrong without. */
-    float sx = (float)w / vw, sy = (float)h / vh;
-    float sc = sx < sy ? sx : sy;
-    svmat base = sv_identity();
-    base.a = sc; base.d = sc;
-    base.e = -vx * sc + ((float)w - vw * sc) / 2;
-    base.f = -vy * sc + ((float)h - vh * sc) / 2;
+    svmat base = sv_fit(doc, root, vx, vy, vw, vh, (float)w, (float)h);
 
     svpath *path = (svpath *)malloc((u32)sizeof(svpath));
     if (!path) { free(cv.coverage); free(rgb); return SVG_TOO_BIG; }
@@ -1293,13 +1301,14 @@ static inline int svg_render_tree_alpha(const ddoc *doc, int root, int want_w, i
         int hidden = 0;
         for (int i = 0; i < n && !hidden; i++) hidden = sv_unpainted(doc, chain[i]);
         if (hidden) continue;
-        for (int i = n - 1; i >= 0; i--) m = sv_transform(doc, chain[i], m);
+        float pw = vw, ph = vh;
+        for (int i = n - 1; i >= 0; i--) m = sv_transform(doc, chain[i], m, &pw, &ph);
 
         if (w_same_fold(dom_tag_name(doc, el), "use")) {
-            drawn += sv_use(doc, el, root, m, path, &cv, vw, vh);
+            drawn += sv_use(doc, el, root, m, path, &cv, pw, ph);
             continue;
         }
-        if (!sv_shape(doc, el, m, path)) continue;
+        if (!sv_shape(doc, el, m, path, pw, ph)) continue;
         drawn += sv_paint(doc, el, root, path, &cv, m);
     }
 

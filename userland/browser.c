@@ -5773,6 +5773,13 @@ static void load(const char *address, int width, int keep_scroll) {
         return;
     }
 
+    /* Capture this before the response buffer is reused for the page.
+       A verification interstitial has its own scripts and markup. Keep
+       those intact and distinguish it from a missing or forbidden page. */
+    char mitigation[32];
+    int verifying=reply.head && wh_header(reply.head,reply.hlen,"cf-mitigated",
+                                          mitigation,sizeof(mitigation)) &&
+                  w_same_fold(mitigation,"challenge");
     /* From here on the page is the one asking, under the policy it gave
        if it gave one. */
     w_copy(ck_top, URL_HOST, here.host, URL_HOST);
@@ -5938,7 +5945,18 @@ static void load(const char *address, int width, int keep_scroll) {
     char shown[16];
     number_into(shown, page.nlinks);
 
-    if (rc >= 400) say("the server said this page is not there", 0);
+    if (verifying) say("This site requires browser verification. Zelr may not support this check.",0);
+    else if (rc >= 400) {
+        char code[16];
+        number_into(code,rc);
+        say("HTTP ",code);
+        say_more(rc==401 ? " - Sign in to access this page" :
+                 rc==403 ? " - Access denied by the site" :
+                 rc==404 ? " - Page not found" :
+                 rc==410 ? " - This page has been removed" :
+                 rc==429 ? " - Too many requests. Try again later" :
+                 rc>=500 ? " - Server error. Try again later" : " - Request rejected");
+    }
     else if (read_site > 0)
         say("read from the data in YouTube's page", 0);
     else if (page_unhidden)

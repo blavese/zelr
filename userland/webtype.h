@@ -129,7 +129,6 @@ static inline unsigned wt_plain(unsigned cp) {
         return pos < 26 ? 'A' + pos : 'a' + pos - 26;
     }
     if (cp >= 0x1d7ce && cp <= 0x1d7ff) return '0' + (cp - 0x1d7ce) % 10;
-    if (cp >= 0x24b6 && cp <= 0x24e9) return cp < 0x24d0 ? 'A'+cp-0x24b6 : 'a'+cp-0x24d0;
     if (cp>=0xff61 && cp<=0xff9f) {
         static const unsigned short kana[]={
             0x3002,0x300c,0x300d,0x3001,0x30fb,0x30f2,0x30a1,0x30a3,0x30a5,
@@ -271,7 +270,12 @@ static int wth_mark(unsigned cp);
 static int wth_width(unsigned cp);
 static unsigned wk_voice(unsigned cp, unsigned mark);
 
+static inline int wt_enclosed(unsigned cp) {
+    return (cp>=0x2460 && cp<=0x24ff) || (cp>=0x2776 && cp<=0x2793);
+}
+
 static inline int wt_units(unsigned cp) {
+    if (wt_enclosed(cp)) return 100;
     if (cp>=0x2500 && wt_cell(cp)) return 64;
     if ((cp>=0xe01 && cp<=0xe3a) || (cp>=0xe3f && cp<=0xe5b)) return wth_width(cp);
     if (cp>=0x3000 && wk_index(cp)!=-1) return 100;
@@ -425,7 +429,7 @@ static inline int wt_advance(const face_t *f, unsigned cp) {
     if (cp>=0xe31 && cp<=0xe4e && wth_mark(cp)) return 0;
     if (cp>=0x200b) {
         if (wt_invisible(cp)) return 0;
-        if (wk_index(cp)!=-1 || we_kind(cp) || (cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) return f->size;
+        if (wt_enclosed(cp) || wk_index(cp)!=-1 || we_kind(cp) || (cp>=0xac00 && cp<=0xd7a3) || (cp>=0x3131 && cp<=0x3163)) return f->size;
     }
     if (cp == 0xa0) cp = ' ';
     if (cp >= 0x386 && cp <= 0x3ce) {
@@ -487,6 +491,7 @@ static void wt_stroke(wt_tile *t, int x0, int y0, int x1, int y1, int width) {
 #include "webkana.h"
 #include "webthai.h"
 #include "webgrid.h"
+#include "webenclosed.h"
 
 static void wt_mark(wt_tile *t, int x, int y, int mark, int p) {
     switch (mark) {
@@ -929,6 +934,7 @@ static const face_glyph *wt_glyph_colour(const face_t *f, unsigned cp, const u8 
     else if (cp>=0xe01 && cp<=0xe5b) wth_draw(t,cp,f->bold);
     else if (wk_index(cp)!=-1) wk_draw(t,cp,f->bold);
     else if (cp>=0x250 && cp<=0x2d1) wt_phonetic(t,cp,f->bold ? 10 : 7);
+    else if (wt_enclosed(cp)) wt_draw_enclosed(t,f,cp);
     else if (wt_cell(cp)) wt_draw_cell(t,cp);
     else wt_symbol(t,cp,f->bold ? 10 : 8);
     if (letter || mark >= 0) {

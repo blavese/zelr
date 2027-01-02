@@ -828,6 +828,11 @@ int main(void) {
         titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,"
                "10,9,1,7,0,0,253,154,1,26,11]);var r=[W.validate(b)];b[b.length-4]=155;"
                "document.title=[r,W.validate(b)].join();</script>"), "false,true");
+    oks("WebAssembly checks relaxed SIMD operand counts and rejects reserved opcodes",
+        titled("<script>var W=WebAssembly, b=new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,"
+               "10,12,1,10,0,65,1,253,15,253,129,2,26,11]);var r=[W.validate(b)];"
+               "b[28]=133;r.push(W.validate(b));b[28]=148;r.push(W.validate(b));"
+               "document.title=r.join()</script>"), "true,false,false");
     oks("WebAssembly unaligned vectors trap at the end of memory",
         titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
                "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,10,23,1,21,0,32,0,65,42,253,17,"
@@ -2565,6 +2570,19 @@ int main(void) {
                    "<script>document.addEventListener('DOMContentLoaded', function () {"
                    " document.title = window.o + ' ' + document.getElementsByTagName('i').length; });</script></body>"),
             "1l2nPdimea 0");
+        oks("deferred libraries precede dependent setup without reordering independent inline code",
+            titled("<script>var log='',suite={};</script>"
+                   "<script defer src=\"lib.js#suite.text={add:function(){log+='A'}};window.query=function(){log+='B';return {ready:function(){log+='C'}}}\"></script>"
+                   "<script>suite.text.add();</script><script>log+='X';</script>"
+                   "<script src=\"app.js#function setup(){}query(document).ready(setup)\"></script>"
+                   "<script>query.flag=true;</script><script defer src=\"last.js#document.title=log+query.flag\"></script>"),
+            "XABCtrue");
+        oks("script dependency probes do not invoke getters, replay code or delay guarded reads",
+            titled("<script>var n=0,o={get tool(){n++;return {run:function(){n++}}}};</script>"
+                   "<script src=\"later.js#n=n*10;\" defer></script>"
+                   "<script>o.tool.run();</script><script>if(typeof unknown==='undefined')n++;</script>"
+                   "<script>document.addEventListener('DOMContentLoaded',function(){document.title=String(n)})</script>"),
+            "30");
         jsdom_fetch_with(0);
     }
 
