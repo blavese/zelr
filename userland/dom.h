@@ -872,6 +872,44 @@ static inline void dom_parse(ddoc *d, const char *p, int len) {
 
 /* --- finding things ------------------------------------------------------ */
 
+/* The low-level parser also reads fragments and SVG trees. Only full HTML
+   documents get implied sections. Otherwise a valid page without a body
+   tag loses every rule targeting body, including colors and margins. */
+static inline void dom_html_parts(ddoc *d) {
+    int root=d->root;
+    if (root<0 || d->count>DOM_NODES-2 || (d->body!=root && d->head>=0)) return;
+    if (d->head<0) {
+        d->head=dom_create_element(d,"head",4);
+        dom_insert_before(d,root,d->head,d->nodes[root].first);
+    }
+    int implicit=d->body==root;
+    if (implicit) {
+        d->body=dom_create_element(d,"body",4);
+        dom_append(d,root,d->body);
+    }
+    int header=1;
+    for (int i=d->nodes[root].first,next;i>=0;i=next) {
+        dnode *el=&d->nodes[i];
+        next=el->next;
+        if (i==d->head || el->kind==DN_COMMENT) continue;
+        if (i==d->body) break;
+        int tag=el->tag;
+        if (header && el->kind==DN_TEXT && el->text>=0) {
+            const char *v=d->arena+el->text;
+            while (*v && (u8)*v<=32) v++;
+            if (!*v) continue;
+        }
+        if (header && el->kind==DN_ELEMENT &&
+            (tag==T_TITLE || tag==T_META || tag==T_LINK || tag==T_SCRIPT ||
+             tag==T_STYLE || tag==T_NOSCRIPT)) {
+            if (!dom_contains(d,i,d->head)) dom_append(d,d->head,i);
+            continue;
+        }
+        header=0;
+        if (implicit) dom_append(d,d->body,i);
+    }
+}
+
 static inline int dom_by_id(const ddoc *d, const char *id) {
     for (int i = 0; i < d->count; i++) {
         if (d->nodes[i].kind != DN_ELEMENT) continue;

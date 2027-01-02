@@ -1,0 +1,502 @@
+#pragma once
+/* One level of embedded documents. Each scripted frame gets a fresh JS
+   heap, global object, event queue and prototypes. Neither DOM pointers nor
+   JS objects cross the boundary. Reuse worker timers and structured clone. */
+#define JF_MAX 4
+#define JF_BYTES (512*1024)
+typedef struct {
+    ddoc *tree;
+    int mapped, el, slot, request, stale, opaque, revision, mirror;
+    unsigned serial;
+    int parser_end, cursor, scripts, files, bytes, external, cpu;
+    jobj *proxy;
+    jval click;
+    char url[URL_TEXT], origin[URL_TEXT], parent[URL_TEXT];
+    void *paint;
+} jframe;
+static jframe jf_list[JF_MAX];
+static unsigned jf_seq;
+static char jf_policy[4096];
+static int jf_restrict;
+
+static void jf_policy_from(const char *head, int len) {
+    char second[4];
+    jf_policy[0]=0;
+    jf_restrict=head && wh_header(head,len,"content-security-policy",jf_policy,sizeof(jf_policy));
+    if (!jf_restrict) return;
+    /* Multiple independent policies require intersection. A truncated
+       or compound source list must never be interpreted as a grant. */
+    if (w_len(jf_policy)==(int)sizeof(jf_policy)-1 ||
+        wh_header_nth(head,len,"content-security-policy",second,sizeof(second),1))
+        jf_restrict=2;
+    for (const char *p=jf_policy;*p;p++) if (*p==',') jf_restrict=2;
+}
+
+/* Use the most specific source list. Only match whole origins, self,
+   wildcard and network schemes. Unrecognised patterns grant nothing. */
+static int jf_permits(const char *address) {
+    if (!jf_restrict) return 1;
+    if (jf_restrict>1) return 0;
+    const char *p=jf_policy,*list=0;
+    int rank=0;
+    while (*p) {
+        while (*p && ((u8)*p<=32 || *p==';')) p++;
+        const char *start=p;
+        while ((u8)*p>32 && *p!=';') p++;
+        int len=p-start;
+        int k=len==9 && w_starts_fold(start,"frame-src") ? 3 :
+              len==9 && w_starts_fold(start,"child-src") ? 2 :
+              len==11 && w_starts_fold(start,"default-src") ? 1 : 0;
+        if (k>rank) {rank=k;list=p;}
+        while (*p && *p!=';') p++;
+    }
+    if (!list) return 1;
+    jurl *url=(jurl *)malloc(sizeof(jurl));
+    if (!url || !ju_parse(address,0,url)) { free(url);return 0; }
+    jstr *dest=ju_origin(&jd_J,url), *self=jd_page_origin(&jd_J);
+    free(url);
+    if (!dest || !self || js_str_is(dest,"null")) return 0;
+    p=list;
+    while (*p && *p!=';') {
+        while (*p && (u8)*p<=32) p++;
+        const char *start=p;
+        while ((u8)*p>32 && *p!=';') p++;
+        int len=p-start;
+        if ((len==1 && *start=='*') ||
+            (len==6 && w_starts_fold(start,"'self'") && js_str_eq(self,dest)) ||
+            (len==6 && w_starts_fold(start,"https:") && w_starts_fold(dest->s,"https:")) ||
+            (len==5 && w_starts_fold(start,"http:") && w_starts_fold(dest->s,"http:")) ||
+            (len==(int)dest->len && w_starts_fold(start,dest->s))) return 1;
+    }
+    return 0;
+}
+static jd_ask_poll_fn jf_ask_poll;
+static int (*jf_player)(const ddoc *, int);
+static void jd_frame_ready(int x);
+
+static jframe *jf_get(int el) {
+    for (int i=0;i<JF_MAX;i++)
+        if (jf_list[i].serial && !jf_list[i].stale && jf_list[i].el==el) return &jf_list[i];
+    return 0;
+}
+static jframe *jf_realm(jctx *J) {
+    int slot=jw_slot_of(J);
+    if (slot<0) return 0;
+    for (int i=0;i<JF_MAX;i++)
+        if (jf_list[i].serial && jf_list[i].slot==slot && !jf_list[i].stale) return &jf_list[i];
+    return 0;
+}
+static void jf_drop(jframe *f) {
+    if (!f->serial) return;
+    if (f->request && jd_ask_end) jd_ask_end(f->request-1);
+    if (f->slot>=0) {
+        jw_ended[f->slot]=jw[f->slot].gen;
+        jw_free_slot(f->slot);
+    }
+    if (f->mapped) unmap(f->tree,sizeof(ddoc));
+    else free(f->tree);
+    free(f->paint);
+    memset(f,0,sizeof(*f));
+}
+static void jf_close_all(void) {
+    for (int i=0;i<JF_MAX;i++) jf_drop(&jf_list[i]);
+}
+static void jd_frame_sweep(void) {
+    for (int i=0;i<JF_MAX;i++) {
+        jframe *f=&jf_list[i];
+        if (!f->serial) continue;
+        if (!f->stale && !jd_connected(f->el)) {
+            jobj *el=jd_wrap[f->el];
+            jd_keep(el,jd_k_floaded,js_undef());
+            jd_keep(el,jd_k_fwin,js_undef());
+            jd_keep(el,jd_k_fdoc,js_undef());
+            f->stale=1;
+        }
+        if (f->stale) jf_drop(f);
+    }
+}
+static int jf_allows(int x, const char *token) {
+    const char *p=jd_attr(x,"sandbox");
+    if (!p) return 1;
+    int n=w_len(token);
+    while (*p) {
+        while (*p && (u8)*p<=32) p++;
+        const char *a=p;
+        while (*p && (u8)*p>32) p++;
+        if (p-a==n && w_starts_fold(a,token)) return 1;
+    }
+    return 0;
+}
+
+/* Comparison is against the actual recipient, never a value supplied by
+   a document. Opaque origins cannot be addressed by the literal "null". */
+static int jf_target(jctx *J, jval to, const char *dst, const char *src, int opaque) {
+    if (js_is_obj(to)) to=js_get(J,to,js_str(J,"targetOrigin"));
+    if (J->sig!=JS_OK) return 0;
+    if (to.t==JS_UNDEF || (to.t==JS_STR && js_str_is(to.str,"/")))
+        return !opaque && w_same(dst,src);
+    if (to.t!=JS_STR) return 0;
+    if (js_str_is(to.str,"*")) return 1;
+    if (w_same(dst,"null") || to.str->len>URL_TEXT || (u32)w_len(to.str->s)!=to.str->len) return 0;
+    jurl *u=(jurl *)malloc(sizeof(jurl));
+    int ok=u && ju_parse(to.str->s,0,u) && js_str_is(ju_origin(J,u),dst);
+    free(u);
+    return ok;
+}
+static jval jf_to_parent(jctx *J, jval t, jval *a, int n) {
+    (void)t;
+    jframe *f=jf_realm(J);
+    if (!f || !n || !jf_target(J,js_arg(a,n,1),f->parent,f->origin,f->opaque)) return js_undef();
+    jval data=jsc_across(J,&jd_J,a[0]);
+    if (J->sig!=JS_OK || jd_J.sig!=JS_OK) return js_undef();
+    jobj *job=js_array(&jd_J);
+    if (!job) return js_undef();
+    js_arr_push(&jd_J,job,js_num(jw_name(f->slot)));
+    js_arr_push(&jd_J,job,js_from_obj(jd_J.global_obj));
+    js_arr_push(&jd_J,job,data);
+    js_arr_push(&jd_J,job,jd_str(f->origin));
+    js_arr_push(&jd_J,job,js_from_obj(f->proxy));
+    jd_later_native(jw_outbox_due,js_from_obj(job),1);
+    return js_undef();
+}
+static jval nat_frame_post(jctx *J, jval t, jval *a, int n) {
+    if (!js_is_obj(t) || !n) return js_undef();
+    for (int i=0;i<JF_MAX;i++) {
+        jframe *f=&jf_list[i];
+        if (!f->serial || f->stale || f->proxy!=t.obj || f->slot<0) continue;
+        if (!jf_target(J,js_arg(a,n,1),f->origin,f->parent,f->opaque) || f->stale) break;
+        jworker *w=&jw[f->slot];
+        if (!w->inbox || w->inbox->len>=64) break;
+        jval data=jsc_across(J,w->J,a[0]);
+        if (J->sig!=JS_OK || f->stale) break;
+        w->J->sig=JS_OK;
+        if (jd_later_native(jw_inbox_due,js_num(jw_name(f->slot)),1)) js_arr_push(w->J,w->inbox,data);
+        break;
+    }
+    return js_undef();
+}
+
+/* All child operations address only its own tree. Numeric handles are
+   bounds checked even though the JS wrappers keep their indices private. */
+static jval jf_dom(jctx *J, jval t, jval *a, int n) {
+    (void)t;
+    jframe *f=jf_realm(J);
+    if (!f || n<2 || a[0].t!=JS_STR || a[1].t!=JS_NUM) return js_null();
+    ddoc *d=f->tree;
+    if (!(a[1].num>=0 && a[1].num<d->count)) return js_null();
+    int i=(int)a[1].num;
+    const char *op=a[0].str->s;
+    const char *key=n>=3 && a[2].t==JS_STR ? a[2].str->s : "";
+    if (w_same(op,"parent")) return d->nodes[i].parent>=0 ? js_num(d->nodes[i].parent) : js_null();
+    if (w_same(op,"tag")) return js_from_str(js_str(J,dom_tag_name(d,i)));
+    if (w_same(op,"find")) {
+        for (int k=d->nodes[i].first;k>=0;k=dom_next(d,k,i)) {
+            if (d->nodes[k].kind!=DN_ELEMENT) continue;
+            const char *id=dom_attr(d,k,"id");
+            if (*key=='#' ? id && w_same(id,key+1) : *key=='.' ?
+                dom_has_class(d,k,key+1,w_len(key+1)) : w_same_fold(dom_tag_name(d,k),key)) return js_num(k);
+        }
+        return js_null();
+    }
+    if (w_same(op,"get")) {
+        const char *v=dom_attr(d,i,key);
+        return v ? js_from_str(js_str(J,v)) : js_null();
+    }
+    if (w_same(op,"read")) {
+        char *s=(char *)malloc(65536);
+        if (!s) return js_null();
+        int len=dom_text_content(d,i,s,65536);
+        jval v=js_from_str(js_str_n(J,s,len));
+        free(s);
+        return v;
+    }
+    if (d->count>=8192 || d->used>JF_BYTES*2) return js_null();
+    if (w_same(op,"new")) {
+        if (!key[0] || w_len(key)>64) return js_null();
+        int el=dom_create_element(d,key,w_len(key));
+        return el>=0 ? js_num(el) : js_null();
+    }
+    if (w_same(op,"append") && n>=3 && a[2].t==JS_NUM && a[2].num>=1 && a[2].num<d->count) {
+        int child=(int)a[2].num;
+        for (int k=i;k>=0;k=d->nodes[k].parent) if (k==child) return js_null();
+        dom_append(d,i,child);
+    } else if (w_same(op,"write") && w_len(key)<65536) {
+        dom_set_text(d,i,key,w_len(key));
+        /* Mirror text on named same-origin elements for a script reading
+           contentDocument. Never resolve an id in the parent page itself. */
+        const char *id=dom_attr(d,i,"id");
+        if (f->mirror>0 && id && *id) {
+            for (int k=jd_doc->nodes[f->mirror].first;k>=0;k=dom_next(jd_doc,k,f->mirror)) {
+                const char *other=dom_attr(jd_doc,k,"id");
+                if (other && w_same(id,other)) {
+                    dom_set_text(jd_doc,k,key,w_len(key));
+                    jd_touched();
+                    break;
+                }
+            }
+        }
+    } else if (w_same(op,"set") && *key && n>=4 && a[3].t==JS_STR && a[3].str->len<65536) {
+        dom_attr_set(d,i,key,a[3].str->s);
+    } else return js_null();
+    f->revision++;
+    jd_dirty=1;
+    return js_bool(1);
+}
+
+/* Keep the page-facing proxy separate from this realm's actual Window.
+   The dispatch function is held by the embedding code, not by child JS. */
+static const char JF_PRELUDE[] =
+    "(function(g,dom,send,origin){"
+    "var parent={postMessage:send}, cache=Object.create(null), ids=new WeakMap();"
+    "g.window=g.self=g.frames=g;g.top=g.parent=parent;g.length=0;g.frameElement=null;g.origin=origin;"
+    "g.requestAnimationFrame=function(fn){return setTimeout(function(){fn(performance.now())},16)};"
+    "g.cancelAnimationFrame=clearTimeout;"
+    "function wrap(i){if(i==null)return null;if(cache[i])return cache[i];"
+    " var e=new EventTarget();cache[i]=e;ids.set(e,i);e.nodeType=1;e.ownerDocument=d;"
+    " e.tagName=dom('tag',i).toUpperCase();e.nodeName=e.tagName;"
+    " e.getAttribute=function(k){return dom('get',i,String(k))};"
+    " e.setAttribute=function(k,v){dom('set',i,String(k),String(v))};"
+    " e.querySelector=function(k){return wrap(dom('find',i,String(k)))};"
+    " e.appendChild=function(x){dom('append',i,ids.get(x));return x};"
+    " var txt={get:function(){return dom('read',i)},set:function(v){dom('write',i,String(v))}};"
+    " Object.defineProperty(e,'textContent',txt);Object.defineProperty(e,'innerText',txt);"
+    " function attr(k){return {get:function(){return e.getAttribute(k)||''},set:function(v){e.setAttribute(k,v)}}}"
+    " Object.defineProperty(e,'id',attr('id'));Object.defineProperty(e,'className',attr('class'));"
+    " e.style={};Object.defineProperty(e.style,'cssText',attr('style'));"
+    " return e}"
+    "var d=g.document=new EventTarget();d.nodeType=9;d.defaultView=g;d.location=g.location;"
+    "d.URL=g.location.href;d.readyState='loading';d.documentElement=wrap(0);"
+    "d.querySelector=function(k){return d.documentElement.querySelector(k)};"
+    "d.getElementById=function(k){return d.querySelector('#'+k)};"
+    "d.createElement=function(k){return wrap(dom('new',0,String(k).toLowerCase()))};"
+    "d.body=d.querySelector('body')||d.documentElement;d.head=d.querySelector('head');"
+    "Object.defineProperty(d,'title',{get:function(){var e=d.querySelector('title');return e?e.textContent:''},"
+    " set:function(v){var e=d.querySelector('title')||(d.head||d.documentElement).appendChild(d.createElement('title'));e.textContent=v}});"
+    "function click(i,x,y){var e=new Event('click',{bubbles:true,cancelable:true}),path=[];"
+    " e.clientX=x;e.clientY=y;e.button=0;e.buttons=0;"
+    " while(i!=null){path.push(wrap(i));i=dom('parent',i)}path.push(d,g);"
+    " Object.defineProperty(e,'target',{get:function(){return path[0]},set:function(){}});"
+    " for(var k=0;k<path.length&&!e.stopped;k++)path[k].dispatchEvent(e)}"
+    "return {parent:parent,click:click};})";
+
+static int jf_network_ok(const char *url);
+static void jf_poll(jval arg);
+
+/* Only small classic scripts on the document's own HTTP(S) origin.
+   Check the final URL too, since an initial URL may redirect. */
+static int jf_script_origin(jframe *f,const char *url) {
+    if (!jf_network_ok(url) || f->opaque) return 0;
+    jurl *u=(jurl *)malloc(sizeof(jurl));
+    int ok=u && ju_parse(url,0,u) && js_str_is(ju_origin(&jd_J,u),f->origin);
+    free(u);
+    return ok;
+}
+static int jf_script_begin(jframe *f,const char *src) {
+    if (f->files>=6 || f->bytes>=JF_BYTES || !jd_ask_start || !jd_ask_poll || !jd_ask_end) return 0;
+    jurl *base_url=(jurl *)malloc(sizeof(jurl)), *url=(jurl *)malloc(sizeof(jurl));
+    const char *base=jf_network_ok(f->url)?f->url:jd_base();
+    jstr *full=base_url && url && base && ju_parse(base,0,base_url) && ju_parse(src,base_url,url) ?
+               ju_href(&jd_J,url) : 0;
+    free(base_url);
+    free(url);
+    if (!full || full->len>=URL_TEXT || !jf_script_origin(f,full->s)) return 0;
+    int id=jd_ask_start("GET",full->s,0,0,0,"",JF_BYTES-f->bytes);
+    if (id<0) return 0;
+    if (!jd_later_native(jf_poll,js_num(f->serial),1)) {jd_ask_end(id);return 0;}
+    f->files++;
+    f->request=id+1;
+    f->external=1;
+    return 1;
+}
+static void jf_execute(jframe *f,const char *code,int len) {
+    int started=ticks();
+    if (f->slot<0) {
+        f->slot=jw_new(f->url,jd_attr(f->el,"name"),1);
+        if (f->slot<0) return;
+        jworker *w=&jw[f->slot];
+        jctx *W=w->J;
+        W->time_cap=40;
+        jval init=js_eval_source(W,js_str(W,JF_PRELUDE),W->global,W->global_lex,js_undef());
+        jval args[]={js_from_obj(W->global_obj),js_from_obj(js_native(W,"dom",jf_dom)),
+                     js_from_obj(js_native(W,"postMessage",jf_to_parent)),js_from_str(js_str(W,f->origin))};
+        if (!js_callable(init) || W->sig!=JS_OK) return;
+        jval api=js_call(W,init,js_undef(),args,4);
+        if (!js_is_obj(api) || W->sig!=JS_OK) return;
+        w->parent=js_get(W,api,js_str(W,"parent"));
+        f->click=js_get(W,api,js_str(W,"click"));
+        w->parent_origin=js_from_str(js_str(W,f->parent));
+        if (!js_is_obj(w->parent) || W->sig!=JS_OK) return;
+    }
+
+    jctx *W=jw[f->slot].J;
+    js_run(W,code,len);
+    jw_after(f->slot);
+    f->cpu+=ticks()-started;
+}
+static void jf_click(jframe *f,int node,int x,int y) {
+    if (!f->tree || f->slot<0 || !js_callable(f->click) || node<0 || node>=f->tree->count) return;
+    jctx *W=jw[f->slot].J;
+    if (!W || W->ran_out) return;
+    W->steps=0;
+    W->sig=JS_OK;
+    jval args[]={js_num(node),js_num(x),js_num(y)};
+    js_call(W,f->click,js_undef(),args,3);
+    jw_after(f->slot);
+}
+
+static void jf_run(jframe *f) {
+    ddoc *d=f->tree;
+    while (f->cursor<f->parser_end && f->scripts<24 && f->cpu<50) {
+        int i=f->cursor++;
+        const dnode *el=&d->nodes[i];
+        if (el->kind!=DN_ELEMENT || el->tag!=T_SCRIPT) continue;
+        const char *type=dom_attr(d,i,"type");
+        if (type && *type && !w_same_fold(type,"text/javascript") &&
+            !w_same_fold(type,"application/javascript")) continue;
+        int inert=0;
+        for (int k=el->parent;k>=0;k=d->nodes[k].parent)
+            if (w_same_fold(dom_tag_name(d,k),"template") || d->nodes[k].tag==T_IFRAME) {inert=1;break;}
+        if (inert || !dom_contains(d,d->root,i)) continue;
+        f->scripts++;
+        const char *src=dom_attr(d,i,"src");
+        if (src) {
+            if (*src && !dom_attr(d,i,"integrity") && jf_script_begin(f,src)) return;
+            continue;
+        }
+        if (el->first<0 || d->nodes[el->first].kind!=DN_TEXT || d->nodes[el->first].text<0) continue;
+        const char *code=d->arena+d->nodes[el->first].text;
+        jf_execute(f,code,w_len(code));
+    }
+    if (f->slot>=0) {
+        const char *ready="document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded'));"
+                          "document.readyState='complete';window.dispatchEvent(new Event('load'));";
+        js_run(jw[f->slot].J,ready,w_len(ready));
+        jw_after(f->slot);
+    }
+}
+
+static void jf_parse(jframe *f, const char *text, int len) {
+    if (!text || len<=0 || len>JF_BYTES) return;
+    ddoc *d=(ddoc *)map(sizeof(ddoc),PROT_READ|PROT_WRITE);
+    f->mapped=d!=0;
+    if (!d) d=(ddoc *)malloc(sizeof(ddoc));
+    if (!d) return;
+    dom_use_arena(d,0,0);
+    dom_parse(d,text,len);
+    dom_html_parts(d);
+    if (d->overflowed || d->count>8192) {
+        if (f->mapped) unmap(d,sizeof(ddoc)); else free(d);
+        f->mapped=0;
+        return;
+    }
+    f->tree=d;
+    f->revision++;
+    jd_touched();
+    if ((!jf_restrict || jf_network_ok(f->url)) && jf_allows(f->el,"allow-scripts")) {
+        for (int i=0;i<d->count;i++) if (d->nodes[i].tag==T_META && dom_attr(d,i,"http-equiv")
+             && w_same_fold(dom_attr(d,i,"http-equiv"),"content-security-policy")) return;
+        f->parser_end=d->count;
+    }
+}
+
+static int jf_network_ok(const char *url) {
+    return url && (w_starts_fold(url,"https://") ||
+        (w_starts_fold(url,"http://") && !w_starts_fold(jd_address,"https://")));
+}
+
+/* A resource may have redirected. Use the final URL for message origins.
+   Decline restrictive policies that the child renderer cannot enforce. */
+static void jf_accept(jframe *f, const jd_reply *r) {
+    if (r->status!=200 || !r->body || !r->type || !w_starts_fold(r->type,"text/html") ||
+        (r->type[9] && r->type[9]!=';' && r->type[9]!=' ') || !jf_network_ok(r->url) || !jf_permits(r->url)) return;
+    char value[128],second[4];
+    if (r->head && wh_header(r->head,r->hlen,"content-security-policy",value,sizeof(value))) return;
+    int same=r->head && wh_header(r->head,r->hlen,"x-frame-options",value,sizeof(value));
+    if (same && (!w_same_fold(value,"sameorigin") || f->opaque ||
+        wh_header_nth(r->head,r->hlen,"x-frame-options",second,sizeof(second),1))) return;
+    jurl *u=(jurl *)malloc(sizeof(jurl));
+    if (!u || !ju_parse(r->url,0,u)) {free(u);return;}
+    jstr *origin=ju_origin(&jd_J,u);
+    free(u);
+    if (!origin || origin->len>=sizeof(f->origin) || w_len(r->url)>=(int)sizeof(f->url)) return;
+    if (same && !js_str_is(origin,f->parent)) return;
+    w_copy(f->url,sizeof(f->url),r->url,sizeof(f->url));
+    w_copy(f->origin,sizeof(f->origin),f->opaque?"null":origin->s,sizeof(f->origin));
+    jf_parse(f,r->body,r->len);
+    if (f->tree && !f->opaque && !w_same(f->origin,"null") && w_same(f->origin,f->parent)) {
+        jval args[]={js_from_str(js_str_n(&jd_J,r->body,r->len)),jd_str("text/html")};
+        jval mirror=nat_parser_parse(&jd_J,js_undef(),args,2);
+        if (jd_J.sig!=JS_OK) {jd_J.sig=JS_OK;return;}
+        if (js_is_obj(mirror)) {
+            f->mirror=jd_node_of(mirror);
+            jd_keep(jd_wrap[f->el],jd_k_fdoc,mirror);
+            jd_keep(f->proxy,js_str(&jd_J,"document"),mirror);
+        }
+    }
+}
+
+static void jf_poll(jval arg) {
+    for (int i=0;i<JF_MAX;i++) {
+        jframe *f=&jf_list[i];
+        if (!f->serial || f->serial!=(unsigned)arg.num || f->stale || !f->request) continue;
+        if (!jd_connected(f->el)) {jf_drop(f);return;}
+        jd_reply r={0};
+        int done=(jf_ask_poll?jf_ask_poll:jd_ask_poll)(f->request-1,&r);
+        if (!done && jd_later_native(jf_poll,arg,1)) return;
+        if (done>0 && !f->external) jf_accept(f,&r);
+        else if (done>0 && r.status==200 && r.body && r.len>0 && r.len<=JF_BYTES-f->bytes &&
+                 r.type && jf_script_origin(f,r.url)) {
+            const char *mime[]={"text/javascript","application/javascript","application/ecmascript","text/ecmascript"};
+            for (int k=0;k<4;k++) if (w_starts_fold(r.type,mime[k])) {
+                char end=r.type[w_len(mime[k])];
+                if (!end || end==';' || end==' ') {
+                    f->bytes+=r.len;
+                    jf_execute(f,r.body,r.len);
+                }
+                break;
+            }
+        }
+        jd_ask_end(f->request-1);
+        f->request=0;
+        f->external=0;
+        if (f->parser_end) jf_run(f);
+        if (!f->request) jd_frame_ready(f->el);
+        return;
+    }
+}
+
+static int jf_start(int x, jobj *proxy) {
+    const char *markup=jd_attr(x,"srcdoc"), *src=jd_attr(x,"src");
+    jval written=jd_kept(jd_wrap[x],jf_markup);
+    if (written.t==JS_STR) markup=written.str->s;
+    if (!markup && (!src || !*src || !jd_ask_start || !jd_ask_poll || !jd_ask_end)) return 0;
+    if (!markup && jf_player && jf_player(jd_doc,x)) return 0;
+    jstr *url=markup ? 0 : jd_resolve_str(&jd_J,src);
+    if (!markup && (!url || url->len>=URL_TEXT || !jf_network_ok(url->s) || !jf_permits(url->s))) return 0;
+    jframe *f=0;
+    for (int i=0;i<JF_MAX;i++) if (!jf_list[i].serial) { f=&jf_list[i];break; }
+    if (!f || !proxy) return 0;
+    jstr *parent=jd_page_origin(&jd_J);
+    if (!parent || parent->len>=URL_TEXT) return 0;
+    f->serial=++jf_seq;
+    f->slot=-1;
+    f->el=x;
+    f->opaque=!jf_allows(x,"allow-same-origin");
+    f->proxy=proxy;
+    w_copy(f->parent,URL_TEXT,parent->s,URL_TEXT);
+    w_copy(f->url,URL_TEXT,written.t==JS_STR?"about:blank":markup?"about:srcdoc":url->s,URL_TEXT);
+    if (markup) {
+        if (!f->opaque) f->mirror=jd_node_of(jd_kept(jd_wrap[x],jd_k_fdoc));
+        w_copy(f->origin,URL_TEXT,f->opaque?"null":parent->s,URL_TEXT);
+        jf_parse(f,markup,w_len(markup));
+        if (f->parser_end) jf_run(f);
+        return f->request!=0;
+    }
+    int id=jd_ask_start("GET",f->url,0,0,0,"",JF_BYTES);
+    if (id>=0) {
+        f->request=id+1;
+        if (jd_later_native(jf_poll,js_num(f->serial),1)) return 1;
+    }
+    jf_drop(f);
+    return 0;
+}

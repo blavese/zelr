@@ -576,6 +576,9 @@ static const char *jd_attr(int el, const char *name) {
 static int jd_is_upgraded(int n);
 static void jd_details_changed(int el, int opening);
 
+static void jd_frame_changed(int el, const char *name);
+static void jd_frame_sweep(void);
+
 static void jd_attr_set(int el, const char *name, const char *value) {
     const char *old = jd_attr(el, name);
     if (old && w_same(old, value)) return;
@@ -595,6 +598,7 @@ static void jd_attr_set(int el, const char *name, const char *value) {
     if (jd_ncustom && jd_is_upgraded(el)) jd_custom_attr(el, name, had ? (was ? was : "") : 0, value);
     if (was) free(was);
     jd_media_src_set(el, name);
+    if (jd_doc->nodes[el].tag == T_IFRAME) jd_frame_changed(el, name);
     if (!had && w_same_fold(name, "open")) jd_details_changed(el, 1);
 }
 
@@ -616,6 +620,7 @@ static int jd_attr_remove(int el, const char *name) {
         if (w_same_fold(name, "style")) jd_mark_restyle(el);
         /* The value's bytes are still in the arena where they were. */
         if (jd_ncustom && jd_is_upgraded(el)) jd_custom_attr(el, name, old, 0);
+        if (x->tag == T_IFRAME) jd_frame_changed(el, name);
         if (w_same_fold(name, "open")) jd_details_changed(el, 0);
         return 1;
     }
@@ -5027,7 +5032,15 @@ static void jd_invoke(jval fn, jval self, jobj *ev, int is_handler) {
     jd_window_event = arg;
     jd_J.sig = JS_OK;
     jd_J.steps = 0;
-    if (js_callable(fn)) {
+    jval evtype=jd_ev_get(ev,"type");
+    int legacy_error=evtype.t==JS_STR && is_handler && js_is_obj(self) && self.obj==jd_J.global_obj &&
+        js_str_is(evtype.str,"error") && ev->proto==jd_ev_proto[jd_evkind("ErrorEvent")];
+    if (js_callable(fn) && legacy_error) {
+        /* window.onerror alone takes five arguments and cancels on true. */
+        jval values[]={jd_ev_get(ev,"message"),jd_ev_get(ev,"filename"),jd_ev_get(ev,"lineno"),
+                       jd_ev_get(ev,"colno"),jd_ev_get(ev,"error")};
+        got=js_call(&jd_J,fn,self,values,5);
+    } else if (js_callable(fn)) {
         got = js_call(&jd_J, fn, self, &arg, 1);
     } else {
         jval m = js_get(&jd_J, fn, js_str(&jd_J, "handleEvent"));
@@ -5036,7 +5049,7 @@ static void jd_invoke(jval fn, jval self, jobj *ev, int is_handler) {
     }
     jd_window_event = was;
     if (jd_J.sig != JS_OK) { jd_note_error(); jd_J.sig = JS_OK; return; }
-    if (is_handler && got.t == JS_BOOL && !got.b && js_to_bool(jd_ev_get(ev, "cancelable"))) {
+    if (is_handler && got.t == JS_BOOL && !!got.b == legacy_error && js_to_bool(jd_ev_get(ev, "cancelable"))) {
         js_set(&jd_J, ev, "defaultPrevented", js_bool(1));
         js_set(&jd_J, ev, "returnValue", js_bool(0));
     }
@@ -5558,6 +5571,34 @@ static int jsdom_next_due(void) {
 
 static void jd_run_idle(jtimer *t); /* jswin.h */
 
+/* A timer task can fail after the script that registered it has finished.
+   Deliver the original exception, and preserve the diagnostic if no page
+   handler canceled the report. Avoid reentering the failing callback. */
+static void jd_timer_error(void) {
+    if (jd_J.sig==JS_THROWN && !jd_spent()) {
+        jval thrown=jd_J.ret;
+        char message[sizeof(jd_J.error)];
+        memcpy(message,jd_J.error,sizeof(message));
+        int line=jd_J.error_line;
+        jd_J.sig=JS_OK;
+        jobj *event=jd_new_event(jd_evkind("ErrorEvent"),"error",0,1);
+        if (event) {
+            js_set(&jd_J,event,"message",jd_str(message));
+            js_set(&jd_J,event,"filename",jd_str(jd_address));
+            js_set(&jd_J,event,"lineno",js_num(line));
+            js_set(&jd_J,event,"colno",js_num(0));
+            js_set(&jd_J,event,"error",thrown);
+            js_set(&jd_J,event,"isTrusted",js_bool(1));
+            jval target=js_from_obj(jd_J.global_obj);
+            if (jd_dispatch_to(event,target,target)) { jd_J.sig=JS_OK; return; }
+        }
+        memcpy(jd_J.error,message,sizeof(message));
+        jd_J.error_line=line;
+    }
+    jd_note_error();
+    jd_J.sig=JS_OK;
+}
+
 static void jd_run_timer(jtimer *t) {
     if (t->idle) { jd_run_idle(t); return; }
     if (t->native) {
@@ -5578,15 +5619,18 @@ static void jd_run_timer(jtimer *t) {
     else memset(t, 0, sizeof(*t));
     if (fn.t == JS_STR) {
         jd_J.sig = JS_OK;
-        if (!js_run(&jd_J, fn.str->s, fn.str->len)) { jd_note_error(); jd_J.sig = JS_OK; }
+        if (!js_run(&jd_J, fn.str->s, fn.str->len)) jd_timer_error();
         return;
     }
+    jd_J.sig=JS_OK;
+    jd_J.steps=0;
     if (frame) {
         jval now = js_num(jd_now_ms());
-        jd_call(fn, js_undef(), &now, 1);
+        js_call(&jd_J,fn,js_undef(),&now,1);
     } else {
-        jd_call(fn, js_undef(), args ? args->items : 0, args ? (int)args->len : 0);
+        js_call(&jd_J,fn,js_from_obj(jd_J.global_obj),args ? args->items : 0,args ? (int)args->len : 0);
     }
+    if (jd_J.sig!=JS_OK) jd_timer_error();
 }
 
 /* Whatever is due, run once, earliest first and in the order they were set
@@ -5599,6 +5643,7 @@ static void jd_run_timer(jtimer *t) {
 static int jd_timer_slice;  /* ticks per batch, zero for unlimited */
 static int jsdom_timers(void) {
     if (!jd_open || jd_spent()) return 0;
+    jd_frame_sweep();
     int ran = jd_ws_pump();
     if (jd_spent()) return ran;
     ran += jd_media_pump();
@@ -5677,9 +5722,35 @@ static int jd_by_id(const char *id) {
 
 /* Called only after normal bindings and inherited properties miss.
    Renaming or removing the element must never leave a stale global. */
+static jval jd_frame_window(jctx *J, jobj *el, int x);
+static int jd_frame_index(u32 index) {
+    int count=0;
+    for (int i=jd_walk_first(-1);i>=0;i=jd_walk_next(i,-1)) {
+        if (jd_doc->nodes[i].kind!=DN_ELEMENT || jd_doc->nodes[i].tag!=T_IFRAME) continue;
+        if ((u32)count==index) return i;
+        count++;
+    }
+    return index==0xffffffffu ? count : -1;
+}
+
+static jval nat_frame_count(jctx *J,jval t,jval *a,int n) {
+    (void)J; (void)t; (void)a; (void)n;
+    return js_num(jd_doc ? jd_frame_index(0xffffffffu) : 0);
+}
+
 static int jd_named_global(jctx *J, jstr *key, jval *out) {
     if (!jd_open || !jd_doc || !jd_wrap || !key || !key->len || js_is_sym_key(key)
         || (u32)w_len(key->s) != key->len) return 0;
+    u32 frame_index;
+    if (js_index_key(key,&frame_index) && frame_index<DOM_NODES) {
+        int x=jd_frame_index(frame_index);
+        if (x<0) return 0;
+        if (out) {
+            jval el=jd_el_value(J,x);
+            *out=js_is_obj(el) ? jd_frame_window(J,el.obj,x) : js_null();
+        }
+        return 1;
+    }
     int el = jd_by_id(key->s);
     if (el < 0) return 0;
     if (out) *out = jd_el_value(J, el);
@@ -5955,21 +6026,23 @@ static jval jd_doc_write(jctx *J, jval *a, int n, int newline) {
     return js_undef();
 }
 
-/* Into the page only: a document of its own is written to by nobody here,
-   and writing its markup after the running script would put it in the
-   page instead. */
-/* open() gives back the document, as the standard says; a frame's loader
-   writes into what it returns. What is already in it stays. */
+/* Writes to a frame belong to its document stream. A detached
+   DOMParser document has no such stream. */
+static jval jf_stream(jctx *J,jval t,jval *a,int n,int op);
+static jval nat_doc_close(jctx *J,jval t,jval *a,int n) {
+    return jd_inert_of(t)>=0 ? jf_stream(J,t,a,n,3) : js_undef();
+}
+
 static jval nat_doc_open(jctx *J, jval t, jval *a, int n) {
-    (void)J; (void)a; (void)n;
+    if (jd_inert_of(t)>=0) jf_stream(J,t,a,n,0);
     return t;
 }
 
 static jval nat_doc_write(jctx *J, jval t, jval *a, int n) {
-    return jd_inert_of(t) >= 0 ? js_undef() : jd_doc_write(J, a, n, 0);
+    return jd_inert_of(t) >= 0 ? jf_stream(J,t,a,n,1) : jd_doc_write(J, a, n, 0);
 }
 static jval nat_doc_writeln(jctx *J, jval t, jval *a, int n) {
-    return jd_inert_of(t) >= 0 ? js_undef() : jd_doc_write(J, a, n, 1);
+    return jd_inert_of(t) >= 0 ? jf_stream(J,t,a,n,2) : jd_doc_write(J, a, n, 1);
 }
 
 /* elementFromPoint: the element the layout drew at a point of the window
@@ -7491,8 +7564,8 @@ static void jd_setup_html(jctx *J) {
         jd_reflect(J, p, "src", "src", JR_URL);
         jd_reflect_strs(J, p, "srcdoc name width height allow loading referrerPolicy");
         jd_reflect_bools(J, p, "allowFullscreen");
-        /* No frame is loaded, but scripts reach into frames all the same
-           (jsframe.h). */
+        /* Frame windows are proxies. The child never receives a pointer
+           to the parent page's globals. */
         jd_accessor(J, p, "contentWindow", nat_frame_window_get, 0);
         jd_accessor(J, p, "contentDocument", nat_frame_document_get, 0);
     }
@@ -7699,7 +7772,7 @@ static void jd_setup_document(jctx *J, jobj *document) {
     jd_method(J, d, "write", nat_doc_write, 0);
     jd_method(J, d, "writeln", nat_doc_writeln, 0);
     jd_method(J, d, "open", nat_doc_open, 0);
-    jd_method(J, d, "close", nat_nothing_js, 0);
+    jd_method(J, d, "close", nat_doc_close, 0);
     jd_method(J, d, "hasFocus", nat_doc_has_focus, 0);
     jd_method(J, d, "elementFromPoint", nat_doc_element_from_point, 2);
     jd_method(J, d, "elementsFromPoint", nat_doc_elements_from_point, 2);
@@ -7914,7 +7987,7 @@ static void jd_setup(jctx *J) {
 static int jd_page_scripts(const ddoc *d) {
     for (int i = 0; i < d->count; i++) {
         if (d->nodes[i].kind != DN_ELEMENT) continue;
-        if (d->nodes[i].tag == T_SCRIPT) return 1;
+        if (d->nodes[i].tag == T_SCRIPT || d->nodes[i].tag == T_IFRAME) return 1;
         /* A <video> or an <audio> plays by what is here, scripts or not. */
         if (d->nodes[i].tag == T_VIDEO || d->nodes[i].tag == T_AUDIO) return 1;
         const dnode *n = &d->nodes[i];
@@ -7936,6 +8009,7 @@ static void jd_zero(void *p, int n) {
    document's own arena rather than this one. */
 static void jsdom_close(void) {
     jd_mods_reset();
+    jf_close_all();
     jw_close_all();
     jd_ws_reset();
     jd_media_reset();

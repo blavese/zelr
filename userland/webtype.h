@@ -274,7 +274,23 @@ static inline int wt_enclosed(unsigned cp) {
     return (cp>=0x2460 && cp<=0x24ff) || (cp>=0x2776 && cp<=0x2793);
 }
 
+static inline int wt_script_char(unsigned cp) {
+    if (cp==0xb9 || cp==0xb2 || cp==0xb3) return cp==0xb9 ? '1' : cp==0xb2 ? '2' : '3';
+    if (cp==0x2070 || cp==0x2071) return cp==0x2070 ? '0' : 'i';
+    if (cp>=0x2074 && cp<=0x207f) return "456789+-=()n"[cp-0x2074];
+    if (cp>=0x2080 && cp<=0x208e) return "0123456789+-=()"[cp-0x2080];
+    if (cp>=0x2090 && cp<=0x209c) return "aeoxehklmnpst"[cp-0x2090];
+    return 0;
+}
+
+static inline int wt_fraction(unsigned cp) {
+    return (cp>=0xbc && cp<=0xbe) || (cp>=0x2150 && cp<=0x215f) || cp==0x2189;
+}
+
 static inline int wt_units(unsigned cp) {
+    if (cp==0x2044) return 40;
+    if (wt_fraction(cp)) return cp==0x2152 ? 103 : cp==0x215f ? 65 : 90;
+    if (cp<0x2100 && wt_script_char(cp)) return 40;
     if (wt_enclosed(cp)) return 100;
     if (cp>=0x2500 && wt_cell(cp)) return 64;
     if ((cp>=0xe01 && cp<=0xe3a) || (cp>=0xe3f && cp<=0xe5b)) return wth_width(cp);
@@ -407,7 +423,12 @@ static inline int wt_prepare(const char *s, int n, char *out, int cap) {
             cp=next;
             i+=k;
         }
-        if (cp < 128) out[w++] = (char)cp;
+        if (cp>=0x2160 && cp<=0x217f) {
+            static const char *const roman[]={"I","II","III","IV","V","VI","VII","VIII",
+                                              "IX","X","XI","XII","L","C","D","M"};
+            for (const char *r=roman[cp&15];*r;r++) out[w++]=(char)(*r+(cp>=0x2170 ? 32 : 0));
+        }
+        else if (cp < 128) out[w++] = (char)cp;
         else if (cp == 0xa0 || wt_units(cp) || wt_accent(cp)) w += html_utf8(cp, out+w);
         else if (cp == 0xdf || cp == 0x1e9e || cp == 0x152 || cp == 0x153 || cp == 0xc6 || cp == 0xe6) {
             const char *pair = cp==0xdf ? "ss" : cp==0x1e9e ? "SS" : cp==0x152 ? "OE" :
@@ -935,6 +956,7 @@ static const face_glyph *wt_glyph_colour(const face_t *f, unsigned cp, const u8 
     else if (wk_index(cp)!=-1) wk_draw(t,cp,f->bold);
     else if (cp>=0x250 && cp<=0x2d1) wt_phonetic(t,cp,f->bold ? 10 : 7);
     else if (wt_enclosed(cp)) wt_draw_enclosed(t,f,cp);
+    else if (wt_script_char(cp) || wt_fraction(cp) || cp==0x2044) wt_draw_math(t,f,cp);
     else if (wt_cell(cp)) wt_draw_cell(t,cp);
     else wt_symbol(t,cp,f->bold ? 10 : 8);
     if (letter || mark >= 0) {

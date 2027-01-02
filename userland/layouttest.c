@@ -1061,6 +1061,24 @@ int main(void) {
         }
         okn("190 enclosed list markers retain their Unicode identity, ink and advance",
             markers==190 && broken==0,broken);
+        int math=0, math_faults=0;
+        for (unsigned cp=0xb2;cp<=0x2189;cp++) {
+            if (!wt_script_char(cp) && !wt_fraction(cp) && cp!=0x2044) continue;
+            const u8 *ink;
+            const face_glyph *g=wt_glyph(font,cp,&ink);
+            int dark=0;
+            for(int i=0;i<g->w*g->h;i++) dark+=ink[i]>63;
+            if (!dark || wt_advance(font,cp)!=g->advance || wt_plain(cp)!=cp) math_faults++;
+            math++;
+        }
+        okn("superscripts, subscripts, fractions and the fraction slash draw with stable advances",
+            math==66 && !math_faults,math);
+        char numbers[64], ascii[128];
+        int bytes=html_utf8(0x2167,numbers);
+        bytes+=html_utf8(0x217b,numbers+bytes);
+        int length=wt_prepare(numbers,bytes,ascii,sizeof(ascii));
+        ascii[length]=0;
+        ok("Roman numeral forms use readable upper and lower case lettering",w_same(ascii,"VIIIxii"));
         unsigned sounds[]={0x251,0x252,0x254,0x259,0x25b,0x25c,0x261,0x26a,0x279,0x283,0x28a,0x28c,
                            0x292,0x2c8,0x2cc,0x2d0,0x2d1};
         int pronounced=0;
@@ -2200,6 +2218,23 @@ int main(void) {
         const litem *kb = box_of(by_id("k")), *ob = box_of(by_id("o"));
         okn("flex-shrink: 0 keeps its width, and the other gives way", kb && ob && kb->w == 200 && ob->w == 100,
             ob ? ob->w : -1);
+
+        const char *short_html="<title>Sample</title><style>body{margin:21px;background:#d4e9fc}</style>"
+                               "<div id=implicit style='height:31px;background:red'></div>";
+        dom_parse(&doc,short_html,w_len(short_html));
+        dom_html_parts(&doc);
+        dom_html_parts(&doc);
+        lay_again(600);
+        const litem *implicit=box_of(by_id("implicit"));
+        ok("documents with omitted head and body keep their body styles",
+           doc.head!=doc.body && doc.body!=doc.root && implicit && implicit->x==23 &&
+           page.has_canvas && page.canvas==0xd4e9fc);
+        lay("<iframe srcdoc='Hello' width=420></iframe><iframe srcdoc='Hi' width=0 height=0></iframe>",600);
+        int embeds=0;
+        for (int j=0;j<page.nitems;j++) if (page.items[j].kind==LK_IMAGE &&
+            page.items[j].w==420 && page.items[j].h==150) embeds++;
+        ok("an embedded document keeps an independent default height without a player link",
+           embeds==1 && page.nlinks==0);
 
         lay("<style>.row{display:flex;gap:6px}.row div{height:36px;aspect-ratio:1;flex-shrink:0;"
             "padding:4px;background:#ddd}#r2{aspect-ratio:2/1;max-height:28px;box-sizing:border-box}"

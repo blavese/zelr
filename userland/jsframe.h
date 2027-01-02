@@ -1,30 +1,12 @@
 #pragma once
-/* Frames: an <iframe>'s window and document, as a page's scripts reach them.
- *
- * Included from jsdom.h. No frame is loaded or drawn here, but scripts reach
- * into frames as a matter of course: a performance beacon or an ad loader
- * makes a blank iframe and writes into its document so that its own globals
- * stay out of the page's way, a page posts messages to an embedded player's
- * window, and code waits for an iframe's load. With contentWindow null all of
- * that stopped; NPR's mPulse snippet did, on `O.document.open()`.
- *
- * So an iframe in the page has a window: itself as window, self and frames,
- * the page's window as parent and top, its element as frameElement,
- * postMessage that goes nowhere (there is nobody in the frame to hear it),
- * listeners, and the page's timers, constructors and other globals by the
- * same names -- one realm, not two, so a library that takes a pristine Array
- * from a frame is given the page's. A frame whose src is empty, about:blank,
- * about:srcdoc or javascript:, or that has a srcdoc, is the page's own origin
- * and has a document: one of its own as createHTMLDocument makes it, written
- * to and read and never run or drawn, with the srcdoc's markup in it. A frame
- * from anywhere else has no document, as across origins. The frame and its
- * window are told load on the pass after it enters the page, or with the
- * page's own load for one the page was written with.
- *
- * Not done: a frame's own address, its scripts, its history, and a second
- * set of globals. */
+/* Parent-side Window proxies. Blank documents preserve the existing
+   synchronous DOM access. Child code runs in a different JS context and
+   communicates by copied messages (jsframerealm.h). */
 
 static jstr *jd_k_fwin, *jd_k_fdoc, *jd_k_floaded;
+static jstr *jf_owner, *jf_buffer, *jf_markup;
+
+#include "jsframerealm.h"
 
 /* The globals a frame's window answers with the page's own. */
 static const char *const JD_FRAME_GLOBALS[] = {
@@ -42,16 +24,14 @@ static const char *const JD_FRAME_GLOBALS[] = {
 
 /* Whether a frame is the page's own origin, by where it says it comes from. */
 static int jd_frame_own(int x) {
+    if (!jf_allows(x,"allow-same-origin")) return 0;
     if (jd_attr(x, "srcdoc")) return 1;
+    jframe *f=jf_get(x);
+    if (f && f->mirror>0 && !f->opaque) return 1;
     const char *src = jd_attr(x, "src");
     while (src && *src == ' ') src++;
     return !src || !*src || w_same_fold(src, "about:blank") || w_same_fold(src, "about:srcdoc")
            || w_starts_fold(src, "javascript:");
-}
-
-static jval nat_frame_post(jctx *J, jval t, jval *a, int n) {
-    (void)J; (void)t; (void)a; (void)n;
-    return js_undef();
 }
 
 /* The frame's document: made once, with the srcdoc's markup when it has one. */
@@ -68,7 +48,10 @@ static jval jd_frame_document(jctx *J, jobj *el, int x) {
         int d = jd_new_document("about:blank", 1);
         if (d >= 0) doc = jd_el_value(J, d);
     }
-    if (doc.t == JS_OBJ) jd_keep(el, jd_k_fdoc, doc);
+    if (doc.t == JS_OBJ) {
+        jd_keep(el,jd_k_fdoc,doc);
+        jd_keep(doc.obj,jf_owner,js_from_obj(el));
+    }
     return doc;
 }
 
@@ -140,6 +123,14 @@ static void jd_frame_load(int x) {
     if (!js_is_obj(el) || jd_kept(el.obj, jd_k_floaded).t != JS_UNDEF) return;
     jd_keep(el.obj, jd_k_floaded, js_bool(1));
     jval w = jd_frame_window(&jd_J, el.obj, x);
+    if (js_is_obj(w) && jf_start(x,w.obj)) return;
+    jd_frame_ready(x);
+}
+
+static void jd_frame_ready(int x) {
+    jval el=jd_el_value(&jd_J,x);
+    if (!js_is_obj(el) || !jd_connected(x)) return;
+    jval w=jd_kept(el.obj,jd_k_fwin);
     jobj *ev = jd_new_event(0, "load", 0, 0);
     if (ev && w.t == JS_OBJ) {
         js_set(&jd_J, ev, "isTrusted", js_bool(1));
@@ -151,6 +142,55 @@ static void jd_frame_load(int x) {
 static void jd_frame_load_due(jval arg) {
     int x = jd_node_of(arg);
     if (x >= 0 && jd_connected(x)) jd_frame_load(x);
+}
+
+/* Never release another context inside a message getter or callback.
+   Mark the old document now and reclaim it before the next timer pass. */
+static void jd_frame_changed(int x, const char *name) {
+    if (!w_same_fold(name,"src") && !w_same_fold(name,"srcdoc") && !w_same_fold(name,"sandbox")) return;
+    jframe *f=jf_get(x);
+    if (f) f->stale=1;
+    jobj *el=jd_wrap ? jd_wrap[x] : 0;
+    if (!el) return;
+    jd_keep(el,jd_k_floaded,js_undef());
+    jd_keep(el,jd_k_fwin,js_undef());
+    jd_keep(el,jd_k_fdoc,js_undef());
+    jd_keep(el,jf_markup,js_undef());
+    if (jd_connected(x)) jd_later_native(jd_frame_load_due,js_from_obj(el),1);
+}
+
+static jval jf_stream(jctx *J,jval t,jval *a,int n,int op) {
+    jval owner=jd_kept(t.obj,jf_owner);
+    int x=jd_node_of(owner);
+    if (x<0 || !js_is_obj(owner) || !jd_connected(x) || !jd_frame_own(x)) return js_undef();
+    jval current=jd_kept(owner.obj,jd_k_fdoc);
+    if (!js_is_obj(current) || current.obj!=t.obj) return js_undef();
+    jval old=jd_kept(t.obj,jf_buffer);
+    if (!op) {
+        jd_keep(t.obj,jf_buffer,jd_str(""));
+        return t;
+    }
+    if (op!=3) {
+        jstr *text=old.t==JS_STR ? old.str : js_str(J,"");
+        for (int i=0;i<n && text;i++) {
+            jstr *part=js_to_str(J,a[i]);
+            if (!part || J->sig!=JS_OK || part->len>JF_BYTES-text->len) return js_undef();
+            text=js_concat(J,text,part);
+        }
+        if (op==2 && text && text->len<JF_BYTES) text=js_concat(J,text,js_str(J,"\n"));
+        if (text) jd_keep(t.obj,jf_buffer,js_from_str(text));
+        return js_undef();
+    }
+    if (old.t!=JS_STR) return js_undef();
+    jd_keep(t.obj,jf_buffer,js_undef());
+    int body=jd_inert_part(jd_inert_of(t),T_BODY);
+    if (body>=0) jd_set_inner(body,old.str->s,old.str->len);
+    jd_keep(owner.obj,jf_markup,old);
+    jd_keep(owner.obj,jd_k_floaded,js_undef());
+    jframe *f=jf_get(x);
+    if (f) f->stale=1;
+    jd_later_native(jd_frame_load_due,owner,1);
+    return js_undef();
 }
 
 /* Each iframe in what was just put in the page, told load on the next pass. */
@@ -169,6 +209,9 @@ static void jd_frames_loaded(void) {
 }
 
 static void jd_setup_frames(jctx *J) {
+    jf_owner=js_sym_new(J,"frame owner",11);
+    jf_buffer=js_sym_new(J,"frame stream",12);
+    jf_markup=js_sym_new(J,"frame input",11);
     jd_k_fwin = js_sym_new(J, "frame window", 12);
     jd_k_fdoc = js_sym_new(J, "frame document", 14);
     jd_k_floaded = js_sym_new(J, "frame loaded", 12);

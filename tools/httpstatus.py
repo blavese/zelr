@@ -26,10 +26,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in CASES:
             self.send_error(404)
             return
+        script = "document.getElementById('marker').style.background='#388871'"
+        if self.path == "/check":
+            # Only the page's own error handler can turn the marker green.
+            # The original 403 and its status line must both survive.
+            script = ("var expected = new TypeError('timer');"
+                      "window.onerror = function(message, file, line, column, error) {"
+                      "if (error === expected) {" + script + "} return true };"
+                      "setTimeout(function(){'use strict';if (this === window) throw expected}, 0)")
         body = ("<!doctype html><title>Response %s</title>"
                 "<body style='margin:0'><div id=marker style='height:96px'></div>"
-                "<script>document.getElementById('marker').style.background='#388871'</script>"
-                % self.path).encode()
+                "<script>%s</script>" % (self.path, script)).encode()
         self.send_response(CASES[self.path][0])
         if self.path == "/check":
             self.send_header("cF-MiTiGaTeD", "challenge")
@@ -71,7 +78,7 @@ def main():
                     *_, shot, ok = mon.wait_screen("challenge-script", lambda w, h, px:
                         count_in(px, w, PAGE, (56, 136, 113)) > 10000, timeout=12)
                     if not ok:
-                        raise SystemExit("FAIL verification page did not run its script " + shot)
+                        raise SystemExit("FAIL verification page did not receive its timer error " + shot)
         finally:
             vm.stop()
             server.shutdown()

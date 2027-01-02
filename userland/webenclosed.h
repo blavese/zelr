@@ -83,3 +83,41 @@ static void wt_draw_enclosed(wt_tile *t, const face_t *f, unsigned cp) {
         wt_small_ink(t,f,ch,x,cy,w/digits-(digits==2 ? size/4 : 0),h,style==FILLED);
     }
 }
+
+/* Superscript and subscript characters keep the same advance as each
+   other. Align the operators at the middle of their smaller digits. */
+static void wt_draw_math(wt_tile *t, const face_t *f, unsigned cp) {
+    int size=t->size, base=t->base*8, cx=t->g.w*4;
+    int ch=wt_script_char(cp);
+    if (ch) {
+        int cy=base-(cp>=0x2080 ? size/2 : size*9/2);
+        if (ch=='-') {
+            int y=cp>=0x2080 ? 6 : 56;
+            wt_stroke(t,5,y,35,y,6);
+            return;
+        }
+        int height=ch=='=' ? size*3/2 :
+                   ch=='+' ? 5*size/2 : 7*size/2;
+        wt_small_ink(t,f,ch,cx,cy,3*size,height,0);
+        if (cp==0x2094) {
+            /* Schwa is a turned e. Reflect in both axes about its center. */
+            int end=t->g.h, start=(cy+2)/4-end;
+            if (start<0) { end+=start; start=0; }
+            for (int a=start*t->g.w,b=end*t->g.w-1;a<b;a++,b--) {
+                u8 tmp=t->mask[a]; t->mask[a]=t->mask[b]; t->mask[b]=tmp;
+            }
+        }
+        return;
+    }
+    if (cp==0x2044) { wt_stroke(t,-1,-3,41,76,5);return; }
+    static const u8 numer[]={1,1,1,1,2,1,2,3,4,1,5,1,3,5,7,1,1,1,3,0};
+    static const u8 denom[]={7,9,10,3,3,5,5,5,5,6,6,8,8,8,8,0,4,2,4,3};
+    int k=cp==0x2189 ? 19 : cp<0x2150 ? (int)cp-0xbc+16 : (int)cp-0x2150;
+    int left=-8*t->g.left;
+    wt_small_ink(t,f,'0'+numer[k],left+size*5/4,base-size*9/2,size*5/2,size*7/2,0);
+    wt_stroke(t,22,-2,63,73,5);
+    if (!denom[k]) return;
+    if (denom[k]==10) wt_small_ink(t,f,'1',left+size*5,base-size*3/2,size*3/2,size*7/2,0);
+    wt_small_ink(t,f,'0'+denom[k]%10,left+size*(denom[k]==10 ? 7 : 6),base-size*3/2,
+                 denom[k]==10 ? size*2 : size*5/2,size*7/2,0);
+}

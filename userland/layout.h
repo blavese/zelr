@@ -261,6 +261,9 @@ static inline int lay_painted(int tag) { return tag == T_VIDEO || tag == T_CANVA
  * and sign-in more often than anything a reader looks at, and a box for each
  * would be noise. A player was left out too, and an article about a film
  * had a gap where the film was. */
+/* A network embed only takes space when the browser has a document.
+   The layout module is also used without a script host. */
+static int (*lay_frame_available)(int);
 static inline int lay_frame_player(const ddoc *d, int at) {
     const char *src = dom_attr(d, at, "src");
     if (!src || !*src) return 0;
@@ -2886,7 +2889,8 @@ static void lay_drawing(lctx *L, int at, const cstyle *st, int *y) {
  * says otherwise (the browser's own rules). */
 static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
     int frame = L->d->nodes[at].tag == T_IFRAME;
-    if (frame && !lay_frame_player(L->d, at)) return;
+    int embedded=frame && (dom_attr(L->d,at,"srcdoc") || (lay_frame_available && lay_frame_available(at)));
+    if (frame && !embedded && !lay_frame_player(L->d, at)) return;
     const limage *pic = lay_image_of(L, at);
     int iw = pic && pic->w > 0 ? pic->w : 300, ih = pic && pic->h > 0 ? pic->h : 150;
     if (L->d->nodes[at].tag == T_CANVAS) {
@@ -2902,6 +2906,10 @@ static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
     if (L->measuring && st->width_pct) w = -1;
     /* The preferred ratio sizes the box, not the bitmap drawn into it. */
     int rw = iw, rh = ih;
+    if (embedded && !st->ratio_w) {
+        if (w<0) w=300;
+        if (h<0) h=150;
+    }
     if (st->ratio_w > 0 && st->ratio_h > 0) {
         rw = st->ratio_w;
         rh = st->ratio_h;
@@ -2940,7 +2948,7 @@ static void lay_video(lctx *L, int at, const cstyle *st, int *y) {
         it->node = at;
         it->at = -1;
         it->link = L->cur_link;
-        if (frame && L->out->nlinks < LAY_LINKS) {
+        if (frame && !embedded && L->out->nlinks < LAY_LINKS) {
             /* The whole box opens the player, the frame its own anchor. */
             const char *src = dom_attr(L->d, at, "src");
             L->out->links[L->out->nlinks].node = at;

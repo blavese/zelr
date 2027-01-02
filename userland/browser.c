@@ -2844,6 +2844,12 @@ static int ask_poll(int id, jd_reply *out) {
     return 1;
 }
 
+static int frame_poll(int id,jd_reply *out) {
+    int rc=ask_poll(id,out);
+    if (rc>0 && (asks[id].job.r.truncated || asks[id].job.r.cut)) return WEB_ERR_EMPTY;
+    return rc;
+}
+
 static void ask_end(int id) {
     if (id < 0 || id >= ASK_SLOTS || !asks[id].used) return;
     web_job_stop(&asks[id].job);
@@ -4212,6 +4218,11 @@ static void base_take(void) {
 static int loading_frame;
 static void first_paint(int width);
 
+static int frame_available(int x) {
+    jframe *f=jf_get(x);
+    return f && f->tree;
+}
+
 static void build_document(const char *html, int len, int width, int want_sheets,
                            int *fetched, int *skipped, int started, int received) {
     /* Before the tree it is bound to is taken apart under it. */
@@ -4229,6 +4240,7 @@ static void build_document(const char *html, int len, int width, int want_sheets
     laid = 0;
     flat_used = -1;
     dom_parse(&doc, html, len);
+    dom_html_parts(&doc);
     dom_shadows(&doc);
     meta_referrer();
     base_take();
@@ -4287,6 +4299,9 @@ static void build_document(const char *html, int len, int width, int want_sheets
         if (address[h] == '#' && n + w_len(address + h) < (int)sizeof(at))
             w_copy(at + n, (int)sizeof(at) - n, address + h, (int)sizeof(at) - n);
     }
+    lay_frame_available=frame_available;
+    jf_player=lay_frame_player;
+    jf_ask_poll=frame_poll;
     jsdom_at(at);
     jsdom_referrer(page_referrer);
     jsdom_view(width, css_view_h, 0);
@@ -5776,6 +5791,7 @@ static void load(const char *address, int width, int keep_scroll) {
     /* Capture this before the response buffer is reused for the page.
        A verification interstitial has its own scripts and markup. Keep
        those intact and distinguish it from a missing or forbidden page. */
+    jf_policy_from(reply.head,reply.hlen);
     char mitigation[32];
     int verifying=reply.head && wh_header(reply.head,reply.hlen,"cf-mitigated",
                                           mitigation,sizeof(mitigation)) &&
@@ -6198,13 +6214,120 @@ static void browser_status(surface *s, const ui_theme *theme, int w, int h, cons
               max,theme->modern ? theme->dim : theme->fg,1);
 }
 
-/* A player from another site, where the frame would be: dark, a play mark,
-   and where it is from; the whole box is a link (layout.h lay_video) that
-   opens it. What a frame holds is a page of its own, and a second page
-   inside the first is more memory than a small machine has to give; opened,
-   the player is the page. */
+/* Reuse the normal CSS cascade and layout engine at the child viewport
+   size. Keep only pixels and visible hit boxes. In particular, no child item or
+   link index is ever interpreted as an index into the parent document. */
+typedef struct { u16 left,top,right,bottom,node; } frame_hit;
+typedef struct {
+    int w,h,revision,nhit;
+    frame_hit hit[512];
+    u32 px[];
+} frame_raster;
+typedef struct {
+    csheet rules;
+    cindex idx;
+    cinline inline_rules[8192];
+    ldoc boxes;
+} frame_work;
+
+static frame_raster *frame_paint(jframe *f, int w, int h) {
+    frame_raster *cache=f->paint;
+    if (cache && cache->w==w && cache->h==h && cache->revision==f->revision) return cache;
+    if (w<1 || h<1 || w>4096 || h>4096 || w*h>1536*1024) return 0;
+    frame_work *work=(frame_work *)map(sizeof(frame_work),PROT_READ|PROT_WRITE);
+    if (!work) return 0;
+    free(f->paint);
+    f->paint=cache=(frame_raster *)malloc(sizeof(*cache)+4u*w*h);
+    if (!cache) {unmap(work,sizeof(*work));return 0;}
+    cache->w=w;cache->h=h;cache->revision=f->revision;cache->nhit=0;
+    ddoc *d=f->tree;
+    csheet *rules=&work->rules;
+    ldoc *p=&work->boxes;
+    int oldw=css_view_w, oldh=css_view_h, keep=lay_hits_keep;
+    css_view_w=w;css_view_h=h;
+    css_init(rules);
+    css_parse(rules,CSS_UA,sizeof(CSS_UA)-1);
+    rules->plain_at=rules->nrules;
+    css_parse(rules,CSS_UA_PLAIN,sizeof(CSS_UA_PLAIN)-1);
+    rules->plain_end=rules->ua_rules=rules->nrules;
+    for (int i=0;i<d->count;i++) {
+        int child=d->nodes[i].first;
+        if (d->nodes[i].tag!=T_STYLE || child<0 || d->nodes[child].text<0) continue;
+        const char *text=d->arena+d->nodes[child].text;
+        css_parse_style(rules,text,w_len(text),-1,-1,0);
+    }
+    for (int i=0;i<d->count;i++) css_parse_inline(rules,d,i,&work->inline_rules[i]);
+    css_index(rules,&work->idx);
+    cmatch child_state={0};
+    child_state.hover=-1;
+    lay_hits_keep=0;
+    lay_run(p,d,rules,&work->idx,&child_state,work->inline_rules,0,0,w,16);
+    lay_hits_forget();
+    lay_hits_keep=keep;
+    css_view_w=oldw;css_view_h=oldh;
+    surface child={cache->px,w,h};
+    fill(&child,p->has_canvas ? p->canvas : 0xffffff);
+    for (int k=0;k<p->nitems;k++) {
+        const litem *it=&p->items[p->zsorted ? p->zorder[k] : k];
+        if (it->kind==LK_BOX && it->has_bg)
+            rect(&child,it->x,it->y,it->w,it->h,it->bg);
+        else if (it->kind==LK_TEXT && it->at>=0 && (it->text_rgba>>24))
+            glyph_run(&child,it->x,it->y,p->text+it->at,it->text_rgba,it->face,it->ls,0,0,it->italic,0);
+    }
+    /* Save frontmost items first. Clip before narrowing coordinates. */
+    for (int k=p->nitems-1;k>=0 && cache->nhit<512;k--) {
+        const litem *it=&p->items[p->zsorted ? p->zorder[k] : k];
+        int n=it->node;
+        if (n<0 || n>=d->count || (it->kind!=LK_BOX && it->kind!=LK_TEXT)) continue;
+        if (d->nodes[n].kind==DN_TEXT) n=d->nodes[n].parent;
+        if (n<0 || it->w<=0 || it->h<=0 || it->x>=w || it->y>=h) continue;
+        int right=it->x+it->w, bottom=it->y+it->h;
+        if (right<=0 || bottom<=0) continue;
+        cache->hit[cache->nhit++]=(frame_hit){it->x<0?0:it->x,it->y<0?0:it->y,
+                                              right>w?w:right,bottom>h?h:bottom,n};
+    }
+    unmap(work,sizeof(*work));
+    return cache;
+}
+
+/* A child click never bubbles into the parent document. Discard input
+   against a stale raster instead of sending it to a replacement node. */
+static int frame_click(int node,int x,int y) {
+    jframe *f=jf_get(node);
+    if (!f || !f->tree) return 0;
+    frame_raster *r=f->paint;
+    if (!r || r->revision!=f->revision) return 1;
+    for (int k=0;k<page.nitems;k++) {
+        const litem *it=&page.items[k];
+        if (it->node!=node || it->kind!=LK_IMAGE) continue;
+        int cx=x-it->x,cy=y-it->y;
+        if (cx<0 || cy<0 || cx>=r->w || cy>=r->h) continue;
+        int target=f->tree->body;
+        for (int i=0;i<r->nhit;i++) {
+            frame_hit *hit=&r->hit[i];
+            if (cx>=hit->left && cy>=hit->top && cx<hit->right && cy<hit->bottom) {
+                target=hit->node;
+                break;
+            }
+        }
+        jf_click(f,target,cx,cy);
+        break;
+    }
+    return 1;
+}
+
 static void draw_frame_box(surface *s, const litem *it, int x, int sy, int vw) {
     int w = it->w > vw ? vw : it->w, h = it->h;
+    jframe *f=jf_get(it->node);
+    if ((f && f->tree) || dom_attr(&doc,it->node,"srcdoc")) {
+        frame_raster *frame=f && f->tree ? frame_paint(f,w,h) : 0;
+        if (!frame) return;
+        int left=x<0?-x:0, right=x+w>s->w?s->w-x:w;
+        if (left>=right) return;
+        for (int y=sy<0?-sy:0;y<h && sy+y<s->h;y++)
+            memcpy(s->px+(sy+y)*s->w+(x+left),frame->px+y*w+left,4u*(right-left));
+        return;
+    }
     rect(s, x, sy, w, h, 0x202124);
     int r = (w < h ? w : h) / 6;
     if (r > 30) r = 30;
@@ -10182,6 +10305,11 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
+        }
+        if (in.released && !reading && node_under>=0 && doc.nodes[node_under].tag==T_IFRAME &&
+            frame_click(node_under,dx,dy)) {
+            in.released=0;
+            dirty=1;
         }
         /* In reading view, ordinary links follow their actual destination
            even on pages with a JavaScript router that cannot render it. */

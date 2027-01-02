@@ -43,6 +43,7 @@ typedef struct {
     jctx *J;                  /* the worker's context, 0 when the slot is free */
     jobj *worker;             /* the Worker object, in the page's context */
     jval  deliver, response;  /* the prelude's (JW_PRELUDE) */
+    jval parent, parent_origin; /* child window message source, unset for workers */
     jobj *inbox;              /* messages to it, already in its context */
     char *source;             /* its script, until it has run */
     int   len;
@@ -654,7 +655,7 @@ static const char JW_PRELUDE[] =
     "  g.Headers = Headers; g.Response = Response; g.location = loc; g.navigator = nav;\n"
     "  Object.setPrototypeOf(g, DedicatedWorkerGlobalScope.prototype);\n"
     "  return {\n"
-    "    deliver: function (type, data) { var e = new MessageEvent(type, { data: data }); e.isTrusted = true; g.dispatchEvent(e); },\n"
+    "    deliver: function (type, data, origin, source) { var e = new MessageEvent(type, { data: data, origin: origin, source: source }); e.isTrusted = true; g.dispatchEvent(e); },\n"
     "    response: function (status, url, type, body) { var h = new Headers(); if (type) h.set('content-type', type);\n"
     "      return new Response(body, { status: status, url: url, headers: h }); }\n"
     "  };\n"
@@ -755,7 +756,7 @@ static jval jw_import_meta(jctx *J, void *module) {
     return js_undef();
 }
 
-static int jw_new(const char *url, const char *name) {
+static int jw_new(const char *url, const char *name, int frame) {
     int slot = -1;
     for (int i = 0; i < JW_MAX && slot < 0; i++) if (!jw[i].J) slot = i;
     if (slot < 0) return -1;
@@ -769,6 +770,7 @@ static int jw_new(const char *url, const char *name) {
     if (!W->global) { js_done(W); free(W); return -1; }
     /* Half what a page is given now. */
     W->mem_cap = jd_mem_cap() / 2;
+    if (frame && W->mem_cap > 12u*1024*1024) W->mem_cap = 12u*1024*1024;
     jworker *w = &jw[slot];
     w->J = W;
     w->gen = ++jw_gens;
@@ -779,14 +781,18 @@ static int jw_new(const char *url, const char *name) {
     W->meta_hook = jw_import_meta;
     w->inbox = js_array(W);
 
-    jw_native(W, 0, "postMessage", nat_jw_post, 1);
-    jw_native(W, 0, "close", nat_jw_close, 0);
-    jw_native(W, 0, "importScripts", nat_jw_import, 0);
+    /* Frame documents use the timer and event machinery, but never inherit
+       a worker's network access or its ability to close itself. */
+    if (!frame) {
+        jw_native(W, 0, "postMessage", nat_jw_post, 1);
+        jw_native(W, 0, "close", nat_jw_close, 0);
+        jw_native(W, 0, "importScripts", nat_jw_import, 0);
+    }
     jw_native(W, 0, "setTimeout", nat_jw_set_timeout, 1);
     jw_native(W, 0, "setInterval", nat_jw_set_interval, 1);
     jw_native(W, 0, "clearTimeout", nat_jw_clear_timer, 1);
     jw_native(W, 0, "clearInterval", nat_jw_clear_timer, 1);
-    jw_native(W, 0, "fetch", nat_jw_fetch, 1);
+    if (!frame) jw_native(W, 0, "fetch", nat_jw_fetch, 1);
     jw_put(W, 0, "name", js_from_str(js_str(W, name ? name : "")));
     jw_put(W, 0, "isSecureContext", js_bool(jd_page_secure()));
     jobj *perf = js_object(W, JO_PLAIN);
@@ -843,9 +849,9 @@ static void jw_inbox_due(jval arg) {
     jval data = w->inbox->items[0];
     for (u32 i = 0; i + 1 < w->inbox->len; i++) w->inbox->items[i] = w->inbox->items[i + 1];
     w->inbox->len--;
-    jval args[2] = { js_from_str(js_str(W, "message")), data };
+    jval args[4] = { js_from_str(js_str(W, "message")), data, w->parent_origin, w->parent };
     W->sig = JS_OK;
-    js_call(W, w->deliver, js_undef(), args, 2);
+    js_call(W, w->deliver, js_undef(), args, 4);
     jw_after(slot);
 }
 
@@ -883,7 +889,7 @@ static jval nat_worker_ctor(jctx *J, jval t, jval *a, int n) {
     int len = 0;
     char *src = jw_script_text(url->s, &len);
     if (!src) { jw_fail_later(t.obj, "its script would not come"); return t; }
-    int slot = jw_new(url->s, name ? name->s : "");
+    int slot = jw_new(url->s, name ? name->s : "", 0);
     if (slot < 0) { free(src); jw_fail_later(t.obj, "no room for another worker"); return t; }
     jw[slot].worker = t.obj;
     jw[slot].source = src;

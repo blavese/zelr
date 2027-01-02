@@ -828,6 +828,19 @@ int main(void) {
         titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,"
                "10,9,1,7,0,0,253,154,1,26,11]);var r=[W.validate(b)];b[b.length-4]=155;"
                "document.title=[r,W.validate(b)].join();</script>"), "false,true");
+    oks("WebAssembly direct and indirect tail calls reuse an activation for 12000 steps",
+        titled("<script>var W=WebAssembly;function go(b){return new W.Instance(new W.Module(new Uint8Array(b))).exports.f(12000)}"
+               "document.title=[go([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,20,1,18,0,32,0,69,4,64,65,42,15,11,32,0,65,1,107,18,0,11]),"
+               "go([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,4,4,1,112,0,1,7,5,1,1,102,0,0,9,7,1,0,65,0,11,1,0,10,23,1,21,0,32,0,69,4,64,65,42,15,11,32,0,65,1,107,65,0,19,0,0,11])].join()</script>"),"42,42");
+    oks("WebAssembly tail calls return imported results and reject mismatched types",
+        titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,109,1,102,0,0,3,2,1,0,7,5,1,1,102,0,1,10,10,1,8,0,65,7,32,0,18,0,11]));"
+               "var f=new W.Instance(m,{m:{f:function(x){return x+10}}}).exports.f;"
+               "document.title=[f(11),W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,11,2,96,1,127,1,127,96,1,127,1,126,2,7,1,1,109,1,102,0,1,3,2,1,0,7,5,1,1,102,0,1,10,8,1,6,0,32,0,18,0,11]))].join()</script>"),"21,false");
+    oks("WebAssembly typed select checks the declared type and the result count",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,13,1,11,0,65,9,65,3,32,0,28,1,127,11]);"
+               "var f=new W.Instance(new W.Module(b)).exports.f,r=[f(1),f(0)];"
+               "b[b.length-2]=126;r.push(W.validate(b));b[b.length-3]=2;r.push(W.validate(b));"
+               "document.title=r.join()</script>"),"9,3,false,false");
     oks("WebAssembly checks relaxed SIMD operand counts and rejects reserved opcodes",
         titled("<script>var W=WebAssembly, b=new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,"
                "10,12,1,10,0,65,1,253,15,253,129,2,26,11]);var r=[W.validate(b)];"
@@ -1901,6 +1914,101 @@ int main(void) {
         pump_until(1000, 300);
         oks("a BroadcastChannel's message reaches the other open channels of its name, as a copy",
             err[0] ? err : page.title >= 0 ? page.arena + page.title : "", "n b1truetrue InvalidStateError");
+    }
+    {
+        char err[128];
+        jsdom_at("https://host.test/site");
+        load("<body><script>var x=new TypeError('timer test'),out=[];"
+             "onerror=function(m,file,line,col,err){out.push(arguments.length,err===x,m.indexOf('timer test')>=0);return true};"
+             "addEventListener('error',function(e){out.push(e instanceof ErrorEvent,e.error===x)});"
+             "setTimeout(function(){'use strict';out.push(this===window);throw x},0);"
+             "setTimeout(function(){document.title=out.join()},80)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,200);
+        oks("timer callbacks use the window and report exceptions through both error interfaces",
+            page.title>=0?page.arena+page.title:"","true,5,true,true,true,true");
+        load("<body><script>var fr=document.createElement('iframe');document.body.appendChild(fr);"
+             "onmessage=function(e){document.title=e.data};var stream=fr.contentDocument.open();"
+             "stream.write('<b id=word>child</b>');stream.writeln('<script>parent.postMessage(document.getElementById(\"word\").textContent,\"*\")<\\/script>');"
+             "stream.close()</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("a blank frame executes its own completed document stream",
+            err[0]?err:page.title>=0?page.arena+page.title:"","child");
+        load("<body><script>var secret=44,f=document.createElement('iframe');"
+             "f.srcdoc=\"<p id=mark>hi</p><script>var secret=1; Array.prototype._child=1;"
+             "var mark=document.getElementById('mark');"
+             "document.addEventListener('click',function(e){if(e.target===mark)mark.textContent=e.clientX+','+e.clientY});"
+             "onmessage=function(e){if(e.source===parent && e.origin==='https://host.test'){"
+             " document.getElementById('mark').textContent='sent';"
+             " var reply={v:e.data.v+secret};parent.postMessage(reply,e.origin);reply.v=99;}};<\\/script>\";"
+             "window.onmessage=function(e){if(e.source===f.contentWindow)document.title=[e.data.v,e.origin,secret,Array.prototype._child].join('|')};"
+             "f.onload=function(){var d={v:7};f.contentWindow.postMessage(d,'https://host.test');d.v=123};"
+             "document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        const char *policy="HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; "
+                           "frame-src 'self' https://embed.test; script-src 'none'\r\n\r\n";
+        jf_policy_from(policy,w_len(policy));
+        ok("frame policy selects frame-src before default-src and checks whole origins",
+           jf_permits("https://host.test/f") && jf_permits("https://embed.test/test") &&
+           !jf_permits("https://embed.test.example/f") && !jf_permits("https://host.test:4433/f"));
+        policy="HTTP/1.1 200 OK\r\nContent-Security-Policy: child-src 'none'\r\n\r\n";
+        jf_policy_from(policy,w_len(policy));
+        ok("child-src applies to frames with no explicit frame-src",!jf_permits("https://host.test/"));
+        jf_policy_from(0,0);
+        static jframe guarded;
+        guarded.slot=-1;
+        guarded.el=jd_frame_index(0);
+        w_copy(guarded.parent,sizeof(guarded.parent),"https://host.test",17);
+        const char *same="HTTP/1.1 200 OK\r\nX-Frame-Options: SAMEORIGIN\r\n\r\n";
+        jd_reply r={.status=200,.url="https://other.test/demo",.type="text/html",
+                    .head=same,.hlen=w_len(same),.body="<b>hello</b>",.len=12};
+        jf_accept(&guarded,&r);
+        ok("same-origin framing policy rejects a different final origin",!guarded.tree);
+        if (!guarded.tree) {
+            guarded.opaque=1;
+            r.url="https://host.test/demo";
+            jf_accept(&guarded,&r);
+            ok("an opaque frame cannot claim the parent's origin",!guarded.tree);
+        }
+        guarded.serial=1;
+        jf_drop(&guarded);
+        oks("a frame runs in an independent realm and copies messages both ways",
+            err[0]?err:page.title>=0?page.arena+page.title:"","8|https://host.test|44|");
+        jframe *frame=0;
+        for(int i=0;i<JF_MAX;i++) if (jf_list[i].serial) frame=&jf_list[i];
+        int id=frame && frame->tree ? dom_by_id(frame->tree,"mark") : -1;
+        char text[48]={0};
+        if (id>=0) dom_text_content(frame->tree,id,text,sizeof(text));
+        oks("frame scripts change only the child tree",text,"sent");
+        const char *enumerate="document.title=[window.length,frames[0]===f.contentWindow,"
+                              "f.contentDocument.getElementById('mark').textContent].join()";
+        js_run(&jd_J,enumerate,w_len(enumerate));
+        oks("a parent can enumerate its frames and read a same-origin text update",
+            page.title>=0?page.arena+page.title:"","1,true,sent");
+        if (id>=0) {
+            jf_click(frame,id,23,42);
+            dom_text_content(frame->tree,id,text,sizeof(text));
+        }
+        oks("a child click bubbles to its document with frame-local coordinates",text,"23,42");
+        load("<title>isolation</title><body><script>var count=0;onmessage=function(e){document.title=e.origin+':'+e.data};"
+             "var a=document.createElement('iframe');a.setAttribute('sandbox','');"
+             "a.srcdoc=\"<script>parent.postMessage('blocked','*')<\\/script>\";document.body.appendChild(a);"
+             "var b=document.createElement('iframe');b.setAttribute('sandbox','allow-scripts');"
+             "b.srcdoc=\"<script>parent.postMessage('opaque','*');parent.postMessage('wrong','https://elsewhere.test');<\\/script>\";"
+             "document.body.appendChild(b);if(b.contentDocument!==null)throw Error('exposed');</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("sandboxed script messages carry an opaque origin and honour targetOrigin",
+            err[0]?err:page.title>=0?page.arena+page.title:"","null:opaque");
+        load("<body><script>var f=document.createElement('iframe');window.onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<script>setTimeout(function(){parent.postMessage('stale','*')},100)<\\/script>\";"
+             "document.body.appendChild(f);setTimeout(function(){f.srcdoc=\"<script>parent.postMessage('new','*')<\\/script>\"},20)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,260);
+        oks("navigation cancels the previous frame's timers",err[0]?err:page.title>=0?page.arena+page.title:"","new");
+        jsdom_at("");
     }
     {
         /* Frames (jsframe.h): a window and, for a blank one, a document to

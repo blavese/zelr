@@ -337,18 +337,25 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
             }
             if (t) { wc_pop(r,t); if (op==13) wc_push(r,t); }
             if (op!=13) wc_dead(r);
-        } else if (op==16 || op==17) {
+        } else if (op>=16 && op<=19) {
             i->x=wc_u(r);
-            if (op==17) {
+            if (op&1) {
                 if (r->table!=1 || wc_u(r)!=0 || i->x>=m->types) return 0;
                 wc_pop(r,WC_I);
             } else if (i->x>=m->count) return 0;
-            wc_sig *s=&m->sig[op==16?m->fn[i->x].type:i->x];
+            wc_sig *s=&m->sig[(op&1)?i->x:m->fn[i->x].type];
             for (int k=s->n-1;k>=0;k--) wc_pop(r,s->arg[k]);
-            if (s->ret) wc_push(r,s->ret);
+            if (op>=18) {
+                if (s->ret!=sig->ret) return 0;
+                wc_dead(r);
+            } else if (s->ret) wc_push(r,s->ret);
         } else if (op==26) wc_pop(r,0);
-        else if (op==27) {
-            wc_pop(r,WC_I); t=wc_pop(r,0); wc_push(r,wc_pop(r,t));
+        else if (op==27 || op==28) {
+            /* Typed select carries exactly one result type. Its runtime
+               stack operation is identical to the untyped instruction. */
+            if (op==28 && (wc_u(r)!=1 || !wc_type(t=wc_byte(r)))) return 0;
+            wc_pop(r,WC_I); t=wc_pop(r,t); wc_push(r,wc_pop(r,t));
+            i->op=27;
         } else if (op>=32 && op<=34) {
             i->x=wc_u(r);
             if (i->x>=fn->locals) return 0;
@@ -913,11 +920,11 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
             sp=dest; pc=m->code+i->x;
             continue;
         }
-        if (op==16 || op==17) {
-            int external=0;
+        if (op>=16 && op<=19) {
+            int external=0, tail=op>=18;
             u32 index=0;
-            wc_sig *s=&m->sig[op==16?m->fn[x].type:x];
-            if (op==17) {
+            wc_sig *s=&m->sig[(op&1)?x:m->fn[x].type];
+            if (op&1) {
                 index=v[--sp].i;
                 u16 cached=0;
                 if (index<target_count) memcpy(&cached,targets+index*2,2);
@@ -937,8 +944,16 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
             sp-=s->n;
             if (!external && x>=m->imports) {
                 wc_fn *next=m->fn+x;
-                if (depth>=WC_DEPTH || sp+next->locals+next->peak>WC_STACK) return "Call depth limit";
-                ws->frames[depth++]=(wc_frame){pc,fn,base,sp+(s->ret!=0)};
+                if (tail) {
+                    /* Discard this activation. Forward copies work even
+                       when the callee takes more arguments than we did. */
+                    for (int j=0;j<s->n;j++) v[base+j]=v[sp+j];
+                    sp=base;
+                } else {
+                    if (depth>=WC_DEPTH) return "Call depth limit";
+                    ws->frames[depth++]=(wc_frame){pc,fn,base,sp+(s->ret!=0)};
+                }
+                if (sp+next->locals+next->peak>WC_STACK) return "Call depth limit";
                 base=sp; fn=next; pc=m->code+fn->pc;
                 memset(v+sp+s->n,0,(fn->locals-s->n)*sizeof(*v));
                 sp+=fn->locals;
@@ -954,6 +969,10 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
             if (J->sig!=JS_OK) return 0;
             jval answer=js_call(J,hook,js_undef(),args,n);
             if (J->sig!=JS_OK) return 0;
+            if (tail) {
+                sp=base+fn->locals;
+                pc=m->code+fn->end;
+            }
             if (s->ret && !wc_from_js(answer,&v[sp++],s->ret)) return "Invalid import result";
             if (mem) {
                 args[0]=js_num(-5);
