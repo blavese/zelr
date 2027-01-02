@@ -528,7 +528,11 @@ static jval wc_decode(jctx *J, jval self, jval *a, int n) {
     r->data=js_d_to_i32(a[7].num); r->ng=ng;
     memcpy(r->globals,gl,ng);
     int ok=1;
-    for (u32 j=0;j<ng;j++) if (!wc_type(gl[j]&127)) ok=0;
+    for (u32 j=0;j<ng;j++) {
+        u8 type=gl[j]&127;
+        if (wc_ref_type(type)) m->references=1;
+        else if (!wc_type(type)) ok=0;
+    }
     for (u32 j=imports;ok && j<m->count;j++) {
         u32 size=wc_u(r);
         if (r->bad || size>(u32)(r->end-r->p) || !js_tick(J)) { ok=0; break; }

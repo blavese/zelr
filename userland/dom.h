@@ -193,6 +193,9 @@ static inline void dom_append(ddoc *d, int parent, int child) {
    a child of this parent means the end, which is what the DOM says. */
 static inline void dom_insert_before(ddoc *d, int parent, int child, int ref) {
     if (parent < 0 || child < 0 || parent == child) return;
+    /* Moving a node before itself preserves both sibling links. Unlinking
+       it first would leave a reference to the detached node itself. */
+    if (child == ref) return;
     if (ref < 0 || ref >= d->count || d->nodes[ref].parent != parent) {
         dom_append(d, parent, child);
         return;
@@ -397,13 +400,20 @@ static inline int dom_text_content(const ddoc *d, int el, char *out, int cap) {
  */
 static inline void dom_set_text(ddoc *d, int el, const char *s, int len) {
     if (el < 0 || el >= d->count) return;
-    int at = dom_str(d, s, len);
-    int t = dom_new(d, DN_TEXT, 0);
-    if (t < 0) return;
-    d->nodes[t].text = at;
-    d->nodes[el].first = -1;
-    d->nodes[el].last = -1;
-    dom_append(d, el, t);
+    if (d->nodes[el].kind != DN_ELEMENT) {
+        d->nodes[el].text = dom_str(d, s, len);
+        return;
+    }
+    int t = -1;
+    if (len > 0) {
+        t = dom_new(d, DN_TEXT, 0);
+        if (t < 0) return;
+        d->nodes[t].text = dom_str(d, s, len);
+    }
+    /* A script can still hold a child it replaced. Leaving its parent
+       link intact would let a later move unlink the new text instead. */
+    while (d->nodes[el].first >= 0) dom_unlink(d, d->nodes[el].first);
+    if (t >= 0) dom_append(d, el, t);
 }
 
 /* --- class lists ---------------------------------------------------------

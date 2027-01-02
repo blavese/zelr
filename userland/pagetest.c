@@ -949,6 +949,47 @@ int main(void) {
                "0,0,6,6,1,126,0,66,123,11,7,5,1,1,103,3,0]))).exports.g,a=[g instanceof W.Global,g.valueOf()];"
                "try{g.value=9n}catch(e){a.push(e.name)}document.title=a.join();</script>"),
         "true,-5,TypeError");
+    oks("WebAssembly Global defaults distinguish externref and anyfunc",
+        titled("<script>var W=WebAssembly;var x=new W.Global({value:'externref',mutable:true}),"
+               "y=new W.Global({value:'anyfunc',mutable:true}),a=[x.value===undefined,"
+               "y.value===null];x.value=null;a.push(x.valueOf()===null);try{y.value=function(){}}catch(e){a.push(e.n"
+               "ame)}document.title=a.join()</script>"),
+        "true,true,true,TypeError");
+    oks("WebAssembly mutable reference globals keep JS identity across Wasm writes",
+        titled("<script>var W=WebAssembly;var e=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,"
+               "96,1,111,1,111,3,2,1,0,6,6,1,111,1,208,111,11,7,9,2,1,103,3,0,1,102,0,0,10,10,1,8,0,32,0,36,0,35,0,"
+               "11]))).exports,o={};document.title=[e.g.value===null,e.f(o)===o,e.g.value===o,e.f('text'),"
+               "e.f(undefined)===undefined,e.g.value===undefined].join()</script>"),
+        "true,true,true,text,true,true");
+    oks("WebAssembly imported mutable reference globals share storage with the caller",
+        titled("<script>var W=WebAssembly;var o={},g=new W.Global({value:'externref',mutable:true},o),"
+               "m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,111,2,8,1,1,97,1,98,3,111,1,3,2,1,0,7,9,"
+               "2,1,103,3,0,1,102,0,0,10,10,1,8,0,35,0,208,111,36,0,11])),e=new W.Instance(m,{a:{b:g}}).exports,"
+               "a=[e.g===g,e.f()===o,g.value===null];try{new W.Instance(m,"
+               "{a:{b:o}})}catch(x){a.push(x.name)}document.title=a.join()</script>"),
+        "true,true,true,LinkError");
+    oks("WebAssembly global.get initializes a new reference global from an immutable import",
+        titled("<script>var W=WebAssembly;var m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,2,8,1,1,97,1,98,3,111,"
+               "0,6,6,1,111,0,35,0,11,7,5,1,1,103,3,1])),f=function(x){return new W.Instance(m,"
+               "{a:{b:x}}).exports.g.value},o={};document.title=[f(o)===o,f(null)===null,f(undefined)===undefined,"
+               "f(12)].join()</script>"),
+        "true,true,true,12");
+    oks("WebAssembly ref.func in a global initializer shares its exported wrapper",
+        titled("<script>var W=WebAssembly;var e=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,"
+               "96,0,1,112,3,2,1,0,6,6,1,112,0,210,0,11,7,9,2,1,103,3,0,1,102,0,0,10,6,1,4,0,210,0,11]))).exports,"
+               "m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,2,8,1,1,97,1,98,3,112,0,7,5,1,1,103,3,0])),"
+               "f=function(x){return new W.Instance(m,{a:{b:x}}).exports.g.value},a=[e.g.value===e.f,e.f()===e.f,"
+               "f(e.f)===e.f,f(null)===null];try{f(function(){})}catch(x){a.push(x.name)}document.title=a.join()</script>"),
+        "true,true,true,true,LinkError");
+    oks("WebAssembly rejects invalid ref.func, ref.null and immutable writes",
+        titled("<script>var W=WebAssembly;document.title=[W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,"
+               "112,3,2,1,0,6,6,1,112,0,210,1,11,7,9,2,1,103,3,0,1,102,0,0,10,6,1,4,0,210,0,11])),"
+               "W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,112,3,2,1,0,6,6,1,111,0,210,0,11,7,9,2,1,"
+               "103,3,0,1,102,0,0,10,6,1,4,0,210,0,11])),W.validate(new Uint8Array([0,97,115,109,1,0,0,0,6,6,1,111,0,208,"
+               "112,11])),W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,3,2,1,0,6,6,1,111,0,208,"
+               "111,11,7,9,2,1,103,3,0,1,102,0,0,10,10,1,8,0,32,0,36,0,35,0,11])),W.validate(new Uint8Array([0,97,115,"
+               "109,1,0,0,0,6,13,1,112,0,80,0,0,0,0,0,0,0,0,11]))].join()</script>"),
+        "false,false,false,false,false");
     oks("WebAssembly mutable imports stay live in both directions",
         titled("<script>var W=WebAssembly;var g=new W.Global({value:'i32',mutable:true},2),"
                "m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,97,1,98,3,127,1,"
@@ -1869,6 +1910,36 @@ int main(void) {
         oks("a ReadableStream is read in order, pulled, errored, locked, iterated and teed",
             err[0] ? err : page.title >= 0 ? page.arena + page.title : "",
             "a b true 123 broke 1 [object ReadableStream] true TypeError");
+        load("<body><script>async function apply(s,parts){var w=s.writable.getWriter();"
+             "for(var p of parts)await w.write(p);await w.close();return (await s.readable.getReader().read()).value}"
+             "async function check(){var a=[],v=new TextEncoder().encode('!ZelrZelrZelrZelrZelrZelrZelrZelr');"
+             "for(var k of ['gzip','deflate','deflate-raw']){var compressed=await apply(new CompressionStream(k),"
+             "[new DataView(v.buffer,1,4),v.subarray(5)]);var raw=await apply(new DecompressionStream(k),"
+             "[compressed.subarray(0,2),compressed.subarray(2)]);"
+             "a.push(compressed.length<32 && new TextDecoder().decode(raw)==='Zelr'.repeat(8))}"
+             "var empty=await apply(new CompressionStream('gzip'),[]);"
+             "a.push((await apply(new DecompressionStream('gzip'),[empty]))===undefined);"
+             "var z=await apply(new DecompressionStream('deflate'),[new Uint8Array([120,156,203,72,205,201,201,7,0,6,44,2,21])]);"
+             "a.push(new TextDecoder().decode(z));document.title=a.join()}"
+             "check().catch(function(e){document.title=String(e)})</script></body>");
+        run_scripts(&page, err, (int)sizeof(err), 0);
+        pump_until(1000, 300);
+        oks("compression streams join chunks, preserve view offsets and read zlib data",
+            err[0] ? err : page.title >= 0 ? page.arena + page.title : "", "true,true,true,true,hello");
+        load("<body><script>async function check(){var a=[];"
+             "try{new CompressionStream('rar')}catch(e){a.push(e.name)}"
+             "for(var k of ['gzip','deflate','deflate-raw']){var d=new DecompressionStream(k);"
+             "var w=d.writable.getWriter(),r=d.readable.getReader();"
+             "var bad=k==='gzip'?[31,139,8,0,0,0,0,0,0,255,3,0,1,0,0,0,0,0,0,0]:"
+             "k==='deflate'?[120,156,203,72,205,201,201,7,0,6,44,2,22]:[3,0,1];"
+             "await w.write(new Uint8Array(bad));try{await w.close()}catch(e){a.push(e.name)}"
+             "try{await r.read()}catch(e){a.push(e.name)}}document.title=a.join()}"
+             "check().catch(function(e){document.title=String(e)})</script></body>");
+        run_scripts(&page, err, (int)sizeof(err), 0);
+        pump_until(1000, 300);
+        oks("compression streams reject unknown formats, bad checksums and trailing input on both ends",
+            err[0] ? err : page.title >= 0 ? page.arena + page.title : "",
+            "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError");
         /* A NUL in a script is U+FFFD by the time the script sees it, and it
            ended the script where it stood: X's routes carry them. */
         static const char nul_page[] = "<body><script>var s = 'a\\0b'; document.title = s.length + ' ' + s.charCodeAt(1);</script></body>";
@@ -2038,10 +2109,55 @@ int main(void) {
         pump_until(1000,180);
         oks("frame class and boolean attributes stay live and local",
             err[0]?err:page.title>=0?page.arena+page.title:"","true,2,b,true,true,a new d,clean,false,test,true,InvalidCharacterError,false");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<div id=box></div><script>"
+             "var d=document,p=d.getElementById('box'),c=p.children,n=p.childNodes,t=d.createTextNode('x'),"
+             "b=d.createElement('b');b.id='k';p.append(t,b,'tail');var a=[c.length,n.length,p.firstChild===t,"
+             "p.lastElementChild===b,t.nextSibling===b,b.previousElementSibling===null,c.namedItem('k')===b];"
+             "p.insertBefore(b,t);p.insertBefore(b,b);t.data='y';a.push(p.textContent,n.item(1)===t,b.nextSibling===t,"
+             "p.firstChild===b,Array.from(c)[0]===b);p.removeChild(b);a.push(c.length,n.length,b.parentNode===null,"
+             "b.isConnected,c.item(0)===null);"
+             "parent.postMessage(a.join(),'*')<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame collections track inserted text, moves and removed nodes",
+            err[0]?err:page.title>=0?page.arena+page.title:"","1,3,true,true,true,true,true,ytail,true,true,true,true,0,2,true,false,true");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<div id=box></div><script>"
+             "var d=document,p=d.getElementById('box'),b=d.createElement('b'),a=[];p.appendChild(b);"
+             "p.textContent='new';a.push(b.isConnected,b.parentNode===null,p.contains(b));b.textContent=' again';"
+             "p.appendChild(b);a.push(p.textContent,p.contains(b),d.contains(b));"
+             "try{b.appendChild(p)}catch(e){a.push(e.name)}try{b.removeChild(p)}catch(e){a.push(e.name)}p.textCont"
+             "ent=null;a.push(p.hasChildNodes(),p.childNodes.length,b.parentNode===null);"
+             "parent.postMessage(a.join(),'*')<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame text replacement detaches existing children and preserves later insertions",
+            err[0]?err:page.title>=0?page.arena+page.title:"","false,true,false,new again,true,true,HierarchyRequestError,NotFoundError,false,0,true");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<div id=box></div><script>"
+             "var d=document,h=d.documentElement,p=d.getElementById('box'),a=[d.querySelector(':root')===h,"
+             "d.querySelectorAll('html')[0]===h,h.querySelector('html')===null,h.parentElement===null,"
+             "h.parentNode===d];p.append('say',d.createElement('em'),'hi');var arr=[];"
+             "p.childNodes.forEach(function(v){arr.push(v.nodeType)});a.push(arr.join(''),p.childElementCount,"
+             "p.lastChild.previousElementSibling.tagName,p.firstChild.nodeName);"
+             "parent.postMessage(a.join(),'*')<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame document selectors include the root and keep child nodes local",
+            err[0]?err:page.title>=0?page.arena+page.title:"","true,true,true,true,true,313,1,EM,#text");
+        oks("iframe sandbox reflects a live token list without setting the attribute on read",
+            titled("<script>var f=document.createElement('iframe'),s=f.sandbox,"
+                   "a=[s instanceof DOMTokenList,s.toString(),f.hasAttribute('sandbox')];"
+                   "f.sandbox='allow-scripts';s.add('allow-same-origin');s.remove('allow-scripts');"
+                   "a.push(s===f.sandbox,s[0],s.length,f.getAttribute('sandbox'),s.supports('allow-scripts'),"
+                   "s.supports('allow-popups'));f.removeAttribute('sandbox');a.push(s.value);"
+                   "document.title=a.join()</script>"),
+            "true,,false,true,allow-same-origin,1,allow-same-origin,true,false,");
         load("<title>isolation</title><body><script>var count=0;onmessage=function(e){document.title=e.origin+':'+e.data};"
-             "var a=document.createElement('iframe');a.setAttribute('sandbox','');"
+             "var a=document.createElement('iframe');a.sandbox='';"
              "a.srcdoc=\"<script>parent.postMessage('blocked','*')<\\/script>\";document.body.appendChild(a);"
-             "var b=document.createElement('iframe');b.setAttribute('sandbox','allow-scripts');"
+             "var b=document.createElement('iframe');b.sandbox.add('allow-scripts');"
              "b.srcdoc=\"<script>parent.postMessage('opaque','*');parent.postMessage('wrong','https://elsewhere.test');<\\/script>\";"
              "document.body.appendChild(b);if(b.contentDocument!==null)throw Error('exposed');</script>");
         run_scripts(&page,err,sizeof(err),0);
@@ -4732,6 +4848,29 @@ int main(void) {
            pump_until(1, 1000) == 1 && !jsdom_sheet_override(s, &t, &n));
         ok("and a rule's style changed after the browser read the sheet is told, and read",
            jsdom_css_version() != v && jsdom_adopted(0, &t, &n) && find_in(t, "h2 { left: 3px; }"));
+    }
+    {
+        /* A list can change with no setter or DOM operation. Exercise both
+           sides of a 64-root boundary and a later, otherwise idle word. */
+        titled("<body><script>var roots=[],m=new CSSStyleSheet();m.replaceSync('p{color:red}');"
+               "for(var k=0;k<130;k++)roots.push(document.createElement('div').attachShadow({mode:'open'}));"
+               "roots[63].adoptedStyleSheets=[m];var live=roots[64].adoptedStyleSheets;"
+               "roots[129].adoptedStyleSheets=[m]</script>");
+        const char *text;
+        int len;
+        u32 a=0,b=0;
+        ok("adopted lists stay with their own roots across sparse groups",
+           jsdom_shadow_adopted(63,0,&text,&len,&a) && len>0 &&
+           !jsdom_shadow_adopted(64,0,&text,&len,0) &&
+           jsdom_shadow_adopted(129,0,&text,&len,&b) && a==b);
+        unsigned old=jsdom_css_version();
+        js_run(&jd_J,"live.push(m)",12);
+        unsigned added=jsdom_css_version();
+        ok("pushing a shared stylesheet changes the version without a DOM edit",
+           old!=added && jsdom_shadow_adopted(64,0,&text,&len,&b) && a==b && len>0);
+        js_run(&jd_J,"live.pop()",10);
+        ok("removing it in place restores the previous sheet list",
+           added!=jsdom_css_version() && !jsdom_shadow_adopted(64,0,&text,&len,0));
     }
     {
         /* A preloaded sheet's onload is what makes it a stylesheet, and

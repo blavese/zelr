@@ -48,6 +48,7 @@
  * 'ontouchstart' in window as a touch screen. */
 
 #include "wasmcode.h"
+#include "jscompression.h"
 
 static const char JD_PRELUDE[] =
 #include "jswasm.h"
@@ -349,6 +350,49 @@ static const char JD_PRELUDE[] =
     "    abort: function (why) { try { rc.error(why); } catch (x) {} }\n"
     "  }, wstrategy));\n"
     "}\n"
+    "// Snapshot each write. Output is published only after closing and, on\n"
+    "// decode, verifying the complete input and its checksum.\n"
+    "var compress=g.__compressionBytes;\n"
+    "g.__compressionBytes=undefined;\n"
+    "function codecStream(self,format,decode) {\n"
+    "  format=String(format);\n"
+    "  var mode=['deflate-raw','deflate','gzip'].indexOf(format);\n"
+    "  if(mode<0) throw new TypeError('Unknown compression format');\n"
+    "  var limit=2097152+(decode?256:0), buf=new Uint8Array(0), len=0;\n"
+    "  var stream=new TransformStream({\n"
+    "    transform:function(chunk,c) {\n"
+    "      try {\n"
+    "        if(ArrayBuffer.isView(chunk)) chunk=new Uint8Array(chunk.buffer,chunk.byteOffset,chunk.byteLength);\n"
+    "        else if(chunk instanceof ArrayBuffer) chunk=new Uint8Array(chunk);\n"
+    "        else throw new TypeError('Expected a buffer or view');\n"
+    "        var end=len+chunk.byteLength;\n"
+    "        if(end>limit) throw new RangeError('Compression input limit');\n"
+    "        if(end>buf.length) {\n"
+    "          var next=new Uint8Array(Math.min(limit,Math.max(end,256,buf.length*2)));\n"
+    "          next.set(buf);buf=next;\n"
+    "        }\n"
+    "        buf.set(chunk,len);len=end;\n"
+    "      } catch(e) { buf=null; c.error(e); throw e; }\n"
+    "    },\n"
+    "    flush:function(c) {\n"
+    "      try {\n"
+    "        var out=compress(mode,decode,buf.subarray(0,len));\n"
+    "        buf=null;\n"
+    "        if(!out) throw new TypeError('Invalid compressed stream or output limit');\n"
+    "        if(out.length) c.enqueue(out);\n"
+    "      } catch(e) { buf=null; c.error(e); throw e; }\n"
+    "    }\n"
+    "  });\n"
+    "  hide(self,'readable',stream.readable);hide(self,'writable',stream.writable);\n"
+    "}\n"
+    "function CompressionStream(format) {\n"
+    "  if(!(this instanceof CompressionStream)) throw new TypeError('Use new CompressionStream');\n"
+    "  codecStream(this,format,false);\n"
+    "}\n"
+    "function DecompressionStream(format) {\n"
+    "  if(!(this instanceof DecompressionStream)) throw new TypeError('Use new DecompressionStream');\n"
+    "  codecStream(this,format,true);\n"
+    "}\n"
     "function TextDecoderStream(label, opts) {\n"
     "  var d = new TextDecoder(label, opts), t = new TransformStream({\n"
     "    transform: function (chunk, c) { var s = d.decode(chunk, { stream: true }); if (s) c.enqueue(s); },\n"
@@ -402,6 +446,7 @@ static const char JD_PRELUDE[] =
     "if (g.Request) installBody(g.Request.prototype);\n"
     "[[WritableStream, 'WritableStream'], [Writer, 'WritableStreamDefaultWriter'], [WController, 'WritableStreamDefaultController'],\n"
     " [TransformStream, 'TransformStream'], [TController, 'TransformStreamDefaultController'],\n"
+    " [CompressionStream, 'CompressionStream'], [DecompressionStream, 'DecompressionStream'],\n"
     " [TextDecoderStream, 'TextDecoderStream'], [TextEncoderStream, 'TextEncoderStream']].forEach(function (p) {\n"
     "  Object.defineProperty(p[0].prototype, Symbol.toStringTag, { value: p[1], configurable: true });\n"
     "  hide(g, p[1], p[0]);\n"
@@ -1983,6 +2028,7 @@ static const char JD_PRELUDE[] =
    failure here is the browser's own fault and is not the page's to see. */
 static void jd_setup_prelude(jctx *J) {
     jsignal outer = J->sig;
+    js_declare(J, J->global, js_str(J, "__compressionBytes"), js_from_obj(js_native_n(J, "__compressionBytes", jz_transform, 3)));
     js_declare(J, J->global, js_str(J, "__wasmIndices"), js_from_obj(js_native_n(J, "__wasmIndices", wc_indices, 4)));
     js_declare(J, J->global, js_str(J, "__wasmData"), js_from_obj(js_native_n(J, "__wasmData", wc_data, 3)));
     js_declare(J, J->global, js_str(J, "__wasmDecode"), js_from_obj(js_native_n(J, "__wasmDecode", wc_decode, 9)));

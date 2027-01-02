@@ -62,6 +62,7 @@
 #define JD_WINDOW    (JD_DOCUMENT + 1)       /* a listener's key, never a host */
 #define JD_CLASSLIST 0x2000000               /* + node: its classList */
 #define JD_RELLIST   0x2800000               /* + node: its relList */
+#define JD_SANDBOX   0x2C00000               /* + node: an iframe's sandbox */
 #define JD_STYLE     0x3000000               /* + node: its style */
 #define JD_DATASET   0x4000000               /* + node: its dataset */
 #define JD_ATTRS     0x5000000               /* + node: its attributes */
@@ -496,7 +497,7 @@ static jval jd_node_or_doc(jctx *J, int node) {
    classList, style and dataset, made once so that `el.style === el.style`,
    and a template's contents. Keyed by symbols made for this world. */
 static jstr *jd_k_svgclass, *jd_k_svghref;
-static jstr *jd_k_classlist, *jd_k_rellist, *jd_k_style, *jd_k_dataset, *jd_k_attrs, *jd_k_children,
+static jstr *jd_k_classlist, *jd_k_rellist, *jd_k_sandbox, *jd_k_style, *jd_k_dataset, *jd_k_attrs, *jd_k_children,
             *jd_k_childnodes, *jd_k_content, *jd_k_evflags, *jd_k_evpath, *jd_k_signal,
             *jd_k_shadow, *jd_k_host, *jd_k_mode;
 static jobj *jd_p_shadowroot;
@@ -1398,19 +1399,20 @@ static int jd_list_get(jctx *J, jobj *o, const char *name, jval *out) {
 
 /* --- a class at a time ------------------------------------------------------------------
  *
- * classList and relList are ordered sets over live attributes. Each
+ * classList, relList and sandbox are ordered sets over live attributes. Each
  * object remembers which element it
  * belongs to by the same number an element carries, moved out of the way of
  * one; the methods are on DOMTokenList.prototype. */
 static int jd_token_node(jval t) {
     if (t.t != JS_OBJ || !t.obj) return -1;
     if (t.obj->host < JD_CLASSLIST || t.obj->host >= JD_STYLE) return -1;
-    int h = t.obj->host - (t.obj->host >= JD_RELLIST ? JD_RELLIST : JD_CLASSLIST);
+    int h = t.obj->host;
+    h -= h >= JD_SANDBOX ? JD_SANDBOX : h >= JD_RELLIST ? JD_RELLIST : JD_CLASSLIST;
     return (!jd_doc || h >= jd_doc->count) ? -1 : h;
 }
 
 static const char *jd_token_attr(jval t) {
-    return t.obj->host >= JD_RELLIST ? "rel" : "class";
+    return t.obj->host >= JD_SANDBOX ? "sandbox" : t.obj->host >= JD_RELLIST ? "rel" : "class";
 }
 
 /* A cursor over the words of an attribute. The bit set avoids rescanning
@@ -1593,6 +1595,8 @@ static jval nat_cls_supports(jctx *J, jval t, jval *a, int n) {
     if (!n) return js_throw(J, JS_ERR_TYPE, "supports needs a token", J->error_line);
     jstr *s = js_to_str(J, a[0]);
     if (!s || w_len(s->s) != (int)s->len) return js_bool(0);
+    if (t.obj->host >= JD_SANDBOX)
+        return js_bool(w_same_fold(s->s,"allow-same-origin") || w_same_fold(s->s,"allow-scripts"));
     /* No speculative fetcher. A false modulepreload result lets the
        page install its own fallback. */
     if (jd_doc->nodes[el].tag == T_LINK)
@@ -1657,14 +1661,14 @@ static int jd_token_get(jctx *J, jobj *o, const char *name, jval *out) {
     return 1;
 }
 
-static jobj *jd_token_list(jctx *J, int el, int rel) {
-    jstr *key = rel ? jd_k_rellist : jd_k_classlist;
+static jobj *jd_token_list(jctx *J, int el, int base) {
+    jstr *key = base == JD_SANDBOX ? jd_k_sandbox : base == JD_RELLIST ? jd_k_rellist : jd_k_classlist;
     jobj *w = jd_element(J, el);
     jval kept = jd_kept(w, key);
     if (kept.t == JS_OBJ) return kept.obj;
     jobj *o = js_object_with(J, JO_PLAIN, jd_p[JI_TOKENLIST]);
     if (!o) return 0;
-    o->host = (rel ? JD_RELLIST : JD_CLASSLIST) + el;
+    o->host = base + el;
     jd_keep(w, key, js_from_obj(o));
     return o;
 }
@@ -3191,7 +3195,7 @@ static jval nat_class_list(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    jobj *o = jd_token_list(J, x, 0);
+    jobj *o = jd_token_list(J, x, JD_CLASSLIST);
     return o ? js_from_obj(o) : js_null();
 }
 
@@ -3199,8 +3203,24 @@ static jval nat_rel_list(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int x = jd_el_of(t);
     if (x < 0) return js_undef();
-    jobj *o = jd_token_list(J, x, 1);
+    jobj *o = jd_token_list(J, x, JD_RELLIST);
     return o ? js_from_obj(o) : js_null();
+}
+
+static jval nat_frame_sandbox(jctx *J, jval t, jval *a, int n) {
+    (void)a; (void)n;
+    int x = jd_el_of(t);
+    if (x < 0 || jd_doc->nodes[x].tag != T_IFRAME) return jd_illegal(J);
+    jobj *o = jd_token_list(J, x, JD_SANDBOX);
+    return o ? js_from_obj(o) : js_null();
+}
+
+static jval nat_set_frame_sandbox(jctx *J, jval t, jval *a, int n) {
+    int x = jd_el_of(t);
+    if (x < 0 || jd_doc->nodes[x].tag != T_IFRAME) return jd_illegal(J);
+    jstr *s = jd_arg_str(J, a, n, 0);
+    if (s && J->sig == JS_OK) jd_attr_set(x, "sandbox", s->s);
+    return js_undef();
 }
 
 static jval nat_set_rel_list(jctx *J, jval t, jval *a, int n) {
@@ -7570,6 +7590,7 @@ static void jd_setup_html(jctx *J) {
         jd_reflect(J, p, "src", "src", JR_URL);
         jd_reflect_strs(J, p, "srcdoc name width height allow loading referrerPolicy");
         jd_reflect_bools(J, p, "allowFullscreen");
+        jd_accessor(J, p, "sandbox", nat_frame_sandbox, nat_set_frame_sandbox);
         /* Frame windows are proxies. The child never receives a pointer
            to the parent page's globals. */
         jd_accessor(J, p, "contentWindow", nat_frame_window_get, 0);
@@ -8096,6 +8117,7 @@ static int jsdom_open_timed(ddoc *d, csheet *sheet, int started, int received) {
     jd_k_svgclass = js_sym_new(&jd_J, "svgClass", 8);
     jd_k_svghref = js_sym_new(&jd_J, "svgHref", 7);
     jd_k_rellist = js_sym_new(&jd_J, "relList", 7);
+    jd_k_sandbox = js_sym_new(&jd_J, "sandbox", 7);
     jd_k_classlist = js_sym_new(&jd_J, "classList", 9);
     jd_k_style = js_sym_new(&jd_J, "style", 5);
     jd_k_dataset = js_sym_new(&jd_J, "dataset", 7);

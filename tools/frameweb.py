@@ -82,7 +82,15 @@ reply.addEventListener('click',function(e){
         if(reply.style.removeProperty('padding')!=='3px' ||
            reply.style.getPropertyValue('color')!=='#144133' ||
            reply.style.getPropertyValue('background-color')!=='') return;
-        reply.textContent='Remote document clicked';
+        var children=reply.children, nodes=reply.childNodes, old=reply.firstChild;
+        var label=document.createElement('span');
+        label.append('Remote document',document.createTextNode(' clicked'));
+        reply.insertBefore(label,old);
+        reply.insertBefore(label,label);
+        if (nodes.length!==2 || label.nextSibling!==old || children[0]!==label) return;
+        reply.removeChild(old);
+        if (old.isConnected || nodes.length!==1 || !document.contains(label) ||
+            reply.textContent!=='Remote document clicked') return;
         parent.postMessage('clicked','PARENT');
     }
 });
@@ -186,7 +194,7 @@ def main():
                 count_in(p, w, PAGE, (211, 241, 221)) > 9000, timeout=6)
             if not ready:
                 raise SystemExit("FAIL child click %s" % shot)
-            print("PASS iframe isolation, deferred scripts, ready events, stylesheet order and class changes on click")
+            print("PASS iframe isolation, deferred scripts, ready events, stylesheet order and live child changes on click")
         finally:
             vm.stop()
             server.shutdown()

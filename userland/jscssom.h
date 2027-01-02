@@ -622,9 +622,18 @@ static jobj *jcs_adopted_list(void) {
     return jd_document_obj ? jcs_obj(jd_document_obj, jcs_k_adopted) : 0;
 }
 
+/* Only roots whose adopted list has escaped to JS or been assigned can
+   change their sheets in place. Track their indices, never a JS pointer.
+   Version checks run even on a getComputedStyle cache hit. */
+static u64 jcs_lists[(JD_SHADOWS + 63) / 64];
+static void jcs_track_list(jval owner) {
+    int s = jd_shadow_find(jd_node_of(owner), 1);
+    if (s >= 0) jcs_lists[s / 64] |= 1ull << (s % 64);
+}
+
 /* The adopted list of the s-th shadow root a script attached (jsdom.h). */
 static jobj *jcs_shadow_adopted_list(int s) {
-    if (s < 0 || s >= jd_nshadow) return 0;
+    if (s < 0 || s >= jd_nshadow || !(jcs_lists[s / 64] & (1ull << (s % 64)))) return 0;
     jobj *r = jd_element(&jd_J, jd_shadow_root[s]);
     return r ? jcs_obj(r, jcs_k_adopted) : 0;
 }
@@ -642,7 +651,13 @@ static u32 jcs_list_print(u32 v, jobj *ad) {
 __attribute__((unused)) static u32 jsdom_css_version(void) {
     if (!jd_doc || !jd_open) return 0;
     u32 v = jcs_list_print(jcs_version, jcs_adopted_list());
-    for (int s = 0; s < jd_nshadow; s++) v = jcs_list_print(v * 31u + (u32)s, jcs_shadow_adopted_list(s));
+    v = v * 31u + (u32)jd_nshadow;
+    for (int base = 0; base < jd_nshadow; base += 64) {
+        for (u64 bits = jcs_lists[base / 64]; bits; bits &= bits - 1) {
+            int s = base + __builtin_ctzll(bits);
+            v = jcs_list_print(v * 31u + (u32)s, jcs_shadow_adopted_list(s));
+        }
+    }
     return v;
 }
 
@@ -1364,6 +1379,7 @@ static jval nat_cssom_layer_names(jctx *J, jval t, jval *a, int n) {
 static jval nat_cssom_adopted(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     if (!js_is_obj(t)) return jd_illegal(J);
+    jcs_track_list(t);
     jobj *arr = jcs_obj(t.obj, jcs_k_adopted);
     if (!arr) {
         arr = js_array(J);
@@ -1392,7 +1408,10 @@ static jval nat_cssom_set_adopted(jctx *J, jval t, jval *a, int n) {
     jobj *arr = js_array(J);
     for (int i = 0; arr && i < A.n; i++) js_arr_push(J, arr, A.v[i]);
     js_args_free(&A);
-    if (arr) jd_keep(t.obj, jcs_k_adopted, js_from_obj(arr));
+    if (arr) {
+        jcs_track_list(t);
+        jd_keep(t.obj, jcs_k_adopted, js_from_obj(arr));
+    }
     jcs_version++;
     jd_touched();
     return js_undef();
@@ -1411,6 +1430,7 @@ static void jd_setup_cssom(jctx *J) {
     for (int k = 0; k < jcs_nrec; k++) free(jcs_rec[k].text);
     jcs_nrec = 0;
     jcs_version = 0;
+    memset(jcs_lists, 0, sizeof(jcs_lists));
     jcs_sheetlist = 0;
     jcs_rstyles = js_array(J);
     jcs_rlists = js_array(J);

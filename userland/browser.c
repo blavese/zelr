@@ -34,6 +34,7 @@
 #include "css.h"
 #include "layout.h"
 #include "responsive.h"
+#include "deflate.h"  /* Shared scratch tables outside per-tab state. */
 static void movie_poll(void *context);
 static void movie_sound_poll(void *context);
 #define JS_AUDIO_POLL(J) movie_sound_poll(J)
@@ -3069,7 +3070,7 @@ static int ahead_take(const url_t *u, const char **out) {
    makes it again anyway, as every layout does (a hover can change which
    rules apply). */
 static ddoc *flat_mem;
-static unsigned flat_dom_seen;
+static unsigned flat_dom_seen, flat_styles_seen;
 static int flat_used = -1, flat_count;
 static const ddoc *laid;             /* what the last layout walked */
 
@@ -3081,13 +3082,18 @@ static const ddoc *page_drawn(int fresh) {
     trees_gather();
     if (!trees_n && !index_.npe && !sprites_here) return &doc;
     if (!flat_mem) return &doc;
-    if (fresh || flat_used != doc.used || flat_count != doc.count || flat_dom_seen != jsdom_dom_version()) {
+    /* Mutating a shadow root's adoptedStyleSheets array can change its
+       scope without touching a single DOM node. Never match the new sheet
+       against the previous scope marks during getComputedStyle. */
+    if (fresh || flat_used != doc.used || flat_count != doc.count || flat_dom_seen != jsdom_dom_version()
+        || flat_styles_seen != styles_made) {
         dom_flat(flat_mem, &doc, tree_host, tree_root, (const char (*)[DOM_SCOPE])tree_scope, trees_n);
         if (sprites_here) sprites_into(flat_mem);
         lay_generated(flat_mem, &sheet, &index_, &match, inl);
         flat_used = doc.used;
         flat_count = doc.count;
         flat_dom_seen = jsdom_dom_version();
+        flat_styles_seen = styles_made;
     }
     return flat_mem;
 }

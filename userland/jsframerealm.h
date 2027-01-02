@@ -126,9 +126,9 @@ static int jf_allows(int x, const char *token) {
     if (!p) return 1;
     int n=w_len(token);
     while (*p) {
-        while (*p && (u8)*p<=32) p++;
+        while (*p && css_space(*p)) p++;
         const char *a=p;
-        while (*p && (u8)*p>32) p++;
+        while (*p && !css_space(*p)) p++;
         if (p-a==n && w_starts_fold(a,token)) return 1;
     }
     return 0;
@@ -196,6 +196,31 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     if (w_same(op,"phase")) return js_num(f->phase);
     if (w_same(op,"script"))
         return f->active_script && !J->draining ? js_num(f->active_script-1) : js_null();
+    if (w_same(op,"kind")) return js_num(d->nodes[i].kind==DN_ELEMENT ? 1 : d->nodes[i].kind==DN_TEXT ? 3 : 8);
+    if (w_same(op,"contains"))
+        return js_bool(n>2 && a[2].t==JS_NUM && a[2].num>=0 && a[2].num<d->count &&
+                       dom_contains(d,i,(int)a[2].num));
+    /* Read the live tree on demand. A cached child list would keep nodes
+       that have since been moved, detached or replaced by textContent. */
+    if (w_same(op,"children") || w_same(op,"childNodes")) {
+        int elements=w_same(op,"children");
+        int index=n>2 && a[2].t==JS_NUM ? js_d_to_i32(a[2].num) : -1;
+        int count=0;
+        for (int k=d->nodes[i].first;k>=0 && js_tick(J);k=d->nodes[k].next) {
+            if (elements && d->nodes[k].kind!=DN_ELEMENT) continue;
+            if (count++==index) return js_num(k);
+        }
+        return index<0 ? js_num(count) : js_null();
+    }
+    if (w_same(op,"edge")) {
+        int first=w_same(key,"first"), last=w_same(key,"last");
+        int forward=first || w_same(key,"next");
+        int k=first?d->nodes[i].first:last?d->nodes[i].last:forward?d->nodes[i].next:d->nodes[i].prev;
+        if (n>3 && a[3].t==JS_NUM && a[3].num)
+            while (k>=0 && d->nodes[k].kind!=DN_ELEMENT && js_tick(J))
+                k=forward ? d->nodes[k].next : d->nodes[k].prev;
+        return k<0 ? js_null() : js_num(k);
+    }
     if (w_same(op,"parent")) return d->nodes[i].parent>=0 ? js_num(d->nodes[i].parent) : js_null();
     if (w_same(op,"tag")) return js_from_str(js_str(J,dom_tag_name(d,i)));
     if (w_same(op,"byId")) {
@@ -221,8 +246,9 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         for (int k=d->nodes[root].first;k>=0;k=d->nodes[k].next)
             if (d->nodes[k].tag==T_HTML) { top=k; break; }
         cmatch m={.hover=-1,.focus=0,.scope=i+1};
-        int first=self || up ? i : d->nodes[i].first;
-        for (int k=first;k>=0;k=self ? -1 : up ? d->nodes[k].parent : dom_next(d,k,i)) {
+        int include_root=i==root && n>3 && a[3].t==JS_NUM && a[3].num;
+        int first=self || up || include_root ? i : d->nodes[i].first;
+        for (int k=first;k>=0 && js_tick(J);k=self ? -1 : up ? d->nodes[k].parent : dom_next(d,k,i)) {
             if (d->nodes[k].kind!=DN_ELEMENT || (k==root && top!=root)) continue;
             int hit=0;
             if (jd_sheet) {
@@ -273,6 +299,8 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         return js_undef();
     }
     if (w_same(op,"read")) {
+        if (d->nodes[i].kind!=DN_ELEMENT)
+            return js_from_str(js_str(J,dom_get(d,d->nodes[i].text)));
         char *s=(char *)malloc(65536);
         if (!s) return js_null();
         int len=dom_text_content(d,i,s,65536);
@@ -281,6 +309,12 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         return v;
     }
     if (d->count>=8192 || d->used>JF_BYTES*2) return js_null();
+    if (w_same(op,"text") && n>=3 && a[2].t==JS_STR && a[2].str->len<65536) {
+        int node=dom_new(d,DN_TEXT,T_OTHER);
+        if (node<0) return js_null();
+        d->nodes[node].text=dom_str(d,key,w_len(key));
+        return js_num(node);
+    }
     if (w_same(op,"new")) {
         if (!key[0] || w_len(key)>64) return js_null();
         int el=dom_create_element(d,key,w_len(key));
@@ -288,8 +322,14 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     }
     if (w_same(op,"append") && n>=3 && a[2].t==JS_NUM && a[2].num>=1 && a[2].num<d->count) {
         int child=(int)a[2].num;
-        for (int k=i;k>=0;k=d->nodes[k].parent) if (k==child) return js_null();
-        dom_append(d,i,child);
+        if (d->nodes[i].kind!=DN_ELEMENT || dom_contains(d,child,i)) return js_null();
+        int before=-1;
+        if (n>=4 && a[3].t!=JS_NULL) {
+            if (a[3].t!=JS_NUM || !(a[3].num>=1 && a[3].num<d->count)) return js_null();
+            before=(int)a[3].num;
+            if (d->nodes[before].parent!=i) return js_null();
+        }
+        dom_insert_before(d,i,child,before);
     } else if (w_same(op,"unset") && *key) {
         dnode *node=&d->nodes[i];
         int k=0;
@@ -350,8 +390,36 @@ static const char JF_PRELUDE[] =
     " Object.defineProperty(list,'length',{get:function(){return read().length}});"
     " Object.defineProperty(list,'value',{get:function(){return e.className},set:function(v){e.className=v}});"
     " return new Proxy(list,{get:function(t,k){return typeof k==='string'&&String(k>>>0)===k?read()[k]:t[k]}})}"
+    "function liveList(i,op){"
+    " function item(n){n=n>>>0;return n>8192?null:wrap(dom(op,i,n))}"
+    " var list={item:item};Object.defineProperty(list,'length',{get:function(){return dom(op,i)}});"
+    " list[Symbol.iterator]=function(){return Array.prototype.values.call(this)};"
+    " if(op==='childNodes')list.forEach=function(fn,that){for(var k=0;k<this.length;k++)fn.call(that,item(k),k,this)};"
+    " else list.namedItem=function(name){name=String(name);if(!name)return null;"
+    "  for(var x=wrap(dom('edge',i,'first',1));x;x=x.nextElementSibling)"
+    "   if(x.id===name||x.getAttribute('name')===name)return x;return null};"
+    " return new Proxy(list,{get:function(t,k){return typeof k==='string'&&String(k>>>0)===k?item(k)||undefined:t[k]}})}"
+    "function problem(name){var err=new Error(name);err.name=name;throw err}"
     "function wrap(i){if(i==null)return null;if(cache[i])return cache[i];"
-    " var e=new EventTarget();cache[i]=e;ids.set(e,i);e.nodeType=1;e.ownerDocument=d;"
+    " var e=new EventTarget();cache[i]=e;ids.set(e,i);e.nodeType=dom('kind',i);e.ownerDocument=d;"
+    " function getter(k,fn){Object.defineProperty(e,k,{get:fn})}"
+    " function edge(k,dir,kind){getter(k,function(){return wrap(dom('edge',i,dir,kind))})}"
+    " getter('parentElement',function(){return wrap(dom('parent',i))});"
+    " getter('parentNode',function(){return i===0?d:e.parentElement});"
+    " getter('isConnected',function(){return dom('contains',0,i)});"
+    " e.contains=function(x){return dom('contains',i,ids.get(x))};"
+    " edge('nextSibling','next',0);edge('previousSibling','prev',0);"
+    " edge('nextElementSibling','next',1);edge('previousElementSibling','prev',1);"
+    " var txt={get:function(){return dom('read',i)},set:function(v){dom('write',i,v==null?'':String(v))}};"
+    " Object.defineProperty(e,'textContent',txt);e.remove=function(){dom('detach',i)};"
+    " if(e.nodeType!==1){e.nodeName=e.nodeType===3?'#text':'#comment';"
+    "  Object.defineProperty(e,'data',txt);Object.defineProperty(e,'nodeValue',txt);return e}"
+    " edge('firstChild','first',0);edge('lastChild','last',0);"
+    " edge('firstElementChild','first',1);edge('lastElementChild','last',1);"
+    " var children,nodes;getter('children',function(){return children||(children=liveList(i,'children'))});"
+    " getter('childNodes',function(){return nodes||(nodes=liveList(i,'childNodes'))});"
+    " getter('childElementCount',function(){return dom('children',i)});"
+    " e.hasChildNodes=function(){return e.firstChild!==null};"
     " e.tagName=dom('tag',i).toUpperCase();e.nodeName=e.tagName;"
     " e.getAttribute=function(k){return dom('get',i,String(k).toLowerCase())};"
     " e.setAttribute=function(k,v){dom('set',i,String(k).toLowerCase(),String(v))};"
@@ -366,10 +434,15 @@ static const char JF_PRELUDE[] =
     " e.querySelectorAll=function(k){return dom('all',i,String(k)).map(wrap)};"
     " e.matches=function(k){return dom('matches',i,String(k))};"
     " e.closest=function(k){return wrap(dom('closest',i,String(k)))};"
-    " Object.defineProperty(e,'parentElement',{get:function(){return wrap(dom('parent',i))}});"
-    " e.appendChild=function(x){dom('append',i,ids.get(x));return x};"
-    " var txt={get:function(){return dom('read',i)},set:function(v){dom('write',i,String(v))}};"
-    " Object.defineProperty(e,'textContent',txt);Object.defineProperty(e,'innerText',txt);"
+    " e.insertBefore=function(x,ref){if(!ids.has(x))throw new TypeError('Expected a node');"
+    "  if(ref!=null&&(!ids.has(ref)||dom('parent',ids.get(ref))!==i))problem('NotFoundError');"
+    "  if(!dom('append',i,ids.get(x),ref==null?null:ids.get(ref)))problem('HierarchyRequestError');return x};"
+    " e.appendChild=function(x){return e.insertBefore(x,null)};"
+    " e.removeChild=function(x){if(!ids.has(x)||dom('parent',ids.get(x))!==i)problem('NotFoundError');"
+    "  dom('detach',ids.get(x));return x};"
+    " e.append=function(){for(var j=0;j<arguments.length;j++){var x=arguments[j];"
+    "  e.appendChild(ids.has(x)?x:d.createTextNode(x))}};"
+    " Object.defineProperty(e,'innerText',txt);"
     " function attr(k){return {get:function(){return e.getAttribute(k)||''},set:function(v){e.setAttribute(k,v)}}}"
     " Object.defineProperty(e,'id',attr('id'));Object.defineProperty(e,'className',attr('class'));"
     " if(e.tagName==='SCRIPT'){"
@@ -377,7 +450,6 @@ static const char JF_PRELUDE[] =
     "   try{return new URL(v,d.URL).href}catch(x){return v}},set:function(v){e.setAttribute('src',v)}});"
     "  function flag(k){Object.defineProperty(e,k,{get:function(){return e.hasAttribute(k)},"
     "   set:function(v){e.toggleAttribute(k,!!v)}})}flag('async');flag('defer')}"
-    " e.remove=function(){dom('detach',i)};"
     " e.hasAttribute=function(k){return e.getAttribute(k)!==null};"
     " var style;Object.defineProperty(e,'style',{get:function(){"
     "  if(style)return style; style={};Object.defineProperty(style,'cssText',attr('style'));"
@@ -393,8 +465,10 @@ static const char JF_PRELUDE[] =
     "d.URL=g.location.href;d.documentElement=wrap(0);"
     "Object.defineProperty(d,'currentScript',{get:function(){return wrap(dom('script',0))}});"
     "Object.defineProperty(d,'readyState',{get:function(){return ['loading','interactive','complete'][dom('phase',0)]}});"
-    "d.querySelector=function(k){return d.documentElement.querySelector(k)};"
-    "d.querySelectorAll=function(k){return d.documentElement.querySelectorAll(k)};"
+    "d.querySelector=function(k){return wrap(dom('find',0,String(k),1))};"
+    "d.querySelectorAll=function(k){return dom('all',0,String(k),1).map(wrap)};"
+    "d.contains=function(x){return x===d||dom('contains',0,ids.get(x))};"
+    "d.createTextNode=function(v){return wrap(dom('text',0,String(v)))};"
     "d.getElementById=function(k){return wrap(dom('byId',0,String(k)))};"
     "d.createElement=function(k){return wrap(dom('new',0,String(k).toLowerCase()))};"
     "d.body=d.querySelector('body')||d.documentElement;d.head=d.querySelector('head');"

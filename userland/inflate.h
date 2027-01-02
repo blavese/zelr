@@ -332,7 +332,7 @@ static inline void inf_stored(inf_state *s) {
  * after the cut are the ones the decoder was told to copy from. So the
  * callers that decode an image use inflate_raw below, which treats running
  * out of room as the failure it is for them. */
-static inline int inf_run(const u8 *in, int n, u8 *out, int cap, int *out_len) {
+static inline int inf_run_count(const u8 *in, int n, u8 *out, int cap, int *out_len, int *consumed) {
     inf_state s;
     s.in = in; s.n = n; s.at = 0;
     s.bits = 0; s.nbits = 0;
@@ -354,7 +354,13 @@ static inline int inf_run(const u8 *in, int n, u8 *out, int cap, int *out_len) {
         if (last) break;
     }
     if (out_len) *out_len = s.len;
+    /* Huffman lookahead can fetch whole bytes beyond the final block. */
+    if (consumed) *consumed = s.at - s.nbits / 8;
     return s.err;
+}
+
+static inline int inf_run(const u8 *in, int n, u8 *out, int cap, int *out_len) {
+    return inf_run_count(in, n, out, cap, out_len, 0);
 }
 
 /* Returns how many bytes came out, or one of the INF_ numbers. */
