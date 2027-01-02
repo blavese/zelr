@@ -858,6 +858,9 @@ static jval nat_str_charat(jctx *J, jval t, jval *a, int n) {
 }
 
 static jval nat_str_charcode(jctx *J, jval t, jval *a, int n) {
+    if (t.t==JS_STR && n>0 && a[0].t==JS_NUM && a[0].num>=0 &&
+        a[0].num<(double)js_units(t.str))
+        return js_num((double)js_ucode(J,t.str,(u32)a[0].num));
     jstr *s = js_this_str(J, t, "charCodeAt");
     double d = js_trunc(js_to_num(J, js_arg(a, n, 0)));
     if (d < 0 || d >= js_units(s)) return js_num(js_nan());

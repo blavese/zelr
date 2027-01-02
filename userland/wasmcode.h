@@ -4,10 +4,11 @@
  * All counts, type indices and control targets are checked before use. */
 #pragma once
 
-enum { WC_I=127, WC_L=126, WC_F=125, WC_D=124, WC_V=123,
+enum { WC_I=127, WC_L=126, WC_F=125, WC_D=124, WC_V=123, WC_FUNC=112, WC_EXTERN=111,
        WC_LOCALS=1024, WC_VALUES=1024, WC_LABELS=512, WC_PARAMS=32,
        WC_STACK=16384, WC_DEPTH=256, WC_LIMIT=1048576 };
 typedef union {
+    jval ref;
     u64 q, longs[2];
     i64 l;
     u32 i, words[4];
@@ -22,6 +23,7 @@ typedef struct { u32 pc, end; u16 type, locals, peak; } wc_fn;
 typedef struct { u16 op, base; u32 x; } wc_ins;
 typedef struct {
     u32 count, imports, types, len, cap;
+    int references;
     wc_sig *sig;
     wc_fn *fn;
     wc_ins *code;
@@ -37,6 +39,7 @@ typedef struct {
     const u8 *p, *end;
     int bad, memory, table, data;
     u32 elements;
+    const u8 *declared;
     u32 ng, sp, depth;
     u8 globals[1024], locals[WC_LOCALS], stack[WC_VALUES];
     wc_block labels[WC_LABELS];
@@ -135,6 +138,7 @@ static jval wc_data(jctx *J, jval self, jval *a, int n) {
     return js_bool(ok);
 }
 
+static int wc_ref_type(u32 t) { return t==WC_FUNC || t==WC_EXTERN; }
 static int wc_type(u32 t) { return t>=WC_V && t<=WC_I; }
 static void wc_push(wc_decoder *r, u8 type) {
     if (r->sp>=WC_VALUES) r->bad=1;
@@ -284,7 +288,7 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
     while (groups--) {
         u32 n=wc_u(r);
         u8 t=wc_byte(r);
-        if (n>WC_LOCALS-(u32)fn->locals || !wc_type(t)) return 0;
+        if (n>WC_LOCALS-(u32)fn->locals || (!wc_type(t) && !wc_ref_type(t))) return 0;
         memset(r->locals+fn->locals,t,n);
         fn->locals+=n;
     }
@@ -301,7 +305,7 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
         else if (op>=2 && op<=4) {
             if (op==4) wc_pop(r,WC_I);
             t=wc_byte(r);
-            if (r->depth>=WC_LABELS || (t!=64 && !wc_type(t))) return 0;
+            if (r->depth>=WC_LABELS || (t!=64 && !wc_type(t) && !wc_ref_type(t))) return 0;
             wc_block *child=&r->labels[r->depth++];
             *child=(wc_block){.kind=op,.result=t==64?0:t,.start=m->len,.base=r->sp};
         } else if (op==5 || op==11) {
@@ -353,8 +357,10 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
         else if (op==27 || op==28) {
             /* Typed select carries exactly one result type. Its runtime
                stack operation is identical to the untyped instruction. */
-            if (op==28 && (wc_u(r)!=1 || !wc_type(t=wc_byte(r)))) return 0;
-            wc_pop(r,WC_I); t=wc_pop(r,t); wc_push(r,wc_pop(r,t));
+            if (op==28 && (wc_u(r)!=1 || (!wc_type(t=wc_byte(r)) && !wc_ref_type(t)))) return 0;
+            wc_pop(r,WC_I); t=wc_pop(r,t); t=wc_pop(r,t);
+            if (op==27 && wc_ref_type(t)) return 0;
+            wc_push(r,t);
             i->op=27;
         } else if (op>=32 && op<=34) {
             i->x=wc_u(r);
@@ -369,6 +375,12 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
             i->base=t&127;
             if (op==35) wc_push(r,i->base);
             else { if (!(t&128)) return 0; wc_pop(r,i->base); }
+        } else if (op==37 || op==38) {
+            if (!r->table || wc_u(r)) return 0;
+            t=r->table==1 ? WC_FUNC : WC_EXTERN;
+            if (op==38) wc_pop(r,t);
+            wc_pop(r,WC_I);
+            if (op==37) { wc_push(r,t); m->references=1; }
         } else if (op>=40 && op<=62) {
             if (!r->memory || wc_u(r)>wc_align[op-40]) return 0;
             i->x=wc_u(r);
@@ -406,9 +418,22 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
             wc_pop(r,op<192?wc_in[op-167]:op<=193?WC_I:WC_L);
             wc_push(r,op<=171||op==188||op==192||op==193?WC_I:
                        op<=177||op==189||op>=194?WC_L:op<=182||op==190?WC_F:WC_D);
+        } else if (op==208) {
+            t=wc_byte(r);
+            if (!wc_ref_type(t)) return 0;
+            wc_push(r,t);
+        } else if (op==209) {
+            t=wc_pop(r,0);
+            if (t && !wc_ref_type(t)) return 0;
+            wc_push(r,WC_I);
+        } else if (op==210) {
+            i->x=wc_u(r);
+            if (i->x>=m->count || !r->declared[i->x]) return 0;
+            m->references=1;
+            wc_push(r,WC_FUNC);
         } else if (op==252) {
             u32 mode=wc_u(r);
-            if (mode>16 || mode==15) return 0;
+            if (mode>17) return 0;
             i->base=mode;
             if (mode<8) {
                 wc_pop(r,mode&2?WC_D:WC_F); wc_push(r,mode<4?WC_I:WC_L);
@@ -421,7 +446,12 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
                 }
                 if (mode!=13) {
                     if (!r->table || wc_u(r)!=0 || (mode==14 && wc_u(r)!=0)) return 0;
-                    if (mode==16) wc_push(r,WC_I);
+                    if (mode==15 || mode==17) {
+                        wc_pop(r,WC_I);
+                        wc_pop(r,r->table==1 ? WC_FUNC : WC_EXTERN);
+                        if (mode==17) wc_pop(r,WC_I);
+                        else wc_push(r,WC_I);
+                    } else if (mode==16) wc_push(r,WC_I);
                     else { wc_pop(r,WC_I); wc_pop(r,WC_I); wc_pop(r,WC_I); }
                 }
             } else {
@@ -449,18 +479,21 @@ static jval wc_decode(jctx *J, jval self, jval *a, int n) {
     (void)self;
     const u8 *code,*types,*ids,*gl;
     u32 bytes,nt,nf,ng;
-    if (n!=9 || !tx_bytes_of(a[0],&code,&bytes) || bytes>2097152 ||
+    const u8 *declared;
+    u32 supplied;
+    if (n!=10 || !tx_bytes_of(a[9],&declared,&supplied) || !tx_bytes_of(a[0],&code,&bytes) || bytes>2097152 ||
         !tx_bytes_of(a[1],&types,&nt) || nt%sizeof(wc_sig) || nt>1024*sizeof(wc_sig) ||
         !tx_bytes_of(a[2],&ids,&nf) || nf%2 || nf>16384*2 ||
         !tx_bytes_of(a[3],&gl,&ng) || ng>1024) return js_undef();
     for (int j=4;j<9;j++) if (a[j].t!=JS_NUM) return js_undef();
     u32 imports=js_d_to_i32(a[4].num);
-    if (imports>nf/2) return js_undef();
+    if (imports>nf/2 || supplied!=nf/2) return js_undef();
     jobj *obj=js_object(J,JO_WASM);
     if (!obj) return js_undef();
     wc_mod *m=js_alloc(J,sizeof(*m));
     if (!m) return js_undef();
     obj->internal=m;
+    m->references=0;
     m->imports=imports; m->types=nt/sizeof(wc_sig); m->count=nf/2;
     m->cap=bytes>WC_LIMIT?WC_LIMIT:bytes;
     m->sig=js_alloc(J,nt);
@@ -483,6 +516,7 @@ static jval wc_decode(jctx *J, jval self, jval *a, int n) {
     memset(r,0,sizeof(*r));
     r->m=m; r->p=code; r->end=code+bytes;
     r->memory=a[5].num==1; r->table=a[6].num==1?1:a[6].num==2?2:0;
+    r->declared=declared;
     r->elements=(u32)js_d_to_i32(a[8].num);
     if (r->elements>1024) { free(r); return js_undef(); }
     r->data=js_d_to_i32(a[7].num); r->ng=ng;
@@ -876,6 +910,15 @@ static int wc_equal_sig(wc_sig *a, wc_sig *b) {
     return 1;
 }
 
+/* Locals are zero-initialised. Interchange the two nullish tags at
+   the JS boundary so a zero slot means ref.null while an externref
+   containing JavaScript undefined stays distinct. */
+static jval wc_ref_swap(jval value) {
+    if (value.t==JS_NULL) return js_undef();
+    if (value.t==JS_UNDEF) return js_null();
+    return value;
+}
+
 static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
                            jval hook, jval buffer, u8 *fast, const u8 *targets,
                            u32 target_count, jval *result) {
@@ -1004,6 +1047,17 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
             if (op==35 && !wc_from_js(res,&v[sp++],i->base)) return "Invalid global";
             continue;
         }
+        if (op==208) { v[sp++].ref=js_undef(); continue; }
+        if (op==209) { v[sp-1].i=v[sp-1].ref.t==JS_UNDEF; continue; }
+        if (op==37 || op==38 || op==210) {
+            args[0]=js_num(op==210?-12:op==38?-11:-10);
+            if (op==38) args[2]=wc_ref_swap(v[--sp].ref);
+            args[1]=js_num(op==210?x:v[--sp].i);
+            jval val=js_call(J,hook,js_undef(),args,op==38?3:2);
+            if (J->sig!=JS_OK) return 0;
+            if (op!=38) v[sp++].ref=wc_ref_swap(val);
+            continue;
+        }
         if (op>=40 && op<=62) {
             u32 n=1u<<wc_align[op-40];
             int store=op>=54;
@@ -1052,7 +1106,16 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
                 args[0]=js_num(-9); args[1]=js_num(mode);
                 args[2]=js_num(mode==12 || mode==13?x:0);
                 int argc=3;
-                if (mode==12 || mode==14) {
+                if (mode==15 || mode==17) {
+                    u32 count=v[--sp].i;
+                    args[4]=wc_ref_swap(v[--sp].ref);
+                    args[3]=js_num(mode==17?v[--sp].i:0);
+                    args[5]=js_num(count);
+                    argc=6;
+                    u32 cost=count>16384?0:count>>4;
+                    if (cost>J->wasm_fuel) return "Instruction limit";
+                    J->wasm_fuel-=cost;
+                } else if (mode==12 || mode==14) {
                     sp-=3;
                     for (int j=0;j<3;j++) args[argc++]=js_num(v[sp+j].i);
                     if (v[sp+2].i>16384) return "Table range out of bounds";
@@ -1062,7 +1125,7 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
                 }
                 jval result=js_call(J,hook,js_undef(),args,argc);
                 if (J->sig!=JS_OK) return 0;
-                if (mode==16) {
+                if (mode==15 || mode==16) {
                     if (result.t!=JS_NUM) return "Missing table";
                     v[sp++].i=(u32)js_d_to_i32(result.num);
                 }
@@ -1136,6 +1199,11 @@ static jval wc_run(jctx *J, jval self, jval *a, int n) {
         return js_from_str(js_str(J,"Invalid call or reentry limit"));
     wc_workspace *ws=malloc(sizeof(*ws));
     if (!ws) return js_from_str(js_str(J,"WebAssembly stack allocation failed"));
+    jwasm_roots roots={J->wasm_roots,ws->slots,ws->slots+WC_STACK};
+    if (m->references) {
+        memset(ws->slots,0,sizeof(ws->slots));
+        J->wasm_roots=&roots;
+    }
     const char *err=0;
     jval result=js_undef();
     for (int j=0;j<s->n;j++)
@@ -1163,6 +1231,7 @@ static jval wc_run(jctx *J, jval self, jval *a, int n) {
         J->time_cap=ordinary;
     }
     J->wasm_depth--;
+    J->wasm_roots=roots.prev;
     free(ws);
     return err?js_from_str(js_str(J,err)):result;
 }

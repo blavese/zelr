@@ -237,6 +237,7 @@ __attribute__((noinline)) static void js_gc_roots(jctx *J) {
     }
     for (jco *co = J->co_all; co; co = co->all_next)
         if (co != run && co->stack && co->sp) js_gc_range(J, co->sp, co->stack + JS_CO_STACK);
+    for (jwasm_roots *w=J->wasm_roots;w;w=w->prev) js_gc_range(J,w->lo,w->hi);
     /* The browser can have tens of MiB of globals and millions of parsed
        nodes. A full roots pass alone may outlast the sound buffer. */
     u64 start = ((u64)zelr_data_lo() + 7) & ~7ull, stop = (u64)zelr_data_hi();

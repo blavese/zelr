@@ -3219,6 +3219,8 @@ static JS_NOINLINE jsignal js_exec_forof(jctx *J, int node, jscope *sc, jval thi
     return J->sig;
 }
 
+#include "jsnumeric.h"
+
 static JS_NOINLINE jsignal js_exec_for(jctx *J, int node, jscope *sc, jval this_val) {
     jstr *mine = J->pending_label;
     J->pending_label = 0;
@@ -3229,6 +3231,10 @@ static JS_NOINLINE jsignal js_exec_for(jctx *J, int node, jscope *sc, jval this_
     if (init >= 0) {
         jsignal s = js_exec(J, init, ls, this_val);
         if (s != JS_OK) return s;
+    }
+    if ((!scoped || !ls->escaped) && js_counted_loop(J, ls, test, step, body)) {
+        if (scoped && !ls->escaped && ls != sc) js_scope_free(J, ls);
+        return J->sig;
     }
     jsignal out = JS_OK;
     for (;;) {

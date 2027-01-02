@@ -4893,6 +4893,9 @@ static const char *lay_grid_component(const char *p, const cstyle *st, int root_
         return p;
     }
     clen L = css_len_at(tok, st->font_px, root_px, cw);
+    /* Invalid tracks, including empty custom property substitutions, do
+       not specify a zero-pixel row. Keep its measured content height. */
+    if (L.unit == U_AUTO) { *kind = GT_AUTO; *v = 100; return p; }
     if (L.unit == U_PCT) { *kind = GT_PCT; *v = L.v / 100; return p; }
     *kind = GT_PX;
     *v = css_px(L, st->font_px, root_px, cw);
@@ -7317,6 +7320,19 @@ static inline int lay_link_at(const ldoc *o, int x, int y) {
             && y >= it->y - slop && y < it->y + it->h + slop) return it->link;
     }
     return -1;
+}
+
+/* A block's DOM rectangle is its own border box. An overflowing menu or
+   an out-of-flow child may be much taller than the header that owns it.
+   Text fragments and unboxed inline spans use the caller's range path. */
+static inline int lay_border_box(const ldoc *o,int node,int *x,int *y,int *w,int *h) {
+    for (int i=0;i<o->nitems;i++) {
+        const litem *it=&o->items[i];
+        if (it->node!=node || (it->kind!=LK_BOX && it->kind!=LK_EDGE && it->kind!=LK_FIELD)) continue;
+        *x=it->x; *y=it->y; *w=it->w; *h=it->h;
+        return 1;
+    }
+    return 0;
 }
 
 /* And the element, for anything that wants to know what was clicked. */

@@ -1798,24 +1798,26 @@ static void jd_decls_store(const jd_decls *d, const char *text) {
 }
 
 /* A property's value, "" when it is not set, and whether it was important. */
-static jval jd_style_value(const jd_decls *src, const char *prop, int *imp) {
-    const char *st = jd_decls_text(src);
+static jval jd_style_read(jctx *J, const char *st, const char *prop, int *imp) {
     if (imp) *imp = 0;
-    if (!st) return jd_str("");
+    if (!st) return js_from_str(js_str(J,""));
     jd_decl d;
     int at = 0, found = 0;
     jd_decl last;
     while (jd_decl_next(st, &at, &d))
         if (jd_decl_is(st, &d, prop)) { last = d; found = 1; }
-    if (!found) return jd_str("");
+    if (!found) return js_from_str(js_str(J,""));
     if (imp) *imp = last.imp;
-    return jd_str_n(st + last.vs, last.vl);
+    return js_from_str(js_str_n(J,st + last.vs, last.vl));
+}
+
+static jval jd_style_value(const jd_decls *src, const char *prop, int *imp) {
+    return jd_style_read(&jd_J,jd_decls_text(src),prop,imp);
 }
 
 /* The attribute again with one property set to a value, or taken out when
    the value is empty. */
-static void jd_style_write(const jd_decls *src, const char *prop, const char *val, int imp) {
-    const char *st = jd_decls_text(src);
+static char *jd_style_patch(jctx *J, const char *st, const char *prop, const char *val, int imp) {
     jtext t = { 0, 0, 0, 0 };
     jd_decl d;
     int at = 0, done = 0;
@@ -1823,32 +1825,38 @@ static void jd_style_write(const jd_decls *src, const char *prop, const char *va
         if (jd_decl_is(st, &d, prop)) {
             if (done || !*val) continue;
             done = 1;
-            if (t.n) jd_putc(&t, ' ');
-            jd_put(&t, prop);
-            jd_put(&t, ": ");
-            jd_put(&t, val);
-            if (imp) jd_put(&t, " !important");
-            jd_putc(&t, ';');
+            if (t.n) jt_put(J, &t, " ", 1);
+            jt_put(J, &t, prop, w_len(prop));
+            jt_put(J, &t, ": ", 2);
+            jt_put(J, &t, val, w_len(val));
+            if (imp) jt_put(J, &t, " !important", 11);
+            jt_put(J, &t, ";", 1);
             continue;
         }
-        if (t.n) jd_putc(&t, ' ');
-        jt_put(&jd_J, &t, st + d.ns, (u32)d.nl);
-        jd_put(&t, ": ");
-        jt_put(&jd_J, &t, st + d.vs, (u32)d.vl);
-        if (d.imp) jd_put(&t, " !important");
-        jd_putc(&t, ';');
+        if (t.n) jt_put(J, &t, " ", 1);
+        jt_put(J, &t, st + d.ns, (u32)d.nl);
+        jt_put(J, &t, ": ", 2);
+        jt_put(J, &t, st + d.vs, (u32)d.vl);
+        if (d.imp) jt_put(J, &t, " !important", 11);
+        jt_put(J, &t, ";", 1);
     }
     if (!done && *val) {
-        if (t.n) jd_putc(&t, ' ');
-        jd_put(&t, prop);
-        jd_put(&t, ": ");
-        jd_put(&t, val);
-        if (imp) jd_put(&t, " !important");
-        jd_putc(&t, ';');
+        if (t.n) jt_put(J, &t, " ", 1);
+        jt_put(J, &t, prop, w_len(prop));
+        jt_put(J, &t, ": ", 2);
+        jt_put(J, &t, val, w_len(val));
+        if (imp) jt_put(J, &t, " !important", 11);
+        jt_put(J, &t, ";", 1);
     }
-    jd_putc(&t, 0);
-    jd_decls_store(src, t.b ? t.b : "");
-    free(t.b);
+    jt_put(J,&t,"",1);
+    if (t.full) { free(t.b); return 0; }
+    return t.b;
+}
+
+static void jd_style_write(const jd_decls *src, const char *prop, const char *val, int imp) {
+    char *text=jd_style_patch(&jd_J,jd_decls_text(src),prop,val,imp);
+    if (text) jd_decls_store(src,text);
+    free(text);
 }
 
 static int jd_style_node(jval t) {

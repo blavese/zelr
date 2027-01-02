@@ -836,6 +836,28 @@ int main(void) {
         titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,109,1,102,0,0,3,2,1,0,7,5,1,1,102,0,1,10,10,1,8,0,65,7,32,0,18,0,11]));"
                "var f=new W.Instance(m,{m:{f:function(x){return x+10}}}).exports.f;"
                "document.title=[f(11),W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,11,2,96,1,127,1,127,96,1,127,1,126,2,7,1,1,109,1,102,0,1,3,2,1,0,7,5,1,1,102,0,1,10,8,1,6,0,32,0,18,0,11]))].join()</script>"),"21,false");
+    oks("WebAssembly table.get and table.set retain function identity after clearing a cached entry",
+        titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,34,2,4,0,65,42,11,27,1,1,112,65,0,37,0,33,0,65,0,208,112,38,0,65,1,32,0,38,0,65,1,17,0,0,11]));"
+               "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;var old=t.get(0);document.title=[f(),t.get(0)===null,old===t.get(1)].join()</script>"),"42,true,true");
+    oks("WebAssembly table.grow uses a declared function and returns minus one at the maximum",
+        titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,16,2,4,0,65,42,11,9,0,210,0,65,2,252,15,0,11]));"
+               "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;document.title=[f(),f(),t.length,t.get(3)()].join()</script>"),"2,-1,4,42");
+    oks("WebAssembly table.fill checks the full range before changing cached entries",
+        titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,23,2,4,0,65,42,11,16,0,65,0,208,112,65,3,252,17,0,65,0,37,0,209,11]));"
+               "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;var caught=false;try{f()}catch(e){caught=e instanceof W.RuntimeError}var v=t.get(0)(); t.grow(1);document.title=[caught,v,f(),t.get(0)===null].join()</script>"),"true,42,1,true");
+    oks("WebAssembly externref tables preserve objects, undefined and null as separate values",
+        titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,111,1,2,4,7,9,2,1,102,0,1,1,116,1,0,10,22,2,4,0,65,42,11,15,0,65,1,65,0,37,0,38,0,65,1,37,0,209,11]));"
+               "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;var x={};t.set(0,x);var a=f(),b=x===t.get(1);t.set(0,undefined);var c=f(),d=t.get(1)===undefined;t.set(0,null);document.title=[a,b,c,d,f()].join()</script>"),"0,true,0,true,1");
+    oks("WebAssembly typed reference select and default reference locals",
+        titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,21,2,4,0,65,42,11,14,1,1,112,32,0,210,0,65,1,28,1,112,209,11]));"
+               "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;document.title=String(f())</script>"),"1");
+    oks("WebAssembly rejects undeclared functions, missing tables and invalid reference operands",
+        titled("<script>var v=function(b){return WebAssembly.validate(new Uint8Array(b))};document.title=["
+               "v([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,10,12,2,4,0,65,42,11,5,0,210,0,209,11]),"
+               "v([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,14,2,4,0,65,42,11,7,0,65,0,37,1,209,11]),"
+               "v([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,16,2,4,0,65,42,11,9,0,208,111,65,1,252,15,0,11]),"
+               "v([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,12,2,4,0,65,42,11,5,0,65,0,209,11]),"
+               "v([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,17,2,4,0,65,42,11,10,0,208,112,208,112,65,0,27,209,11])].join()</script>"),"false,false,false,false,false");
     oks("WebAssembly typed select checks the declared type and the result count",
         titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,13,1,11,0,65,9,65,3,32,0,28,1,127,11]);"
                "var f=new W.Instance(new W.Module(b)).exports.f,r=[f(1),f(0)];"

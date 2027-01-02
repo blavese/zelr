@@ -1112,6 +1112,31 @@ int main(void) {
     expect("a match's index and lastIndex are units, and a replacer is told the unit it is at",
            "(function(){ var s = '\\u00e9\\u00e9a\\u{1F600}b'; var r = /[ab]/g; var m1 = r.exec(s), i1 = r.lastIndex; var m2 = r.exec(s); var at = []; s.replace(/b/, function(m, o){ at.push(o); }); return [m1.index, i1, m2.index, r.lastIndex, s.search(/b/), at[0], s.match(/b/).index].join(); })()",
            "2,3,5,6,5,5,5");
+    expect("numeric loops read strings and update dense arrays",
+        "(function(){var a=[],i,j=0,s='Test';for(i=0;i<64;i++)a[i]=i;"
+        "for(i=0;i<80-2*8;i++){j=(j+a[i]+s['charCodeAt'](i%s['length']))%(260+-4);a[i]=j}"
+        "return [a[14],a[63],i].join()})()", "117,224,64");
+    expect("numeric loops roll back all writes before converting a string",
+        "(function(){var a=[],i,k=0,t=0;for(i=0;i<24;i++)a.push(1);a[20]='X';"
+        "for(i=0;i<24;i++){k=k+1;a[i%10]=a[i%10]+1;t=t+a[i]}"
+        "return [a[0],k,t].join()})()", "4,24,30X111");
+    expect("numeric loops observe a changing limit and honor proxy reads",
+        "(function(){var n=50,t=0,i,p=new Proxy([3],{get:function(){return 2}});"
+        "for(i=0;i<n;i++){t=t+1;n=n-1}for(i=0;i<24;i++)t=t+p[0];return [n,t].join()})()", "25,73");
+    expect("numeric loops grow arrays and preserve compound assignment order",
+        "(function(){var a=[],i,n=0;for(i=0;i<513;i++)a[i]=i*2;"
+        "for(i=0;i<32;i++){n=n+1;a[i+513]=a[i]}return [a.length,a[512],a[544],n].join()})()", "545,1024,62,32");
+    expect("numeric loops respect changed character methods",
+        "(function(){var prev=String.prototype.charCodeAt,s='Test',j=0;"
+        "try{String.prototype.charCodeAt=function(){return 3};"
+        "for(var i=0;i<32;i++)j=j+s.charCodeAt(0);return j}"
+        "finally{String.prototype.charCodeAt=prev}})()", "96");
+    expect("repeated UTF-16 reads keep surrogate halves and obey fractional indices",
+           "(function(){var s=('A\\u00e9\\ud83d\\ude03').repeat(450),bad=0;"
+           "for(var k=0;k<1800;k++){var i=k*941%1800;"
+           " if(s.charCodeAt(i+0.25)!==[65,233,55357,56835][i%4])bad++}"
+           "return [bad,s.charCodeAt(),s.charCodeAt(-0.1),isNaN(s.charCodeAt(1800))].join()})()",
+           "0,65,65,true");
     expect("walked backwards a string gives the units it gives forwards, without starting again at every step",
            "(function(){ var s = ''; for (var i = 0; i < 300; i++) s += ['a', '\\u00e9', '\\u{1F600}', '\\u20ac', '\\udc00x'][i % 5]; var f = [], b = []; for (var i = 0; i < s.length; i++) f.push(s.charCodeAt(i)); for (var i = s.length - 1; i >= 0; i--) b.unshift(s.charCodeAt(i)); var t0 = Date.now(), n = 0; var big = s; for (var k = 0; k < 6; k++) big += big; for (var i = big.length - 1; i >= 0; i--) n += big.charCodeAt(i) & 1; return [s.length, f.join() === b.join(), f[3], f[5], f[6], Date.now() - t0 < 4000].join(); })()",
            "420,true,56832,56320,120,true");

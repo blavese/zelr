@@ -3115,14 +3115,15 @@ static int node_at_point(int x, int y) { return page_node(lay_node_at(&page, x, 
 
 static int box_of(int node, int *x, int *y, int *w, int *h) {
     if (node < 0 || node >= doc.count) return 0;
-    /* A component's box holds what its shadow tree drew. */
+    if (lay_border_box(&page,node,x,y,w,h)) return 1;
+    /* A component without its own box holds what its shadow tree drew. */
     const ddoc *d = laid && node < laid->count ? laid : &doc;
     for (int i = node; i >= 0; i = dom_next(d, i, node)) box_mark[i >> 3] |= (u8)(1 << (i & 7));
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0, any = 0;
     for (int k = 0; k < page.nitems; k++) {
         const litem *it = &page.items[k];
         int n = it->node;
-        if (n < 0 || n >= doc.count || !(box_mark[n >> 3] & (1 << (n & 7)))) continue;
+        if (!it->kind || n < 0 || n >= doc.count || !(box_mark[n >> 3] & (1 << (n & 7)))) continue;
         if (!any || it->x < x0) x0 = it->x;
         if (!any || it->y < y0) y0 = it->y;
         if (!any || it->x + it->w > x1) x1 = it->x + it->w;
@@ -6252,9 +6253,14 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     rules->plain_end=rules->ua_rules=rules->nrules;
     for (int i=0;i<d->count;i++) {
         int child=d->nodes[i].first;
-        if (d->nodes[i].tag!=T_STYLE || child<0 || d->nodes[child].text<0) continue;
-        const char *text=d->arena+d->nodes[child].text;
-        css_parse_style(rules,text,w_len(text),-1,-1,0);
+        const char *text=0;
+        if (d->nodes[i].tag==T_LINK) {
+            for (int k=0;k<f->nsheets;k++)
+                if (f->sheet_at[k]==i) { text=f->sheets[k]; break; }
+        } else if (d->nodes[i].tag==T_STYLE && child>=0 && d->nodes[child].text>=0) {
+            text=d->arena+d->nodes[child].text;
+        }
+        if (text && dom_contains(d,d->root,i)) css_parse_style(rules,text,w_len(text),-1,-1,0);
     }
     for (int i=0;i<d->count;i++) css_parse_inline(rules,d,i,&work->inline_rules[i]);
     css_index(rules,&work->idx);

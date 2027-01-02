@@ -401,6 +401,13 @@ struct jco;
    (Function.prototype.toString). */
 typedef struct { int src; u32 start, end; } jspan;
 
+/* A running Wasm instance can hold the only remaining reference to a
+   table entry. Its operand stack lives outside the managed heap. */
+typedef struct jwasm_roots {
+    struct jwasm_roots *prev;
+    const void *lo, *hi;
+} jwasm_roots;
+
 typedef struct jctx {
     /* the tree */
     jnode *nodes;
@@ -449,6 +456,7 @@ typedef struct jctx {
     /* what is happening */
     jsignal sig;
     jval    ret;              /* the value of a return, or what was thrown */
+    jwasm_roots *wasm_roots;
     u32     wasm_fuel, wasm_depth;
     int     wasm_credit;
     u32     steps;
@@ -517,6 +525,9 @@ typedef struct jctx {
        and byte a character starts at there. */
     const jstr *u_s;
     u32     u_len, u_hash, u_u, u_b;
+    const jstr *wide_hot, *wide_candidate;
+    u16 *wide_units;
+    u32 wide_count, wide_hash, wide_reads;
 
     /* The jobs waiting for the current script to finish, as a ring. */
     jjob   *jobs;
@@ -1017,6 +1028,37 @@ static u32 js_uunit(jctx *J, const jstr *s, u32 b) {
 /* The code unit at u, which is inside the string. */
 static u32 js_ucode(jctx *J, const jstr *s, u32 u) {
     if (js_ubytes(s)) return (u8)s->s[u];
+    /* A single byte cursor is fast for a forward walk, but alternating
+       between distant positions rescans the same UTF-8 text repeatedly.
+       Cache one frequently indexed string. Reuse the bounded storage
+       and wait for repeated reads before decoding a replacement. */
+    if (s==J->wide_hot && s->hash==J->wide_hash && u<J->wide_count)
+        return J->wide_units[u];
+    u32 units=js_units(s);
+    if (units>=64 && units<=8192) {
+        if (J->wide_candidate!=s) { J->wide_candidate=s; J->wide_reads=0; }
+        else if (++J->wide_reads==16) {
+            if (!J->wide_units && J->allocated+32768u<J->mem_cap)
+                J->wide_units=js_alloc(J,8192*sizeof(u16));
+            if (J->wide_units) {
+                u32 b=0,k=0;
+                J->wide_hot=0;
+                while (b<s->len && k<units) {
+                    u32 cp;
+                    b+=js_uchar(s->s+b,s->len-b,&cp);
+                    if (cp>=0x10000 && k+1<units) {
+                        J->wide_units[k++]=0xd800+((cp-0x10000)>>10);
+                        cp=0xdc00+((cp-0x10000)&1023);
+                    }
+                    J->wide_units[k++]=(u16)cp;
+                }
+                if (k==units && u<units) {
+                    J->wide_hot=s; J->wide_count=k; J->wide_hash=s->hash;
+                    return J->wide_units[u];
+                }
+            }
+        }
+    }
     int half;
     u32 b = js_ubyte(J, s, u, &half), cp;
     js_uchar(s->s + b, s->len - b, &cp);

@@ -47,15 +47,27 @@ window.addEventListener('message',function(e){
 });
 </script>"""
 
-WIDGET = """<!doctype html><style>
-body{margin:0;background:#f2debc;color:#4a2d14;padding:12px}
+WIDGET = """<!doctype html>
+<link rel="stylesheet" href="/child.css">
+<link rel="stylesheet" href="PARENT/foreign.css">
+<style>
+body{color:#4a2d14}
 h2{margin:0;padding:12px;background:#ffebb9}</style><h2 id=reply>Waiting</h2>
 <script src='/child.js'></script>
 <script>
 var fromChild=increment(0);
-var reply=document.getElementById('reply');
+var reply=document.querySelectorAll('body > h2[id=reply], .no-such-child')[0];
+if (!reply || !reply.matches('h2#reply') || reply.matches('aside') ||
+    reply.closest('body')!==document.body || reply.closest('#status')!==null ||
+    reply!==document.getElementById('reply')) throw new Error('child query');
+if (reply.parentElement!==document.body) throw new Error('missing parent');
 reply.addEventListener('click',function(e){
     if(e.target===reply && e.clientX>0 && e.clientY>0){
+        reply.style.backgroundColor='#d3f1dd';
+        reply.style.setProperty('color','#144133');
+        reply.style.setProperty('padding','3px');
+        if(reply.style.removeProperty('padding')!=='3px' ||
+           reply.style.getPropertyValue('background-color')!=='#d3f1dd') return;
         reply.textContent='Remote document clicked';
         parent.postMessage('clicked','PARENT');
     }
@@ -78,11 +90,13 @@ def main():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             seen.append(self.path)
-            if self.path not in ("/", "/widget", "/blocked", "/child.js"):
+            if self.path not in ("/", "/widget", "/blocked", "/child.js", "/child.css"):
                 self.send_error(404)
                 return
             if self.path == "/":
                 html = PARENT.replace("REMOTE", remote)
+            elif self.path == "/child.css":
+                html = "body{margin:0;background:#f2debc;padding:12px}h2{background:#000}"
             elif self.path == "/child.js":
                 html = "function increment(n){return n+1}"
             elif self.path == "/widget":
@@ -93,7 +107,8 @@ def main():
             self.send_response(200)
             if self.path == "/blocked":
                 self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Type", "text/javascript" if self.path == "/child.js" else "text/html")
+            mime = {"/child.css": "text/css", "/child.js": "text/javascript"}
+            self.send_header("Content-Type", mime.get(self.path, "text/html"))
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -122,7 +137,10 @@ def main():
             def check(w, h, px):
                 return (count_in(px, w, PAGE, (40, 115, 98)) > 9000 and
                         count_in(px, w, PAGE, (212, 233, 252)) > 26000 and
-                        count_in(px, w, PAGE, (242, 222, 188)) > 26000 and "/blocked" in seen and seen.count("/child.js") == 1)
+                        count_in(px, w, PAGE, (242, 222, 188)) > 26000 and
+                        "/blocked" in seen and seen.count("/child.js") == 1 and
+                        seen.count("/child.css") == 1 and "/foreign.css" not in seen and
+                        seen.index("/child.css") < seen.index("/child.js"))
 
             *_, shot, ready = mon.wait_screen("frame-documents", check, timeout=20)
             time.sleep(.7)
@@ -135,10 +153,11 @@ def main():
                 raise SystemExit("FAIL missing frame target")
             mon.click(hit[0]+20, hit[1]+20)
             *_, shot, ready = mon.wait_screen("frame-click", lambda w, h, p:
-                count_in(p, w, PAGE, (36, 86, 143)) > 9000, timeout=6)
+                count_in(p, w, PAGE, (36, 86, 143)) > 9000 and
+                count_in(p, w, PAGE, (211, 241, 221)) > 9000, timeout=6)
             if not ready:
                 raise SystemExit("FAIL child click %s" % shot)
-            print("PASS separate frames, origin checks, blocked response, painting and child click")
+            print("PASS separate frames, origin checks, stylesheet order, blocked resources and child click")
         finally:
             vm.stop()
             server.shutdown()

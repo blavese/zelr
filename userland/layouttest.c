@@ -2229,6 +2229,19 @@ int main(void) {
         ok("documents with omitted head and body keep their body styles",
            doc.head!=doc.body && doc.body!=doc.root && implicit && implicit->x==23 &&
            page.has_canvas && page.canvas==0xd4e9fc);
+        lay("<header id=bar style='height:54px;position:relative'>Menu"
+            "<aside style='position:absolute;top:0;height:560px'>Drawer</aside></header>"
+            "<main id=below>First item</main>",600);
+        int bx,by,bw,bh,xx,yy,ww,hh;
+        ok("an overflowing drawer does not increase the DOM height of the header",
+           lay_border_box(&page,by_id("bar"),&bx,&by,&bw,&bh) && bh==54 &&
+           lay_border_box(&page,by_id("below"),&xx,&yy,&ww,&hh) && yy==by+bh);
+        lay("<div id=cards style='display:grid;grid-template-columns:1fr;grid-auto-rows:invalid;row-gap:24px;background:white'>"
+            "<div id=one style='height:180px;background:blue'></div>"
+            "<div id=two style='height:130px;background:orange'></div></div>",600);
+        const litem *cards=box_of(by_id("cards")), *one=box_of(by_id("one")), *two=box_of(by_id("two"));
+        ok("an invalid grid track keeps the measured height and the gap between cards",
+           cards && one && two && two->y==one->y+204 && cards->h==334);
         lay("<iframe srcdoc='Hello' width=420></iframe><iframe srcdoc='Hi' width=0 height=0></iframe>",600);
         int embeds=0;
         for (int j=0;j<page.nitems;j++) if (page.items[j].kind==LK_IMAGE &&
