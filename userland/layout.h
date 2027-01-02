@@ -86,7 +86,7 @@ typedef struct {
     unsigned char kind, under, strike, radius;
     union { struct { unsigned char bt, br, bb, bl; }; u32 text_rgba; };
     unsigned char has_bg;
-    union { unsigned char ofit, field_left; }; /* image fit or left inset for a select */
+    union { unsigned char ofit, field_left, leading; }; /* image fit, select inset or text offset in line */
     short bgi;                    /* Box background or text gradient in bgs, or -1 */
     unsigned short zc;            /* its stacking context, in zctx (lay_z_enter) */
     unsigned char zl;             /* and its layer there: ZL_BG, ZL_FLOW or ZL_POS */
@@ -622,11 +622,18 @@ static inline void lay_line_end(lctx *L, int *y) {
         }
         it->x += shift;
         /* Sit on the baseline rather than on the top of the line. */
+        /* lay_line_fit uses the ascent, not the full glyph height.
+           Subtract the same ascent so the extra leading is shared
+           above and below the text, even with different font sizes. */
         if (it->kind == LK_TEXT)
-            it->y = L->line_top + L->line_base - tface_h(it->face);
+            it->y = L->line_top + L->line_base - tface_h(it->face)*4/5;
         else
             it->y = L->line_top + L->line_base - it->h;
         if (it->y < L->line_top) it->y = L->line_top;
+        if (it->kind==LK_TEXT) {
+            int dy=it->y-L->line_top;
+            it->leading=(unsigned char)(dy>255 ? 255 : dy);
+        }
     }
     L->ngroups = g0;
 
@@ -706,14 +713,15 @@ static inline void lay_line_start(lctx *L, int y, int left, int width,
     L->line_started = 1;
 }
 
-/* Every item on a line contributes its own height, and the line is as tall
-   as the tallest. The baseline sits at four fifths of the tallest, which is
-   about where the baseline of a face sits inside its own line box. */
+/* Use the greatest distance on each side of the common baseline.
+   The largest ascent and descent can come from different runs. */
 static inline void lay_line_fit(lctx *L, int h, int line_pct) {
     int box = h * line_pct / 100;
-    if (box > L->line_h) L->line_h = box;
     int base = h * 4 / 5 + (box - h) / 2;
+    int below = L->line_h - L->line_base;
+    if (box-base > below) below = box-base;
     if (base > L->line_base) L->line_base = base;
+    L->line_h = L->line_base + below;
 }
 
 /* --- text ---------------------------------------------------------------- */
@@ -3392,7 +3400,8 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                    room either: it is always positioned out of the way too. */
                 if (!st.visible && !lay_show_hidden) ck = CTL_HIDDEN;
                 if (ck != CTL_HIDDEN) {
-                    if (L->pen + fw > L->line_left + L->line_width
+                    int ml=st.ml>0 ? st.ml : 0, mr=st.mr>0 ? st.mr : 0;
+                    if (L->pen + ml + fw + mr > L->line_left + L->line_width
                         && L->pen > L->line_left) {
                         int left = L->cont_left, width = L->cont_width;
                         int al = L->align;
@@ -3405,7 +3414,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                         it->kind = LK_FIELD;
                         it->field_left = ck == CTL_SELECT && st.pl > 5 ?
                             (unsigned char)(st.pl > 255 ? 255 : st.pl) : 5;
-                        it->x = L->pen;
+                        it->x = L->pen + ml;
                         it->y = L->line_top;
                         it->w = fw;
                         it->h = fh;
@@ -3430,7 +3439,7 @@ static inline void lay_inline(lctx *L, int node, const cstyle *parent, int *y) {
                         it->bb = (unsigned char)(st.bb > 8 ? 8 : st.bb);
                         it->bl = (unsigned char)(st.bl > 8 ? 8 : st.bl);
 
-                        L->pen += fw + 2;
+                        L->pen += ml + fw + mr + 2;
                         lay_line_fit(L, fh, 100);
                         L->line_started = 1;
                         L->pending_space = 0;
@@ -6792,7 +6801,11 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
             const litem *it = &L->out->items[i];
             if ((it->kind != LK_TEXT && it->kind != LK_IMAGE && it->kind != LK_FIELD) || it->h <= 0) continue;
             if (!lines || it->y >= bottom - 1) {
-                if (lines == st.line_clamp) { cut = it->y; break; }
+                if (lines == st.line_clamp) {
+                    /* Stop at the next line box, before its top leading. */
+                    cut = it->y - (it->kind==LK_TEXT ? it->leading : 0);
+                    break;
+                }
                 lines++;
                 bottom = it->y + it->h;
             } else if (it->y + it->h > bottom) bottom = it->y + it->h;
@@ -7373,10 +7386,14 @@ static inline void lay_scroll_sticky(litem *items,int nitems,lsticky *sticky,int
         /* A transparent sidebar that collapsed onto a row can pin its
            links over the article below. If that unpainted box fills most
            of the viewport, let the whole panel scroll with the page.
-           Narrow rails and header bars keep their normal constraints. */
+           A top inset reserves room for a header. Only the space
+           remaining between the insets can be used by the panel. */
+        int available=height;
+        if (p->top>0) available-=p->top;
+        if (p->bottom>0) available-=p->bottom;
         int obscures = box->kind == LK_EDGE && viewport_width > 0 &&
-                       (long long)box->w * box->h > (long long)viewport_width * height / 2;
-        if (!obscures && box->h > 0 && box->h < height && end-start >= box->h) {
+                       (long long)box->w * box->h > (long long)viewport_width * available / 2;
+        if (!obscures && box->h > 0 && box->h < available && end-start >= box->h) {
             if (p->bottom != CSS_AUTO_OFF && wanted+box->h > scroll+height-p->bottom)
                 wanted = scroll+height-p->bottom-box->h;
             if (p->top != CSS_AUTO_OFF && wanted < scroll+p->top)

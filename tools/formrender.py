@@ -173,6 +173,17 @@ def main():
             if pixels(sample("delete"), last) != just_m:
                 raise SystemExit("FAIL Unicode delete")
             print("PASS multibyte caret, selection, clipboard, Backspace and Delete")
+            # The same three letters occupy five UTF-8 bytes. All three
+            # must fit the first field, and its fourth letter must not.
+            send("tab")
+            send("ctrl-a")
+            triple = pixels(sample("ctrl-v"))
+            if triple != pixels(sample("i")):
+                raise SystemExit("FAIL Unicode maxlength did not stop at three")
+            pair = pixels(sample("backspace"))
+            if pair == triple or pair == pixels(one) or pixels(sample("backspace")) != pixels(one):
+                raise SystemExit("FAIL Unicode maxlength counted bytes instead of units")
+            print("PASS three multibyte letters fit maxlength=3")
         finally:
             vm.stop()
 

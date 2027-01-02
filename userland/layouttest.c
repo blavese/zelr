@@ -148,6 +148,13 @@ static const litem *word(const char *w) {
 }
 
 
+/* A word records the top of the glyphs. Compare the line box itself to
+   its surroundings in geometry tests with a single font size. At 16px
+   the default 145% line height is 23px. */
+static int line_top(const litem *text,int height) {
+    return text->y-(height-text->h)/2;
+}
+
 int main(void) {
     puts("where things end up\n");
     {
@@ -2529,6 +2536,16 @@ int main(void) {
         ok("a taller viewport restores the panel's sticky inset",contents && contents->y==original+182);
         lay_scroll_boxes(&page,170,300);
         ok("shrinking the viewport clears the previous sticky offset",contents && contents->y==original);
+        lay("<style>body{margin:0}aside{position:sticky;top:78px;width:808px;height:272px}"
+            "section{height:900px}</style><aside>Links</aside><section>Demo</section>",824);
+        contents=word("Links");
+        original=contents ? contents->y : -1;
+        lay_scroll_boxes(&page,400,540);
+        ok("a transparent contents panel counts the space already reserved for the header",
+           contents && contents->y==original && word("Demo") && word("Demo")->y>=272);
+        lay_scroll_boxes(&page,400,840);
+        ok("changing the available space restores a sticky panel",
+           contents && contents->y==original+478);
         lay("<style>body{margin:0}aside{position:sticky;top:12px;height:240px;width:110px}section{height:900px}</style>"
             "<aside>Sidebar</aside><section>Article</section>",600);
         const litem *rail=word("Sidebar");
@@ -2687,6 +2704,34 @@ int main(void) {
             "span{font-size:16px;line-height:1}</style><div><span>bottom</span><span>before</span></div>",400);
         ok("reversed columns start at the bottom and retain reverse order",
             word("bottom") && word("before") && word("before")->y==68 && word("bottom")->y==84);
+    }
+
+    {
+        lay("<style>body{margin:0}div{font-size:16px;line-height:48px;background:#eef}</style>"
+            "<div id=title>Centered</div>",400);
+        const litem *t=word("Centered"), *box=box_of(by_id("title"));
+        ok("a tall line shares its leading above and below the text",
+           t && box && box->h==48 && t->y-box->y==16);
+        lay("<style>body{margin:0}div{line-height:1;font-size:32px}"
+            "span{font-size:16px;line-height:48px}</style>"
+            "<div>Large <span>Small</span></div><div>Next</div>",400);
+        const litem *a=word("Large"), *b=word("Small"), *c=word("Next");
+        ok("mixed font sizes share one baseline even with different line heights",
+           a && b && a->y+a->h*4/5 == b->y+b->h*4/5);
+        ok("mixed lines reserve the largest ascent and descent independently",
+           b && c && c->y>=b->y+b->h+16);
+    }
+
+    {
+        lay("<style>body{margin:0}input{width:75px;box-sizing:border-box;margin:0 10px 0 14px}</style>"
+            "<input><input><input>",210);
+        const litem *fields[3]={0};
+        int count=0;
+        for (int k=0;k<page.nitems && count<3;k++)
+            if (page.items[k].kind==LK_FIELD) fields[count++]=page.items+k;
+        ok("inline control margins affect placement and wrapping",
+           count==3 && fields[0]->x==14 && fields[1]->x==115 && fields[0]->y==fields[1]->y &&
+           fields[2]->x==14 && fields[2]->y>=fields[1]->y+fields[1]->h);
     }
 
     /* --- line-height with calc() ------------------------------------------------ */
@@ -2943,7 +2988,7 @@ int main(void) {
         lay(lead, 900);
         const litem *lp = image_of(by_id("p")), *la = word("leadafter");
         okn("a box that inherits an aspect ratio is that shape, and 100% tall inside it is all of it",
-            lp && lp->w == 800 && lp->h == 450 && la && la->y == 450, lp ? lp->h : -1);
+            lp && lp->w == 800 && lp->h == 450 && la && line_top(la,23) == 450, lp ? lp->h : -1);
         nfake = 0;
 
         /* And its footer bar, 80% white, fixed over the page: mixed with its
@@ -3589,7 +3634,7 @@ int main(void) {
         ok("a grid item with a width keeps it, at its cell's start, middle or end",
            ja && ja->x == 0 && ja->w == 32 && jb && jb->x == 134 && jb->w == 32 && jc && jc->x == 268 && jc->w == 32);
         ok("and place-items: center centres a grid's one item both ways, align-self: end puts one at its row's foot",
-           ce && ce->x == (300 - ce->w) / 2 && ce->y == 80 && lw && lw->y == 150);
+           ce && ce->x == (300 - ce->w) / 2 && line_top(ce,20) == 80 && lw && line_top(lw,20) == 150);
         /* A percentage is of the cell, once: given its own width as the
            room, usa.gov's calc(100% - 50px) was taken off twice. */
         lay("<style>body{margin:0}.g{display:grid;width:300px}.p{width:calc(100% - 50px);justify-self:end;height:10px;"
@@ -3614,7 +3659,7 @@ int main(void) {
             "</style><div class=g><p>one</p><p>two</p></div><div class=h><p>three</p><p>four</p></div><p>after</p>", 800);
         const litem *u1 = word("one"), *u2 = word("two"), *u3 = word("three"), *u4 = word("four"), *ua = word("after");
         ok("and grid-template-rows: unset or columns: initial are none, the rows as tall as what is in them",
-           u1 && u2 && u2->y - u1->y == 20 && u3 && u4 && u4->y - u3->y == 20 && u4->x == u3->x && ua && ua->y == 80);
+           u1 && u2 && u2->y - u1->y == 20 && u3 && u4 && u4->y - u3->y == 20 && u4->x == u3->x && ua && line_top(ua,20) == 80);
     }
     {
         /* Class names with escapes in them, as Tailwind writes every one with
@@ -3661,7 +3706,7 @@ int main(void) {
             "<div class=s id=splash>heading</div><p class=sr>unseen</p><p>after</p><div class=z>sliver words</div>", 800);
         const litem *sb = box_of(by_id("splash")), *us = word("unseen"), *af2 = word("after"), *sl = word("sliver");
         ok("a box 0 high that hides its overflow is drawn when its padding gives it height, a pixel square is not",
-           sb && sb->h == 50 && !us && af2 && af2->y == 50);
+           sb && sb->h == 50 && !us && af2 && line_top(af2,23) == 50);
         ok("nor one 0 wide with padding at its sides", !sl);
     }
     {
@@ -3785,8 +3830,8 @@ int main(void) {
         const litem *la = word("wa"), *lb = word("wb"), *lc = word("wc"), *ld = word("wd"), *le = word("we"),
                     *lf = word("wf"), *lg = word("wg"), *lh = word("wh");
         ok("padding-inline and -block, margin-inline and -block, a side alone and calc(var()) in them all take",
-           la && la->x == 20 && la->y == 5 && lb && lb->x == 30 && lc && lc->x == 16 && ld && ld->x == 12
-           && le && lf && lf->y - le->y == 20 && le->y == 30 + 20 + 20 + 20 + 10
+           la && la->x == 20 && line_top(la,20) == 5 && lb && lb->x == 30 && lc && lc->x == 16 && ld && ld->x == 12
+           && le && lf && lf->y - le->y == 20 && line_top(le,20) == 30 + 20 + 20 + 20 + 10
            && lg && lh && lg->y - lf->y == 26 && lh->y - lg->y == 50);
     }
     {
@@ -3936,7 +3981,7 @@ int main(void) {
             "<p>safter</p>", 800);
         const litem *hf = box_of(by_id("hf")), *hs = box_of(by_id("hs")), *f3 = word("f3"), *sa = word("safter");
         ok("a fixed box with a height is that high, what overflows it still laid out, and one in the flow grows",
-           hf && hf->h == 30 && f3 && f3->y == 40 && hs && hs->h == 60 && sa && sa->y == 60);
+           hf && hf->h == 30 && f3 && line_top(f3,20) == 40 && hs && hs->h == 60 && sa && line_top(sa,20) == 60);
     }
     {
         /* A rem is the html element's font size: Engadget sets 10px and sizes
@@ -4068,7 +4113,7 @@ int main(void) {
             "</style><div class=c>Donate<div class=o id=fo2></div></div><p>after</p>", 800);
         const litem *dn = word("Donate"), *fo2 = box_of(by_id("fo2"));
         ok("a float after words on a line sits beside them, the words in the room it leaves",
-           dn && fo2 && fo2->y == dn->y && fo2->x == dn->x + dn->w && fo2->x + fo2->w == 470);
+           dn && fo2 && fo2->y == line_top(dn,23) && fo2->x == dn->x + dn->w && fo2->x + fo2->w == 470);
         /* One written inline keeps its own lines and its place: every line
            of it was set on the words' baseline and moved with their
            alignment. */
@@ -4076,7 +4121,7 @@ int main(void) {
             "</style><div class=c>first <span class=f id=fi>alpha<br>beta</span> second</div>", 800);
         const litem *al = word("alpha"), *be = word("beta"), *fi = box_of(by_id("fi")), *se = word("second");
         ok("a float written inline in a line keeps its lines and its side",
-           al && be && fi && be->y > al->y && fi->x == 270 && fi->y == al->y && se && se->x + se->w == 270);
+           al && be && fi && be->y > al->y && fi->x == 270 && fi->y == line_top(al,23) && se && se->x + se->w == 270);
         /* Where the words already on the line leave it no room, it goes
            below the line rather than over them. */
         lay("<style>body{margin:0}.c{width:470px}.o{float:right;width:300px;height:40px;background:#003366}"
@@ -4090,7 +4135,7 @@ int main(void) {
             "</style><div class=w id=fw>Donate<div class=o id=fo4></div></div>", 800);
         const litem *fw = box_of(by_id("fw")), *dn4 = word("Donate"), *fo4 = box_of(by_id("fo4"));
         ok("a float measured holds the words and the float beside them on one line",
-           fw && dn4 && fo4 && fw->w == dn4->w + 300 && fo4->y == dn4->y && fw->x + fw->w == 800);
+           fw && dn4 && fo4 && fw->w == dn4->w + 300 && fo4->y == line_top(dn4,23) && fw->x + fw->w == 800);
         /* And its bottom margin counts once. */
         lay("<style>body{margin:0}.c{width:470px;background:#eeeeee}.m{float:left;width:100px;height:40px;"
             "margin-bottom:30px;background:#003366}</style><div class=c id=fc><div class=m></div></div>", 800);
@@ -4331,7 +4376,7 @@ int main(void) {
             if (n > 3 && t[n - 1] == '.' && t[n - 2] == '.' && t[n - 3] == '.') dots = it;
         }
         ok("line-clamp: 2 shows two lines, the second ending in an ellipsis, and what follows comes after them",
-           ca && !cn && dots && dots->y == ca->y + 20 && af && af->y == 40);
+           ca && !cn && dots && dots->y == ca->y + 20 && af && line_top(af,20) == 40);
         /* And text-overflow: ellipsis on one line that may not break: what
            runs past the side goes and the line ends in dots that fit. */
         lay("<style>body{margin:0}.e{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100px}</style>"

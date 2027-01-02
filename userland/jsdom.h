@@ -1115,6 +1115,7 @@ static void jd_sel_open(jd_selq *q, const jstr *sel) {
     }
 }
 
+static void jd_frame_blur(int node);
 static int jd_active = -1;          /* the element with the keyboard, or -1 */
 
 static int jd_sel_test(const jd_selq *q, int el, int scope) {
@@ -3662,6 +3663,7 @@ static jval nat_focus(jctx *J, jval t, jval *a, int n) {
     if (jd_active == x || !jd_connected_deep(x)) return js_undef();
     int old = jd_active;
     jd_active = x;
+    if (old>=0) jd_frame_blur(old);
     if (old >= 0) { jd_fire_simple(old, "blur", 0, 0); jd_fire_simple(old, "focusout", 1, 0); }
     jd_fire_simple(x, "focus", 0, 0);
     jd_fire_simple(x, "focusin", 1, 0);
@@ -3674,6 +3676,7 @@ static jval nat_blur(jctx *J, jval t, jval *a, int n) {
     if (x < 0) return jd_illegal(J);
     if (jd_active != x) return js_undef();
     jd_active = -1;
+    jd_frame_blur(x);
     jd_fire_simple(x, "blur", 0, 0);
     jd_fire_simple(x, "focusout", 1, 0);
     return js_undef();
@@ -7159,6 +7162,7 @@ __attribute__((unused)) static void jsdom_focused(int node) {
     if (!jd_open || jd_active == node) return;
     int old = jd_active;
     jd_active = node;
+    if (old>=0) jd_frame_blur(old);
     if (old >= 0 && jd_connected(old)) { jd_fire_simple(old, "blur", 0, 0); jd_fire_simple(old, "focusout", 1, 0); }
     if (node >= 0) { jd_fire_simple(node, "focus", 0, 0); jd_fire_simple(node, "focusin", 1, 0); }
 }

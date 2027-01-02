@@ -882,6 +882,21 @@ int main(void) {
         titled("<script>var W=WebAssembly,x=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,3,111,0,3,2,1,0,4,5,1,111,1,4,4,7,9,2,1,102,0,0,1,116,1,0,9,23,2,6,0,65,0,11,111,2,35,0,11,208,111,11,5,111,2,208,111,11,35,0,11,10,22,1,20,0,65,3,65,0,65,2,252,12,1,0,252,13,1,65,3,37,0,209,11])),{m:{g:{}}}).exports;"
                "var o={};x.t.set(3,o);try{x.f()}catch(e){document.title=[e instanceof W.RuntimeError,x.t.get(3)===o].join()}</script>"),
         "true,true");
+    oks("WebAssembly extended constant arithmetic wraps i32 products and i64 intermediates",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,6,40,2,127,0,65,255,255,255,255,7,65,255,255,255,255,7,108,11,126,0,66,255,255,255,255,255,255,255,255,255,0,66,2,126,66,11,124,66,3,125,11,7,9,2,1,97,3,0,1,98,3,1]);"
+               "var e=new W.Instance(new W.Module(b)).exports;document.title=[e.a.value,e.b.value].join()</script>"),"1,6");
+    oks("WebAssembly computes global and data offsets separately for each import",
+        titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,2,8,1,1,109,1,98,3,127,0,5,3,1,0,1,6,15,1,127,0,35,0,65,3,106,65,5,108,65,1,107,11,7,9,2,1,103,3,1,1,109,2,0,11,10,1,0,35,0,65,2,106,11,1,42]));"
+               "function open(b){return new W.Instance(m,{m:{b:b}}).exports}"
+               "var a=open(1),b=open(5),t=false;try{open(-3)}catch(e){t=e instanceof W.RuntimeError}"
+               "document.title=[a.g.value,b.g.value,new Uint8Array(a.m.buffer)[3],"
+               "new Uint8Array(b.m.buffer)[7],new Uint8Array(a.m.buffer)[7],t].join()</script>"),"19,39,42,42,0,true");
+    oks("WebAssembly rejects ill-typed, unbalanced and nonconstant initializers",
+        titled("<script>var W=WebAssembly;function valid(ops){return W.validate(new Uint8Array("
+               "[0,97,115,109,1,0,0,0,6,4+ops.length,1,127,0].concat(ops,[11])))}"
+               "document.title=[[65,1,65,1,106],[65,1,66,1,106],[65,1,65,1,124],[65,1,107],"
+               "[65,1,65,1],[65,1,65,2,109],[],[65,1,35,0,106]].map(valid).join()</script>"),
+        "true,false,false,false,false,false,false,false");
     oks("WebAssembly large table growth retains the previous entries and the exact object",
         titled("<script>var t=new WebAssembly.Table({element:'externref',initial:1,maximum:16384}),o={},hit=false;"
                "t.set(0,42);var prev=t.grow(16383,o);try{t.grow(1)}catch(e){hit=e instanceof RangeError}"
@@ -2227,6 +2242,44 @@ int main(void) {
         oks("frame labels, button state, focus and input events stay in the child",
             err[0]?err:page.title>=0?page.arena+page.title:"","true,false,true,on,true,true,true,true,button,true");
         load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.id='editor';f.sandbox='allow-scripts';"
+             "f.srcdoc=\"<body><input type=search value=ink id=q><input type=hidden id=h>"
+             "<script>var q=document.getElementById('q'),h=document.getElementById('h'),r=[];"
+             "q.onkeydown=function(e){if(e.key==='x' && e.code==='KeyX')e.preventDefault()};"
+             "q.focus();r.push(document.activeElement===q,q.value);q.defaultValue='hi';r.push(q.value);"
+             "q.value='rose';q.defaultValue='paper';r.push(q.value,q.defaultValue,q.getAttribute('value'));"
+             "q.setSelectionRange(1,3);r.push(q.selectionStart,q.selectionEnd);q.select();"
+             "r.push(q.selectionStart,q.selectionEnd);q.readOnly=true;r.push(q.hasAttribute('readonly'));"
+             "h.focus();r.push(document.activeElement===q);parent.postMessage(r.join(),'*')"
+             "<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("a child search field has its own mutable value, selection and HTML default",
+            err[0]?err:page.title>=0?page.arena+page.title:"","true,ink,hi,rose,paper,paper,1,3,0,4,true,true");
+        jframe *editor=jf_get(dom_by_id(&page,"editor"));
+        int q=editor && editor->tree ? dom_by_id(editor->tree,"q") : -1;
+        ok("an opaque frame keeps the live value within its own tree",
+           q>0 && editor->opaque && w_same(jf_value(editor,q),"rose") && !editor->mirror);
+        const char *unicode="a\xc3\xa9\xf0\x9f\x8c\x8d!";
+        ok("frame range offsets preserve UTF-8 boundaries and count surrogate pairs",
+           wt_offset(unicode,4,1)==7 && wt_offset(unicode,3,1)==3 &&
+           wt_offset(unicode,7,0)==4 && wt_offset(unicode,8,0)==5);
+        if (q>0) {
+            jd_keyinfo key;
+            jd_key_info('x',&key);
+            int canceled=jf_key_event(editor,q,"keydown",&key,0);
+            jd_key_info('s',&key);
+            ok("a child cancels one key and accepts the next",canceled && !jf_key_event(editor,q,"keydown",&key,0));
+            jf_set_value(editor,q,"i\rn\nk");
+            editor->edited=1;
+            ok("returning to the original content suppresses a change event",
+               !jf_commit_edit(editor,q) && w_same(jf_value(editor,q),"ink"));
+            jf_set_value(editor,q,"blue");
+            editor->edited=1;
+            ok("a frame commits the changed text only once",
+               jf_commit_edit(editor,q) && !jf_commit_edit(editor,q));
+        }
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
              "f.srcdoc=\"<body><input type=radio name=r id=a checked><input type=radio name=r id=b>"
              "<script>var a=document.getElementById('a'),b=document.getElementById('b'),r=[];"
              "b.onclick=e=>{r.push(a.checked,b.checked);e.preventDefault()};b.onchange=()=>r.push('change');"
@@ -2451,7 +2504,7 @@ int main(void) {
                 jf_box *boxes=malloc((u64)n*sizeof(*boxes));
                 if (!boxes) break;
                 memset(boxes,0,(u64)n*sizeof(*boxes));
-                boxes[el]=(jf_box){14,17,pass<2?140:140+pass,64,6,8,6,8,2,2,2,2,2};
+                boxes[el]=(jf_box){14,17,pass<2?140:140+pass,64,6,8,6,8,2,2,2,2,2,0};
                 jf_measured(measured,boxes,n,pass<2?300:320,120);
                 if (pass==2) continue; /* Another paint before delivery. */
                 pump_until(1000,90);

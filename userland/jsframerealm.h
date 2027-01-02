@@ -1,4 +1,5 @@
 #pragma once
+#include "tface.h"
 /* One level of embedded documents. Each scripted frame gets a fresh JS
    heap, global object, event queue and prototypes. Neither DOM pointers nor
    JS objects cross the boundary. Reuse worker timers and structured clone. */
@@ -21,8 +22,18 @@ typedef struct {
     int x,y,w,h;
     short pt,pr,pb,pl;
     u8 bt,br,bb,bl;
-    int kind;
+    int kind,face;
 } jf_box;
+/* Only allocate storage when focus, a selection or an assignment needs
+   it. The value attribute remains the default and cannot expose edits
+   through markup, attribute selectors or the parent's document mirror. */
+#define JF_FIELDS 64
+#define JF_FIELD_CAP 1024
+typedef struct {
+    int node, dirty, cursor, anchor, first;
+    char text[JF_FIELD_CAP];
+} jf_field;
+
 typedef struct {
     ddoc *tree;
     int mapped, el, slot, request, stale, opaque, revision, mirror;
@@ -46,6 +57,9 @@ typedef struct {
     int nboxes, width, height;
     int watching, size_due, resized;
     int focus, nchoices;          /* local element index, zero for the document */
+    jf_field *fields[JF_FIELDS];
+    int nfields, edited, refresh, interacting;
+    char initial[JF_FIELD_CAP];
     dom_choice choices[8];       /* nested cancelable checkbox/radio activation */
 } jframe;
 static jframe jf_list[JF_MAX];
@@ -204,6 +218,7 @@ static void jf_drop(jframe *f) {
         free(f->images[i].rgb);
         free(f->images[i].alpha);
     }
+    for (int i=0;i<f->nfields;i++) free(f->fields[i]);
     free(f->paint);
     free(f->scene);
     free(f->boxes);
@@ -456,9 +471,59 @@ static jval jf_measure(jctx *J,jframe *f,int i) {
    bounds checked even though the JS wrappers keep their indices private. */
 /* Only local activation is supported. A button never submits to a
    network destination or reaches the parent document's form machinery. */
+static int jf_text_input(const ddoc *d,int i) {
+    if (i<=0 || i>=d->count || d->nodes[i].tag!=T_INPUT) return 0;
+    const char *t=dom_attr(d,i,"type");
+    return !t || !*t || w_same_fold(t,"text") || w_same_fold(t,"search") ||
+           w_same_fold(t,"email") || w_same_fold(t,"password") ||
+           w_same_fold(t,"url") || w_same_fold(t,"tel");
+}
+
+static void jf_redraw(jframe *f) {
+    f->refresh=1;
+    jf_repaint=1;
+}
+
+static const char *jf_default(const ddoc *d,int i) {
+    const char *v=dom_attr(d,i,"value");
+    return v ? v : "";
+}
+
+static jf_field *jf_editor(jframe *f,int i,int create) {
+    for (int k=0;k<f->nfields;k++) if (f->fields[k]->node==i) return f->fields[k];
+    if (!create || f->nfields>=JF_FIELDS || !jf_text_input(f->tree,i)) return 0;
+    jf_field *e=malloc(sizeof(*e));
+    if (!e) return 0;
+    memset(e,0,sizeof(*e));
+    e->node=i;
+    e->anchor=-1;
+    f->fields[f->nfields++]=e;
+    return e;
+}
+
+/* While pristine, follow attribute changes. Never replace an oversized
+   value with a truncated copy when the next key is pressed. */
+static const char *jf_value(jframe *f,int i) {
+    jf_field *e=jf_editor(f,i,0);
+    return e && e->dirty ? e->text : jf_default(f->tree,i);
+}
+
+static void jf_set_value(jframe *f,int i,const char *v) {
+    jf_field *e=jf_editor(f,i,1);
+    if (!e || w_len(v)>=JF_FIELD_CAP) return;
+    int n=0;
+    for (;*v;v++) if (*v!='\n' && *v!='\r') e->text[n++]=*v;
+    e->text[n]=0;
+    e->dirty=1;
+    e->anchor=-1;
+    e->first=0;
+    e->cursor=n;
+    jf_redraw(f);
+}
+
 static int jf_control(const ddoc *d,int i) {
     for (;i>0;i=d->nodes[i].parent) {
-        if (d->nodes[i].tag==T_BUTTON) return i;
+        if (d->nodes[i].tag==T_BUTTON || jf_text_input(d,i)) return i;
         if (d->nodes[i].tag==T_INPUT) {
             const char *type=dom_attr(d,i,"type");
             if (type && (w_same_fold(type,"checkbox") || w_same_fold(type,"radio") ||
@@ -478,13 +543,36 @@ static void jf_change(jframe *f) {
 static int jf_focused(jframe *f) {
     ddoc *d=f->tree;
     if (f->focus>0 && (!dom_contains(d,d->root,f->focus) ||
-        dom_attr(d,f->focus,"disabled") || jf_control(d,f->focus)!=f->focus)) f->focus=0;
+        dom_attr(d,f->focus,"disabled") || jf_control(d,f->focus)!=f->focus)) { f->focus=0; f->edited=0; }
     return f->focus;
 }
 static void jf_focus(jframe *f,int i) {
     if (i && (!dom_contains(f->tree,f->tree->root,i) || jf_control(f->tree,i)!=i ||
               dom_attr(f->tree,i,"disabled"))) return;
-    if (f->focus!=i) { f->focus=i; jf_change(f); }
+    if (f->focus==i) return;
+    f->focus=i;
+    f->edited=0;
+    f->initial[0]=0;
+    if (jf_text_input(f->tree,i)) {
+        const char *v=jf_value(f,i);
+        jf_field *e=jf_editor(f,i,1);
+        if (e && w_len(v)<JF_FIELD_CAP) {
+            w_copy(f->initial,JF_FIELD_CAP,v,JF_FIELD_CAP);
+            e->cursor=w_len(v);
+            e->anchor=-1;
+            e->first=0;
+        }
+    }
+    jf_change(f);
+}
+
+static int jf_commit_edit(jframe *f,int i) {
+    if (!i || f->focus!=i || !f->edited) return 0;
+    f->edited=0;
+    const char *v=jf_value(f,i);
+    if (w_same(v,f->initial)) return 0;
+    w_copy(f->initial,JF_FIELD_CAP,v,JF_FIELD_CAP);
+    return 1;
 }
 
 static int jf_toggle(jframe *f,int i,dom_choice *save) {
@@ -512,6 +600,28 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     if (w_same(op,"active")) return js_num(jf_focused(f));
     if (w_same(op,"focus")) { jf_focus(f,i); return js_num(jf_focused(f)); }
     if (w_same(op,"control")) return js_num(jf_control(d,i));
+    if (w_same(op,"editing")) return js_bool(jf_text_input(d,i));
+    if (w_same(op,"finish")) return js_bool(jf_commit_edit(f,i));
+    if (w_same(op,"value") && jf_text_input(d,i)) {
+        if (n>=3) jf_set_value(f,i,key);
+        return js_from_str(js_str(J,jf_value(f,i)));
+    }
+    if (w_same(op,"selection") && jf_text_input(d,i)) {
+        jf_field *e=jf_editor(f,i,1);
+        const char *v=jf_value(f,i);
+        if (!e || w_len(v)>=JF_FIELD_CAP) return js_null();
+        if (n>=4 && a[2].t==JS_NUM && a[3].t==JS_NUM) {
+            int start=a[2].num>0 ? (a[2].num<JF_FIELD_CAP?(int)a[2].num:JF_FIELD_CAP) : 0;
+            int end=a[3].num>0 ? (a[3].num<JF_FIELD_CAP?(int)a[3].num:JF_FIELD_CAP) : 0;
+            e->anchor=wt_offset(v,start>end ? end : start,1);
+            e->cursor=wt_offset(v,end,1);
+            jf_redraw(f);
+            return js_undef();
+        }
+        int p=e->cursor,q=e->anchor<0 ? p : e->anchor;
+        int offset=w_same(key,"start") ? (p<q?p:q) : (p>q?p:q);
+        return js_num(wt_offset(v,offset,0));
+    }
     if (w_same(op,"label")) {
         int id=dom_label_target(d,i);
         return id<0 ? js_null() : js_num(id);
@@ -766,6 +876,14 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
             jf_picture_changed(f);
         }
     } else return js_null();
+    if (d->nodes[i].tag==T_INPUT && w_same_fold(key,"value")) {
+        jf_field *e=jf_editor(f,i,0);
+        if (e && !e->dirty) {
+            e->cursor=w_len(jf_default(d,i));
+            e->anchor=-1;
+            e->first=0;
+        }
+    }
     f->revision++;
     jd_dirty=1;
     return js_bool(1);
@@ -921,8 +1039,18 @@ static const char JF_PRELUDE[] =
     "  Object.defineProperty(e,'name',attr('name'));"
     "  Object.defineProperty(e,'type',{get:function(){return (e.getAttribute('type')||"
     "    (e.tagName==='BUTTON'?'submit':'text')).toLowerCase()},set:attr('type').set});"
-    "  Object.defineProperty(e,'value',{get:function(){var v=e.getAttribute('value');"
-    "   return v===null?(e.type==='checkbox'||e.type==='radio'?'on':''):v},set:attr('value').set});"
+    "  Object.defineProperty(e,'value',{get:function(){if(dom('editing',i))return dom('value',i);"
+    "   var v=e.getAttribute('value');return v===null?(e.type==='checkbox'||e.type==='radio'?'on':''):v},"
+    "   set:function(v){if(dom('editing',i))dom('value',i,v==null?'':String(v));else e.setAttribute('value',v)}});"
+    "  if(e.tagName==='INPUT'){Object.defineProperty(e,'defaultValue',attr('value'));"
+    "   Object.defineProperty(e,'readOnly',{get:function(){return e.hasAttribute('readonly')},"
+    "     set:function(v){e.toggleAttribute('readonly',!!v)}});"
+    "   e.setSelectionRange=function(a,b){dom('selection',i,Number(a),Number(b))};"
+    "   e.select=function(){e.setSelectionRange(0,e.value.length)};"
+    "   Object.defineProperty(e,'selectionStart',{get:function(){return dom('selection',i,'start')},"
+    "     set:function(v){e.setSelectionRange(v,Math.max(v,e.selectionEnd))}});"
+    "   Object.defineProperty(e,'selectionEnd',{get:function(){return dom('selection',i,'end')},"
+    "     set:function(v){e.setSelectionRange(e.selectionStart,v)}})}"
     "  e.focus=function(){focus(i)};e.blur=function(){if(dom('active',0)===i)focus(0)};"
     "  if(e.tagName==='INPUT'){Object.defineProperty(e,'checked',{get:function(){return dom('checked',i)},"
     "   set:function(v){dom('checked',i,!!v)}});"
@@ -986,7 +1114,11 @@ static const char JF_PRELUDE[] =
     "Object.defineProperty(d,'title',{get:function(){var e=d.querySelector('title');return e?e.textContent:''},"
     " set:function(v){var e=d.querySelector('title')||(d.head||d.documentElement).appendChild(d.createElement('title'));e.textContent=v}});"
     "Object.defineProperty(d,'activeElement',{get:function(){var i=dom('active',0);return i?wrap(i):d.body}});"
-    "function focus(i){var old=dom('active',0),next=dom('focus',i);if(old===next)return;"
+    "function focus(i){var old=dom('active',0);if(old===i)return;"
+    " if(i&&(!dom('control',i)||wrap(i).disabled))return;"
+    " if(old&&dom('finish',old))bubble(old,new Event('change',{bubbles:true}));"
+    " if(old!==dom('active',0))return;"
+    " var next=dom('focus',i);if(old===next)return;"
     " if(old)wrap(old).dispatchEvent(new Event('blur'));"
     " if(next&&dom('active',0)===next)wrap(next).dispatchEvent(new Event('focus'))}"
     "function bubble(i,e){var path=[];"
@@ -1006,14 +1138,20 @@ static const char JF_PRELUDE[] =
     "  if(change){bubble(ctl,new Event('input',{bubbles:true}));bubble(ctl,new Event('change',{bubbles:true}))}"
     "  if(ok&&!ctl){var target=dom('label',i);if(target!==null)click(target,x,y,user)}"
     " }finally{delete clicking[i]}}"
-    "function notify(type,index){"
+    "function notify(type,index,key,code,kc,shift,ctrl,kind){"
+    " if(type==='keydown'||type==='keyup'||type==='beforeinput'||type==='input'||type==='change'){"
+    "  var ev=new Event(type,{bubbles:true,cancelable:type==='keydown'||type==='beforeinput'});"
+    "  if(type==='keydown'||type==='keyup'){ev.key=key;ev.code=code;ev.keyCode=ev.which=kc;"
+    "   ev.ctrlKey=ctrl;ev.shiftKey=shift;ev.altKey=ev.metaKey=false;ev.repeat=false}"
+    "  else if(kind){ev.inputType=kind;ev.data=kind==='insertText'?key:null;ev.isComposing=false}"
+    "  return !bubble(index,ev)}"
     " if(type==='scroll'){d.dispatchEvent(new Event(type));g.dispatchEvent(new Event(type));return}"
     " if(type==='geometry'){if(index)g.dispatchEvent(new Event('resize'));deliver();return}"
-    " var bubble=type==='DOMContentLoaded',e=new Event(type,{bubbles:bubble});"
+    " var ready=type==='DOMContentLoaded',e=new Event(type,{bubbles:ready});"
     " if(index>=0){wrap(index).dispatchEvent(e);return}"
-    " if(bubble)Object.defineProperty(e,'target',{get:function(){return d},set:function(){}});"
+    " if(ready)Object.defineProperty(e,'target',{get:function(){return d},set:function(){}});"
     " if(type!=='load')d.dispatchEvent(e);"
-    " if(type==='load'||(bubble&&!e.stopped))g.dispatchEvent(e)}"
+    " if(type==='load'||(ready&&!e.stopped))g.dispatchEvent(e)}"
     "return {parent:parent,click:click,notify:notify};})";
 
 static int jf_network_ok(const char *url);
@@ -1121,6 +1259,44 @@ static void jf_notify(jframe *f,const char *name,int node) {
     js_call(W,f->notify,js_undef(),args,2);
     jw_after(f->slot);
     f->cpu+=ticks()-start;
+}
+
+/* Each key stays inside the clicked frame. Keep the worker's per-call
+   budget, but do not spend the initial resource-loading allowance on
+   typing. No clipboard bytes are passed to event handlers. */
+static inline int jf_key_event(jframe *f,int node,const char *name,const jd_keyinfo *ki,const char *kind) {
+    if (f->slot<0 || !js_callable(f->notify)) return 0;
+    jctx *W=jw[f->slot].J;
+    if (!W || W->ran_out || f->stale) return 1;
+    W->steps=0;
+    W->sig=JS_OK;
+    jval args[]={js_from_str(js_str(W,name)),js_num(node),
+                 ki ? js_from_str(js_str(W,ki->key)) : js_undef(),
+                 ki ? js_from_str(js_str(W,ki->code)) : js_undef(),
+                 js_num(ki ? ki->keycode : 0),js_bool(ki && ki->shift),js_bool(ki && ki->ctrl),
+                 kind ? js_from_str(js_str(W,kind)) : js_undef()};
+    jval result=js_call(W,f->notify,js_undef(),args,8);
+    int cancel=W->sig!=JS_OK || js_to_bool(result);
+    jw_after(f->slot);
+    return cancel;
+}
+
+static inline void jf_leave(jframe *f,int next) {
+    int active=jf_focused(f);
+    if (active==next) return;
+    if (jf_commit_edit(f,active)) jf_key_event(f,active,"change",0,0);
+    if (active!=jf_focused(f)) return;
+    jf_focus(f,next);
+    if (active) jf_key_event(f,active,"blur",0,0);
+    if (next && next==jf_focused(f)) jf_key_event(f,next,"focus",0,0);
+}
+
+static void jd_frame_blur(int node) {
+    jframe *f=jf_get(node);
+    if (f && f->tree && f->interacting) {
+        f->interacting=0;
+        jf_leave(f,0);
+    }
 }
 
 /* A navigation or a removed shadow host invalidates a queued delivery.

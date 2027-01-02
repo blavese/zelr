@@ -28,6 +28,20 @@ static inline int wt_prev(const char *s, int n) {
     return n;
 }
 
+/* DOM selection offsets count UTF-16 code units. Cursor and anchor in the
+   editor are UTF-8 byte boundaries. A split surrogate rounds down. */
+static inline int wt_offset(const char *s,int limit,int to_bytes) {
+    int n=w_len(s),pos=0,units=0;
+    while (pos<n) {
+        unsigned cp;
+        int step=wt_next(s+pos,n-pos,&cp),size=cp>65535 ? 2 : 1;
+        if (step<=0 || (to_bytes ? units+size : pos+step)>limit) break;
+        units+=size;
+        pos+=step;
+    }
+    return to_bytes ? pos : units;
+}
+
 typedef struct { unsigned short cp; char base, mark; } wt_letter;
 /* mark is the low byte of U+0300..U+0328, with '/' and 53 for strokes. */
 static const wt_letter wt_letters[] = {

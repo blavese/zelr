@@ -1186,8 +1186,8 @@ TAB_STATE_BEGIN
 static int field_anchor = -1, field_first;
 TAB_STATE_END
 
-static int field_limit(int el) {
-    const char *p = dom_attr(&doc, el, "maxlength");
+static int field_limit(const ddoc *d,int el) {
+    const char *p = dom_attr(d, el, "maxlength");
     int cap = (int)sizeof(focus_buf)-1;
     if (!p) return cap;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -1203,16 +1203,18 @@ static int field_limit(int el) {
 
 /* A selection belongs to the current editor. Never send a selected password
    to the clipboard. Compare bytes too, since replacing text can keep its length. */
-static int field_key(u32 raw, int shift) {
-    ui_field *f = &focus_field;
+static int field_edit(const ddoc *d,int node,ui_field *f,int *anchor,u32 raw,int shift) {
     if (!f->focused) return 0;
+    int capacity=f->cap;
+    if (capacity>(int)sizeof(focus_buf) || f->len>=capacity || f->cursor<0 ||
+        f->cursor>f->len || *anchor>f->len) return 0;
     int pos = f->cursor, lo = pos, hi = pos;
-    if (field_anchor >= 0 && field_anchor < pos) lo = field_anchor;
-    if (field_anchor > pos) hi = field_anchor;
+    if (*anchor >= 0 && *anchor < pos) lo = *anchor;
+    if (*anchor > pos) hi = *anchor;
     int ctrl = KEY_CTRL(raw), letter = ctrl ? key_ctrl_letter(raw) : 0;
-    int locked = dom_attr(&doc, focus_node, "readonly") != 0;
+    int locked = dom_attr(d, node, "readonly") != 0;
     if (letter == 'a') {
-        field_anchor = 0;
+        *anchor = 0;
         f->cursor = f->len;
         return 0;
     }
@@ -1224,12 +1226,12 @@ static int field_key(u32 raw, int shift) {
             unsigned cp;
             f->cursor += wt_next(f->buf+pos,f->len-pos,&cp);
         } else ui_field_key(f, raw);
-        if (!shift) field_anchor = -1;
-        else if (field_anchor < 0) field_anchor = pos;
+        if (!shift) *anchor = -1;
+        else if (*anchor < 0) *anchor = pos;
         return 0;
     }
     if (letter == 'c' || letter == 'x') {
-        if (f->secret || lay_control_kind(&doc, focus_node) == CTL_PASSWORD || lo == hi) return 0;
+        if (f->secret || lay_control_kind(d, node) == CTL_PASSWORD || lo == hi) return 0;
         clip_set(f->buf + lo, hi - lo);
         if (letter == 'c') return 0;
     } else if (ctrl ? letter != 'v' : raw != '\b' && raw != KEY_DELETE &&
@@ -1243,59 +1245,68 @@ static int field_key(u32 raw, int shift) {
             hi += wt_next(f->buf+pos,f->len-pos,&cp);
         }
     }
-    int limit = field_limit(focus_node);
-    if (!erase && f->len - (hi-lo) >= limit) return 0;
-    char old[sizeof(focus_buf)];
-    w_copy(old, sizeof(old), f->buf, sizeof(old));
-    if (hi > lo) {
-        for (int j = hi; j <= f->len; j++) f->buf[lo+j-hi] = f->buf[j];
-        f->len -= hi-lo;
-        f->cursor = lo;
-    }
-    if (!erase || lo == hi) {
-        f->cap = limit + 1;
-        ui_field_key(f, raw);
-        f->cap = sizeof(focus_buf);
-        /* A clipboard value can reach the field limit partway through a
-           UTF-8 sequence. Drop the incomplete tail before the old suffix. */
-        if (letter == 'v' && f->cursor > lo) {
-            int start = wt_prev(f->buf,f->cursor);
-            if ((u8)f->buf[start] >= 128) {
+    /* maxlength counts UTF-16 units. The storage cap counts bytes.
+       Assemble a paste once and move the suffix once, including when
+       replacing a backwards selection in the middle of the text. */
+    int len=f->len, added=0;
+    char insert[sizeof(focus_buf)];
+    if (!erase) {
+        int room=capacity-1-(len-hi+lo);
+        int units=field_limit(d,node)-wt_offset(f->buf,lo,0)-wt_offset(f->buf+hi,len-hi,0);
+        if (room<=0 || units<=0) return 0;
+        if (letter=='v') {
+            char data[4096];
+            int n=clip_get(data,sizeof(data));
+            for (int j=0;j<n && units>0;) {
                 unsigned cp;
-                if (wt_next(f->buf+start,f->cursor-start,&cp) == 1) {
-                    int cut = f->cursor-start;
-                    for (int k=f->cursor; k<=f->len; k++) f->buf[k-cut] = f->buf[k];
-                    f->len -= cut;
-                    f->cursor -= cut;
+                int step=wt_next(data+j,n-j,&cp),size=cp>65535 ? 2 : 1;
+                if (cp=='\r' || cp=='\n' || size>units || step+added>room) break;
+                if (cp>=32 && !(step==1 && cp>127)) {
+                    memcpy(insert+added,data+j,step);
+                    added+=step;
+                    units-=size;
                 }
+                j+=step;
             }
+        } else {
+            added=html_utf8(raw,insert);
+            if (added>room) return 0;
         }
-        if (letter == 'v' && f->cursor == lo && hi > lo) {
-            w_copy(focus_buf, sizeof(focus_buf), old, sizeof(old));
-            f->len = w_len(old);
-            f->cursor = pos;
-            return 0;
-        }
+        if (!added) return 0;
     }
-    field_anchor = -1;
-    return !w_same(old, focus_buf);
+    int changed=hi-lo!=added;
+    for (int j=0;!changed && j<added;j++) if (f->buf[lo+j]!=insert[j]) changed=1;
+    if (lo+added>hi)
+        for (int j=len;j>=hi;j--) f->buf[j-hi+lo+added]=f->buf[j];
+    else if (lo+added<hi)
+        for (int j=hi;j<=len;j++) f->buf[j-hi+lo+added]=f->buf[j];
+    if (added) memcpy(f->buf+lo,insert,added);
+    f->len=len-hi+lo+added;
+    f->cursor=lo+added;
+    *anchor = -1;
+    return changed;
+}
+
+static int field_at(const char *buf,int len,int secret,int first,int x,int width,int face) {
+    int offset = x-5, used = 0;
+    int j = first < len ? first : len;
+    while (j > 0 && j < len && ((u8)buf[j] & 192) == 128) j--;
+    while (j < len) {
+        unsigned cp;
+        int step = wt_next(buf+j,len-j,&cp);
+        int advance = secret ? step*tface_wn("*",1,face) : tface_advance(face,cp);
+        if (used + advance > width-10 || offset < used + (advance+1)/2) break;
+        used += advance;
+        j += step;
+    }
+    return j;
 }
 
 static void field_click(int el, int x, int shift) {
     for (int i = 0; i < page.nitems; i++) {
         const litem *it = &page.items[i];
         if (it->kind != LK_FIELD || it->node != el) continue;
-        int offset = x-it->x-5, used = 0;
-        int j = field_first < focus_field.len ? field_first : focus_field.len;
-        while (j > 0 && j < focus_field.len && ((u8)focus_buf[j] & 192) == 128) j--;
-        while (j < focus_field.len) {
-            unsigned cp;
-            int step = wt_next(focus_buf+j,focus_field.len-j,&cp);
-            int advance = focus_field.secret ? step*tface_wn("*",1,it->face) : tface_advance(it->face,cp);
-            if (used + advance > it->w-10 || offset < used + (advance+1)/2) break;
-            used += advance;
-            j += step;
-        }
+        int j=field_at(focus_buf,focus_field.len,focus_field.secret,field_first,x-it->x,it->w,it->face);
         if (!shift) field_anchor = -1;
         else if (field_anchor < 0) field_anchor = focus_field.cursor;
         focus_field.cursor = j;
@@ -6342,6 +6353,7 @@ static void frame_measure(jframe *f,const litem *items,int count,int w,int h) {
         if (it->kind==LK_BOX || it->kind==LK_EDGE || it->kind==LK_FIELD || it->kind==LK_IMAGE) {
             if (b->kind==2) continue;
             b->kind=2;
+            if (it->kind==LK_FIELD) b->face=it->face;
             b->x=it->x; b->y=it->y; b->w=it->w; b->h=it->h;
             if (it->kind==LK_BOX || it->kind==LK_EDGE) {
                 /* Inline backgrounds have no block padding record. */
@@ -6532,34 +6544,117 @@ static u32 field_plate(surface *s,const ddoc *d,const litem *it,int ck,int x,int
     return inside;
 }
 
+/* One field renderer for the top document and embedded documents. The
+   caller supplies only the selection belonging to that document. */
+static void field_caption(surface *s,const ddoc *d,const litem *it,int ck,int x,int sy,
+                          u32 inside,const char *val,int focused,int cursor,int anchor,int *first) {
+    int w=it->w,h=it->h;
+    const char *hint = !*val && ck != CTL_BUTTON ? dom_attr(d, it->node, "placeholder") : 0;
+    if (hint) val = hint;
+    char shown[sizeof(focus_buf)];
+    int n = 0;
+    while (val[n] && n < (int)sizeof(shown)-1) {
+        char ch = val[n];
+        shown[n++] = ck == CTL_PASSWORD && !hint ? '*' : ch == '\n' || ch == '\r' ? ' ' : ch;
+    }
+    /* Keep the insertion point visible, then fill the rest from
+       the right. Hints are display-only and never move the caret. */
+    int room = w-10, inset = 5;
+    if (ck == CTL_SELECT && w >= 28) {
+        room -= 16;
+        /* Leave space for an icon in the page's left padding.
+           Only use the surplus after the selected label fits. */
+        if (it->field_left > 5) {
+            int spare = room - tface_wn(shown,n,it->face);
+            int extra = it->field_left - 5;
+            if (extra > spare) extra = spare;
+            if (extra > 0) { inset += extra; room -= extra; }
+        }
+        for (int r = 0; r < 5; r++)
+            rect(s, x+w-16+r, sy+h/2-2+r, 9-2*r, 1, it->color);
+    }
+    if (room <= 0) return;
+    int caret = focused && !hint && ck != CTL_BUTTON ? cursor : 0;
+    if (caret > n) caret = n;
+    while (caret && caret < n && ((u8)shown[caret] & 192) == 128) caret--;
+    int from = caret, end = caret, before = 0;
+    while (from > 0) {
+        int prev = wt_prev(shown,from);
+        int advance = tface_wn(shown+prev, from-prev, it->face);
+        if (before+advance > room) break;
+        before += advance;
+        from = prev;
+    }
+    /* Preserve the viewport when moving left inside a long value. */
+    if (focused && *first > from && *first <= caret) {
+        while (from < *first) {
+            unsigned cp;
+            int step = wt_next(shown+from,caret-from,&cp);
+            before -= tface_advance(it->face,cp);
+            from += step;
+        }
+    }
+    int used = before;
+    while (end < n) {
+        unsigned cp;
+        int step = wt_next(shown+end,n-end,&cp);
+        int advance = tface_advance(it->face,cp);
+        if (used+advance > room) break;
+        used += advance;
+        end += step;
+    }
+    if (focused) {
+        while (end == n && from > 0) {
+            int prev = wt_prev(shown,from);
+            int advance = tface_wn(shown+prev, from-prev, it->face);
+            if (used+advance > room) break;
+            used += advance;
+            before += advance;
+            from = prev;
+        }
+        *first = from;
+    }
+    shown[end] = 0;
+    int th = tface_h(it->face);
+    int ty = ck == CTL_AREA ? sy+4 : sy+(h-th)/2;
+    int tx = ck == CTL_BUTTON ? x+(w-used)/2 : x+inset;
+    u32 ink = it->color;
+    if (hint || dom_attr(d,it->node,"disabled")) ink = ((ink & 0xfefefe) >> 1) + ((inside & 0xfefefe) >> 1);
+    if (focused && !hint && anchor >= 0 && anchor <= n && anchor != caret) {
+        int lo = anchor < caret ? anchor : caret;
+        int hi = anchor > caret ? anchor : caret;
+        if (lo < from) lo = from;
+        if (hi > end) hi = end;
+        int left = tx + tface_wn(shown+from, lo-from, it->face);
+        int width = tface_wn(shown+lo, hi-lo, it->face);
+        rect(s, left, ty, width, th, 0x265AC4);
+        tface_draw(s, left+width, ty, shown+hi, ink, it->face);
+        shown[hi] = 0;
+        tface_draw(s, left, ty, shown+lo, 0xffffff, it->face);
+        shown[lo] = 0;
+        tface_draw(s, tx, ty, shown+from, ink, it->face);
+    } else tface_draw(s, tx, ty, shown+from, ink, it->face);
+    if (focused && ck != CTL_BUTTON && ck != CTL_SELECT)
+        rect(s, tx+before, ty, 1, th, it->color);
+}
+
 static void frame_control(surface *s,jframe *f,const litem *it,int y) {
     const ddoc *d=f->tree;
     int i=it->node, ck=lay_control_kind(d,i);
-    if (ck!=CTL_BUTTON && ck!=CTL_CHECK && ck!=CTL_RADIO) return;
-    int disabled=dom_attr(d,i,"disabled")!=0;
-    u32 bg=field_plate(s,d,it,ck,it->x,y,!disabled && i==f->focus);
-    if (ck!=CTL_BUTTON) return;
-    const char *label=lay_control_label(d,i,ck);
-    int used=0,end=0,n=w_len(label);
-    char text[512];
-    while (end<n) {
-        unsigned cp;
-        int step=wt_next(label+end,n-end,&cp);
-        int width=tface_advance(it->face,cp);
-        if (step<=0 || end+step>=(int)sizeof(text) || used+width>it->w-4) break;
-        end+=step;
-        used+=width;
-    }
-    memcpy(text,label,end);
-    text[end]=0;
-    u32 ink=disabled ? ((it->color&0xfefefe)>>1)+((bg&0xfefefe)>>1) : it->color;
-    glyph_run(s,it->x+(it->w-used)/2,y+(it->h-tface_h(it->face))/2,text,
-              0xff000000|ink,it->face,0,0,0,it->italic,0);
+    if (jf_control(d,i)!=i) return;
+    int focused=i==f->focus && !dom_attr(d,i,"disabled");
+    u32 bg=field_plate(s,d,it,ck,it->x,y,focused);
+    if (ck==CTL_CHECK || ck==CTL_RADIO) return;
+    int first=0;
+    jf_field *e=focused && jf_text_input(d,i) ? jf_editor(f,i,0) : 0;
+    const char *val=ck==CTL_BUTTON ? lay_control_label(d,i,ck) : jf_value(f,i);
+    field_caption(s,d,it,ck,it->x,y,bg,val,focused,e?e->cursor:0,e?e->anchor:-1,e?&e->first:&first);
 }
 
 static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
     int w=cache->w,h=cache->h,pos=f->scroll_y;
     int blur=512*1024,vectors=12;
+    f->refresh=0;
     cache->scroll_y=pos;
     cache->nhit=0;
     const ddoc *d=f->tree;
@@ -6615,7 +6710,7 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
 static frame_raster *frame_paint(jframe *f, int w, int h) {
     frame_raster *cache=f->paint;
     if (cache && cache->w==w && cache->h==h && cache->revision==f->revision) {
-        if (cache->scroll_y==f->scroll_y) return cache;
+        if (cache->scroll_y==f->scroll_y && !f->refresh) return cache;
         if (f->scene) {
             frame_render(f,cache,f->scene);
             return cache;
@@ -6677,7 +6772,7 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     jf_scroll_layout(f,h,p->height);
     frame_scene v={p->items,p->sticky,p->bgs,p->zsorted ? p->zorder : 0,p->text,
                    p->nitems,p->nsticky,p->nbgs,p->height,p->has_canvas ? p->canvas : 0xffffff};
-    if (p->height>h) f->scene=frame_keep_scene(&v,p->used);
+    if (p->height>h || f->nfields) f->scene=frame_keep_scene(&v,p->used);
     frame_render(f,cache,f->scene ? (frame_scene *)f->scene : &v);
     unmap(work,sizeof(*work));
     return cache;
@@ -6695,12 +6790,30 @@ static int frame_click(int node,int x,int y) {
         if (it->node!=node || it->kind!=LK_IMAGE) continue;
         int cx=x-it->x,cy=y-it->y;
         if (cx<0 || cy<0 || cx>=r->w || cy>=r->h) continue;
+        f->interacting=1;
         int target=f->tree->body;
         for (int i=0;i<r->nhit;i++) {
             frame_hit *hit=&r->hit[i];
             if (cx>=hit->left && cy>=hit->top && cx<hit->right && cy<hit->bottom) {
                 target=hit->node;
                 break;
+            }
+        }
+        /* Position the insertion point before the click handler gets
+           a chance to change the selection. A label focuses at the end. */
+        if (jf_text_input(f->tree,target) && target<f->nboxes && !dom_attr(f->tree,target,"disabled")) {
+            const jf_box *box=f->boxes+target;
+            const char *val=jf_value(f,target);
+            jf_field *e=jf_editor(f,target,1);
+            if (e && w_len(val)<JF_FIELD_CAP) {
+                jf_leave(f,target);
+                if (target==jf_focused(f)) {
+                    val=jf_value(f,target);
+                    e->cursor=field_at(val,w_len(val),lay_control_kind(f->tree,target)==CTL_PASSWORD,
+                                       e->first,cx-box->x,box->w,box->face);
+                    e->anchor=-1;
+                    jf_redraw(f);
+                }
             }
         }
         jf_click(f,target,cx,cy);
@@ -6741,23 +6854,68 @@ static int frame_tab(jframe *f,int shift) {
     }
     if (shift && !active) target=previous;
     if (!active && !target) return 0;
-    jf_focus(f,target);
-    if (active) jf_notify(f,"blur",active);
+    jf_leave(f,target);
     if (!target) return 0;
-    if (target==jf_focused(f)) {
-        jf_reveal(f,target,3);
-        jf_notify(f,"focus",target);
-    }
+    if (target==jf_focused(f)) jf_reveal(f,target,3);
     return 1;
+}
+
+/* Default text editing runs after the child's cancelable handlers.
+   Read the current value and selection again after each dispatch. A
+   handler may disable, remove or replace the field, or move focus. */
+static void frame_edit(jframe *f,int i,u32 key,int shift) {
+    jd_keyinfo ki;
+    jd_key_info(key,&ki);
+    ki.shift|=shift;
+    if (jf_key_event(f,i,"keydown",&ki,0) || i!=jf_focused(f) || !jf_text_input(f->tree,i)) goto done;
+    if (key==27) { jf_leave(f,0); return; }
+    if (key=='\n') {
+        if (jf_commit_edit(f,i)) jf_key_event(f,i,"change",0,0);
+        goto done;
+    }
+    int letter=ki.ctrl ? key_ctrl_letter(key) : 0;
+    const char *kind=letter=='v' ? "insertFromPaste" : letter=='x' ? "deleteByCut" :
+        ki.ctrl ? 0 : key=='\b' ? "deleteContentBackward" : key==KEY_DELETE ? "deleteContentForward" :
+        ki.charcode>=32 ? "insertText" : 0;
+    if (kind && !dom_attr(f->tree,i,"readonly") && jf_key_event(f,i,"beforeinput",&ki,kind)) goto done;
+    if (i!=jf_focused(f) || !jf_text_input(f->tree,i)) goto done;
+    jf_field *e=jf_editor(f,i,1);
+    if (!e) goto done;
+    const char *v=jf_value(f,i);
+    int len=w_len(v);
+    if (len>=JF_FIELD_CAP) goto done;
+    if (!e->dirty) w_copy(e->text,JF_FIELD_CAP,v,JF_FIELD_CAP);
+    if (e->cursor>len || e->anchor>len) { e->cursor=len; e->anchor=-1; }
+    ui_field editor={e->text,JF_FIELD_CAP,len,e->cursor,1,lay_control_kind(f->tree,i)==CTL_PASSWORD};
+    int changed=field_edit(f->tree,i,&editor,&e->anchor,key,shift);
+    e->cursor=editor.cursor;
+    jf_redraw(f);
+    if (changed) {
+        e->dirty=f->edited=1;
+        jf_key_event(f,i,"input",&ki,kind);
+    }
+done:
+    if (i==jf_focused(f)) jf_key_event(f,i,"keyup",&ki,0);
+}
+
+static int frame_has_focus(void) {
+    int x=jsdom_active();
+    jframe *f=x>=0 ? jf_get(x) : 0;
+    return f && f->tree && f->interacting && jf_focused(f);
 }
 
 static int frame_key(u32 key,int shift) {
     int x=jsdom_active();
     jframe *f=x>=0 ? jf_get(x) : 0;
-    if (!f || !f->tree || KEY_CTRL(key)) return 0;
+    if (!f || !f->tree || !f->interacting) return 0;
     int pg=f->height>56 ? f->height-32 : f->height;
     int active=jf_focused(f),code=KEY_CODE(key);
-    if (code=='\t') return frame_tab(f,shift);
+    if (!KEY_CTRL(key) && code=='\t') return frame_tab(f,shift);
+    if (active && jf_text_input(f->tree,active)) {
+        frame_edit(f,active,key,shift);
+        return 1;
+    }
+    if (KEY_CTRL(key)) return 0;
     if (active && (code==' ' || (code=='\n' && lay_control_kind(f->tree,active)==CTL_BUTTON))) {
         jf_click(f,active,0,0);
         return 1;
@@ -7408,7 +7566,6 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         if (it->kind == LK_FIELD) {
             int ck = lay_control_kind(&doc, it->node);
             int focused = (it->node == focus_node);
-            int w=it->w,h=it->h;
             u32 inside=field_plate(s,&doc,it,ck,x,sy,focused);
             if (ck==CTL_CHECK || ck==CTL_RADIO) continue;
 
@@ -7417,93 +7574,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
                not lay the page out again. */
             if (focused) field_sync();
             const char *val = field_value(it->node, ck);
-            const char *hint = !*val && ck != CTL_BUTTON ? dom_attr(&doc, it->node, "placeholder") : 0;
-            if (hint) val = hint;
-            char shown[sizeof(focus_buf)];
-            int n = 0;
-            while (val[n] && n < (int)sizeof(shown)-1) {
-                char ch = val[n];
-                shown[n++] = ck == CTL_PASSWORD && !hint ? '*' : ch == '\n' || ch == '\r' ? ' ' : ch;
-            }
-            /* Keep the insertion point visible, then fill the rest from
-               the right. Hints are display-only and never move the caret. */
-            int room = w-10, inset = 5;
-            if (ck == CTL_SELECT && w >= 28) {
-                room -= 16;
-                /* Leave space for an icon in the page's left padding.
-                   Only use the surplus after the selected label fits. */
-                if (it->field_left > 5) {
-                    int spare = room - tface_wn(shown,n,it->face);
-                    int extra = it->field_left - 5;
-                    if (extra > spare) extra = spare;
-                    if (extra > 0) { inset += extra; room -= extra; }
-                }
-                for (int r = 0; r < 5; r++)
-                    rect(s, x+w-16+r, sy+h/2-2+r, 9-2*r, 1, it->color);
-            }
-            if (room <= 0) continue;
-            int caret = focused && !hint && ck != CTL_BUTTON ? focus_field.cursor : 0;
-            if (caret > n) caret = n;
-            while (caret && caret < n && ((u8)shown[caret] & 192) == 128) caret--;
-            int from = caret, end = caret, before = 0;
-            while (from > 0) {
-                int prev = wt_prev(shown,from);
-                int advance = tface_wn(shown+prev, from-prev, it->face);
-                if (before+advance > room) break;
-                before += advance;
-                from = prev;
-            }
-            /* Preserve the viewport when moving left inside a long value. */
-            if (focused && field_first > from && field_first <= caret) {
-                while (from < field_first) {
-                    unsigned cp;
-                    int step = wt_next(shown+from,caret-from,&cp);
-                    before -= tface_advance(it->face,cp);
-                    from += step;
-                }
-            }
-            int used = before;
-            while (end < n) {
-                unsigned cp;
-                int step = wt_next(shown+end,n-end,&cp);
-                int advance = tface_advance(it->face,cp);
-                if (used+advance > room) break;
-                used += advance;
-                end += step;
-            }
-            if (focused) {
-                while (end == n && from > 0) {
-                    int prev = wt_prev(shown,from);
-                    int advance = tface_wn(shown+prev, from-prev, it->face);
-                    if (used+advance > room) break;
-                    used += advance;
-                    before += advance;
-                    from = prev;
-                }
-                field_first = from;
-            }
-            shown[end] = 0;
-            int th = tface_h(it->face);
-            int ty = ck == CTL_AREA ? sy+4 : sy+(h-th)/2;
-            int tx = ck == CTL_BUTTON ? x+(w-used)/2 : x+inset;
-            u32 ink = it->color;
-            if (hint) ink = ((ink & 0xfefefe) >> 1) + ((inside & 0xfefefe) >> 1);
-            if (focused && !hint && field_anchor >= 0 && field_anchor != caret) {
-                int lo = field_anchor < caret ? field_anchor : caret;
-                int hi = field_anchor > caret ? field_anchor : caret;
-                if (lo < from) lo = from;
-                if (hi > end) hi = end;
-                int left = tx + tface_wn(shown+from, lo-from, it->face);
-                int width = tface_wn(shown+lo, hi-lo, it->face);
-                rect(s, left, ty, width, th, 0x265AC4);
-                tface_draw(s, left+width, ty, shown+hi, ink, it->face);
-                shown[hi] = 0;
-                tface_draw(s, left, ty, shown+lo, 0xffffff, it->face);
-                shown[lo] = 0;
-                tface_draw(s, tx, ty, shown+from, ink, it->face);
-            } else tface_draw(s, tx, ty, shown+from, ink, it->face);
-            if (focused && ck != CTL_BUTTON && ck != CTL_SELECT)
-                rect(s, tx+before, ty, 1, th, it->color);
+            field_caption(s,&doc,it,ck,x,sy,inside,val,focused,focus_field.cursor,field_anchor,&field_first);
             continue;
         }
 
@@ -10120,7 +10191,7 @@ int main(int argc, char **argv) {
             if (k == KEY_F1 + 8 && !theater && !want_load) {
                 int next = reading ? 0 : reading_start();
                 if (!reading && !next) { say("No readable text on this page", 0); dirty = 1; continue; }
-                if (focus_node >= 0 || jd_edit_active() >= 0) give_focus(-1);
+                if (focus_node >= 0 || jd_edit_active() >= 0 || frame_has_focus()) give_focus(-1);
                 if (find_field.focused) find_close();
                 bar.focused = bar_fresh = 0;
                 suggest_clear();
@@ -10151,7 +10222,7 @@ int main(int argc, char **argv) {
                     dirty = 1;
                     continue;
                 }
-                if (focus_node >= 0 || jd_edit_active() >= 0) give_focus(-1);
+                if (focus_node >= 0 || jd_edit_active() >= 0 || frame_has_focus()) give_focus(-1);
                 bar.focused = bar_fresh = 0;
                 suggest_clear();
                 find_field.focused = 1;
@@ -10196,7 +10267,7 @@ int main(int argc, char **argv) {
                 dirty = 1;
                 continue;
             }
-            if (!bar.focused && (focus_node < 0 || theater) && player_key(raw)) {
+            if (!bar.focused && (theater || (focus_node < 0 && !frame_has_focus())) && player_key(raw)) {
                 dirty = 1;
                 continue;
             }
@@ -10210,7 +10281,7 @@ int main(int argc, char **argv) {
             /* ctrl+L is the address bar's, whatever has the keyboard: what
                is typed next replaces the address, as after a click. */
             if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'l') {
-                if (focus_node >= 0 || jd_edit_active() >= 0) give_focus(-1);
+                if (focus_node >= 0 || jd_edit_active() >= 0 || frame_has_focus()) give_focus(-1);
                 bar.focused = 1;
                 bar_fresh = 1;
                 dirty = 1;
@@ -10355,7 +10426,7 @@ int main(int argc, char **argv) {
                         jsdom_toggled(focus_node);
                         relayout(view_w - UI_PAD * 2);    /* as a click does */
                     }
-                } else if (field_key(raw, in.key_shift[ki])) {
+                } else if (field_edit(&doc,focus_node,&focus_field,&field_anchor,raw,in.key_shift[ki])) {
                     field_set_value(focus_node, focus_buf);
                     jsdom_typed(focus_node);
                 }
@@ -10708,7 +10779,7 @@ int main(int argc, char **argv) {
             /* Said once its pictures are in too (announce_page), which is
                what anything reading the console takes this line to mean. */
             if (tab_focus) {
-                if (focus_node >= 0 || jd_edit_active() >= 0) give_focus(-1);
+                if (focus_node >= 0 || jd_edit_active() >= 0 || frame_has_focus()) give_focus(-1);
                 bar.focused = bar_fresh = 1;
                 tab_focus = 0;
             }

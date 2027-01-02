@@ -62,6 +62,30 @@ try {
 } catch(e) {
     document.getElementById('refs').textContent='Reference segment test failed. '+e.name;
 }
+</script>
+<p>Move the same table entry to different positions at startup.</p>
+<div id=shift>Resolving the imported base</div>
+<script>
+// The offset is (imported base + 1) * 2 - 1, computed at instantiation.
+try {
+    const code=new WebAssembly.Module(new Uint8Array([
+        0,97,115,109,1,0,0,0,2,15,2,1,109,1,98,3,127,0,1,109,1,103,3,111,0,
+        4,4,1,111,0,8,7,5,1,1,116,1,0,
+        9,20,1,6,0,35,0,65,1,106,65,2,108,65,1,107,11,111,1,35,1,11
+    ]));
+    const marker={};
+    function at(b) {return new WebAssembly.Instance(code,{m:{b:b,g:marker}}).exports.t}
+    const a=at(0), b=at(3);
+    let refused=false;
+    try {at(4)} catch(e) {refused=e instanceof WebAssembly.RuntimeError}
+    if(!refused || a.get(1)!==marker || b.get(7)!==marker || a.get(7)===marker ||
+       b.get(1)===marker) throw Error('Incorrect table offset');
+    const shift=document.getElementById('shift');
+    shift.textContent='The marker landed in slots 1 and 7. Slot 9 was out of range and was rejected.';
+    shift.style.backgroundColor='#ded7fa';
+} catch(e) {
+    document.getElementById('shift').textContent='Computed offset failed. '+e.name;
+}
 </script>"""
 
 SUCCESS = (203, 239, 219)
@@ -88,11 +112,13 @@ def main():
 
             w, h, pixels, shot, ok = mon.wait_screen("wasm-table", lambda w, h, p:
                 count_in(p, w, PAGE, SUCCESS)>24000 and
-                count_in(p, w, PAGE, (188, 224, 250))>20000, timeout=24)
+                count_in(p, w, PAGE, (188, 224, 250))>20000 and
+                count_in(p, w, PAGE, (222, 215, 250))>16000, timeout=24)
             print([line for line in vm.serial().splitlines() if "table.htm" in line][-1:])
             if not ok:
                 raise SystemExit("FAIL WebAssembly table growth " + shot)
             print("PASS WebAssembly large tables, references and size limits")
+            print("PASS computed element offsets and out-of-range trap")
             print("PASS immutable reference imports, table.init and per-instance elem.drop")
         finally:
             vm.stop()
