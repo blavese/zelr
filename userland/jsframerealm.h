@@ -4,6 +4,7 @@
    heap, global object, event queue and prototypes. Neither DOM pointers nor
    JS objects cross the boundary. Reuse worker timers and structured clone. */
 #define JF_MAX 4
+#define JF_PREVIEWS 4
 #define JF_SCRIPTS 24
 #define JF_BYTES (512*1024)
 #define JF_PICTURES 8
@@ -49,6 +50,9 @@ typedef struct {
     jval click, notify;
     char url[URL_TEXT], origin[URL_TEXT], parent[URL_TEXT];
     void *paint, *scene;
+    /* Passive nested srcdoc rasters belong to one parent layout. */
+    struct { int node; void *paint; } previews[JF_PREVIEWS];
+    int npreviews, preview_pixels;
     int content_h, scroll_y, scroll_pending, scroll_event, scroll_node, scroll_align;
     char refpol[128];
     int waiting, inline_only;
@@ -204,6 +208,11 @@ static jframe *jf_realm(jctx *J) {
         if (jf_list[i].serial && jf_list[i].slot==slot && !jf_list[i].stale) return &jf_list[i];
     return 0;
 }
+static void jf_clear_previews(jframe *f) {
+    for (int i=0;i<f->npreviews;i++) free(f->previews[i].paint);
+    f->npreviews=f->preview_pixels=0;
+}
+
 static void jf_drop(jframe *f) {
     if (!f->serial) return;
     if (f->request && jd_ask_end) jd_ask_end(f->request-1);
@@ -219,6 +228,7 @@ static void jf_drop(jframe *f) {
         free(f->images[i].alpha);
     }
     for (int i=0;i<f->nfields;i++) free(f->fields[i]);
+    jf_clear_previews(f);
     free(f->paint);
     free(f->scene);
     free(f->boxes);
@@ -1158,7 +1168,8 @@ static const char JF_PRELUDE[] =
     "  dom('markup',i,p,String(value))};"
     " function attr(k){return {get:function(){return e.getAttribute(k)||''},set:function(v){e.setAttribute(k,v)}}}"
     " Object.defineProperty(e,'id',attr('id'));Object.defineProperty(e,'className',attr('class'));"
-    " if(e.tagName==='SCRIPT'||e.tagName==='IMG'){"
+    " if(e.tagName==='IFRAME')Object.defineProperty(e,'srcdoc',attr('srcdoc'));"
+    " if(e.tagName==='SCRIPT'||e.tagName==='IMG'||e.tagName==='IFRAME'){"
     "  Object.defineProperty(e,'src',{get:function(){var v=e.getAttribute('src');if(v===null)return '';"
     "   try{return new URL(v,d.URL).href}catch(x){return v}},set:function(v){e.setAttribute('src',v)}});"
     "  if(e.tagName==='IMG'){Object.defineProperty(e,'alt',attr('alt'));"

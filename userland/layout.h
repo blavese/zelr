@@ -3874,6 +3874,18 @@ static void lay_flex_line(lctx *L, const cstyle *st, const int *kid, const int *
        runs over the end, as it does anywhere else. */
     if (total > cw && total > 0) {
         int over = total - cw;
+        /* Resolve a single rounding pixel on a shrinkable empty box
+           before it makes an otherwise fitting word wrap. A replaced
+           image or a non-shrinking decoration must retain its size. */
+        if (over==1) for (int i=0; i<n; i++) {
+            const dnode *child=&L->d->nodes[kid[i]];
+            if (want[i]>low[i]+1 && child->kind==DN_ELEMENT && child->first<0 &&
+                (child->tag==T_SPAN || child->tag==T_DIV)) {
+                want[i]--;
+                over=0;
+                break;
+            }
+        }
         for (int round = 0; round < 3 && over > 0; round++) {
             int give = 0;
             for (int i = 0; i < n; i++) if (want[i] > low[i]) give += want[i];
@@ -4273,6 +4285,13 @@ static void lay_flex(lctx *L, int node, const cstyle *st, int cx, int cw,
             int lo;
             if (own.min_width >= 0) lo = own.min_width;
             else if (own.clip) lo = 8;
+            /* An otherwise empty mask is often the only visible part
+               of a separator. Leave up to half an em of ink between
+               its margins unless the page sets an explicit minimum. */
+            else if (own.bg_mask && own.bg_img && own.width>0 && L->d->nodes[kid[i]].first<0) {
+                lo=own.width<own.font_px/2 ? own.width : own.font_px/2;
+                lo+=(own.ml>0 ? own.ml : 0)+(own.mr>0 ? own.mr : 0);
+            }
             else { L->flex_sized = kid[i]; lo = lay_measure(L, kid[i], ps, 1, &h2); L->flex_sized = -1; }
             /* The narrowest is never more than the width it was given; but a
                basis is only where it starts, not a width, and `flex: 1 1 0`
@@ -5351,6 +5370,8 @@ static int lay_grid_least(lctx *L, int k, const cstyle *st, const cstyle *own, i
             m = lay_measure(L, k, st, cw, &h);
             L->flex_sized = saved;
         } else m = lay_measure(L, k, st, 1, &h);
+        /* The measured reach already includes both outer margins. */
+        return m > 0 ? m : 0;
     }
     m += (own->ml > 0 ? own->ml : 0) + (own->mr > 0 ? own->mr : 0);
     (void)cw;
@@ -5737,8 +5758,11 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
                (L->measuring && st->width<0);
     if (ncols>1 || kind[0]==GT_MIN_CONTENT || kind[0]==GT_MAX_CONTENT ||
         (packed && kind[0]==GT_AUTO)) {
-        int preferred[LAY_GRID_COLS];
-        for (int c = 0; c < ncols; c++) preferred[c] = 0;
+        int preferred[LAY_GRID_COLS], has_share=0;
+        for (int c = 0; c < ncols; c++) {
+            preferred[c] = 0;
+            if (kind[c]==GT_FR || kind[c]==GT_MIN_FR) has_share=1;
+        }
         int col = 0, most = 0;
         lay_items_start(L, &it, node, st);
         while ((k = lay_items_next(L, &it, cw, &from, &positioned)) >= 0) {
@@ -5766,11 +5790,11 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
                 int track=kind[col];
                 if ((track==GT_FR || track==GT_AUTO || track==GT_MIN_CONTENT ||
                      track==GT_MAX_CONTENT) && m>base[col]) base[col]=m;
-                /* A clipped item's automatic minimum is zero. Its preferred
-                   width still counts in an auto track alongside 1fr. Give
-                   it available room up to its content width before sharing
-                   the rest; keep the minimum so narrow grids can shrink. */
-                if (track==GT_MAX_CONTENT || (track==GT_AUTO && (own.clip || packed))) {
+                /* An auto track beside a flexible track grows toward its
+                   preferred width before fr units share the remainder.
+                   A one-pixel probe finds the minimum, which may be just
+                   one letter for an overflow-wrap:anywhere label. */
+                if (track==GT_MAX_CONTENT || (track==GT_AUTO && (has_share || packed))) {
                     int h, saved = L->flex_sized;
                     if (own.width_pct) L->flex_sized = k;
                     int fit = lay_measure(L,k,ps,track==GT_MAX_CONTENT ? 16384 : cw,&h);

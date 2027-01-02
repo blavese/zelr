@@ -1344,8 +1344,12 @@ static int css_parsed_pe;
 static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
                                      csel *c, int *spec, int inner) {
     int i = *at, any = 0;
-    c->tag = -1; c->tname = -1; c->id = -1; c->ncls = 0; c->pseudo = PS_NONE;
-    c->neg = -1; c->nneg = 0; c->nth_a = c->nth_b = 0;
+    /* A suffix after a leading :is() continues its last compound. */
+    if (inner < 0) inner = 0;
+    else {
+        c->tag = -1; c->tname = -1; c->id = -1; c->ncls = 0; c->pseudo = PS_NONE;
+        c->neg = -1; c->nneg = 0; c->nth_a = c->nth_b = 0;
+    }
     for (;;) {
         if (i >= len) break;
         char ch = p[i];
@@ -1626,8 +1630,8 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
  * out as one selector for each choice before it is read -- `:is(.a,.b) .c` is
  * `:is(.a) .c, :is(.b) .c` -- each choice kept in its own :is() or :where(),
  * so its weight is what the standard gives it (none for :where). A choice that
- * is more than a compound is written in bare where it stands alone between
- * combinators, and dropped where it is part of a compound. At most
+ * is more than a compound retains its wrapper at the start of a selector.
+ * Elsewhere it must stand alone between combinators. At most
  * CSS_EXPAND_MAX selectors come out of one. */
 #define CSS_EXPAND_MAX 32
 
@@ -1697,16 +1701,17 @@ static inline int css_expand_one(const char *p, int n, char *out, int cap, int w
         while (s1 > s0 && css_space(p[s1 - 1])) s1--;
         int complex = css_list_end(p, s1, s0, ' ') < s1 || css_list_end(p, s1, s0, '>') < s1
                    || css_list_end(p, s1, s0, '+') < s1 || css_list_end(p, s1, s0, '~') < s1;
-        if (s1 > s0 && (!complex || alone)) {
+        int wrap = !complex || colon==0;
+        if (s1 > s0 && (wrap || alone)) {
             char tmp[1024];
             int t = 0;
             for (int k = 0; k < colon && t < (int)sizeof(tmp) - 1; k++) tmp[t++] = p[k];
-            if (!complex) {
+            if (wrap) {
                 const char *nm = where ? ":where(" : ":is(";
                 for (const char *q = nm; *q && t < (int)sizeof(tmp) - 1; q++) tmp[t++] = *q;
             }
             for (int k = s0; k < s1 && t < (int)sizeof(tmp) - 1; k++) tmp[t++] = p[k];
-            if (!complex && t < (int)sizeof(tmp) - 1) tmp[t++] = ')';
+            if (wrap && t < (int)sizeof(tmp) - 1) tmp[t++] = ')';
             for (int k = close + 1; k < n && t < (int)sizeof(tmp) - 1; k++) tmp[t++] = p[k];
             if (t < (int)sizeof(tmp) - 1) w = css_expand_one(tmp, t, out, cap, w, count);
         }
@@ -1735,6 +1740,23 @@ static inline int css_parse_selector(csheet *s, const char *p, int len,
     int i = *at, n = 0, spec = 0;
     int combinator = CB_FIRST;
     css_parsed_pe = 0;
+    /* A leading complex :is() shares its subject with the outer selector.
+       Read the path in place, then attach qualifiers to its last compound.
+       Do not splice an ancestor path into a preceding combinator. */
+    i = css_skip(p,len,i);
+    int end[8], zero[8], depth=0, limit=len;
+    while (depth<8) {
+        int where=i+7<=limit && w_starts_fold(p+i,":where(");
+        if (!where && !(i+4<=limit && w_starts_fold(p+i,":is("))) break;
+        int start=i+(where ? 7 : 4), close=css_list_end(p,limit,start,0);
+        if (close>=limit || p[close]!=')' || css_list_end(p,close,start,',')<close) break;
+        int a=css_skip(p,close,start);
+        if (a>=close || p[a]=='>' || p[a]=='+' || p[a]=='~') break;
+        end[depth]=limit;
+        zero[depth++]=where;
+        limit=close;
+        i=a;
+    }
 
     for (;;) {
         i = css_skip(p, len, i);
@@ -1750,7 +1772,16 @@ static inline int css_parse_selector(csheet *s, const char *p, int len,
         if (s->nsels >= CSS_SELS - (s->query ? 0 : CSS_QUERY_SELS)) { s->overflowed = 1; return 0; }
         csel *c = &s->sels[s->nsels];
         int pe_before = css_parsed_pe;
-        int got = css_parse_compound(s, p, len, &i, c, &spec, 0);
+        int got = css_parse_compound(s, p, limit, &i, c, &spec, 0);
+        while (depth) {
+            if (got<=0 || css_parsed_pe) { got=-1; break; }
+            if (css_skip(p,limit,i)!=limit) break;
+            i=limit+1;
+            limit=end[--depth];
+            if (zero[depth]) spec=0;
+            if (i<limit && (p[i]==':' || p[i]=='.' || p[i]=='#' || p[i]=='['))
+                got=css_parse_compound(s,p,limit,&i,c,&spec,-1);
+        }
         /* Nothing comes after a pseudo-element. */
         if (got > 0 && pe_before) got = -1;
         if (got < 0) {
@@ -1767,7 +1798,7 @@ static inline int css_parse_selector(csheet *s, const char *p, int len,
 
     *at = i;
     *spec_out = spec;
-    return n;
+    return depth ? 0 : n;
 }
 
 /* The declarations between the braces. */

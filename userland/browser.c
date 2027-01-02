@@ -6315,7 +6315,9 @@ typedef struct {
 typedef struct {
     csheet rules;
     cindex idx;
-    cinline inline_rules[8192];
+    /* Each source element may add two pseudo-elements with text.
+       Only the pages actually used are committed in this mapping. */
+    cinline inline_rules[DOM_NODES];
     ldoc boxes;
 } frame_work;
 
@@ -6640,6 +6642,62 @@ static void frame_control(surface *s,jframe *f,const litem *it,int y) {
     field_caption(s,d,it,ck,it->x,y,bg,val,focused,e?e->cursor:0,e?e->anchor:-1,e?&e->first:&first);
 }
 
+static frame_raster *frame_paint(jframe *f, int w, int h);
+
+static void frame_copy(surface *s,const frame_raster *frame,int x,int sy) {
+    int w=frame->w, h=frame->h;
+    int left=x<0?-x:0, right=x+w>s->w?s->w-x:w;
+    if (left>=right) return;
+    for (int y=sy<0?-sy:0;y<h && sy+y<s->h;y++)
+        memcpy(s->px+(sy+y)*s->w+(x+left),frame->px+y*w+left,4u*(right-left));
+}
+
+static int frame_meta_policy(const ddoc *d) {
+    for (int i=0;i<d->count;i++) if (d->nodes[i].tag==T_META) {
+        const char *v=dom_attr(d,i,"http-equiv");
+        if (v && w_same_fold(v,"content-security-policy")) return 1;
+    }
+    return 0;
+}
+
+/* A tutorial can put a self-contained example inside its embedded editor.
+   Parse markup only, with no VM, requests, frame registration or event
+   delivery. Never descend again or relax a document's policy. Cache both
+   successes and failures so a scroll does not repeatedly parse markup. */
+static frame_raster *frame_preview(jframe *f,const litem *it,const char *html) {
+    int node=it->node,w=it->w,h=it->h;
+    if (f->el<0 || jf_restrict || f->inline_only || w<=0 || h<=0 || w>4096 || h>4096) return 0;
+    for (int i=0;i<f->npreviews;i++)
+        if (f->previews[i].node==node) return f->previews[i].paint;
+    if (f->npreviews>=JF_PREVIEWS || w*h>512*1024-f->preview_pixels) return 0;
+    int slot=f->npreviews++;
+    f->previews[slot].node=node;
+    f->previews[slot].paint=0;
+    int len=w_len(html);
+    if (len>65536 || frame_meta_policy(f->tree) || dom_attr(f->tree,node,"csp")) return 0;
+    ddoc *sub=(ddoc *)map(sizeof(ddoc),PROT_READ|PROT_WRITE);
+    if (!sub) return 0;
+    dom_use_arena(sub,0,0);
+    dom_parse(sub,html,len);
+    dom_html_parts(sub);
+    if (!sub->overflowed && sub->count<=1024 && !frame_meta_policy(sub)) {
+        jframe *nest=malloc(sizeof(*nest));
+        if (nest) {
+            memset(nest,0,sizeof(*nest));
+            nest->el=nest->slot=-1;
+            nest->tree=sub;
+            nest->inline_only=1;
+            f->previews[slot].paint=frame_paint(nest,w,h);
+            if (nest->paint) f->preview_pixels+=w*h;
+            free(nest->boxes);
+            free(nest->scene);
+            free(nest);
+        }
+    }
+    unmap(sub,sizeof(ddoc));
+    return f->previews[slot].paint;
+}
+
 static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
     int w=cache->w,h=cache->h,pos=f->scroll_y;
     int blur=512*1024,vectors=12;
@@ -6661,8 +6719,12 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
         else if (it->kind==LK_FIELD) frame_control(&child,f,it,y);
         else if (it->kind==LK_IMAGE && it->node>=0 && it->node<d->count && d->nodes[it->node].tag==T_IFRAME) {
             const char *src=dom_attr(d,it->node,"src");
-            if (dom_attr(d,it->node,"srcdoc") || (src && *src && !w_same_fold(src,"about:blank")))
+            const char *html=dom_attr(d,it->node,"srcdoc");
+            frame_raster *sub=html && *html ? frame_preview(f,it,html) : 0;
+            if (sub) frame_copy(&child,sub,it->x,y);
+            else if (html ? *html!=0 : (src && *src && !w_same_fold(src,"about:blank")))
                 frame_notice(&child,it->x,y,it->w,it->h,-3);
+            else rect(&child,it->x,y,it->w,it->h,0xffffff);
         } else if (it->kind==LK_IMAGE && it->node>=0 && it->node<d->count) {
             if (it->has_bg || it->bgi>=0) frame_box(&child,v,it,y);
             frame_image(&child,f,it,y,&blur,&vectors);
@@ -6676,10 +6738,12 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
     for (int k=v->nitems-1;k>=0 && cache->nhit<512;k--) {
         const litem *it=v->items+(v->order ? v->order[k] : k);
         int n=it->node,y=it->y-pos;
+        if (n<=-2) n=-2-n;  /* generated box belongs to its originating element */
         if (n<0 || n>=d->count) continue;
         if (it->kind!=LK_BOX && it->kind!=LK_TEXT && it->kind!=LK_EDGE &&
             !(it->kind==LK_FIELD && jf_control(d,n)) &&
-            !(it->kind==LK_IMAGE && (d->nodes[n].tag==T_IMG || d->nodes[n].tag==T_SVG))) continue;
+            !(it->kind==LK_IMAGE && (d->nodes[n].tag==T_IMG || d->nodes[n].tag==T_SVG ||
+                                      d->nodes[n].tag==T_IFRAME))) continue;
         if (d->nodes[n].kind==DN_TEXT) n=d->nodes[n].parent;
         if (n<0 || it->w<=0 || it->h<=0 || it->x>=w || y>=h) continue;
         int right=it->x+it->w, bottom=y+it->h;
@@ -6687,7 +6751,7 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
         cache->hit[cache->nhit++]=(frame_hit){it->x<0?0:it->x,y<0?0:y,
                                               right>w?w:right,bottom>h?h:bottom,n};
     }
-    const char *mode=jd_attr(f->el,"scrolling");
+    const char *mode=f->el<0 ? "no" : jd_attr(f->el,"scrolling");
     if (f->content_h>h && w>=48 && h>=32 && !(mode && w_same_fold(mode,"no"))) {
         int thumb=(int)((long long)h*h/f->content_h);
         if (thumb<16) thumb=16;
@@ -6708,6 +6772,7 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     if (w<1 || h<1 || w>4096 || h>4096 || w*h>1536*1024) return 0;
     frame_work *work=(frame_work *)map(sizeof(frame_work),PROT_READ|PROT_WRITE);
     if (!work) return 0;
+    jf_clear_previews(f);
     free(f->paint);
     free(f->scene);
     f->scene=0;
@@ -6752,7 +6817,23 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
         if (img->rgb && jf_picture_current(f,img))
             sizes[found++]=(limage){img->node,img->natural_w,img->natural_h};
     }
-    lay_run(p,d,rules,&work->idx,&child_state,work->inline_rules,sizes,found,w,16);
+    /* Generate into a transient copy, as in the outer page. Keep the
+       script-visible node list and measured host boxes unchanged. */
+    ddoc *flat=work->idx.npe ? (ddoc *)map(sizeof(ddoc),PROT_READ|PROT_WRITE) : 0;
+    if (flat) {
+        dom_flat(flat,d,0,0,0,0);
+        lay_generated(flat,rules,&work->idx,&child_state,work->inline_rules);
+    }
+    lay_run(p,flat ? flat : d,rules,&work->idx,&child_state,work->inline_rules,sizes,found,w,16);
+    if (flat) {
+        for (int i=0;i<p->nitems;i++) {
+            int n=p->items[i].node;
+            if (n<d->count) continue;
+            while (n>=d->count) n=flat->nodes[n].parent;
+            p->items[i].node=n<0 ? -1 : -2-n;
+        }
+        unmap(flat,sizeof(ddoc));
+    }
     lay_frame_available=available;
     lay_hits_forget();
     lay_hits_keep=keep;
@@ -6790,6 +6871,7 @@ static int frame_click(int node,int x,int y) {
                 break;
             }
         }
+        if (target>=0 && f->tree->nodes[target].tag==T_IFRAME) return 1;
         /* Position the insertion point before the click handler gets
            a chance to change the selection. A label focuses at the end. */
         if (jf_text_input(f->tree,target) && target<f->nboxes && !dom_attr(f->tree,target,"disabled")) {
@@ -6949,7 +7031,7 @@ static void frame_notice(surface *s,int x,int y,int w,int h,int status) {
     char code[24]="HTTP ";
     const char *title=status ? "Embedded page unavailable" : "Loading embedded page";
     const char *why=status==-1 ? "The request failed." : "This content could not be displayed.";
-    if (status==-3) why="Nested pages are not supported.";
+    if (status==-3) why="Nested page unavailable.";
     if (status>0) {
         number_into(code+5,status);
         why=code;
@@ -6976,10 +7058,7 @@ static void draw_frame_box(surface *s, const litem *it, int x, int sy, int vw) {
     if ((f && f->tree) || dom_attr(&doc,it->node,"srcdoc")) {
         frame_raster *frame=f && f->tree ? frame_paint(f,w,h) : 0;
         if (!frame) return;
-        int left=x<0?-x:0, right=x+w>s->w?s->w-x:w;
-        if (left>=right) return;
-        for (int y=sy<0?-sy:0;y<h && sy+y<s->h;y++)
-            memcpy(s->px+(sy+y)*s->w+(x+left),frame->px+y*w+left,4u*(right-left));
+        frame_copy(s,frame,x,sy);
         return;
     }
     rect(s, x, sy, w, h, 0x202124);

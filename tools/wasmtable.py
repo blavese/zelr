@@ -16,7 +16,29 @@ div{padding:15px;margin:12px 0;background:#ffdccb}p{font-size:19px}</style>
 <p>Growing four tables to 16,384 slots each and checking reference identity.</p>
 <div id=state>Expanding the tables</div>
 <script>
-const W=WebAssembly, tables=[], start=performance.now();
+const W=WebAssembly, tables=[];
+// Even the largest explicit maximum requires a bounded import. Keep
+// the distinction when a module creates a memory and exports it again.
+const header=[0,97,115,109,1,0,0,0];
+function moduleOf(body){return new W.Module(new Uint8Array(header.concat(body)))}
+const needPages=moduleOf([2,11,1,1,109,1,120,2,1,0,128,128,4]);
+const needSlots=moduleOf([2,14,1,1,109,1,120,1,111,1,0,255,255,255,255,15]);
+const openPages=moduleOf([2,8,1,1,109,1,120,2,0,0]);
+const source=moduleOf([5,3,1,0,0,7,5,1,1,120,2,0]);
+const unbounded=new W.Instance(source).exports.x;
+function link(mod,x,ok){
+    try {new W.Instance(mod,{m:{x:x}})}
+    catch(e){if(!ok && e instanceof W.LinkError)return;throw e}
+    if(!ok)throw Error('Unbounded import matched a required maximum');
+}
+let reads=0;
+link(needPages,new W.Memory({initial:0,get maximum(){reads++;return 65536}}),true);
+link(needSlots,new W.Table({element:'externref',initial:0,get maximum(){reads++;return 4294967295}}),true);
+if(reads!==2)throw Error('Repeated limit getter');
+link(openPages,unbounded,true);
+link(needPages,unbounded,false);
+link(needSlots,new W.Table({element:'externref',initial:0}),false);
+const start=performance.now();
 for(let i=0;i<4;i++) {
     const table=new W.Table({element:'externref',initial:1,maximum:16384});
     table.set(0,i);
@@ -117,6 +139,7 @@ def main():
             print([line for line in vm.serial().splitlines() if "table.htm" in line][-1:])
             if not ok:
                 raise SystemExit("FAIL WebAssembly table growth " + shot)
+            print("PASS memory and table imports distinguish missing and explicit maximum sizes")
             print("PASS WebAssembly large tables, references and size limits")
             print("PASS computed element offsets and out-of-range trap")
             print("PASS immutable reference imports, table.init and per-instance elem.drop")

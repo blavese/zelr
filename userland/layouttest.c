@@ -228,6 +228,67 @@ int main(void) {
         ok("grid row and column shorthands clear earlier line numbers",
            brand && menu && search && menu->y==brand->y && search->y==menu->y &&
            search->x==menu->x+menu->w+16);
+        lay("<style>.trail,.trail li{display:flex;list-style:none;margin:0;padding:0}"
+            ":is(.trail li):not(:last-child):after{content:'';width:12px;height:12px;margin-inline:4px}"
+            "</style>"
+            "<ol class=trail><li><a>Guide</a></li><li><a>Pages</a></li></ol><p>Outside</p>",700);
+        const litem *guide=word("Guide"), *pages=word("Pages");
+        okn("a complex is selector keeps its suffix and places a separator between crumbs",
+            guide && pages && guide->y==pages->y && pages->x-guide->x-guide->w==20,
+            pages && guide ? pages->x-guide->x-guide->w : -1);
+        lay("<style>:is(.trail>li,.alt li):not(:last-child)::after{content:'SEP'}"
+            ":is(:is(.trail li) b):not(:hover)::after{content:'INNER'}"
+            ":where(.trail li)::before{content:'PRE'} li::before{content:'WIN'}"
+            ":where(.trail li)::before{content:'LOSE'}</style>"
+            "<ol class=trail><li><b>Guide</b></li><li>Pages</li></ol><ol><li>Note</li><li>End</li></ol>",700);
+        int nsep=0, nwin=0;
+        for (int j=0;j<page.nitems;j++) {
+            const litem *it=&page.items[j];
+            if (it->kind!=LK_TEXT || it->at<0) continue;
+            if (w_same(page.text+it->at,"SEP")) nsep++;
+            if (w_same(page.text+it->at,"WIN")) nwin++;
+        }
+        ok("only matching ancestors and nonterminal items get separators, with zero weight for where",
+            nsep==1 && nwin==4 && !word("LOSE") && word("INNER"));
+        lay("<style>.r{display:flex;width:36px;font-size:16px}.mark{width:20px;height:16px;"
+            "margin:0 4px;mask-image:url(arrow.svg);background:red}.fixed{width:24px;flex-shrink:0}</style>"
+            "<div class=r><span class=fixed></span><span id=icon class=mark></span></div>",700);
+        const litem *icon_box=box_of(by_id("icon"));
+        okn("a shrinking masked separator keeps ink inside its margins",
+            icon_box && icon_box->w==8,icon_box ? icon_box->w : -1);
+        lay("<style>.bar{display:grid;grid-template-columns:45px auto;width:480px;word-break:break-word}"
+            ".badge{display:flex;margin-right:10px;background:red}"
+            ".dot{width:5px;height:5px;margin-right:5px;background:blue}"
+            ".caption{font-size:13px;font-weight:bold}</style>"
+            "<div class=bar><div class=badge><span class=dot id=mark></span><span class=caption>LIVE</span></div>"
+            "<div id=headline style='background:blue'>Updates</div></div>",700);
+        const litem *mark=box_of(by_id("mark")), *headline=box_of(by_id("headline")), *label=word("LIVE");
+        okn("a one pixel flex remainder can shrink an empty decoration before wrapping a label",
+            label && headline && mark && mark->w==4 && label->x+label->w==headline->x-10,
+            mark ? mark->w : -1);
+        lay("<style>.bar{display:grid;grid-template-columns:auto 1fr;width:520px;overflow-wrap:anywhere}"
+            ".badge{display:flex;align-items:center;margin-right:10px;background:red}"
+            ".dot{width:5px;height:5px;margin-right:5px;background:blue}"
+            ".caption{font-size:13px;font-weight:bold}</style>"
+            "<div class=bar><div id=badge class=badge><span class=dot></span><span class=caption>LIVE</span></div>"
+            "<div id=title style='background:blue'>Updates</div></div>",700);
+        const litem *badge=box_of(by_id("badge")), *title=box_of(by_id("title")), *live=word("LIVE");
+        okn("an auto track beside 1fr keeps a flex badge on one line when space permits",
+            badge && title && live && live->x+live->w<=badge->x+badge->w &&
+            title->x==badge->x+badge->w+10 && title->w>400,badge ? badge->w : -1);
+        lay("<style>.bar{display:grid;grid-template-columns:auto 1fr;width:420px}"
+            ".bar div{background:blue}</style><div class=bar><div id=label>First name</div>"
+            "<div id=other>Next</div></div>",600);
+        const litem *first_word=word("First"), *last_word=word("name");
+        ok("an automatic label column uses spare space before a flexible column",
+            first_word && last_word && first_word->y==last_word->y && box_of(by_id("other")) && box_of(by_id("other"))->w>250);
+        lay("<style>.bar{display:grid;grid-template-columns:auto 1fr;width:180px}"
+            ".bar div{background:blue}#other{min-width:100px}</style>"
+            "<div class=bar><div id=label>First name here</div><div id=other>Next</div></div>",600);
+        const litem *short_label=box_of(by_id("label")), *rest=box_of(by_id("other"));
+        ok("a narrow auto label wraps while respecting the next column minimum",
+            short_label && rest && short_label->w<=80 && rest->w>=100 &&
+            word("First") && word("here") && word("First")->y<word("here")->y);
         lay("<style>.g{display:grid;width:420px;grid-template-columns:repeat(2,minmax(0,1fr))}"
             ".g>div{background:red}</style><div class=g><div id=wide><div style='width:360px'>"
             "wide</div></div><div id=peer>peer</div></div>",700);
