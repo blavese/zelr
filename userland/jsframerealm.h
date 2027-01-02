@@ -761,6 +761,24 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     int i=(int)a[1].num;
     const char *op=a[0].str->s;
     const char *key=n>=3 && a[2].t==JS_STR ? a[2].str->s : "";
+    if (w_same(op,"revision")) return js_num(f->revision);
+    if (w_same(op,"top")) return js_num(jd_tree_top(d));
+    if (w_same(op,"group") && n==5 && a[3].t==JS_STR) {
+        int kind=w_same(key,"tags") ? JL_TAG : w_same(key,"classes") ? JL_CLASS :
+                 w_same(key,"names") ? JL_NAME : w_same(key,"images") ? JL_IMAGES :
+                 w_same(key,"links") ? JL_LINKS : w_same(key,"forms") ? JL_FORMS : JL_SCRIPTS;
+        jobj *items=js_array(J);
+        if (!items) return js_undef();
+        int first=i==d->root && js_to_bool(a[4]) ? jd_tree_top(d) : d->nodes[i].first;
+        jstr *want=a[3].str;
+        for (int k=first;k>=0 && js_tick(J);k=dom_next(d,k,i)) {
+            if (d->nodes[k].kind!=DN_ELEMENT) continue;
+            if (kind==JL_CLASS && want->len>64 && !js_charge(J,want->len/64)) break;
+            if (jd_collection_match(d,k,kind,want)) js_arr_push(J,items,js_num(k));
+            if (J->sig!=JS_OK) break;
+        }
+        return js_from_obj(items);
+    }
     if (w_same(op,"phase")) return js_num(f->phase);
     if (w_same(op,"active")) return js_num(jf_focused(f));
     if (w_same(op,"focus")) { jf_focus(f,i); return js_num(jf_focused(f)); }
@@ -930,7 +948,11 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
                 k=forward ? d->nodes[k].next : d->nodes[k].prev;
         return k<0 ? js_null() : js_num(k);
     }
-    if (w_same(op,"parent")) return d->nodes[i].parent>=0 ? js_num(d->nodes[i].parent) : js_null();
+    if (w_same(op,"parent")) {
+        int p=d->nodes[i].parent;
+        if (p==d->root && d->nodes[i].tag==T_HTML && i==jd_tree_top(d)) return js_null();
+        return p>=0 ? js_num(p) : js_null();
+    }
     if (w_same(op,"tag")) return js_from_str(js_str(J,dom_tag_name(d,i)));
     if (w_same(op,"byId")) {
         if (!*key) return js_null();
@@ -951,9 +973,7 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         jd_selq q;
         jd_sel_open(&q,a[2].str);
         int found=-1,root=d->root;
-        int top=root;
-        for (int k=d->nodes[root].first;k>=0;k=d->nodes[k].next)
-            if (d->nodes[k].tag==T_HTML) { top=k; break; }
+        int top=jd_tree_top(d);
         cmatch m={.hover=-1,.focus=0,.scope=i+1};
         int include_root=i==root && n>3 && a[3].t==JS_NUM && a[3].num;
         int first=self || up || include_root ? i : d->nodes[i].first;
@@ -1182,17 +1202,29 @@ static const char JF_PRELUDE[] =
     " Object.defineProperty(list,'length',{get:function(){return read().length}});"
     " Object.defineProperty(list,'value',{get:function(){return e.className},set:function(v){e.className=v}});"
     " return new Proxy(list,{get:function(t,k){return typeof k==='string'&&String(k>>>0)===k?read()[k]:t[k]}})}"
-    "function liveList(i,op){"
-    " function item(n){n=n>>>0;return n>8192?null:wrap(dom(op,i,n))}"
-    " var list={item:item};Object.defineProperty(list,'length',{get:function(){return dom(op,i)}});"
+    /* Keep only child node numbers between reads. A mutation invalidates
+       the list on the next access, including during iteration. */
+    "function liveList(i,op,filter,doc){"
+    " var group=filter!==undefined,rev,items;"
+    " function current(){var r=dom('revision',i);if(r!==rev){items=dom('group',i,op,filter,!!doc);rev=r}return items}"
+    " function item(n){n=n>>>0;if(n>8192)return null;return wrap(group?current()[n]:dom(op,i,n))}"
+    " var list={item:item};Object.defineProperty(list,'length',{get:function(){return group?current().length:dom(op,i)}});"
     " list[Symbol.iterator]=function(){return Array.prototype.values.call(this)};"
-    " if(op==='childNodes')list.forEach=function(fn,that){for(var k=0;k<this.length;k++)fn.call(that,item(k),k,this)};"
+    " if(op==='childNodes'||op==='names')list.forEach=function(fn,that){for(var k=0;k<this.length;k++)fn.call(that,item(k),k,this)};"
     " else list.namedItem=function(name){name=String(name);if(!name)return null;"
-    "  if(op==='options'||op==='selectedOptions'){for(var k=0,n=list.length;k<n;k++){var el=item(k);"
+    "  if(group||op==='options'||op==='selectedOptions'){for(var k=0,n=list.length;k<n;k++){var el=item(k);"
     "   if(el&&(el.id===name||el.getAttribute('name')===name))return el}return null}"
     "  for(var x=wrap(dom('edge',i,'first',1));x;x=x.nextElementSibling)"
     "   if(x.id===name||x.getAttribute('name')===name)return x;return null};"
-    " return new Proxy(list,{get:function(t,k){return typeof k==='string'&&String(k>>>0)===k?item(k)||undefined:t[k]}})}"
+    " return new Proxy(list,{get:function(t,k){if(typeof k!=='string')return t[k];"
+    "  if(String(k>>>0)===k)return item(k)||undefined;"
+    "  if(group&&list.namedItem&&!(k in t))return list.namedItem(k)||undefined;return t[k]},"
+    "  has:function(t,k){if(k in t)return true;if(typeof k!=='string')return false;"
+    "   if(String(k>>>0)===k)return +k<t.length;return !!(group&&list.namedItem&&list.namedItem(k))}})}"
+    "function lookup(obj,i,doc){"
+    " obj.getElementsByTagName=function(k){return liveList(i,'tags',String(k),doc)};"
+    " obj.getElementsByClassName=function(k){return liveList(i,'classes',String(k),doc)}}"
+    "function snapshot(a){var l=a.map(wrap);Object.defineProperty(l,'item',{value:function(k){return l[k>>>0]||null}});return l}"
     "function problem(name){var err=new Error(name);err.name=name;throw err}"
     /* Read the current attributes even through a dataset saved before a
        script added, changed or removed a data-* attribute. The proxy never
@@ -1218,7 +1250,7 @@ static const char JF_PRELUDE[] =
     " function getter(k,fn){Object.defineProperty(e,k,{get:fn})}"
     " function edge(k,dir,kind){getter(k,function(){return wrap(dom('edge',i,dir,kind))})}"
     " getter('parentElement',function(){return wrap(dom('parent',i))});"
-    " getter('parentNode',function(){return i===0?d:e.parentElement});"
+    " getter('parentNode',function(){return e===d.documentElement?d:e.parentElement});"
     " getter('isConnected',function(){return dom('contains',0,i)});"
     " e.contains=function(x){return dom('contains',i,ids.get(x))};"
     " edge('nextSibling','next',0);edge('previousSibling','prev',0);"
@@ -1236,11 +1268,11 @@ static const char JF_PRELUDE[] =
     " e.tagName=dom('tag',i).toUpperCase();e.nodeName=e.tagName;"
     " e.getBoundingClientRect=function(){return dimensions(i).box};"
     " e.getClientRects=function(){var b=dimensions(i).box;return b.width||b.height?[b]:[]};"
-    " getter('clientWidth',function(){return i===0?g.innerWidth:dimensions(i).cw});"
-    " getter('clientHeight',function(){return i===0?g.innerHeight:dimensions(i).ch});"
-    " getter('scrollHeight',function(){return i===0?Math.max(g.innerHeight,dom('extent',0)):dimensions(i).ch});"
+    " getter('clientWidth',function(){return e===d.documentElement?g.innerWidth:dimensions(i).cw});"
+    " getter('clientHeight',function(){return e===d.documentElement?g.innerHeight:dimensions(i).ch});"
+    " getter('scrollHeight',function(){return e===d.documentElement?Math.max(g.innerHeight,dom('extent',0)):dimensions(i).ch});"
     " getter('scrollWidth',function(){return e.clientWidth});"
-    " Object.defineProperty(e,'scrollTop',{get:function(){return i===0?topY():0},set:function(v){if(i===0)setY(v)}});"
+    " Object.defineProperty(e,'scrollTop',{get:function(){return e===d.documentElement?topY():0},set:function(v){if(e===d.documentElement)setY(v)}});"
     " e.scrollIntoView=function(opts){var b=opts&&opts.block;"
     "  dom('reveal',i,opts===false||b==='end'?1:b==='center'?2:b==='nearest'?3:0)};"
     " getter('offsetWidth',function(){return dimensions(i).box.width});"
@@ -1322,7 +1354,7 @@ static const char JF_PRELUDE[] =
     " var tokens;Object.defineProperty(e,'classList',{get:function(){return tokens||(tokens=classTokens(i,e))},"
     "  set:function(v){e.className=v}});"
     " e.querySelector=function(k){return wrap(dom('find',i,String(k)))};"
-    " e.querySelectorAll=function(k){return dom('all',i,String(k)).map(wrap)};"
+    " lookup(e,i,false);e.querySelectorAll=function(k){return snapshot(dom('all',i,String(k)))};"
     " e.matches=function(k){return dom('matches',i,String(k))};"
     " e.closest=function(k){return wrap(dom('closest',i,String(k)))};"
     " e.insertBefore=function(x,ref){if(!ids.has(x))throw new TypeError('Expected a node');"
@@ -1343,9 +1375,10 @@ static const char JF_PRELUDE[] =
     " function attr(k){return {get:function(){return e.getAttribute(k)||''},set:function(v){e.setAttribute(k,v)}}}"
     " Object.defineProperty(e,'id',attr('id'));Object.defineProperty(e,'className',attr('class'));"
     " if(e.tagName==='IFRAME')Object.defineProperty(e,'srcdoc',attr('srcdoc'));"
-    " if(e.tagName==='SCRIPT'||e.tagName==='IMG'||e.tagName==='IFRAME'){"
-    "  Object.defineProperty(e,'src',{get:function(){var v=e.getAttribute('src');if(v===null)return '';"
-    "   try{return new URL(v,d.URL).href}catch(x){return v}},set:function(v){e.setAttribute('src',v)}});"
+    " function address(k){Object.defineProperty(e,k,{get:function(){var v=e.getAttribute(k);if(v===null)return '';"
+    "  try{return new URL(v,d.URL).href}catch(x){return v}},set:attr(k).set})}"
+    " if(e.tagName==='A'||e.tagName==='AREA'){address('href');Object.defineProperty(e,'target',attr('target'))}"
+    " if(e.tagName==='SCRIPT'||e.tagName==='IMG'||e.tagName==='IFRAME'){address('src');"
     "  if(e.tagName==='IMG'){Object.defineProperty(e,'alt',attr('alt'));"
     "   getter('naturalWidth',function(){return dom('image',i,'width')});"
     "   getter('naturalHeight',function(){return dom('image',i,'height')});"
@@ -1365,11 +1398,17 @@ static const char JF_PRELUDE[] =
     "  return style}});"
     " return e}"
     "var d=g.document=new EventTarget();d.nodeType=9;d.defaultView=g;d.location=g.location;"
-    "d.URL=g.location.href;d.documentElement=wrap(0);d.scrollingElement=d.documentElement;"
+    "d.URL=g.location.href;lookup(d,0,true);"
+    "var rootRev,rootNode;function rootElement(){var r=dom('revision',0);"
+    " if(r!==rootRev){rootNode=wrap(dom('top',0));rootRev=r}return rootNode}"
+    "Object.defineProperty(d,'documentElement',{get:rootElement});Object.defineProperty(d,'scrollingElement',{get:rootElement});"
+    "d.getElementsByName=function(k){return liveList(0,'names',String(k),true)};"
+    "['images','links','forms','scripts'].forEach(function(k){var list;Object.defineProperty(d,k,{get:function(){"
+    " return list||(list=liveList(0,k,'',true))}})});"
     "Object.defineProperty(d,'currentScript',{get:function(){return wrap(dom('script',0))}});"
     "Object.defineProperty(d,'readyState',{get:function(){return ['loading','interactive','complete'][dom('phase',0)]}});"
     "d.querySelector=function(k){return wrap(dom('find',0,String(k),1))};"
-    "d.querySelectorAll=function(k){return dom('all',0,String(k),1).map(wrap)};"
+    "d.querySelectorAll=function(k){return snapshot(dom('all',0,String(k),1))};"
     "d.contains=function(x){return x===d||dom('contains',0,ids.get(x))};"
     "d.createTextNode=function(v){return wrap(dom('text',0,String(v)))};"
     "d.getElementById=function(k){return wrap(dom('byId',0,String(k)))};"

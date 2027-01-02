@@ -1187,6 +1187,31 @@ int main(void) {
                "11,0,32,0,65,0,65,2,252,10,0,0,32,0,47,1,0,11]))).exports.f,a=[f(1),f(65534)];"
                "try{f(65535)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
         "5397,5397,RuntimeError");
+    oks("Blob joins preserve arbitrary byte boundaries that resemble surrogate halves",
+        titled("<script>var a=new Uint8Array([237,160,189]),b=new Uint8Array([237,184,135]);"
+               "var blob=new Blob([a,new Blob([b]),a,b]);"
+               "blob.arrayBuffer().then(function(buf){document.title=blob.size+'|'+new Uint8Array(buf).join()})</script>"),
+        "12|237,160,189,237,184,135,237,160,189,237,184,135");
+    oks("WebAssembly numeric globals preserve signed limits, floats and independent cells",
+        titled("<script>var a=[8,127,0,65,128,128,128,128,120,11,126,1,66,128,128,128,128,128,128,128,128,128,127,11,"
+               "125,0,67,0,0,192,63,11,124,0,68,0,0,0,0,0,0,0,128,11,"
+               "127,1,65,255,127,11,126,0,66,63,11,125,1,67,0,0,128,127,11,124,0,68,0,0,0,0,0,0,248,127,11];"
+               "var b=[0,97,115,109,1,0,0,0,6,a.length,...a,7,33,8];for(var i=0;i<8;i++)b.push(1,97+i,3,i);"
+               "var W=WebAssembly,m=new W.Module(new Uint8Array(b)),x=new W.Instance(m).exports;"
+               "var out=[x.a.value,x.b.value,x.c.value,Object.is(x.d.value,-0),x.e.value,x.f.value,"
+               "x.g.value,Number.isNaN(x.h.value),typeof __wasmGlobals];x.e.value=9;"
+               "out.push(x.e.value,new W.Instance(m).exports.e.value);document.title=out.join()</script>"),
+        "-2147483648,-9223372036854775808,1.5,true,-1,63,Infinity,true,undefined,9,-1");
+    oks("WebAssembly mixed global expressions restart at the section boundary",
+        titled("<script>function make(t){var a=[8];for(var i=0;i<7;i++)a.push(127,1,65,i,11);a.push(...t);"
+               "return new Uint8Array([0,97,115,109,1,0,0,0,6,a.length,...a,7,5,1,1,120,3,7])}"
+               "var W=WebAssembly;function read(t){return new W.Instance(new W.Module(make(t))).exports.x.value}"
+               "document.title=[read([127,0,65,9,65,5,107,11]),read([111,0,208,111,11])===null,"
+               "W.validate(make([127,0,65,1,11,0])),W.validate(make([125,0,67,0,0,0,0])),"
+               "W.validate(make([126,0,66,128,128,128,128,128,128,128,128,128,1,11])),"
+               "W.validate(make([127,2,65,1,11])),W.validate(make([127,0,66,1,11])),"
+               "W.validate(make([127,0,65,0,65,1,11]))].join()</script>"),
+        "4,true,false,false,false,false,false,false");
     oks("WebAssembly keeps mixed imports in order and repeats observable lookups",
         titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,"
                "2,37,5,1,109,1,120,0,0,1,109,1,116,1,112,1,1,3,1,109,1,103,3,127,0,1,109,1,109,2,1,1,2,1,109,1,120,0,0,"
@@ -2534,6 +2559,42 @@ int main(void) {
         pump_until(1000,180);
         oks("frame datasets reflect data attributes, enumerate camelCase keys and delete both ways",
             err[0]?err:page.title>=0?page.arena+page.title:"","true,abc,def,12,string,true,entryId|rowCount,3,false,false,0,SyntaxError");
+        load("<body><b class='mark k:v'>parent</b><script>"
+             "var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<div id=box><b id=x class='mark k:v'>one</b><p><b id=y class=mark>two</b></p></div>"
+             "<b id=z class='k:v mark'>three</b><script>"
+             "var d=document,b=d.getElementById('box'),all=d.getElementsByTagName('B'),tags=b.getElementsByTagName('*'),"
+             "both=b.getElementsByClassName('  k:v  mark '),fixed=b.querySelectorAll('b');"
+             "var r=[all.length,tags.length,both.length,both[0].id,all.namedItem('y')===fixed.item(1),"
+             "both.x===all[0],fixed.item(2)===null,'0' in both,'1' in both];"
+             "all[1].classList.add('k:v');r.push(both.length);b.insertBefore(all[2],b.firstChild);"
+             "r.push(both.length,both.item(0).id,Array.from(both).map(e=>e.id).join(''));"
+             "b.innerHTML='<i></i>';r.push(tags.length,all.length,both.length,fixed.length,fixed.item(0).isConnected,"
+             "both.item(0)===null,d.getElementsByClassName(' ').length);parent.postMessage(r.join(),'*')<\\/script>\";"
+             "document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame live collections follow classes, order and replacements while selector results stay fixed",
+            err[0]?err:page.title>=0?page.arena+page.title:"","3,3,1,x,true,true,true,true,false,2,3,z,zxy,1,0,0,2,false,true,0");
+        load("<body><form name=test></form><script>"
+             "var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<html id=inside><body><form id=survey name=test><input name=word><input name=Word></form>"
+             "<img id=pic><a id=top href='#'></a><a id=next></a><script>"
+             "var d=document,forms=d.forms,fields=d.getElementsByName('word'),imgs=d.images,links=d.links,html=d.documentElement;"
+             "var a=[html.id,html===d.getElementsByTagName('html')[0],html.parentNode===d,html.parentElement===null,"
+             "html.getElementsByTagName('html').length,forms===d.forms,forms.length,forms.test.id,imgs.pic.id,"
+             "d.scripts.length,links.length,fields.length,typeof fields.namedItem];"
+             "d.getElementById('next').href='#next';links[0].removeAttribute('href');"
+             "imgs[0].remove();d.getElementsByName('Word')[0].name='word';var seen=0;"
+             "fields.forEach(function(x,i,l){if(l===fields&&x===fields.item(i))seen++});"
+             "a.push(links[0].id,links[0].href.endsWith('#next'),imgs.length,fields.length,seen);forms.test.remove();"
+             "a.push(fields.length,forms.length);parent.postMessage(a.join(),'*')<\\/script></body></html>\";"
+             "document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame document lists use the explicit HTML root and only local forms, names, images, scripts and links",
+            err[0]?err:page.title>=0?page.arena+page.title:"",
+            "inside,true,true,true,0,true,1,survey,pic,1,1,1,undefined,next,true,0,2,2,0,0");
         load("<body><script>"
              "var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
              "f.srcdoc=\"<div id=box><span>old</span></div><script>var b=document.getElementById('box'),old=b.firstChild,list=b.children;b.innerHTML='<b id=x>A &amp; B</b><!--ok--><br>';var a=[list.length,old.isConnected,b.innerHTML];var e=b.firstChild;e.outerHTML='<i>new</i> tail';a.push(e.parentNode===null,b.firstChild.outerHTML,b.textContent);b.innerHTML='';a.push(list.length);parent.postMessage(a.join('|'),'*')<\\/script>\";"

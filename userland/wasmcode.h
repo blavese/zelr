@@ -1129,6 +1129,67 @@ static jval wc_to_js(jctx *J, wc_value x, u8 type) {
     return type==WC_I?js_num(x.s):type==WC_F?js_num(x.f):type==WC_D?js_num(x.d):js_undef();
 }
 
+/* Decode a run of numeric globals without invoking the JS byte reader
+   for every field. A null result asks the general expression parser to
+   start at the original offset. Only return a list for a complete section. */
+static jval wc_globals(jctx *J,jval self,jval *a,int n) {
+    (void)self;
+    const u8 *src;
+    u32 size;
+    if (n!=2 || !tx_bytes_of(a[0],&src,&size) || size>2097152 || a[1].t!=JS_NUM ||
+        !(a[1].num>=0 && a[1].num<=1024) || a[1].num!=(u32)a[1].num) return js_undef();
+    u32 count=(u32)a[1].num;
+    if (size<count*5 || !js_charge(J,8*count)) return js_undef();
+    /* Stage only bits and types until the entire section matches.
+       A final extended expression must not leave a second set of JS
+       objects for the general parser to allocate again. */
+    struct constants { wc_decoder reader; u64 bits[]; };
+    struct constants *block=malloc(sizeof(*block)+count*sizeof(u64));
+    if (!block) { js_out_of_memory(J); return js_undef(); }
+    wc_decoder *r=&block->reader;
+    r->p=src; r->end=src+size; r->bad=0;
+    jval result=js_undef();
+    for (u32 i=0;i<count;i++) {
+        u8 type=wc_byte(r);
+        u8 mut=wc_byte(r);
+        u8 opcode=wc_byte(r);
+        if (r->bad || mut>1) goto done;
+        if (type<WC_D || type>WC_I || opcode!=192-type) { result=js_null(); goto done; }
+        wc_value x={0};
+        if (type==WC_I || type==WC_L) x.q=wc_leb(r,type==WC_I?32:64,1);
+        else {
+            u32 bytes=type==WC_D?8:4;
+            if ((u32)(r->end-r->p)<bytes) goto done;
+            memcpy(x.bytes,r->p,bytes);
+            r->p+=bytes;
+        }
+        u8 end=wc_byte(r);
+        if (r->bad) goto done;
+        if (end!=11) { result=js_null(); goto done; }
+        r->globals[i]=type | (mut<<7);
+        block->bits[i]=x.q;
+    }
+    if (r->p!=r->end) goto done;
+    jobj *list=js_array(J);
+    if (!list) goto done;
+    for (u32 i=0;i<count;i++) {
+        u8 type=r->globals[i]&127, mut=r->globals[i]>>7;
+        wc_value x={.q=block->bits[i]};
+        jobj *spec=js_object_with(J,JO_PLAIN,0);
+        if (!spec) break;
+        js_set(J,spec,"type",js_num(type));
+        js_set(J,spec,"mutable",js_num(mut));
+        js_set(J,spec,"value",wc_to_js(J,x,type));
+        if (J->sig!=JS_OK) break;
+        js_arr_push(J,list,js_from_obj(spec));
+        if (J->sig!=JS_OK) break;
+    }
+    if (list->len==count && J->sig==JS_OK) result=js_from_obj(list);
+done:
+    free(block);
+    return result;
+}
+
 static int wc_from_js(jval v, wc_value *x, u8 type) {
     if (wc_ref_type(type)) {
         if (type==WC_FUNC && v.t!=JS_NULL && !js_callable(v)) return 0;

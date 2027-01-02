@@ -380,6 +380,21 @@ int main(void) {
            "(function(){var s='m'.repeat(50),last=0;"
            "try{s=s+'a'+{valueOf:function(){throw 1}}+(last=1)}catch(e){s+='z'}"
            "return [s.length,s.slice(-2),last].join()})()","51,mz,0");
+    expect("array join and concat rebuild a pair across an empty piece",
+           "(function(){var h='\\ud83d',l='\\ude07',x=String.fromCodePoint(128519);"
+           "var a=['x',h,'',l,'y'].join(''),b='x'.concat(h,l,'y'),o={};o[a]=1;"
+           "return [a==='x'+x+'y',b===a,o[b],a.length,a.codePointAt(1)].join()})()",
+           "true,true,1,4,128519");
+    expect("a separator can complete a pair at either end and must preserve lone halves",
+           "(function(){var h='\\ud800',l='\\udc00',c=String.fromCodePoint(65536);"
+           "return [[h,''].join(l)===c,['',l].join(h)===c,[h,l].join('x').length,"
+           "[l,h].join('').charCodeAt(1),[h,h,l,l].join('')===h+c+l].join()})()",
+           "true,true,3,55296,true");
+    expect("unit conversion reads every argument once and stops at a thrown conversion",
+           "(function(){var n=0,t={valueOf:function(){return 64+(++n)}};"
+           "var s=String.fromCharCode(55357,t,55357,56839);"
+           "try{String.fromCharCode(55357,{valueOf:function(){throw 1}},t)}catch(e){}"
+           "return [n,s.length,s.charAt(1),s.codePointAt(2)].join()})()","1,4,A,128519");
     expect("plus concatenates when a string is involved", "'5' + 2", "52");
     expect("joined strings keep old prefixes and match independent property keys",
            "(function(){var o={},start='prefix\\x00',key=start,old=[];"

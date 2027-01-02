@@ -790,14 +790,9 @@ static jval nat_str_fromcharcode(jctx *J, jval t, jval *a, int n) {
     jtext o = { 0, 0, 0, 0 };
     for (int i = 0; i < n; i++) {
         u32 cu = (u32)js_to_i32(J, a[i]) & 0xFFFF;
-        /* Two halves in a row are one character. */
-        if (cu >= 0xD800 && cu < 0xDC00 && i + 1 < n) {
-            u32 lo = (u32)js_to_i32(J, a[i + 1]) & 0xFFFF;
-            if (lo >= 0xDC00 && lo < 0xE000) {
-                cu = 0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00);
-                i++;
-            }
-        }
+        /* The builder combines neighboring halves. Do not convert the
+           next argument early or twice when it is not a low surrogate. */
+        if (J->sig != JS_OK) break;
         char buf[4];
         u32 k = js_utf8(cu, buf);
         jt_put(J, &o, buf, k);

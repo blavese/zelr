@@ -1768,7 +1768,8 @@ static jobj *jd_blob_make(jctx *J, jobj *proto, jstr *bytes, jstr *type) {
 }
 
 /* The parts a Blob is made of, one after another: strings as their UTF-8,
-   buffers and views as their bytes, Blobs as theirs. */
+   buffers and views as their bytes, Blobs as theirs. This is a byte
+   stream. Never merge a surrogate pair across two binary parts. */
 static jstr *jd_blob_join(jctx *J, jval parts) {
     jtext t = { 0, 0, 0, 0 };
     if (parts.t != JS_UNDEF && parts.t != JS_NULL) {
@@ -1783,11 +1784,11 @@ static jstr *jd_blob_join(jctx *J, jval parts) {
                 const u8 *p;
                 u32 n;
                 jstr *bb, *bt;
-                if (jd_blob_parts(A.v[i], &bb, &bt)) jt_put(J, &t, bb->s, bb->len);
-                else if (js_is_obj(A.v[i]) && tx_bytes_of(A.v[i], &p, &n)) jt_put(J, &t, (const char *)p, n);
+                if (jd_blob_parts(A.v[i], &bb, &bt)) jt_write(J, &t, bb->s, bb->len, 0);
+                else if (js_is_obj(A.v[i]) && tx_bytes_of(A.v[i], &p, &n)) jt_write(J, &t, (const char *)p, n, 0);
                 else {
                     jstr *s = js_to_str(J, A.v[i]);
-                    if (s) jt_put(J, &t, s->s, s->len);
+                    if (s) jt_write(J, &t, s->s, s->len, 0);
                 }
             }
         }

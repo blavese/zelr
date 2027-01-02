@@ -355,6 +355,21 @@ static jstr *js_to_key(jctx *J, jval v) {
     return js_to_str(J, v);
 }
 
+/* The ends of two text pieces may be the high and low halves of
+   one UTF-16 pair. Rewrite the final three bytes as the complete
+   character, consuming three bytes of the right piece. The caller
+   has reserved room for the uncombined result. */
+static int js_join_pair(char *dst, u32 len, const char *src, u32 n) {
+    if (len < 3 || n < 3 || (u8)dst[len-3] != 0xed || (u8)src[0] != 0xed) return 0;
+    u8 a = dst[len-2], b = dst[len-1], c = src[1], d = src[2];
+    if ((a & 0xf0) != 0xa0 || (c & 0xf0) != 0xb0 ||
+        (b & 0xc0) != 0x80 || (d & 0xc0) != 0x80) return 0;
+    u32 hi = ((a & 15) << 6) | (b & 63);
+    u32 lo = ((c & 15) << 6) | (d & 63);
+    js_utf8(0x10000 + (hi << 10) + lo, dst + len - 3);
+    return 1;
+}
+
 /* Joined end to end; the two halves of a pair meeting there are the one
    character they make, as they are in UTF-16 (what a page that took a
    string apart unit by unit and put it back together expects to get). */
@@ -364,16 +379,8 @@ static jstr *js_concat(jctx *J, jstr *a, jstr *b) {
     if (!out) return a;
     u32 w = a ? a->len : 0, skip = 0;
     if (w) memcpy(out->s, a->s, w);
-    if (w >= 3 && b && b->len >= 3 && (u8)out->s[w - 3] == 0xED && (u8)out->s[w - 2] >= 0xA0
-        && (u8)out->s[w - 2] < 0xB0 && (u8)b->s[0] == 0xED && (u8)b->s[1] >= 0xB0) {
-        u32 hi = 0xD000 | (((u32)(u8)out->s[w - 2] & 63) << 6) | ((u8)out->s[w - 1] & 63);
-        u32 lo = 0xD000 | (((u32)(u8)b->s[1] & 63) << 6) | ((u8)b->s[2] & 63);
-        u32 cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-        w -= 3;
-        out->s[w++] = (char)(0xF0 | (cp >> 18));
-        out->s[w++] = (char)(0x80 | ((cp >> 12) & 63));
-        out->s[w++] = (char)(0x80 | ((cp >> 6) & 63));
-        out->s[w++] = (char)(0x80 | (cp & 63));
+    if (b && js_join_pair(out->s, w, b->s, b->len)) {
+        w++;
         skip = 3;
     }
     if (b && b->len > skip) {
@@ -2420,7 +2427,7 @@ static JS_NOINLINE jval js_eval_object(jctx *J, int node, jscope *sc, jval this_
 /* A growing buffer of text, made a string once at the end. */
 typedef struct { char *b; u32 n, cap; int full; } jtext;
 
-static void jt_put(jctx *J, jtext *t, const char *s, u32 n) {
+static void jt_write(jctx *J, jtext *t, const char *s, u32 n, int text) {
     if (t->full) return;
     if (t->n + n + 1 > t->cap) {
         u32 cap = t->cap ? t->cap : 128;
@@ -2434,9 +2441,18 @@ static void jt_put(jctx *J, jtext *t, const char *s, u32 n) {
         t->b = nb;
         t->cap = cap;
     }
+    if (text && js_join_pair(t->b, t->n, s, n)) {
+        t->n++;
+        s += 3;
+        n -= 3;
+    }
     volatile char *d = t->b + t->n;
     for (u32 i = 0; i < n; i++) d[i] = s[i];
     t->n += n;
+}
+
+static void jt_put(jctx *J, jtext *t, const char *s, u32 n) {
+    jt_write(J, t, s, n, 1);
 }
 
 static jstr *jt_done(jctx *J, jtext *t) {

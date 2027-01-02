@@ -290,13 +290,15 @@ static int jd_connected_deep(int n) {
    which has neither. To a script the root is not there: its place is the
    document's. A page that wrote no <html> has only the root, which is then
    its document element. */
-static int jd_top(void) {
-    int r = jd_doc->root;
+static int jd_tree_top(const ddoc *d) {
+    int r = d->root;
     if (r < 0) return r;
-    for (int c = jd_doc->nodes[r].first; c >= 0; c = jd_doc->nodes[c].next)
-        if (jd_doc->nodes[c].kind == DN_ELEMENT && jd_doc->nodes[c].tag == T_HTML) return c;
+    for (int c = d->nodes[r].first; c >= 0; c = d->nodes[c].next)
+        if (d->nodes[c].kind == DN_ELEMENT && d->nodes[c].tag == T_HTML) return c;
     return r;
 }
+
+static int jd_top(void) { return jd_tree_top(jd_doc); }
 
 /* A document that is not the page (jd_new_document), when this is one. */
 static int jd_inert_of(jval t) {
@@ -1226,7 +1228,7 @@ static void jd_list_add(jlist *L, int node) {
 }
 
 /* Whether an element carries every class in a space separated list. */
-static int jd_has_classes(int el, const jstr *want) {
+static int jd_has_classes(const ddoc *d, int el, const jstr *want) {
     int any = 0;
     for (u32 i = 0; i < want->len; ) {
         while (i < want->len && css_space(want->s[i])) i++;
@@ -1234,7 +1236,7 @@ static int jd_has_classes(int el, const jstr *want) {
         while (i < want->len && !css_space(want->s[i])) i++;
         if (i == s) continue;
         any = 1;
-        if (!dom_has_class(jd_doc, el, want->s + s, (int)(i - s))) return 0;
+        if (!dom_has_class(d, el, want->s + s, (int)(i - s))) return 0;
     }
     return any;
 }
@@ -1245,25 +1247,39 @@ static int jd_is_form_control(int el) {
     return t == T_OTHER && jd_word_in("fieldset output object", dom_tag_name(jd_doc, el));
 }
 
+/* A frame can ask the same question without switching the active
+   document, looking up a parent node, or parsing a CSS selector. */
+static int jd_collection_match(const ddoc *d, int el, int kind, const jstr *name) {
+    const dnode *x = &d->nodes[el];
+    switch (kind) {
+        case JL_TAG: {
+            if (name->len == 1 && name->s[0] == '*') return 1;
+            const char *tag = dom_tag_name(d, el);
+            return (u32)w_len(tag) == name->len && w_same_fold(tag, name->s);
+        }
+        case JL_CLASS: return jd_has_classes(d, el, name);
+        case JL_NAME: {
+            const char *v = dom_attr(d, el, "name");
+            return v && js_str_is(name, v);
+        }
+        case JL_FORMS: return x->tag == T_FORM;
+        case JL_IMAGES: return x->tag == T_IMG;
+        case JL_LINKS: return (x->tag == T_A || w_same(dom_tag_name(d, el), "area"))
+                              && dom_attr(d, el, "href");
+        case JL_SCRIPTS: return x->tag == T_SCRIPT;
+        default: return 0;
+    }
+}
+
 static int jd_list_wants(const jlist *L, int el) {
     if (L->kind == JL_CHILDNODES) return 1;
     if (jd_kind(el) != JN_ELEMENT) return 0;
     const dnode *x = &jd_doc->nodes[el];
     switch (L->kind) {
         case JL_CHILDREN: case JL_DOCKIDS: return 1;
-        case JL_TAG:
-            if (L->name->len == 1 && L->name->s[0] == '*') return 1;
-            return w_same_fold(dom_tag_name(jd_doc, el), L->name->s);
-        case JL_CLASS: return jd_has_classes(el, L->name);
-        case JL_NAME: {
-            const char *v = dom_attr(jd_doc, el, "name");
-            return v && w_same(v, L->name->s);
-        }
-        case JL_FORMS: return x->tag == T_FORM;
-        case JL_IMAGES: return x->tag == T_IMG;
-        case JL_LINKS: return (x->tag == T_A || w_same(dom_tag_name(jd_doc, el), "area"))
-                              && dom_attr(jd_doc, el, "href");
-        case JL_SCRIPTS: return x->tag == T_SCRIPT;
+        case JL_TAG: case JL_CLASS: case JL_NAME: case JL_FORMS:
+        case JL_IMAGES: case JL_LINKS: case JL_SCRIPTS:
+            return jd_collection_match(jd_doc, el, L->kind, L->name);
         case JL_ELEMENTS: return jd_is_form_control(el);
         case JL_ROWS: return x->tag == T_TR;
         case JL_CELLS: return x->tag == T_TD || x->tag == T_TH;
