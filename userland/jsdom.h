@@ -991,6 +991,7 @@ static int jd_clone(int n, int deep) {
     c = dom_new(jd_doc, DN_ELEMENT, x->tag);
     if (c < 0) return -1;
     x = &jd_doc->nodes[n];
+    jd_doc->nodes[c].check_state = x->check_state;
     jd_doc->nodes[c].text = x->text;              /* the name, shared: never written */
     /* Values copied rather than shared: a value that fits is rewritten where
        it lies (dom.h, dom_attr_set), and a shared one would change on both
@@ -3824,8 +3825,8 @@ static void jd_reflect_bools(jctx *J, jobj *on, const char *names) {
  * What is in a control is kept in the document, as the attribute the browser
  * types into and the layout draws (browser.c, field_set_value), so a script
  * reading it gets what is on the screen and a script writing it puts
- * something there. A box written with a bare `checked` is ticked, and one
- * unticked leaves a nought behind (browser.c, field_set_checked). */
+ * something there. Checkboxes and radios keep their current selection
+ * separately from the original HTML attribute (dom_checked). */
 static jval jd_option_value(int opt) {
     const char *v = jd_attr(opt, "value");
     if (v) return jd_str(v);
@@ -3884,22 +3885,9 @@ static jval nat_set_value(jctx *J, jval t, jval *a, int n) {
 static int jd_form_owner(int x);   /* jsform.h */
 static int jd_is_checked(int x);
 
-/* A script can choose a radio by assigning checked or by calling click().
-   Walk only its own tree: a detached fragment or a shadow root may have
-   another group with the same name and no form. */
-static void jd_set_checked(int x, int on) {
-    jd_attr_set(x, "checked", on ? "1" : "0");
-    if (!on || jd_doc->nodes[x].tag != T_INPUT || !jd_is_checked(x)) return;
-    const char *type = jd_attr(x, "type"), *name = jd_attr(x, "name");
-    if (!type || !w_same_fold(type, "radio") || !name || !*name) return;
-    int form = jd_form_owner(x), root = x;
-    while (jd_doc->nodes[root].parent >= 0) root = jd_doc->nodes[root].parent;
-    for (int i = jd_walk_first(root); i >= 0; i = jd_walk_next(i, root)) {
-        if (i == x || jd_doc->nodes[i].tag != T_INPUT || !jd_is_checked(i)) continue;
-        const char *other = jd_attr(i, "type"), *nm = jd_attr(i, "name");
-        if (other && w_same_fold(other, "radio") && nm && w_same(nm, name) && jd_form_owner(i) == form)
-            jd_attr_set(i, "checked", "0");
-    }
+static void jd_set_checked(int x,int on) {
+    dom_set_checked(jd_doc,x,on);
+    jd_touched();
 }
 
 static jval nat_checked(jctx *J, jval t, jval *a, int n) {
@@ -5417,10 +5405,29 @@ static int jd_fire_click(int node, int trusted, int x, int y) {
     jobj *ev = jd_mouse_event("click", node, trusted, x, y, 0);
     if (!ev) return 0;
     jval tv = jd_el_value(&jd_J, node);
+    /* Scripted activation exposes the proposed state during click.
+       A canceled click restores even the dirty flag and the old radio. */
+    dom_choice choice={-1,0,-1,0};
+    if (!trusted && jd_doc->nodes[node].tag==T_INPUT) {
+        const char *type=jd_attr(node,"type");
+        if (type && (w_same_fold(type,"checkbox") ||
+            (w_same_fold(type,"radio") && !jd_is_checked(node)))) {
+            choice=dom_set_checked(jd_doc,node,!jd_is_checked(node));
+            jd_touched();
+        }
+    }
     int was = jd_activation;
     if (trusted) jd_activation = 1;
     int prevented = jd_dispatch_to(ev, tv, tv);
     jd_activation = was;
+    if (choice.node>=0) {
+        if (prevented) { dom_cancel_choice(jd_doc,choice); jd_touched(); }
+        else if (jd_connected(node)) {
+            jd_fire_simple(node,"input",1,0);
+            jd_fire_simple(node,"change",1,0);
+        }
+        return prevented;
+    }
     if (!prevented && jd_pop_click(jd_doc,node,trusted)) return 1;
     if (trusted || prevented) return prevented;
 
@@ -5441,12 +5448,7 @@ static int jd_fire_click(int node, int trusted, int x, int y) {
         if (tag == T_INPUT) {
             const char *ty = jd_attr(at, "type");
             if (ty && (w_same_fold(ty, "checkbox") || w_same_fold(ty, "radio"))) {
-                int checked = jd_is_checked(at);
-                if (checked && w_same_fold(ty, "radio")) break;
-                jd_set_checked(at, !checked);
-                jd_fire_simple(at, "input", 1, 0);
-                jd_fire_simple(at, "change", 1, 0);
-                break;
+                break;  /* already selected radio */
             }
         }
         if (tag == T_INPUT || tag == T_BUTTON) {

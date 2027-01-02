@@ -1115,18 +1115,7 @@ static char     focus_buf[1024];
 static ui_field focus_field = { focus_buf, sizeof(focus_buf), 0, 0, 0, 0 };
 TAB_STATE_END
 
-static int field_checked(int el) {
-    const char *v = dom_attr(&doc, el, "checked");
-    return v && !w_same(v, "0");
-}
-
-/* A checkbox written with a bare `checked` has an empty value, which is not
-   the same as not being there; unchecking one has to leave something
-   behind, so it leaves a nought. */
-static void field_set_checked(int el, int on) {
-    dom_attr_set(&doc, el, "checked", on ? "1" : "0");
-    lay_hits_forget();             /* :checked matches it: the rules may differ */
-}
+static int field_checked(int el) { return dom_checked(&doc,el); }
 
 /* Options are in document order, including those inside an optgroup.
    Use the same selected attribute that the script bindings read. */
@@ -1182,43 +1171,14 @@ static void field_set_value(int el, const char *v) {
     lay_hits_forget();             /* as may [value] selectors */
 }
 
-/* The form an element is in, or -1. Walked up rather than looked up: a page
-   may name a form anywhere and nest one nowhere, and the enclosing element
-   is what the markup actually says. */
-static int form_of(int el) {
-    if (el<0 || el>=doc.count) return -1;
-    const char *id=dom_attr(&doc,el,"form");
-    if (id) {
-        int owner=*id ? dom_by_id(&doc,id) : -1;
-        return owner>=0 && doc.nodes[owner].tag==T_FORM ? owner : -1;
-    }
-    while (el >= 0) {
-        if (doc.nodes[el].kind == DN_ELEMENT && doc.nodes[el].tag == T_FORM)
-            return el;
-        el = doc.nodes[el].parent;
-    }
-    return -1;
-}
+static int form_of(int el) { return dom_form_owner(&doc,el); }
 
-/* Space and a click choose a radio the same way. Choosing it again
-   leaves it checked and does not fire another input or change event. */
+/* Space and a click choose a radio the same way. */
 static int activate_choice(int el, int kind) {
-    if (kind == CTL_CHECK) {
-        field_set_checked(el, !field_checked(el));
-        return 1;
-    }
-    if (field_checked(el)) return 0;
-    const char *name = dom_attr(&doc, el, "name");
-    int form = form_of(el);
-    if (name && *name) {
-        for (int i = 0; i < doc.count; i++) {
-            if (lay_control_kind(&doc, i) != CTL_RADIO || !field_checked(i)) continue;
-            if (form_of(i) != form) continue;
-            const char *other = dom_attr(&doc, i, "name");
-            if (other && w_same(other, name)) field_set_checked(i, 0);
-        }
-    }
-    field_set_checked(el, 1);
+    int old=field_checked(el);
+    if (kind==CTL_RADIO && old) return 0;
+    dom_set_checked(&doc,el,!old);
+    lay_hits_forget();
     return 1;
 }
 
@@ -3422,6 +3382,8 @@ static int hist_go;
 static void script_history_go(int delta) { want_hist = delta; hist_go = 1; }
 static int script_history_length(void) { return hist_n > 0 ? hist_n : 1; }
 
+static void status_compose(void);
+static const char reveal_notice[]="Showing content while the page is hidden, ";
 static int page_unhidden;      /* it was laid out a second time, shown anyway */
 
 static int pic_in_page(int el);
@@ -3518,14 +3480,20 @@ static void relayout(int width) {
        with words in it, which is what `<div style="visibility:hidden">`
        around everything does to a browser that is not going to run the
        framework that takes it off again. */
+    int was_hidden=page_unhidden;
     page_unhidden = 0;
     if (lay_words(&page) == 0 && dom_has_words(d)) {
-        lay_show_hidden = 1;
+        lay_reveal_shell=page.shell_hidden;
+        lay_show_hidden=!lay_reveal_shell;
         lay_run(&page, d, &sheet, &index_, &match, inl, lay_sizes,
                 nsizes, width, root_px);
-        lay_show_hidden = 0;
+        lay_show_hidden = lay_reveal_shell = 0;
         page_unhidden = lay_words(&page) > 0;
     }
+    /* Drop the startup notice once the author's styles reveal the
+       page. Never replace an unrelated message from a user action. */
+    if (was_hidden && !page_unhidden && w_starts_fold(status,reveal_notice))
+        status_compose();
     lay_static_intro = 0;
     /* Sizes may have changed, which a page's ResizeObserver hears of on the
        next pass (jsdom.h). */
@@ -5562,7 +5530,7 @@ TAB_STATE_END
    between the halves load said. */
 static void status_compose(void) {
     if (!pics_said) return;
-    w_copy(status, sizeof(status), status_head, sizeof(status));
+    say(page_unhidden ? reveal_notice : "",status_head);
     int coming = 0;
     for (int k = 0; k < npic_wait; k++) if (pic_wait[k].bg < 0) coming++;
     char n[16];
@@ -6064,9 +6032,6 @@ static void load(const char *address, int width, int keep_scroll) {
     }
     else if (read_site > 0)
         say("read from the data in YouTube's page", 0);
-    else if (page_unhidden)
-        say("this page hides itself until its own script rebuilds it; "
-            "shown as it arrived", 0);
     /* Three different things, said differently: which one it was decides
        what could be done about it, and one sentence for all three told
        nobody anything -- including the person writing this, who spent an
@@ -6360,7 +6325,12 @@ typedef struct {
    elements with no block box. Never clip a measurement to the viewport. */
 static void frame_measure(jframe *f,const litem *items,int count,int w,int h) {
     const ddoc *d=f->tree;
-    if (f->slot<0 || d->count<1 || d->count>8192) return;
+    if (d->count<1 || d->count>8192) return;
+    if (f->slot<0) {
+        int i=0;
+        while (i<count && items[i].kind!=LK_FIELD) i++;
+        if (i==count) return;
+    }
     jf_box *boxes=malloc((u64)d->count*sizeof(*boxes));
     if (!boxes) return;
     memset(boxes,0,(u64)d->count*sizeof(*boxes));
@@ -6493,6 +6463,100 @@ static void frame_image(surface *s,const jframe *f,const litem *it,int y,int *bl
     web_draw_image(s,it,&p,img->alpha,img->natural_w,img->natural_h,it->x,y,0,0,s->w,s->h,blur);
 }
 
+/* Document-independent control drawing. The caller supplies the
+   document that owns the node and a surface clipped to its viewport. */
+static u32 field_plate(surface *s,const ddoc *d,const litem *it,int ck,int x,int sy,int focused) {
+    u32 edge = focused ? 0x3B6FD6 : 0xA9A9A9;
+    int w = it->w, h = it->h;
+
+    /* A page that styles its fields gets the fields it styled.
+       Without a colour of its own a text box is paper and a button
+       is the colour of a button. */
+    u32 inside = it->has_bg ? it->bg
+               : (ck == CTL_BUTTON ? 0xE6E6EA : 0xFFFFFF);
+
+    if (ck==CTL_CHECK || ck==CTL_RADIO) {
+        int side=w<h?w:h;
+        if (side<=0) return inside;
+        if (side>96) side=96;
+        int left=x+(w-side)/2, top=sy+(h-side)/2;
+        int radio=ck==CTL_RADIO, rad=radio ? side/2 : side/5;
+        int checked=dom_checked(d,it->node), disabled=dom_attr(d,it->node,"disabled")!=0;
+        u32 accent=disabled ? 0x929dab : 0x2868cd;
+        int stroke=side>=18 ? 2 : 1;
+        if (focused && !disabled)
+            ui_round(s,left-2,top-2,side+4,side+4,rad+2,0x9ec6fa,255);
+        ui_round(s,left,top,side,side,rad,checked ? accent : edge,255);
+        if (radio || !checked) {
+            int core=side-2*stroke;
+            ui_round(s,left+stroke,top+stroke,core,core,rad-stroke,
+                     disabled ? 0xe8edf3 : inside,255);
+            if (checked) {
+                int dot=side/2, p=(side-dot)/2;
+                ui_round(s,left+p,top+p,dot,dot,dot/2,accent,255);
+            }
+        } else if (side>=6) {
+            int thick=side/9+1;
+            for (int j=0;j<thick;j++) {
+                int y=top+j-thick/2;
+                line(s,left+side/5,y+side/2,left+side*2/5,y+side*7/10,0xffffff);
+                line(s,left+side*2/5,y+side*7/10,left+side*4/5,y+side*3/10,0xffffff);
+            }
+        }
+        return inside;
+    }
+
+    /* Rounded when the page asked for it, which the search box on
+       every site written this decade does. A field drawn square on
+       a page that rounded it does not look like a slightly wrong
+       field, it looks like a different era. */
+    int rad = it->radius;
+    if (rad * 2 > h) rad = h / 2;
+    if (rad > 0) {
+        /* The edge is the shape in the line colour with the inside
+           drawn on top of it a pixel in, which is how everything
+           else here draws a hairline round a curve. */
+        u32 line = !focused && (it->bt || it->br || it->bb || it->bl) ? it->border
+                                                          : edge;
+        ui_round(s, x, sy, w, h, rad, line, 255);
+        ui_round(s, x + 1, sy + 1, w - 2, h - 2, rad - 1, inside, 255);
+    } else {
+        u32 line = !focused && (it->bt || it->br || it->bb || it->bl) ? it->border
+                                                          : edge;
+        rect(s, x, sy, w, h, inside);
+        rect(s, x, sy, w, 1, line);
+        rect(s, x, sy + h - 1, w, 1, line);
+        rect(s, x, sy, 1, h, line);
+        rect(s, x + w - 1, sy, 1, h, line);
+    }
+    return inside;
+}
+
+static void frame_control(surface *s,jframe *f,const litem *it,int y) {
+    const ddoc *d=f->tree;
+    int i=it->node, ck=lay_control_kind(d,i);
+    if (ck!=CTL_BUTTON && ck!=CTL_CHECK && ck!=CTL_RADIO) return;
+    int disabled=dom_attr(d,i,"disabled")!=0;
+    u32 bg=field_plate(s,d,it,ck,it->x,y,!disabled && i==f->focus);
+    if (ck!=CTL_BUTTON) return;
+    const char *label=lay_control_label(d,i,ck);
+    int used=0,end=0,n=w_len(label);
+    char text[512];
+    while (end<n) {
+        unsigned cp;
+        int step=wt_next(label+end,n-end,&cp);
+        int width=tface_advance(it->face,cp);
+        if (step<=0 || end+step>=(int)sizeof(text) || used+width>it->w-4) break;
+        end+=step;
+        used+=width;
+    }
+    memcpy(text,label,end);
+    text[end]=0;
+    u32 ink=disabled ? ((it->color&0xfefefe)>>1)+((bg&0xfefefe)>>1) : it->color;
+    glyph_run(s,it->x+(it->w-used)/2,y+(it->h-tface_h(it->face))/2,text,
+              0xff000000|ink,it->face,0,0,0,it->italic,0);
+}
+
 static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
     int w=cache->w,h=cache->h,pos=f->scroll_y;
     int blur=512*1024,vectors=12;
@@ -6510,6 +6574,7 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
         int y=it->y-pos;
         if (y>=h || y+it->h<=0 || it->x>=w || it->x+it->w<=0) continue;
         if (it->kind==LK_BOX) frame_box(&child,v,it,y);
+        else if (it->kind==LK_FIELD) frame_control(&child,f,it,y);
         else if (it->kind==LK_IMAGE && it->node>=0 && it->node<d->count && d->nodes[it->node].tag==T_IFRAME) {
             const char *src=dom_attr(d,it->node,"src");
             if (dom_attr(d,it->node,"srcdoc") || (src && *src && !w_same_fold(src,"about:blank")))
@@ -6529,6 +6594,7 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
         int n=it->node,y=it->y-pos;
         if (n<0 || n>=d->count) continue;
         if (it->kind!=LK_BOX && it->kind!=LK_TEXT && it->kind!=LK_EDGE &&
+            !(it->kind==LK_FIELD && jf_control(d,n)) &&
             !(it->kind==LK_IMAGE && (d->nodes[n].tag==T_IMG || d->nodes[n].tag==T_SVG))) continue;
         if (d->nodes[n].kind==DN_TEXT) n=d->nodes[n].parent;
         if (n<0 || it->w<=0 || it->h<=0 || it->x>=w || y>=h) continue;
@@ -6589,6 +6655,8 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     css_index(rules,&work->idx);
     cmatch child_state={0};
     child_state.hover=-1;
+    int focus=jf_focused(f);
+    child_state.focus=focus ? focus+1 : 0;
     lay_hits_keep=0;
     /* A node in a child document cannot index the parent's frame list. */
     int (*available)(int)=lay_frame_available;
@@ -6653,12 +6721,48 @@ static int frame_move(int node,int delta) {
     return jf_scroll_to(f,target<=0 ? 0 : target>f->content_h ? f->content_h : (int)target);
 }
 
+/* Walk actual tree order, including elements inserted before older
+   siblings. At either edge hand Tab back to the outer document. */
+static int frame_tab(jframe *f,int shift) {
+    ddoc *d=f->tree;
+    int active=jf_focused(f),previous=0,target=0,after=!active;
+    for (int i=d->root;i>=0;i=dom_next(d,i,d->root)) {
+        if (i==active) {
+            if (shift) {target=previous;break;}
+            after=1;
+            continue;
+        }
+        if (!i || i>=f->nboxes || !f->boxes[i].kind || !f->boxes[i].w || !f->boxes[i].h ||
+            jf_control(d,i)!=i || dom_attr(d,i,"disabled")) continue;
+        const char *tab=dom_attr(d,i,"tabindex");
+        if (tab && *tab=='-') continue;
+        if (!shift && after) {target=i;break;}
+        previous=i;
+    }
+    if (shift && !active) target=previous;
+    if (!active && !target) return 0;
+    jf_focus(f,target);
+    if (active) jf_notify(f,"blur",active);
+    if (!target) return 0;
+    if (target==jf_focused(f)) {
+        jf_reveal(f,target,3);
+        jf_notify(f,"focus",target);
+    }
+    return 1;
+}
+
 static int frame_key(u32 key,int shift) {
     int x=jsdom_active();
     jframe *f=x>=0 ? jf_get(x) : 0;
     if (!f || !f->tree || KEY_CTRL(key)) return 0;
     int pg=f->height>56 ? f->height-32 : f->height;
-    switch (KEY_CODE(key)) {
+    int active=jf_focused(f),code=KEY_CODE(key);
+    if (code=='\t') return frame_tab(f,shift);
+    if (active && (code==' ' || (code=='\n' && lay_control_kind(f->tree,active)==CTL_BUTTON))) {
+        jf_click(f,active,0,0);
+        return 1;
+    }
+    switch (code) {
         case KEY_DOWN: return frame_move(x,40);
         case KEY_UP: return frame_move(x,-40);
         case KEY_PAGE_DOWN: return frame_move(x,pg);
@@ -7304,52 +7408,9 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         if (it->kind == LK_FIELD) {
             int ck = lay_control_kind(&doc, it->node);
             int focused = (it->node == focus_node);
-            u32 edge = focused ? 0x3B6FD6 : 0xA9A9A9;
-            int w = it->w, h = it->h;
-
-            /* A page that styles its fields gets the fields it styled.
-               Without a colour of its own a text box is paper and a button
-               is the colour of a button. */
-            u32 inside = it->has_bg ? it->bg
-                       : (ck == CTL_BUTTON ? 0xE6E6EA : 0xFFFFFF);
-
-            if (ck == CTL_CHECK || ck == CTL_RADIO) {
-                rect(s, x, sy, w, h, inside);
-                rect(s, x, sy, w, 1, edge);
-                rect(s, x, sy + h - 1, w, 1, edge);
-                rect(s, x, sy, 1, h, edge);
-                rect(s, x + w - 1, sy, 1, h, edge);
-                if (field_checked(it->node)) {
-                    if (ck == CTL_RADIO) disc(s, x + w / 2, sy + h / 2,
-                                              w / 4, 0x1A1A1A);
-                    else rect(s, x + 3, sy + 3, w - 6, h - 6, 0x1A1A1A);
-                }
-                continue;
-            }
-
-            /* Rounded when the page asked for it, which the search box on
-               every site written this decade does. A field drawn square on
-               a page that rounded it does not look like a slightly wrong
-               field, it looks like a different era. */
-            int rad = it->radius;
-            if (rad * 2 > h) rad = h / 2;
-            if (rad > 0) {
-                /* The edge is the shape in the line colour with the inside
-                   drawn on top of it a pixel in, which is how everything
-                   else here draws a hairline round a curve. */
-                u32 line = !focused && (it->bt || it->br || it->bb || it->bl) ? it->border
-                                                                  : edge;
-                ui_round(s, x, sy, w, h, rad, line, 255);
-                ui_round(s, x + 1, sy + 1, w - 2, h - 2, rad - 1, inside, 255);
-            } else {
-                u32 line = !focused && (it->bt || it->br || it->bb || it->bl) ? it->border
-                                                                  : edge;
-                rect(s, x, sy, w, h, inside);
-                rect(s, x, sy, w, 1, line);
-                rect(s, x, sy + h - 1, w, 1, line);
-                rect(s, x, sy, 1, h, line);
-                rect(s, x + w - 1, sy, 1, h, line);
-            }
+            int w=it->w,h=it->h;
+            u32 inside=field_plate(s,&doc,it,ck,x,sy,focused);
+            if (ck==CTL_CHECK || ck==CTL_RADIO) continue;
 
             /* Read out of the document now rather than held from when the
                page was laid out, because typing changes it and typing does

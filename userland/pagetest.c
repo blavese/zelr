@@ -861,6 +861,27 @@ int main(void) {
     oks("WebAssembly table.grow uses a declared function and returns minus one at the maximum",
         titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,16,2,4,0,65,42,11,9,0,210,0,65,2,252,15,0,11]));"
                "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;document.title=[f(),f(),t.length,t.get(3)()].join()</script>"),"2,-1,4,42");
+    /* Active and passive externref expressions with an immutable m.g
+       import. f copies the passive pair, drops it and tests slot 3. */
+    oks("WebAssembly reference segments use each instance's imports and drop independently",
+        titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,3,111,0,3,2,1,0,4,5,1,111,1,4,4,7,9,2,1,102,0,0,1,116,1,0,9,23,2,6,0,65,0,11,111,2,35,0,11,208,111,11,5,111,2,208,111,11,35,0,11,10,22,1,20,0,65,2,65,0,65,2,252,12,1,0,252,13,1,65,3,37,0,209,11])),o={},g=new W.Global({value:'externref'},o);"
+               "var x=new W.Instance(m,{m:{g:g}}).exports,y=new W.Instance(m,{m:{g:null}}).exports;"
+               "var r=[x.t.get(0)===o,x.t.get(1)===null,x.f(),x.t.get(3)===o];"
+               "try{x.f()}catch(e){r.push(e instanceof W.RuntimeError)}"
+               "document.title=r.concat([y.f(),y.t.get(3)===null,x.t.get(3)===o]).join()</script>"),
+        "true,true,0,true,true,1,true,true");
+    oks("WebAssembly element expressions retain imported function identity through table.init",
+        titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,3,112,0,3,2,1,0,4,5,1,112,1,4,4,7,9,2,1,102,0,0,1,116,1,0,9,23,2,6,0,65,0,11,112,2,35,0,11,208,112,11,5,112,2,208,112,11,35,0,11,10,22,1,20,0,65,2,65,0,65,2,252,12,1,0,252,13,1,65,3,37,0,209,11]));"
+               "var a=new W.Instance(m,{m:{g:null}}).exports,b=new W.Instance(m,{m:{g:a.f}}).exports;"
+               "document.title=[b.t.get(0)===a.f,b.t.get(1)===null,b.f(),b.t.get(3)===a.f,b.t.get(3)()].join()</script>"),
+        "true,true,0,true,1");
+    oks("WebAssembly rejects mismatched segment types and mutable reference initializers",
+        titled("<script>var v=WebAssembly.validate;document.title=[v(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,3,111,0,3,2,1,0,4,5,1,112,1,4,4,7,9,2,1,102,0,0,1,116,1,0,9,23,2,6,0,65,0,11,111,2,35,0,11,208,111,11,5,111,2,208,111,11,35,0,11,10,22,1,20,0,65,2,65,0,65,2,252,12,1,0,252,13,1,65,3,37,0,209,11])),"
+               "v(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,3,111,0,3,2,1,0,4,5,1,111,1,4,4,7,9,2,1,102,0,0,1,116,1,0,9,23,2,6,0,65,0,11,111,2,35,0,11,208,111,11,5,112,2,208,112,11,208,112,11,10,22,1,20,0,65,2,65,0,65,2,252,12,1,0,252,13,1,65,3,37,0,209,11])),v(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,3,111,1,3,2,1,0,4,5,1,111,1,4,4,7,9,2,1,102,0,0,1,116,1,0,9,23,2,6,0,65,0,11,111,2,35,0,11,208,111,11,5,111,2,208,111,11,35,0,11,10,22,1,20,0,65,2,65,0,65,2,252,12,1,0,252,13,1,65,3,37,0,209,11]))].join()</script>"),"false,false,false");
+    oks("WebAssembly externref table.init validates the range before writing",
+        titled("<script>var W=WebAssembly,x=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,3,111,0,3,2,1,0,4,5,1,111,1,4,4,7,9,2,1,102,0,0,1,116,1,0,9,23,2,6,0,65,0,11,111,2,35,0,11,208,111,11,5,111,2,208,111,11,35,0,11,10,22,1,20,0,65,3,65,0,65,2,252,12,1,0,252,13,1,65,3,37,0,209,11])),{m:{g:{}}}).exports;"
+               "var o={};x.t.set(3,o);try{x.f()}catch(e){document.title=[e instanceof W.RuntimeError,x.t.get(3)===o].join()}</script>"),
+        "true,true");
     oks("WebAssembly large table growth retains the previous entries and the exact object",
         titled("<script>var t=new WebAssembly.Table({element:'externref',initial:1,maximum:16384}),o={},hit=false;"
                "t.set(0,42);var prev=t.grow(16383,o);try{t.grow(1)}catch(e){hit=e instanceof RangeError}"
@@ -1776,8 +1797,9 @@ int main(void) {
             page.title >= 0 ? page.arena + page.title : "", "before");
         oks("and writing it puts it there",
             dom_attr(&page, dom_by_id(&page, "f"), "value"), "after");
-        oks("and a box it ticks is ticked",
-            dom_attr(&page, dom_by_id(&page, "c"), "checked"), "1");
+        int cb=dom_by_id(&page,"c");
+        ok("ticking a box updates its live state without rewriting the HTML",
+           cb>=0 && dom_checked(&page,cb) && !dom_attr(&page,cb,"checked"));
     }
 
     /* --- asking for elements the way a sheet asks -----------------------------
@@ -2190,6 +2212,31 @@ int main(void) {
             dom_text_content(frame->tree,id,text,sizeof(text));
         }
         oks("a child click bubbles to its document with frame-local coordinates",text,"23,42");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<body><label id=l for=c>Enable</label><input type=checkbox id=c>"
+             "<button id=b type=button disabled>Send</button><script>"
+             "var by=id=>document.getElementById(id),c=by('c'),b=by('b'),l=by('l'),r=[];"
+             "c.onclick=e=>r.push(c.checked,c.defaultChecked,e.target===c);"
+             "document.oninput=e=>r.push(e.target.value);c.onchange=e=>r.push(e.bubbles);"
+             "b.onclick=()=>r.push('button');b.click();l.click();b.disabled=false;b.focus();"
+             "r.push(l.control===c,document.activeElement===b,c.matches(':checked'));"
+             "b.click();b.blur();r.push(document.activeElement===document.body);parent.postMessage(r.join(),'*')"
+             "<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame labels, button state, focus and input events stay in the child",
+            err[0]?err:page.title>=0?page.arena+page.title:"","true,false,true,on,true,true,true,true,button,true");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<body><input type=radio name=r id=a checked><input type=radio name=r id=b>"
+             "<script>var a=document.getElementById('a'),b=document.getElementById('b'),r=[];"
+             "b.onclick=e=>{r.push(a.checked,b.checked);e.preventDefault()};b.onchange=()=>r.push('change');"
+             "b.click();r.push(a.checked,b.checked);b.onclick=null;b.click();b.click();"
+             "r.push(a.checked,b.checked,a.defaultChecked);parent.postMessage(r.join(),'*')"
+             "<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame radio activation rolls back on cancellation and does not fire twice",
+            err[0]?err:page.title>=0?page.arena+page.title:"","false,true,true,false,change,false,true,true");
         load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
              "f.srcdoc=\"<script id=early>var log=[document.currentScript.id,document.readyState];document.onreadystatechange=function(){log.push(document.readyState)};Promise.resolve().then(function(){log.push(document.currentScript===null)});document.addEventListener('DOMContentLoaded',function(){log.push('doc')});window.addEventListener('DOMContentLoaded',function(e){log.push(e.target===document)});window.addEventListener('load',function(){log.push(document.currentScript===null);parent.postMessage(log.join(), '*')});<\\/script><script defer id=inline>log.push(document.currentScript.id)<\\/script>\";document.body.appendChild(f)</script>");
         run_scripts(&page,err,sizeof(err),0);
@@ -3206,6 +3253,19 @@ int main(void) {
                "c.click();"
                "document.title = log.join(' ') + ' ' + c.checked;</script></body>"),
         "click:false change true");
+    oks("a canceled checkbox click exposes temporary state and restores the original default",
+        titled("<body><input id=c type=checkbox checked=0><script>var c=document.getElementById('c'),seen=[];"
+               "c.onclick=function(e){seen.push(c.checked,c.matches(':checked'));e.preventDefault()};"
+               "c.onchange=function(){seen.push('changed')};c.click();seen.push(c.checked,c.defaultChecked);"
+               "c.removeAttribute('checked');seen.push(c.checked);c.checked=true;c.defaultChecked=false;"
+               "seen.push(c.checked,c.cloneNode().checked,c.hasAttribute('checked'));document.title=seen.join()</script>"),
+        "false,false,true,true,false,true,true,false");
+    oks("canceling a radio click restores its group without firing change or touching other forms",
+        titled("<body><form><input type=radio id=a name=x checked><input type=radio id=b name=x></form>"
+               "<input type=radio id=c name=x checked><script>var find=id=>document.getElementById(id),"
+               "a=find('a'),b=find('b'),c=find('c'),r=[];b.onclick=e=>{r.push(a.checked,b.checked,c.checked);e.preventDefault()};"
+               "b.oninput=()=>r.push('input');b.click();document.title=r.concat([a.checked,b.checked,c.checked]).join()</script>"),
+        "false,true,true,true,false,true");
     oks("radio checked assignments respect the form owner and leave checkboxes alone",
         titled("<body><form id=f><input type=radio name=r id=a checked>"
                "<input type=checkbox name=r id=c checked></form>"

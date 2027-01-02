@@ -61,7 +61,8 @@ typedef struct {
 } dattr;
 
 typedef struct {
-    short kind;
+    unsigned char kind;
+    unsigned char check_state;    /* live checkedness, independent of the HTML default */
     short tag;
     int   text;                  /* DN_TEXT, DN_COMMENT: the string, into the arena.
                                     DN_ELEMENT with an unknown tag: its name */
@@ -129,7 +130,8 @@ static inline int dom_new(ddoc *d, int kind, int tag) {
     if (d->count >= DOM_NODES) { d->overflowed = 1; return -1; }
     int i = d->count++;
     dnode *n = &d->nodes[i];
-    n->kind = (short)kind;
+    n->kind = (unsigned char)kind;
+    n->check_state = 0;
     n->tag = (short)tag;
     n->text = -1;
     n->attr_at = d->nattrs;
@@ -1042,6 +1044,63 @@ static inline const char *dom_tag_name(const ddoc *d, int el) {
 
 static inline int dom_other_is(const ddoc *d, int el, const char *name) {
     return el >= 0 && d->nodes[el].tag == T_OTHER && w_same_fold(dom_tag_name(d, el), name);
+}
+
+/* A checked attribute (even checked="0") is the default. A click or
+   property assignment overrides it without creating markup, consuming
+   arena space or sending spurious attribute mutations. */
+enum { DOM_DEFAULT, DOM_UNCHECKED, DOM_CHECKED };
+static inline int dom_checked(const ddoc *d,int i) {
+    if (i<0 || i>=d->count) return 0;
+    unsigned state=d->nodes[i].check_state;
+    return state ? state==DOM_CHECKED : dom_attr(d,i,"checked")!=0;
+}
+
+static inline int dom_form_owner(const ddoc *d,int i) {
+    if (i<0 || i>=d->count) return -1;
+    const char *id=dom_attr(d,i,"form");
+    if (id) {
+        int owner=*id ? dom_by_id(d,id) : -1;
+        return owner>=0 && d->nodes[owner].tag==T_FORM ? owner : -1;
+    }
+    for (int p=i;p>=0;p=d->nodes[p].parent)
+        if (d->nodes[p].tag==T_FORM) return p;
+    return -1;
+}
+
+/* Radio groups are scoped to a tree and form, even in a detached
+   fragment. Template contents are a separate tree. Keep the previous
+   member for restoring the group when a click is canceled. */
+typedef struct { int node, state, other, other_state; } dom_choice;
+static inline dom_choice dom_set_checked(ddoc *d,int i,int on) {
+    dom_choice old={i,d->nodes[i].check_state,-1,0};
+    d->nodes[i].check_state=on ? DOM_CHECKED : DOM_UNCHECKED;
+    if (!on || d->nodes[i].tag!=T_INPUT) return old;
+    const char *type=dom_attr(d,i,"type"),*name=dom_attr(d,i,"name");
+    if (!type || !w_same_fold(type,"radio") || !name || !*name) return old;
+    int owner=dom_form_owner(d,i), root=i;
+    while (d->nodes[root].parent>=0 && !dom_other_is(d,root,"template"))
+        root=d->nodes[root].parent;
+    for (int k=d->nodes[root].first;k>=0;) {
+        if (k!=i && d->nodes[k].tag==T_INPUT && dom_checked(d,k)) {
+            const char *t=dom_attr(d,k,"type"), *nm=dom_attr(d,k,"name");
+            if (t && w_same_fold(t,"radio") && nm && w_same(nm,name) && dom_form_owner(d,k)==owner) {
+                old.other=k;
+                old.other_state=d->nodes[k].check_state;
+                d->nodes[k].check_state=DOM_UNCHECKED;
+            }
+        }
+        if (dom_other_is(d,k,"template")) {
+            while (k!=root && d->nodes[k].next<0) k=d->nodes[k].parent;
+            k=k==root ? -1 : d->nodes[k].next;
+        } else k=dom_next(d,k,root);
+    }
+    return old;
+}
+
+static inline void dom_cancel_choice(ddoc *d,dom_choice old) {
+    if (old.node>=0 && old.node<d->count) d->nodes[old.node].check_state=old.state;
+    if (old.other>=0 && old.other<d->count) d->nodes[old.other].check_state=old.other_state;
 }
 
 static inline int dom_first_summary(const ddoc *d, int el) {

@@ -547,8 +547,7 @@ static void jd_formdata_from(jctx *J, jobj *pairs, int form) {
                                                        || w_same_fold(ty, "reset") || w_same_fold(ty, "image")
                                                        || w_same_fold(ty, "file")))) continue;
         if (tag == T_INPUT && ty && (w_same_fold(ty, "checkbox") || w_same_fold(ty, "radio"))) {
-            const char *c = jd_attr(i, "checked");
-            if (!c || w_same(c, "0")) continue;
+            if (!dom_checked(jd_doc,i)) continue;
         }
         jobj *pair = js_array(J);
         js_arr_push(J, pair, jd_str(name));

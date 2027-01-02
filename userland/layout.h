@@ -63,6 +63,7 @@ enum { LK_BOX = 1, LK_TEXT, LK_BULLET, LK_IMAGE, LK_FIELD, LK_EDGE };
  * means what it says, and a page that works is not improved by having its
  * closed menus drawn over it. */
 static int lay_show_hidden;
+static int lay_reveal_shell;
 static int lay_static_intro;
 /* One plus the start node during a reading pass only. The live DOM, inline
    rules and author sheets stay untouched for scripts and the normal view. */
@@ -174,6 +175,7 @@ typedef struct {
     int   has_canvas;
     int   height;
     int   overflowed;
+    int   shell_hidden;          /* the document or body hid its whole subtree */
     int   laid;          /* boxes laid out, trial ones included: the work done */
     int   matched;       /* elements run through selector matching */
     lzctx zctx[LAY_ZCTX];
@@ -320,7 +322,7 @@ static inline const char *lay_control_label(const ddoc *d, int el, int kind) {
     static char buf[256];
     if (kind == CTL_BUTTON) {
         const char *v = dom_attr(d, el, "value");
-        if (v && *v) return v;
+        if (v && *v && d->nodes[el].tag != T_BUTTON) return v;
         if (d->nodes[el].tag == T_BUTTON) {
             lay_words_of(d, el, buf, (int)sizeof(buf));
             if (buf[0]) return buf;
@@ -1996,6 +1998,13 @@ static inline void lay_style(lctx *L, int el, const cstyle *parent,
         out->wbreak|=1;
     }
     if (out->op_hidden) out->visible = 0;
+    /* A startup script may temporarily apply opacity:0 to the body.
+       Revealing every invisible descendant in that case exposes closed
+       menus and overlays. Restore only the document shell on the retry. */
+    if (!out->visible && (el==L->d->root || el==L->d->body)) {
+        L->out->shell_hidden=1;
+        if (lay_reveal_shell) { out->visible=1; out->op_hidden=0; }
+    }
     if (L->d->npop && dom_pop_open(L->d, el)) {
         out->z_set = 1;
         out->zidx = 2000000000 + dom_pop_slot(L->d, el);
@@ -7220,6 +7229,7 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
     out->nlinks = 0;
     out->nbgs = 0;
     out->overflowed = 0;
+    out->shell_hidden = 0;
     out->laid = 0;
     out->matched = 0;
 

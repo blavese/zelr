@@ -1,4 +1,4 @@
-"""Exercise large WebAssembly table growth in a silent guest."""
+"""Exercise large table growth and reference expressions in a silent guest."""
 from pathlib import Path
 import subprocess
 import sys
@@ -35,6 +35,33 @@ if(tables.every(function(t,i){
     out.style.backgroundColor='#cbefdb';
     document.title='Table growth took '+elapsed+' ms';
 }
+</script>
+<p>Two instances of one module with different imported objects.</p>
+<div id=refs>Checking reference tables</div>
+<script>
+// A four-slot externref table. An active segment initializes slots
+// 0 and 1. f copies the passive segment to 2 and 3 and drops it.
+try {
+    const mod=new WebAssembly.Module(new Uint8Array([
+        0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,8,1,1,109,1,103,
+        3,111,0,3,2,1,0,4,5,1,111,1,4,4,7,9,2,1,102,0,0,1,
+        116,1,0,9,23,2,6,0,65,0,11,111,2,35,0,11,208,111,11,5,111,2,
+        208,111,11,35,0,11,10,22,1,20,0,65,2,65,0,65,2,252,12,1,0,252,
+        13,1,65,3,37,0,209,11
+    ]));
+    const token={}, first=new WebAssembly.Instance(mod,{m:{g:token}}).exports;
+    const second=new WebAssembly.Instance(mod,{m:{g:null}}).exports;
+    if(first.t.get(0)!==token || first.t.get(1)!==null || first.f()!==0)throw Error('active');
+    let dropped=false;
+    try {first.f()} catch(e) {dropped=e instanceof WebAssembly.RuntimeError}
+    if(!dropped || second.f()!==1 || second.t.get(3)!==null ||
+       first.t.get(2)!==null || first.t.get(3)!==token)throw Error('passive');
+    const result=document.getElementById('refs');
+    result.textContent='Objects kept their identity. Only the first instance dropped its segment on the first call.';
+    result.style.backgroundColor='#bce0fa';
+} catch(e) {
+    document.getElementById('refs').textContent='Reference segment test failed. '+e.name;
+}
 </script>"""
 
 SUCCESS = (203, 239, 219)
@@ -60,11 +87,13 @@ def main():
             vm.type("browser /home/table.htm\n")
 
             w, h, pixels, shot, ok = mon.wait_screen("wasm-table", lambda w, h, p:
-                count_in(p, w, PAGE, SUCCESS)>24000, timeout=24)
+                count_in(p, w, PAGE, SUCCESS)>24000 and
+                count_in(p, w, PAGE, (188, 224, 250))>20000, timeout=24)
             print([line for line in vm.serial().splitlines() if "table.htm" in line][-1:])
             if not ok:
                 raise SystemExit("FAIL WebAssembly table growth " + shot)
             print("PASS WebAssembly large tables, references and size limits")
+            print("PASS immutable reference imports, table.init and per-instance elem.drop")
         finally:
             vm.stop()
 

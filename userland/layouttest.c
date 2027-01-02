@@ -2842,13 +2842,31 @@ int main(void) {
             dw && dw->color != 0xFF0000 && css_tries < 150, css_tries);
     }
 
+    {
+        lay("<style>body{opacity:0}.closed{visibility:hidden}.veil{opacity:0}</style>"
+            "<body><p>Article</p><div class=closed>Menu</div><div class=veil>Overlay</div></body>",600);
+        ok("a hidden document shell is detected before retry",page.shell_hidden && !word("Article"));
+        lay_reveal_shell=1;
+        lay_again(600);
+        lay_reveal_shell=0;
+        ok("a document retry preserves independently hidden menus and overlays",
+           word("Article") && !word("Menu") && !word("Overlay"));
+        lay_again(600);
+        ok("a one-pass reveal never changes the author's styles",!word("Article"));
+    }
+
     /* --- an unticked box is not :checked ---------------------------------------- */
     {
         lay("<style>input:checked + span{color:#ff0000}</style>"
-            "<input type=checkbox checked><span>ckon</span><input type=checkbox checked=0><span>ckoff</span>", 600);
+            "<input type=checkbox checked=0><span>ckon</span><input id=cb type=checkbox checked><span>ckoff</span>", 600);
+        int cb=dom_by_id(&doc,"cb");
+        if (cb>=0) dom_set_checked(&doc,cb,0);
+        lay_hits_forget();
+        lay_again(600);
         const litem *on = word("ckon"), *off = word("ckoff");
-        okn("a box ticked matches :checked, and one unticked since (checked=0, the browser's mark) does not",
-            on && off && on->color == 0xFF0000 && off->color != 0xFF0000, off ? (int)off->color : -1);
+        okn("checked is a boolean attribute and :checked tracks the live state independently",
+            cb>=0 && dom_attr(&doc,cb,"checked") && on && off && on->color==0xFF0000 &&
+            off->color!=0xFF0000, off ? (int)off->color : -1);
     }
 
     /* --- an absolute box in a row, and one between its sides ------------------ */

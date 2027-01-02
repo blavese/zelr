@@ -80,23 +80,8 @@ static jstr *jd_field_value(jctx *J, int x) {
     return v.t == JS_STR ? v.str : js_str(J, "");
 }
 
-static int jd_is_checked(int x) {
-    const char *v = jd_attr(x, "checked");
-    return v && !w_same(v, "0");
-}
-
-/* The form a field belongs to: its form attribute's, else the nearest one
-   round it. */
-static int jd_form_owner(int x) {
-    const char *id = jd_attr(x, "form");
-    if (id && *id) {
-        int f = dom_by_id(jd_doc, id);
-        return f >= 0 && jd_doc->nodes[f].tag == T_FORM ? f : -1;
-    }
-    for (int p = jd_doc->nodes[x].parent; p >= 0; p = jd_doc->nodes[p].parent)
-        if (jd_doc->nodes[p].tag == T_FORM) return p;
-    return -1;
-}
+static int jd_is_checked(int x) { return dom_checked(jd_doc,x); }
+static int jd_form_owner(int x) { return dom_form_owner(jd_doc,x); }
 
 static int jd_alnum(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
 

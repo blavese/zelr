@@ -39,7 +39,7 @@ typedef struct {
     const u8 *p, *end;
     int bad, memory, table, data;
     u32 elements;
-    const u8 *declared;
+    const u8 *declared, *element_types;
     u32 ng, sp, depth;
     u8 globals[1024], locals[WC_LOCALS], stack[WC_VALUES];
     wc_block labels[WC_LABELS];
@@ -467,7 +467,9 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
                    Index zero is the only supported table. */
                 if (mode==12 || mode==13) {
                     i->x=wc_u(r);
-                    if (i->x>=r->elements || (mode==12 && r->table!=1)) return 0;
+                    if (i->x>=r->elements) return 0;
+                    if (mode==12 && r->element_types[i->x]!=(r->table==1 ? WC_FUNC : WC_EXTERN))
+                        return 0;
                 }
                 if (mode!=13) {
                     if (!r->table || wc_u(r)!=0 || (mode==14 && wc_u(r)!=0)) return 0;
@@ -504,13 +506,14 @@ static jval wc_decode(jctx *J, jval self, jval *a, int n) {
     (void)self;
     const u8 *code,*types,*ids,*gl;
     u32 bytes,nt,nf,ng;
-    const u8 *declared;
-    u32 supplied;
+    const u8 *declared,*element_types;
+    u32 supplied,elements;
     if (n!=10 || !tx_bytes_of(a[9],&declared,&supplied) || !tx_bytes_of(a[0],&code,&bytes) || bytes>2097152 ||
         !tx_bytes_of(a[1],&types,&nt) || nt%sizeof(wc_sig) || nt>1024*sizeof(wc_sig) ||
         !tx_bytes_of(a[2],&ids,&nf) || nf%2 || nf>16384*2 ||
         !tx_bytes_of(a[3],&gl,&ng) || ng>1024) return js_undef();
-    for (int j=4;j<9;j++) if (a[j].t!=JS_NUM) return js_undef();
+    if (!tx_bytes_of(a[8],&element_types,&elements) || elements>1024) return js_undef();
+    for (int j=4;j<8;j++) if (a[j].t!=JS_NUM) return js_undef();
     u32 imports=js_d_to_i32(a[4].num);
     if (imports>nf/2 || supplied!=nf/2) return js_undef();
     jobj *obj=js_object(J,JO_WASM);
@@ -548,8 +551,8 @@ static jval wc_decode(jctx *J, jval self, jval *a, int n) {
     r->m=m; r->p=code; r->end=code+bytes;
     r->memory=a[5].num==1; r->table=a[6].num==1?1:a[6].num==2?2:0;
     r->declared=declared;
-    r->elements=(u32)js_d_to_i32(a[8].num);
-    if (r->elements>1024) { free(r); return js_undef(); }
+    r->elements=elements;
+    r->element_types=element_types;
     r->data=js_d_to_i32(a[7].num); r->ng=ng;
     memcpy(r->globals,gl,ng);
     int ok=1;

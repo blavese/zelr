@@ -45,6 +45,8 @@ typedef struct {
     jf_box *boxes;
     int nboxes, width, height;
     int watching, size_due, resized;
+    int focus, nchoices;          /* local element index, zero for the document */
+    dom_choice choices[8];       /* nested cancelable checkbox/radio activation */
 } jframe;
 static jframe jf_list[JF_MAX];
 static unsigned jf_seq;
@@ -452,6 +454,51 @@ static jval jf_measure(jctx *J,jframe *f,int i) {
 
 /* All child operations address only its own tree. Numeric handles are
    bounds checked even though the JS wrappers keep their indices private. */
+/* Only local activation is supported. A button never submits to a
+   network destination or reaches the parent document's form machinery. */
+static int jf_control(const ddoc *d,int i) {
+    for (;i>0;i=d->nodes[i].parent) {
+        if (d->nodes[i].tag==T_BUTTON) return i;
+        if (d->nodes[i].tag==T_INPUT) {
+            const char *type=dom_attr(d,i,"type");
+            if (type && (w_same_fold(type,"checkbox") || w_same_fold(type,"radio") ||
+                w_same_fold(type,"button") || w_same_fold(type,"submit") ||
+                w_same_fold(type,"reset"))) return i;
+            return 0;
+        }
+        if (d->nodes[i].tag==T_A) break;
+    }
+    return 0;
+}
+
+static void jf_change(jframe *f) {
+    f->revision++;
+    jd_dirty=1;
+}
+static int jf_focused(jframe *f) {
+    ddoc *d=f->tree;
+    if (f->focus>0 && (!dom_contains(d,d->root,f->focus) ||
+        dom_attr(d,f->focus,"disabled") || jf_control(d,f->focus)!=f->focus)) f->focus=0;
+    return f->focus;
+}
+static void jf_focus(jframe *f,int i) {
+    if (i && (!dom_contains(f->tree,f->tree->root,i) || jf_control(f->tree,i)!=i ||
+              dom_attr(f->tree,i,"disabled"))) return;
+    if (f->focus!=i) { f->focus=i; jf_change(f); }
+}
+
+static int jf_toggle(jframe *f,int i,dom_choice *save) {
+    ddoc *d=f->tree;
+    if (d->nodes[i].tag!=T_INPUT || dom_attr(d,i,"disabled")) return 0;
+    const char *type=dom_attr(d,i,"type");
+    int old=dom_checked(d,i);
+    if (!type || !(w_same_fold(type,"checkbox") || (!old && w_same_fold(type,"radio")))) return 0;
+    dom_choice change=dom_set_checked(d,i,!old);
+    if (save) *save=change;
+    jf_change(f);
+    return 1;
+}
+
 static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     (void)t;
     jframe *f=jf_realm(J);
@@ -462,6 +509,38 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     const char *op=a[0].str->s;
     const char *key=n>=3 && a[2].t==JS_STR ? a[2].str->s : "";
     if (w_same(op,"phase")) return js_num(f->phase);
+    if (w_same(op,"active")) return js_num(jf_focused(f));
+    if (w_same(op,"focus")) { jf_focus(f,i); return js_num(jf_focused(f)); }
+    if (w_same(op,"control")) return js_num(jf_control(d,i));
+    if (w_same(op,"label")) {
+        int id=dom_label_target(d,i);
+        return id<0 ? js_null() : js_num(id);
+    }
+    if (w_same(op,"for") && d->nodes[i].tag==T_LABEL) {
+        int id=dom_label_control(d,i);
+        return id<0 ? js_null() : js_num(id);
+    }
+    if (w_same(op,"checked") && d->nodes[i].tag==T_INPUT) {
+        if (n>=3) {
+            dom_set_checked(d,i,js_to_bool(a[2]));
+            jf_change(f);
+        }
+        return js_bool(dom_checked(d,i));
+    }
+    if (w_same(op,"toggle")) {
+        if (f->nchoices>=8 || !jf_toggle(f,i,&f->choices[f->nchoices])) return js_bool(0);
+        f->nchoices++;
+        return js_bool(1);
+    }
+    if (w_same(op,"commit") && f->nchoices && f->choices[f->nchoices-1].node==i) {
+        dom_choice old=f->choices[--f->nchoices];
+        if (n<3 || !js_to_bool(a[2])) {
+            dom_cancel_choice(d,old);
+            jf_change(f);
+            return js_bool(0);
+        }
+        return js_bool(dom_contains(d,d->root,i));
+    }
     if (w_same(op,"image") && d->nodes[i].tag==T_IMG) {
         const jf_picture *pic=jf_picture_of(f,i);
         if (w_same(key,"complete")) {
@@ -833,6 +912,22 @@ static const char JF_PRELUDE[] =
     "  if(on&&!has)e.setAttribute(k,'');else if(!on&&has)e.removeAttribute(k);return on};"
     " Object.defineProperty(e,'hidden',{get:function(){return e.hasAttribute('hidden')},"
     "  set:function(v){e.toggleAttribute('hidden',!!v)}});"
+    " e.click=function(){click(i,0,0,false)};"
+    " if(e.tagName==='LABEL'){Object.defineProperty(e,'htmlFor',attr('for'));"
+    "  getter('control',function(){return wrap(dom('for',i))})}"
+    " if(e.tagName==='INPUT'||e.tagName==='BUTTON'){"
+    "  Object.defineProperty(e,'disabled',{get:function(){return e.hasAttribute('disabled')},"
+    "   set:function(v){e.toggleAttribute('disabled',!!v)}});"
+    "  Object.defineProperty(e,'name',attr('name'));"
+    "  Object.defineProperty(e,'type',{get:function(){return (e.getAttribute('type')||"
+    "    (e.tagName==='BUTTON'?'submit':'text')).toLowerCase()},set:attr('type').set});"
+    "  Object.defineProperty(e,'value',{get:function(){var v=e.getAttribute('value');"
+    "   return v===null?(e.type==='checkbox'||e.type==='radio'?'on':''):v},set:attr('value').set});"
+    "  e.focus=function(){focus(i)};e.blur=function(){if(dom('active',0)===i)focus(0)};"
+    "  if(e.tagName==='INPUT'){Object.defineProperty(e,'checked',{get:function(){return dom('checked',i)},"
+    "   set:function(v){dom('checked',i,!!v)}});"
+    "   Object.defineProperty(e,'defaultChecked',{get:function(){return e.hasAttribute('checked')},"
+    "    set:function(v){e.toggleAttribute('checked',!!v)}})}}"
     " var tokens;Object.defineProperty(e,'classList',{get:function(){return tokens||(tokens=classTokens(i,e))},"
     "  set:function(v){e.className=v}});"
     " e.querySelector=function(k){return wrap(dom('find',i,String(k)))};"
@@ -890,11 +985,27 @@ static const char JF_PRELUDE[] =
     "d.body=d.querySelector('body')||d.documentElement;d.head=d.querySelector('head');"
     "Object.defineProperty(d,'title',{get:function(){var e=d.querySelector('title');return e?e.textContent:''},"
     " set:function(v){var e=d.querySelector('title')||(d.head||d.documentElement).appendChild(d.createElement('title'));e.textContent=v}});"
-    "function click(i,x,y){var e=new Event('click',{bubbles:true,cancelable:true}),path=[];"
-    " e.clientX=e.pageX=x;e.clientY=y;e.pageY=y+topY();e.button=0;e.buttons=0;"
+    "Object.defineProperty(d,'activeElement',{get:function(){var i=dom('active',0);return i?wrap(i):d.body}});"
+    "function focus(i){var old=dom('active',0),next=dom('focus',i);if(old===next)return;"
+    " if(old)wrap(old).dispatchEvent(new Event('blur'));"
+    " if(next&&dom('active',0)===next)wrap(next).dispatchEvent(new Event('focus'))}"
+    "function bubble(i,e){var path=[];"
     " while(i!=null){path.push(wrap(i));i=dom('parent',i)}path.push(d,g);"
     " Object.defineProperty(e,'target',{get:function(){return path[0]},set:function(){}});"
-    " for(var k=0;k<path.length&&!e.stopped;k++)path[k].dispatchEvent(e)}"
+    " for(var k=0;k<path.length&&!e.stopped;k++)path[k].dispatchEvent(e);"
+    " return !e.defaultPrevented}"
+    "var clicking=Object.create(null);"
+    "function click(i,x,y,user){if(clicking[i])return;"
+    " var ctl=dom('control',i);if(ctl&&wrap(ctl).disabled)return;"
+    " clicking[i]=true;try{"
+    "  if(user)focus(ctl);"
+    "  var e=new Event('click',{bubbles:true,cancelable:true});"
+    "  e.clientX=e.pageX=x;e.clientY=y;e.pageY=y+topY();e.button=0;e.buttons=0;"
+    "  var toggled=ctl&&dom('toggle',ctl),ok=false,change=false;"
+    "  try{ok=bubble(i,e)}finally{if(toggled)change=dom('commit',ctl,ok)}"
+    "  if(change){bubble(ctl,new Event('input',{bubbles:true}));bubble(ctl,new Event('change',{bubbles:true}))}"
+    "  if(ok&&!ctl){var target=dom('label',i);if(target!==null)click(target,x,y,user)}"
+    " }finally{delete clicking[i]}}"
     "function notify(type,index){"
     " if(type==='scroll'){d.dispatchEvent(new Event(type));g.dispatchEvent(new Event(type));return}"
     " if(type==='geometry'){if(index)g.dispatchEvent(new Event('resize'));deliver();return}"
@@ -971,13 +1082,28 @@ static void jf_execute(jframe *f,int node,const char *code,int len) {
     f->cpu+=ticks()-started;
 }
 static void jf_click(jframe *f,int node,int x,int y) {
-    if (!f->tree || f->slot<0 || !js_callable(f->click) || node<0 || node>=f->tree->count) return;
+    if (!f->tree || node<0 || node>=f->tree->count) return;
+    if (f->slot<0 || !js_callable(f->click)) {
+        int el=jf_control(f->tree,node);
+        if (!el) {
+            int label=dom_label_target(f->tree,node);
+            if (label>0) el=jf_control(f->tree,label);
+        }
+        jf_focus(f,el);
+        if (el>0) jf_toggle(f,el,0);
+        return;
+    }
     jctx *W=jw[f->slot].J;
     if (!W || W->ran_out) return;
     W->steps=0;
     W->sig=JS_OK;
-    jval args[]={js_num(node),js_num(x),js_num(y)};
-    js_call(W,f->click,js_undef(),args,3);
+    jval args[]={js_num(node),js_num(x),js_num(y),js_bool(1)};
+    js_call(W,f->click,js_undef(),args,4);
+    /* A script deadline can interrupt a nested activation. */
+    while (f->nchoices) {
+        dom_cancel_choice(f->tree,f->choices[--f->nchoices]);
+        jf_change(f);
+    }
     jw_after(f->slot);
 }
 
