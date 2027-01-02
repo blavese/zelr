@@ -338,7 +338,8 @@ typedef struct {
     short line_clamp;
     /* overflow-wrap: break-word or anywhere (bit 1), word-break: break-all
        or break-word (bit 2): a word wider than its line may be broken.
-       Inherited, as both are. */
+       Bit 4 distinguishes anywhere, whose breaks also reduce the minimum
+       content width. Inherited, as both properties are. */
     unsigned char wbreak;
     /* letter-spacing in pixels, after every letter; inherited. */
     short lspace;
@@ -1331,7 +1332,9 @@ static inline int css_name_read(const char *p, int len, int *at, char *buf, int 
 }
 
 /* The pseudo-element the selector being read ends in: 0, or 1 for ::before
-   and 2 for ::after (crule.pe). */
+   and 2 for ::after (crule.pe). A recognised but unpainted pseudo-element
+   stays in the CSSOM, without becoming a rule for the host element. */
+#define CSS_PE_UNPAINTED 3
 static int css_parsed_pe;
 
 /* One compound -- a tag, classes, an id, attributes and pseudo-classes run
@@ -1374,21 +1377,21 @@ static inline int css_parse_compound(csheet *s, const char *p, int len, int *at,
                           || css_named(nm, l, "first-line") || css_named(nm, l, "first-letter")))
                 elem = 1;
 
-            /* A pseudo-element is not an element in the tree. Nothing here
-               draws a scrollbar or a ::before box, and a selector that names
-               one must not quietly become a selector for the element it
-               hangs off -- still less for everything.
-
-               `::-webkit-scrollbar{width:6px}` was exactly that: after the
-               two colons there is no tag, no class and no id left, which is
-               the shape of `*`. Every box on the page came out six pixels
-               wide, and a whole site's article was a column of one word per
-               line. */
-            /* ::before and ::after are styled, as the boxes the layout makes
-               for them (layout.h, lay_generated): the rule is kept for its
-               pseudo-element, at the end of a selector only. */
+            /* A component can build a whole sheet with insertRule before
+               adopting it. A valid ::selection must not abort that sequence.
+               Never drop just the pseudo-element: that would apply the style
+               to its host, or even to every element for a bare ::selection. */
             if (elem) {
                 int which = css_named(nm, l, "before") ? 1 : css_named(nm, l, "after") ? 2 : 0;
+                if (!which && (css_named(nm, l, "selection") || css_named(nm, l, "-moz-selection") ||
+                               css_named(nm, l, "placeholder") || css_named(nm, l, "-webkit-input-placeholder") ||
+                               css_named(nm, l, "first-line") || css_named(nm, l, "first-letter") ||
+                               css_named(nm, l, "marker") || css_named(nm, l, "backdrop") ||
+                               css_named(nm, l, "file-selector-button") || css_named(nm, l, "spelling-error") ||
+                               css_named(nm, l, "grammar-error"))) {
+                    if (i < len && !css_space(p[i]) && p[i] != ',' && p[i] != '{' && p[i] != '/') return -1;
+                    which = CSS_PE_UNPAINTED;
+                }
                 if (!which || inner || css_parsed_pe) return -1;
                 css_parsed_pe = which;
                 *spec += 1;
@@ -2483,6 +2486,7 @@ static inline int css_selector_supported(csheet *s, const char *p, int n) {
     s->query = 1;
     s->overflowed = 0;
     int ok = css_parse_selector(s, p, n, &at, &spec) > 0 && at == n && !s->overflowed;
+    if (css_parsed_pe == CSS_PE_UNPAINTED) ok = 0;
     for (int i = sels; i < s->nsels; i++) if (s->sels[i].pseudo == PS_NEVER) ok = 0;
     for (int i = negs; i < s->nnegs; i++) if (s->negs[i].pseudo == PS_NEVER) ok = 0;
     s->nsels = sels;
@@ -3222,7 +3226,7 @@ static inline void css_parse_flat(csheet *s, const char *p, int len, int lo, int
             int spec = 0;
             int start = s->nsels;
             int n = css_parse_selector(s, sp, slen, &si, &spec);
-            if (n > 0 && nsel_lists < CSS_LIST_MAX) {
+            if (n > 0 && css_parsed_pe != CSS_PE_UNPAINTED && nsel_lists < CSS_LIST_MAX) {
                 sel_starts[nsel_lists] = start;
                 sel_counts[nsel_lists] = n;
                 specs[nsel_lists] = spec;
@@ -4519,8 +4523,9 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
 
         case P_TEXT_OVERFLOW: st->ellipsis = (unsigned char)w_starts_fold(v, "ellipsis"); break;
         case P_OVERFLOW_WRAP:
-            if (w_starts_fold(v, "break-word") || w_starts_fold(v, "anywhere")) st->wbreak |= 1;
-            else st->wbreak &= (unsigned char)~1;
+            st->wbreak &= (unsigned char)~5;
+            if (w_starts_fold(v, "anywhere")) st->wbreak |= 5;
+            else if (w_starts_fold(v, "break-word")) st->wbreak |= 1;
             break;
         case P_LETTER_SPACING: {
             /* Capitals set apart and headings drawn tighter: a word's width

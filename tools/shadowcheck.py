@@ -22,6 +22,9 @@ body { margin:32px; color:#143554; background:#f1f6fa }
 <script>
 var shared = new CSSStyleSheet(), accent = new CSSStyleSheet();
 shared.replaceSync('.row {display:flex} .cell {background:#21665c; color:white; padding:16px; width:200px}');
+// A selection rule must neither abort adoption nor style the cell itself.
+shared.insertRule('.row ::selection, .row .cell::selection {background:red; padding:60px !important}',2);
+if (shared.cssRules.length!==3) throw new Error('missing selection rule');
 accent.replaceSync('.cell {background:#305e9f; padding:22px}');
 function mount(id) {
     var root = document.getElementById(id).attachShadow({mode:'open'});
@@ -82,7 +85,7 @@ def main():
             print([line for line in vm.serial().splitlines() if "styles.htm" in line][-1:])
             if not ok:
                 raise SystemExit("FAIL component styles " + shot)
-            print("PASS live adopted stylesheet changes and 1200 computed style reads")
+            print("PASS selection rule isolation, live adopted stylesheets and 1200 computed style reads")
         finally:
             vm.stop()
 

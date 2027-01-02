@@ -74,6 +74,13 @@ if (!reply || !reply.matches('h2#reply') || reply.matches('aside') ||
 if (reply.parentElement!==document.body) throw new Error('missing parent');
 reply.addEventListener('click',function(e){
     if(e.target===reply && e.clientX>0 && e.clientY>0){
+        var attrs=reply.dataset;
+        reply.setAttribute('data-click-count','0');
+        if (attrs.clickCount!=='0' || Object.keys(attrs).indexOf('clickCount')===-1) return;
+        attrs.clickCount=Number(attrs.clickCount)+1;
+        if (reply.getAttribute('data-click-count')!=='1') return;
+        delete attrs.clickCount;
+        if (reply.hasAttribute('data-click-count')) return;
         reply.classList.add('ready','engaged');
         reply.classList.toggle('ready',false);
         if(!reply.classList.contains('engaged') || reply.className!=='engaged') return;
@@ -194,7 +201,7 @@ def main():
                 count_in(p, w, PAGE, (211, 241, 221)) > 9000, timeout=6)
             if not ready:
                 raise SystemExit("FAIL child click %s" % shot)
-            print("PASS iframe isolation, deferred scripts, ready events, stylesheet order and live child changes on click")
+            print("PASS iframe isolation, deferred scripts, ready events, stylesheet order, live dataset and child changes on click")
         finally:
             vm.stop()
             server.shutdown()

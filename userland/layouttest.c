@@ -1587,6 +1587,36 @@ int main(void) {
             "<div class=shelf><div id=a>1</div><div>2</div><div>3</div><div id=d>4</div></div>", 500);
         const litem *a = box_of(by_id("a")), *d = box_of(by_id("d"));
         ok("a row that would scroll sideways wraps instead", a && d && d->y > a->y && d->x == a->x);
+        lay("<style>body{margin:0}.editor{display:flex;overflow:auto;width:310px}"
+            ".editor div{background:#eeeeee}.gutter{width:30px;flex-shrink:0}"
+            ".text{width:310px;min-width:0;flex-grow:2;flex-shrink:1}</style>"
+            "<div class=editor><div id=a class=gutter>1</div><div id=d class=text>hello there</div></div>", 600);
+        a = box_of(by_id("a")); d = box_of(by_id("d"));
+        ok("a scrolling flex row shrinks editor text beside a fixed gutter",
+           a && d && d->y == a->y && a->w == 30 && d->x == a->x + 30 && d->w == 280);
+        lay("<style>.row{display:flex;overflow:auto;flex-wrap:wrap;width:300px}"
+            ".row div{background:#eeeeee;width:200px;min-width:10px}</style>"
+            "<div class=row><div id=a>one</div><div id=d>two</div></div>", 600);
+        a = box_of(by_id("a")); d = box_of(by_id("d"));
+        ok("explicit wrapping still uses the preferred flex sizes",
+           a && d && d->y > a->y && d->x == a->x);
+        lay("<style>body{margin:0}.row{display:flex;overflow:auto;width:200px}"
+            ".row div{background:#eeeeee}.gutter{width:30px;flex-shrink:0}"
+            ".text{flex-grow:2;white-space:pre-wrap;overflow-wrap:anywhere}</style>"
+            "<div class=row><div id=a class=gutter>1</div><div id=d class=text>"
+            "<span>abcdefghijklmnopqrstuvwxyz01234567890123456789</span></div></div>", 480);
+        a = box_of(by_id("a")); d = box_of(by_id("d"));
+        ok("pre-wrapped code with overflow-wrap anywhere can shrink beside line numbers",
+           a && d && d->y == a->y && d->x == a->x + 30 && d->w == 170 && d->h > 24);
+        lay("<style>body{margin:0}.row{display:flex;overflow:auto;width:200px}"
+            ".row div{background:#eeeeee}.gutter{width:30px;flex-shrink:0}"
+            ".text{flex-grow:2;overflow-wrap:anywhere;overflow-wrap:break-word}</style>"
+            "<div class=row><div id=a class=gutter>1</div><div id=d class=text>"
+            "abcdefghijklmnopqrstuvwxyz01234567890123456789</div></div>", 480);
+        a = box_of(by_id("a")); d = box_of(by_id("d"));
+        ok("break-word restores the unbroken minimum width", a && d && d->y > a->y);
+
+
 
         lay("<button id=b><svg><title>Chevron Left</title></svg> Back</button>", 600);
         int b = by_id("b");

@@ -271,6 +271,17 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         if (self) return js_bool(found>=0);
         return all ? js_from_obj(matches) : found<0 ? js_null() : js_num(found);
     }
+    if (w_same(op,"names")) {
+        jobj *arr=js_array(J);
+        if (!arr) return js_undef();
+        const dnode *node=&d->nodes[i];
+        for (int k=0;k<node->attr_n && js_tick(J);k++) {
+            const char *name=d->arena+d->attrs[node->attr_at+k].name;
+            js_arr_push(J,arr,js_from_str(js_str(J,name)));
+            if (J->sig!=JS_OK) break;
+        }
+        return js_from_obj(arr);
+    }
     if (w_same(op,"get")) {
         const char *v=dom_attr(d,i,key);
         return v ? js_from_str(js_str(J,v)) : js_null();
@@ -400,6 +411,25 @@ static const char JF_PRELUDE[] =
     "   if(x.id===name||x.getAttribute('name')===name)return x;return null};"
     " return new Proxy(list,{get:function(t,k){return typeof k==='string'&&String(k>>>0)===k?item(k)||undefined:t[k]}})}"
     "function problem(name){var err=new Error(name);err.name=name;throw err}"
+    /* Read the current attributes even through a dataset saved before a
+       script added, changed or removed a data-* attribute. The proxy never
+       writes keys like __proto__ onto the JavaScript object itself. */
+    "function dataMap(e){"
+    " function attr(k){return 'data-'+k.replace(/[A-Z]/g,function(c){return '-'+c.toLowerCase()})}"
+    " function read(k){if(typeof k!=='string'||/-[a-z]/.test(k))return;"
+    "  var v=e.getAttribute(attr(k));if(v!==null)return v}"
+    " return new Proxy(Object.create(null),{"
+    "  get:function(t,k){return read(k)},has:function(t,k){return read(k)!==undefined},"
+    "  set:function(t,k,v){if(typeof k!=='string')return false;"
+    "   if(/-[a-z]/.test(k))problem('SyntaxError');"
+    "   if(/[\\s\\x00\\x22'\\x2f<>=]/.test(k))problem('InvalidCharacterError');"
+    "   e.setAttribute(attr(k),String(v));return true},"
+    "  deleteProperty:function(t,k){if(read(k)!==undefined)e.removeAttribute(attr(k));return true},"
+    "  ownKeys:function(){return e.getAttributeNames().filter(function(k){return k.slice(0,5)==='data-'})"
+    "   .map(function(k){return k.slice(5).replace(/-[a-z]/g,function(c){return c[1].toUpperCase()})})},"
+    "  getOwnPropertyDescriptor:function(t,k){var v=read(k);if(v!==undefined)"
+    "   return {value:v,enumerable:true,configurable:true,writable:true}}"
+    " })}"
     "function wrap(i){if(i==null)return null;if(cache[i])return cache[i];"
     " var e=new EventTarget();cache[i]=e;ids.set(e,i);e.nodeType=dom('kind',i);e.ownerDocument=d;"
     " function getter(k,fn){Object.defineProperty(e,k,{get:fn})}"
@@ -421,6 +451,8 @@ static const char JF_PRELUDE[] =
     " getter('childElementCount',function(){return dom('children',i)});"
     " e.hasChildNodes=function(){return e.firstChild!==null};"
     " e.tagName=dom('tag',i).toUpperCase();e.nodeName=e.tagName;"
+    " e.getAttributeNames=function(){return dom('names',i)};"
+    " var data;getter('dataset',function(){return data||(data=dataMap(e))});"
     " e.getAttribute=function(k){return dom('get',i,String(k).toLowerCase())};"
     " e.setAttribute=function(k,v){dom('set',i,String(k).toLowerCase(),String(v))};"
     " e.removeAttribute=function(k){dom('unset',i,String(k).toLowerCase())};"

@@ -234,6 +234,11 @@ static int jcs_selector_ok(const char *s, int len) {
         s = scoped;
     }
     int sels = jd_sheet->nsels, used = jd_sheet->used, over = jd_sheet->overflowed, negs = jd_sheet->nnegs;
+    /* Validate with the script reserve, even if the page filled the
+       rendering sheet. Restore its exact state after this temporary parse. */
+    int query = jd_sheet->query, pe = css_parsed_pe;
+    jd_sheet->query = 1;
+    jd_sheet->overflowed = 0;
     int at = 0, ok = 1, parts = 0;
     for (;;) {
         while (at < len && css_space(s[at])) at++;
@@ -250,6 +255,8 @@ static int jcs_selector_ok(const char *s, int len) {
     jd_sheet->used = used;
     jd_sheet->overflowed = over;
     jd_sheet->nnegs = negs;
+    jd_sheet->query = query;
+    css_parsed_pe = pe;
     return ok && parts > 0;
 }
 

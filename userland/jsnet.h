@@ -234,7 +234,7 @@ static int jd_queue(jobj *self, int kind) {
 
 /* What a request carries, kept under symbols on its object. */
 static jstr *jd_k_method, *jd_k_url, *jd_k_body, *jd_k_type, *jd_k_promise, *jd_k_rsig,
-            *jd_k_hlist, *jd_k_rbody, *jd_k_rheaders;
+            *jd_k_hlist, *jd_k_rbody, *jd_k_rheaders, *jd_k_stream;
 
 static const char *jd_kept_str(jobj *o, jstr *key, const char *fallback) {
     jval v = jd_kept(o, key);
@@ -689,12 +689,31 @@ static const char *const JD_RESP_FIELDS[] = { "status", "ok", "statusText", "hea
 enum { JRF_STATUS, JRF_OK, JRF_STEXT, JRF_HEADERS, JRF_URL, JRF_REDIR, JRF_TYPE, JRF_USED, JRF_FIELDS };
 static jstr *jd_k_resp[JRF_FIELDS];
 
+/* A stream created by the prelude carries a private read/tee function until
+   its first read or cancellation. The boolean marker outlives reader locks,
+   so releasing a disturbed stream never makes it reusable. A plain object
+   with getReader properties remains an ordinary BodyInit. */
+static jval nat_stream_link(jctx *J, jval t, jval *a, int n) {
+    (void)J; (void)t;
+    if (n && js_is_obj(a[0])) {
+        if (n==2 && js_callable(a[1])) jd_keep(a[0].obj, jd_k_stream, a[1]);
+        else if (js_callable(jd_kept(a[0].obj, jd_k_stream))) jd_keep(a[0].obj, jd_k_stream, js_bool(1));
+    }
+    return js_undef();
+}
+
+static int jd_stream_busy(jctx *J, jobj *stream) {
+    return jd_kept(stream, jd_k_stream).t == JS_BOOL || js_is_obj(jd_kept(stream, js_str(J, "_reader")));
+}
+
 /* Body methods and streams share a single read. The prelude installs a
    lazy stream with a reader slot. Inspect only own data properties here:
    checking the lock must never invoke a page getter or construct a stream. */
 static int jd_body_busy(jctx *J, jobj *o) {
     if (js_to_bool(jd_kept(o, jd_k_resp[JRF_USED]))) return 1;
-    jval stream = jd_kept(o, js_str(J, "_bodyStream"));
+    jval stream = jd_kept(o, jd_k_rbody);
+    if (js_is_obj(stream)) return jd_stream_busy(J, stream.obj);
+    stream = jd_kept(o, js_str(J, "_bodyStream"));
     return js_is_obj(stream) && js_is_obj(jd_kept(stream.obj, js_str(J, "_reader")));
 }
 
@@ -802,7 +821,13 @@ static jval nat_request_signal(jctx *J, jval t, jval *a, int n) {
 
 static jval nat_response_field(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
-    return js_is_obj(t) ? jd_kept(t.obj, jd_k_resp[(int)J->callee->data.num]) : js_undef();
+    if (!js_is_obj(t)) return js_undef();
+    int field = (int)J->callee->data.num;
+    if (field == JRF_USED) {
+        jval body = jd_kept(t.obj, jd_k_rbody);
+        if (js_is_obj(body)) return js_bool(jd_kept(body.obj, jd_k_stream).t == JS_BOOL);
+    }
+    return jd_kept(t.obj, jd_k_resp[field]);
 }
 
 static jval jd_blob_decode(jctx *J, jstr *b, int kind);    /* jswin.h */
@@ -819,7 +844,8 @@ static jval jd_body_bytes(jctx *J, jval t) {
 
 static jval nat_body_present(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
-    return js_bool(jd_body_bytes(J, t).t == JS_STR);
+    jval body = jd_body_bytes(J, t);
+    return js_is_obj(body) ? body : js_bool(body.t == JS_STR);
 }
 
 static jval nat_body_used(jctx *J, jval t, jval *a, int n) {
@@ -857,9 +883,23 @@ static jval jd_promise_from(jctx *J, jval v) {
 /* Use the same decoder as Blob.text. Binary reads keep arbitrary bytes
    intact, including NUL, and never round-trip through Unicode. */
 enum { JB_TEXT, JB_JSON, JB_BUFFER, JB_BYTES, JB_BLOB, JB_PULL, JB_CANCEL };
+static const char *const JD_BODY_METHODS[] = {
+    "text", "json", "arrayBuffer", "bytes", "blob", "_pullBody", "_cancelBody"
+};
 static jval nat_body_read(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     int what = (int)J->callee->data.num;
+    jval stream = js_is_obj(t) ? jd_kept(t.obj, jd_k_rbody) : js_undef();
+    if (js_is_obj(stream)) {
+        jval run = jd_kept(stream.obj, jd_k_stream);
+        if (!js_callable(run) || jd_stream_busy(J, stream.obj) || what >= JB_PULL) {
+            js_throw(J, JS_ERR_TYPE, "that body is locked or already used", J->error_line);
+            return jd_promise_from(J, js_undef());
+        }
+        jval args[] = { jd_str(JD_BODY_METHODS[what]), jd_kept(t.obj, jd_k_resp[JRF_HEADERS]) };
+        jval p = js_call(J, run, stream, args, 2);
+        return J->sig == JS_OK ? p : jd_promise_from(J, js_undef());
+    }
     jval b = jd_take_body(J, t, what == JB_PULL || what == JB_CANCEL);
     jval out = js_undef();
     if (J->sig == JS_OK && b.t == JS_STR) {
@@ -886,13 +926,12 @@ static jval nat_body_read(jctx *J, jval t, jval *a, int n) {
 }
 
 static void jd_body_methods(jctx *J, jobj *proto) {
-    static const char *const methods[] = { "text", "json", "arrayBuffer", "bytes", "blob", "_pullBody", "_cancelBody" };
     for (int i = 0; i <= JB_CANCEL; i++) {
-        jobj *fn = js_native_n(J, methods[i], nat_body_read, 0);
+        jobj *fn = js_native_n(J, JD_BODY_METHODS[i], nat_body_read, 0);
         if (!fn) continue;
         fn->flags |= JOF_NOCTOR;
         fn->data = js_num(i);
-        js_define(J, proto, js_str(J, methods[i]), js_from_obj(fn), JP_ENUM | JP_WRITE | JP_CONF);
+        js_define(J, proto, js_str(J, JD_BODY_METHODS[i]), js_from_obj(fn), JP_ENUM | JP_WRITE | JP_CONF);
     }
     jd_method(J, proto, "_hasBody", nat_body_present, 0);
 }
@@ -916,8 +955,10 @@ static jobj *jd_make_response(jctx *J, jobj *proto, jstr *body, int status, jstr
 static jval nat_response_ctor(jctx *J, jval t, jval *a, int n) {
     if (J->new_target.t == JS_UNDEF || !js_is_obj(t))
         return js_throw(J, JS_ERR_TYPE, "Response is made with new", J->error_line);
-    const char *type;
-    jstr *body = jd_body_of(J, js_arg(a, n, 0), &type);
+    const char *type = 0;
+    jval input = js_arg(a, n, 0);
+    int streaming = js_is_obj(input) && jd_kept(input.obj, jd_k_stream).t != JS_UNDEF;
+    jstr *body = streaming ? 0 : jd_body_of(J, input, &type);
     jval init = js_arg(a, n, 1);
     int status = 200;
     jstr *st = 0;
@@ -936,11 +977,14 @@ static jval nat_response_ctor(jctx *J, jval t, jval *a, int n) {
     if (J->sig != JS_OK) return js_undef();
     if (status < 200 || status > 599)
         return js_throw(J, JS_ERR_RANGE, "response status must be between 200 and 599", J->error_line);
-    if (body && (status == 204 || status == 205 || status == 304))
+    if (streaming && jd_stream_busy(J, input.obj))
+        return js_throw(J, JS_ERR_TYPE, "that stream is locked or already used", J->error_line);
+    if ((streaming || body) && (status == 204 || status == 205 || status == 304))
         return js_throw(J, JS_ERR_TYPE, "this response status cannot have a body", J->error_line);
     if (headers && type && jd_headers_get(J, jd_hlist_of(J, js_from_obj(headers)), js_str(J, "content-type")).t != JS_STR)
         jd_hlist_add(J, jd_hlist_of(J, js_from_obj(headers)), js_str(J, "content-type"), js_str(J, type));
     jobj *r = jd_make_response(J, t.obj->proto, body, status, st, headers, 0, 0);
+    if (r && streaming) jd_keep(r, jd_k_rbody, input);
     return r ? js_from_obj(r) : js_undef();
 }
 
@@ -972,6 +1016,16 @@ static jval nat_response_clone(jctx *J, jval t, jval *a, int n) {
                                jd_kept(t.obj, jd_k_resp[JRF_STEXT]).str, headers,
                                jd_kept(t.obj, jd_k_resp[JRF_URL]).str,
                                js_to_bool(jd_kept(t.obj, jd_k_resp[JRF_REDIR])));
+    if (r && js_is_obj(body)) {
+        jval run = jd_kept(body.obj, jd_k_stream);
+        if (!js_callable(run)) return jd_illegal(J);
+        jval branches = js_call(J, run, body, 0, 0);
+        if (J->sig != JS_OK) return js_undef();
+        if (!js_is_obj(branches) || branches.obj->kind != JO_ARRAY || branches.obj->len != 2)
+            return jd_illegal(J);
+        jd_keep(t.obj, jd_k_rbody, branches.obj->items[0]);
+        jd_keep(r, jd_k_rbody, branches.obj->items[1]);
+    }
     return js_from_obj(r);
 }
 
@@ -1531,6 +1585,7 @@ static void jd_setup_net(jctx *J) {
     jd_k_rsig = js_sym_new(J, "signal", 6);
     jd_k_hlist = js_sym_new(J, "headers", 7);
     jd_k_rbody = js_sym_new(J, "body", 4);
+    jd_k_stream = js_sym_new(J, "stream", 6);
     jd_k_rheaders = js_sym_new(J, "reply", 5);
     jd_k_fpairs = js_sym_new(J, "form", 4);
     jd_k_aborted = js_sym_new(J, "aborted", 7);

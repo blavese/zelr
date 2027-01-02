@@ -1881,6 +1881,20 @@ static jval nat_blob_text(jctx *J, jval t, jval *a, int n) {
     return jd_promise_from(J, jd_blob_decode(J, b, TX_UTF8));
 }
 
+/* Each pull hands out an independent copy. A small read of a large
+   Blob should not require a second allocation the size of the Blob. */
+static jval nat_blob_chunk(jctx *J, jval t, jval *a, int n) {
+    jstr *b, *ty;
+    if (!jd_blob_parts(t, &b, &ty)) return jd_illegal(J);
+    if (!n || a[0].t != JS_NUM || !(a[0].num >= 0 && a[0].num < b->len)) return js_null();
+    u32 offset = (u32)a[0].num, len = b->len - offset;
+    if (len > 65536) len = 65536;
+    jobj *bytes = ta_alloc(J, TA_U8, len);
+    if (!bytes) return js_undef();
+    memcpy(ta_bytes(((jtyped *)bytes->internal)->buf), b->s + offset, len);
+    return js_from_obj(bytes);
+}
+
 static jval nat_blob_buffer(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
     jstr *b, *ty;
@@ -2171,6 +2185,7 @@ static void jd_setup_blobs(jctx *J, jscope *g) {
     jd_method(J, jd_p_blob, "slice", nat_blob_slice, 0);
     jd_method(J, jd_p_blob, "text", nat_blob_text, 0);
     jd_method(J, jd_p_blob, "arrayBuffer", nat_blob_buffer, 0);
+    jd_method(J, jd_p_blob, "_chunk", nat_blob_chunk, 1);
     jd_p_file = jd_interface(J, "File", jd_p_blob, nat_file_ctor, 2);
     jd_setup_reader(J);
     jd_p_filelist = jd_interface(J, "FileList", 0, 0, 0);

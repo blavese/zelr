@@ -2110,6 +2110,19 @@ int main(void) {
         oks("frame class and boolean attributes stay live and local",
             err[0]?err:page.title>=0?page.arena+page.title:"","true,2,b,true,true,a new d,clean,false,test,true,InvalidCharacterError,false");
         load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<div id=panel data-entry-id=abc></div><script>"
+             "var el=document.getElementById('panel'),m=el.dataset,l=[m===el.dataset,m.entryId];"
+             "el.setAttribute('data-entry-id','def');m.rowCount=12;"
+             "l.push(m.entryId,el.getAttribute('data-row-count'),typeof m.rowCount,'rowCount' in m,"
+             "Object.keys(m).sort().join('|'),el.getAttributeNames().length);"
+             "delete m.entryId;el.removeAttribute('data-row-count');l.push(el.hasAttribute('data-entry-id'),"
+             "'rowCount' in m,Object.keys(m).length);try{m['bad-key']=9}catch(e){l.push(e.name)}"
+             "parent.postMessage(l.join(),'*')<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame datasets reflect data attributes, enumerate camelCase keys and delete both ways",
+            err[0]?err:page.title>=0?page.arena+page.title:"","true,abc,def,12,string,true,entryId|rowCount,3,false,false,0,SyntaxError");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
              "f.srcdoc=\"<div id=box></div><script>"
              "var d=document,p=d.getElementById('box'),c=p.children,n=p.childNodes,t=d.createTextNode('x'),"
              "b=d.createElement('b');b.id='k';p.append(t,b,'tail');var a=[c.length,n.length,p.firstChild===t,"
@@ -3857,6 +3870,102 @@ int main(void) {
                    ".then(function(v){out.push(v.done);document.title=out.join(' ')})</script>"),
             "TypeError TypeError false abc true true");
 
+        oks("Blob streams expose independent byte views including sliced and empty input",
+            titled("<script>async function check(){var b=new Blob([new Uint8Array([0,255,65,66])]).slice(1,3),"
+                   "r=b.stream().getReader(),v=await r.read();var a=[v.value instanceof Uint8Array,v.value.join('-'),"
+                   "(await r.read()).done];v.value[0]=9;a.push((await b.bytes())[0],"
+                   "(await new Blob([]).stream().getReader().read()).done);"
+                   "return a.join()}check().then(function(v){document.title=v},function(e){document.title=String(e)})</script>"),
+            "true,255-65,true,255,true");
+        oks("a Blob can supply more than one pull and a new reader starts at the beginning",
+            titled("<script>async function check(){var a=new Uint8Array(65539);a[0]=21;a[65538]=52;var b=new Blob([a]),"
+                   "r=b.stream().getReader();var first=await r.read(),last=await r.read();return [first.value.length,"
+                   "last.value.length,last.value[2],(await r.read()).done,(await b.stream().getReader().read()).value[0]]."
+                   "join()}check().then(function(v){document.title=v},function(e){document.title=String(e)})</script>"),
+            "65536,3,52,true,21");
+        oks("streamed Responses keep their body and decode UTF-8 across chunks",
+            titled("<script>async function check(){var s=new ReadableStream({start:function(c){c.enqueue(new Uint8Array([65,"
+                   "195]));c.enqueue(new Uint8Array([169,66]));c.close()}}),r=new Response(s),a=[r.body===s,r.bodyUsed,"
+                   "r.headers.get('content-type')===null];var p=r.text();a.push(r.bodyUsed,(await p)==='A\\u00e9B');"
+                   "try{await r.text()}catch(e){a.push(e.name)}return a.join()}check().then(function(v){document.title=v},"
+                   "function(e){document.title=String(e)})</script>"),
+            "true,false,true,true,true,TypeError");
+        oks("streamed Response bodies reject locked or used input and respect status",
+            titled("<script>async function check(){var s=new Blob(['abc']).stream(),a=[];try{new Response(s,"
+                   "{status:204})}catch(e){a.push(e.name)}var r=new Response(s),read=s.getReader();"
+                   "try{new Response(s)}catch(e){a.push(e.name)}try{await r.text()}catch(e){a.push(e.name)}a.push(r.bodyUsed);"
+                   "await read.read();read.releaseLock();a.push(r.bodyUsed);"
+                   "try{r.clone()}catch(e){a.push(e.name)}try{new Response(s)}catch(e){a.push(e.name)}return a.join()}chec"
+                   "k().then(function(v){document.title=v},function(e){document.title=String(e)})</script>"),
+            "TypeError,TypeError,TypeError,false,true,TypeError,TypeError");
+        oks("streamed Response clones copy bytes, status and headers independently",
+            titled("<script>async function check(){var r=new Response(new Blob(['abc']).stream(),{status:202,"
+                   "headers:{'content-type':'test/example'}}),c=r.clone();c.headers.set('x','copy');var a=[r.bodyUsed,c.bodyUsed,"
+                   "c.status,r.headers.has('x')];var data=await r.body.getReader().read();data.value[0]=88;"
+                   "var blob=await c.blob();a.push(await blob.text(),blob.type,r.bodyUsed,c.bodyUsed);"
+                   "return a.join()}check().then(function(v){document.title=v},function(e){document.title=String(e)})</script>"),
+            "false,false,202,false,abc,test/example,true,true");
+        oks("streamed Response byte readers reject non-binary chunks and propagate errors",
+            titled("<script>async function check(){var a=[],bad=new ReadableStream({start:function(c){c.enqueue('x');c.close()}});"
+                   "try{await new Response(bad).bytes()}catch(e){a.push(e.name)}var fail=new ReadableStream({start:functio"
+                   "n(c){c.error(new Error('broken'))}});try{await new Response(fail).arrayBuffer()}catch(e){a.push(e.mess"
+                   "age)}var s=new Blob(['z']).stream(),r=new Response(s);await s.cancel();a.push(r.bodyUsed);"
+                   "return a.join()}check().then(function(v){document.title=v},function(e){document.title=String(e)})</script>"),
+            "TypeError,broken,true");
+        oks("compression pipelines round trip through Blob and Response bodies",
+            titled("<script>async function check(){var text='hello world'.repeat(80),a=[];for(var format of ['deflate','gzip',"
+                   "'deflate-raw']){var data=new Blob([text]).stream().pipeThrough(new CompressionStream(format));"
+                   "var bytes=await new Response(data).arrayBuffer();var output=new Blob([bytes]).stream().pipeThrough(new"
+                   " DecompressionStream(format));var plain=await new Response(output).text();"
+                   "a.push(bytes.byteLength<text.length&&plain===text)}return a.join()}check().then(function(v){document.title=v},"
+                   "function(e){document.title=String(e)})</script>"),
+            "true,true,true");
+        oks("WebAssembly streaming accepts a module split across two byte chunks",
+            titled("<script>async function check(){var s=new ReadableStream({start:function(c){c.enqueue(new Uint8Array([0,97,115,"
+                   "109,1,0,0]));c.enqueue(new Uint8Array([0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,"
+                   "1,106,11]));c.close()}});var r=new Response(s,{headers:{'Content-Type':'application/wasm'}});"
+                   "var w=await WebAssembly.instantiateStreaming(r);return [w.instance.exports.f(22,20),"
+                   "r.bodyUsed].join()}check().then(function(v){document.title=v},function(e){document.title=String(e)})</script>"),
+            "42,true");
+        oks("a stream source can defer enqueueing without a microtask spin",
+            titled("<script>async function check(){var pulls=0,c,seen,s=new ReadableStream({pull:function(k){c=k;pulls++;"
+                   "if(pulls>4)k.error('loop')}}),r=s.getReader(),p=r.read();await Promise.resolve();await Promise.resolve();"
+                   "await Promise.resolve();seen=pulls;c.enqueue(7);c.close();return [seen,"
+                   "(await p).value].join()}check().then(function(v){document.title=v},"
+                   "function(e){document.title=String(e)})</script>"),
+            "1,7");
+        oks("a failed pipe aborts its writer and releases both locks",
+            titled("<script>async function check(){var s=new ReadableStream({start:function(c){c.error('fail')}}),msg='',"
+                   "w=new WritableStream({abort:function(reason){msg=reason}}),e;try{await s.pipeTo(w)}catch(x){e=x}return [msg,e,"
+                   "s.locked,w.locked].join()}check().then(function(v){document.title=v},"
+                   "function(e){document.title=String(e)})</script>"),
+            "fail,fail,false,false");
+        oks("failed transforms reject readers waiting in a Response",
+            titled("<script>async function check(){var a=[];for(var op of ['start','transform','flush']){var tr={};"
+                   "tr[op]=function(){if(op==='transform')throw op;return Promise.reject(op)};"
+                   "var source=new Blob(['test']).stream(),out=source.pipeThrough(new TransformStream(tr));"
+                   "try{await new Response(out).text()}catch(e){a.push(e)}}return a.join()}check().then(function(v){"
+                   "document.title=v},function(e){document.title=String(e)})</script>"),
+            "start,transform,flush");
+        oks("a compressed Wasm module can be decompressed and instantiated through a Response",
+            titled("<script>async function check(){var bytes=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,"
+                   "7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);var packed=new Blob([bytes]).stream().pipeThrough("
+                   "new CompressionStream('gzip'));var data=packed.pipeThrough(new DecompressionStream('gzip'));"
+                   "var r=new Response(data,{headers:{'Content-Type':'application/wasm'}});"
+                   "var w=await WebAssembly.instantiateStreaming(r);return w.instance.exports.f()}check().then(function(v){"
+                   "document.title=v},function(e){document.title=String(e)})</script>"),
+            "42");
+        oks("a failed stream sink cancels the source and releases both locks",
+            titled("<script>async function check(){var msg='',s=new ReadableStream({start:function(c){c.enqueue(1)},"
+                   "cancel:function(v){msg=v}}),w=new WritableStream({write:function(){throw 'stop'}}),e;"
+                   "try{await s.pipeTo(w)}catch(x){e=x}return [msg,e,s.locked,"
+                   "w.locked].join()}check().then(function(v){document.title=v},function(e){document.title=String(e)})</script>"),
+            "stop,stop,false,false");
+        oks("a JSON Response can be consumed from a delayed byte source",
+            titled("<script>async function check(){var obj=await new Response(new Blob([JSON.stringify({n:17})]).stream()).json();"
+                   "return obj.n}check().then(function(v){document.title=v},function(e){document.title=String(e)})</script>"),
+            "17");
+
         oks("a cancelled response is consumed, empty bodies differ from missing bodies and text decodes UTF-8",
             titled("<script>var a=new Response(null,{status:204}),b=new Response(''),c=new Response('cancel'),"
                    "t=new Response(new Uint8Array([239,187,191,65,255])),out=[a.body===null,b.body!==null];"
@@ -4799,6 +4908,21 @@ int main(void) {
      * There was no CSSOM: a style element's sheet was null, so emotion and
      * styled-components, which put a production React page's rules in with
      * insertRule, had nowhere to put them. */
+    oks("a selection rule leaves the rest of a component stylesheet available for adoption",
+        titled("<body><script>var s=new CSSStyleSheet(),r=[];"
+               "s.insertRule('.editor .line ::selection, .editor .line::selection {color: transparent}',0);"
+               "s.insertRule('input::placeholder {color: gray}',1);"
+               "s.insertRule('.editor {display: flex}',2);document.adoptedStyleSheets=[s];"
+               "r.push(s.cssRules.length,s.cssRules[0].selectorText,s.cssRules[2].style.display,"
+               "document.adoptedStyleSheets[0]===s);try{s.insertRule('p::made-up {color:red}')}"
+               "catch(e){r.push(e.name)}document.title=r.join('|')</script></body>"),
+        "3|.editor .line ::selection, .editor .line::selection|flex|true|SyntaxError");
+    oks("pseudo-elements never leak onto real elements or hide later selectors",
+        titled("<body><p id=x>text</p><i id=y>more</i><script>var x=document.getElementById('x');"
+               "document.title=[x.matches('p::selection'),document.querySelector('::marker')===null,"
+               "document.querySelector('p::first-letter, i').id,document.querySelectorAll('::placeholder').length,"
+               "CSS.supports('selector(p::selection)')].join()</script></body>"),
+        "false,true,y,0,false");
     oks("a style element's sheet has its rules as objects, each kind with what it holds",
         titled("<head><style id=s>p { color: red } @media (min-width: 600px) { .a > b { margin: 0 } }"
                " @keyframes spin { from { opacity: 0 } to { opacity: 1 } } @font-face { font-family: x; src: url(x.woff) }"

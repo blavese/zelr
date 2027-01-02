@@ -770,6 +770,15 @@ static inline void lay_ink(lctx *L, litem *it, const cstyle *st, const char *s, 
         it->at = lay_put(L, s, n);
 }
 
+/* A minimum-width probe has only the layout's 16px floor to work
+   with. When CSS permits breaks anywhere, measure the widest character
+   instead of the entire URL. Avoid emitting a line per character in this
+   pass, particularly for a large code block. */
+static inline int lay_min_word(const lctx *L, const cstyle *st) {
+    return L->measuring && L->line_width <= 16 && (st->wbreak & 6) &&
+           st->white != WS_NOWRAP && st->white != WS_PRE;
+}
+
 static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
                             int *y, int face) {
     if (n <= 0) return;
@@ -806,7 +815,17 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
         }
         s = tt;
     }
-    int w = lay_word_w(s, n, face, st->lspace);
+    int w = 0;
+    if (lay_min_word(L, st)) {
+        int part = 0;
+        for (int i = 0; i < n;) {
+            unsigned cp;
+            i += wt_next(s + i, n - i, &cp);
+            if (!wth_mark(cp)) part = 0;
+            part += wt_advance(tface_of(face), cp) + st->lspace;
+            if (part > w) w = part;
+        }
+    } else w = lay_word_w(s, n, face, st->lspace);
     int sp = L->pending_space && L->pen > L->line_left
              ? tface_wn(" ", 1, face) + st->lspace : 0;
 
@@ -823,7 +842,7 @@ static inline void lay_word(lctx *L, const char *s, int n, const cstyle *st,
        here scrolls sideways, and a long address in a narrow column ran off
        the side, out of reach, where a browser lets it be scrolled to. A
        word that only overflows its own box stays whole, except where
-       it would cover a float or the next table cell. Measurements see whole words. */
+       it would cover a float or the next table cell. Minimum-width probes account for explicit breaks above. */
     if (!L->measuring && L->pen == L->line_left && w > L->line_width && L->line_width > 0 && n > 1
         && st->white != WS_NOWRAP && st->white != WS_PRE
         && (unspaced || st->wbreak || L->cell_depth || L->line_width < L->cont_width
@@ -1028,7 +1047,8 @@ static inline void lay_text_run(lctx *L, const char *s, const cstyle *st,
                     w = tface_wn(cs, cn, face);
                 }
                 if (cn <= 0) continue;
-                if (!L->measuring && st->wbreak && w>L->line_width && L->line_width>0) {
+                if (lay_min_word(L, st) ||
+                    (!L->measuring && st->wbreak && w>L->line_width && L->line_width>0)) {
                     L->pending_space=0;
                     lay_word(L,cs,cn,st,y,face);
                     continue;
@@ -4228,7 +4248,17 @@ static void lay_flex(lctx *L, int node, const cstyle *st, int cx, int cw,
            Wikipedia's header holds its search box and links in such a row,
            and it went onto a line of its own under the logo. */
         int measured = L->measuring && (st->width < 0 || st->width_pct);
-        if (!st->flex_wrap && st->clip != 2) {
+        /* An overflow:auto row can still fit once its flexible items
+           shrink. Wrapping at the preferred widths put the line numbers
+           above a code editor even when the text could wrap beside them.
+           Keep the fallback for a shelf whose minimum widths cannot fit. */
+        int wrap = st->flex_wrap;
+        if (!wrap && st->clip == 2) {
+            long long least = (long long)gap * (n - 1);
+            for (int i = 0; i < n; i++) least += low[i];
+            wrap = least > cw;
+        }
+        if (!wrap) {
             /* One line is as tall as the row when the row's height is set,
                within its least and most: items centred in a row 32 high were
                lined up against the tallest of them, at the row's top
