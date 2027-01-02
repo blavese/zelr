@@ -2668,8 +2668,13 @@ static void asks_hang_up_idle(int now_too) {
 
 static void asks_tidy(void) { asks_hang_up_idle(0); }
 
-static int ask_begin(const char *method, const char *url, const char *body, int blen,
-                     const char *type, const char *headers, int max, int counted) {
+typedef struct {
+    const char *source, *accept, *destination;
+    int policy;
+} frame_fetch;
+
+static int ask_begin_as(const char *method, const char *url, const char *body, int blen,
+                        const char *type, const char *headers, int max, int counted, const frame_fetch *frame) {
     asks_init();
     if (counted && asks_made >= ASKS_MAX) return -2;
     url_t u;
@@ -2684,7 +2689,12 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
     ask_t *a = &asks[pick];
     w_copy(a->method, sizeof(a->method), method ? method : "GET", sizeof(a->method));
     w_copy(a->type, sizeof(a->type), type ? type : "", sizeof(a->type));
-    request_lines(&u, method, headers, a->extra);
+    if (frame) {
+        /* A frame navigation and its own classic scripts/styles are GETs.
+           Keep the parent fetch API's Origin header out of both. */
+        const char *meta=u.secure ? frame->destination : "";
+        w_copy(a->extra,sizeof(a->extra),meta,sizeof(a->extra));
+    } else request_lines(&u, method, headers, a->extra);
     if (a->body) free(a->body);
     a->body = 0;
     if (body) {
@@ -2696,10 +2706,13 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
     if (counted) asks_made++;
     a->used = 1;
     a->bundle_since = 0;
-    int rc = web_job_start(&a->job, &u, a->method, a->body, blen, type ? a->type : 0, a->extra, "*/*", max);
+    const char *accept=frame ? frame->accept : "*/*";
+    const char *source=frame ? frame->source : web_referrer_from;
+    int policy=frame ? frame->policy : web_referrer_policy;
+    int rc = web_job_start(&a->job, &u, a->method, a->body, blen, type ? a->type : 0, a->extra, accept, max, source, policy);
     if (rc == WEB_ERR_BUSY) {
         asks_hang_up_idle(1);
-        rc = web_job_start(&a->job, &u, a->method, a->body, blen, type ? a->type : 0, a->extra, "*/*", max);
+        rc = web_job_start(&a->job, &u, a->method, a->body, blen, type ? a->type : 0, a->extra, accept, max, source, policy);
     }
     if (rc < 0) {
         a->used = 0;
@@ -2707,6 +2720,29 @@ static int ask_begin(const char *method, const char *url, const char *body, int 
     }
     ASK_SEEN(a->method, url, 0);
     return pick;
+}
+
+static int ask_begin(const char *method, const char *url, const char *body, int blen,
+                     const char *type, const char *headers, int max, int counted) {
+    return ask_begin_as(method,url,body,blen,type,headers,max,counted,0);
+}
+
+static int frame_start(jframe *f,const char *url,int kind,int node,int max) {
+    if (!script_may_ask(url)) return WEB_ERR_SCHEME;
+    const ddoc *d=kind ? f->tree : &doc;
+    int policy=web_policy_of(dom_attr(d,node,"referrerpolicy"));
+    int child=kind && jf_network_ok(f->url);
+    if (policy<0 && child) policy=web_policy_of(f->refpol);
+    if (policy<0) policy=child ? REF_STRICT_CROSS : web_referrer_policy;
+    frame_fetch frame={
+        child ? f->url : web_referrer_from,
+        kind==JF_SCRIPT ? "*/*" : kind==JF_STYLE ? "text/css,*/*;q=0.1" : "text/html,*/*;q=0.8",
+        kind==JF_SCRIPT ? "Sec-Fetch-Dest: script\r\nSec-Fetch-Mode: no-cors\r\n" :
+        kind==JF_STYLE ? "Sec-Fetch-Dest: style\r\nSec-Fetch-Mode: no-cors\r\n" :
+                         "Sec-Fetch-Dest: iframe\r\nSec-Fetch-Mode: navigate\r\n",
+        policy
+    };
+    return ask_begin_as("GET",url,0,0,0,0,max,1,&frame);
 }
 
 static int theater, shell_since, theater_started, watch_styles;
@@ -2846,6 +2882,7 @@ static int ask_poll(int id, jd_reply *out) {
 }
 
 static int frame_poll(int id,jd_reply *out) {
+    if (id<0 || id>=ASK_SLOTS || !asks[id].used) return WEB_ERR_EMPTY;
     int rc=ask_poll(id,out);
     if (rc>0 && (asks[id].job.r.truncated || asks[id].job.r.cut)) return WEB_ERR_EMPTY;
     return rc;
@@ -4230,7 +4267,7 @@ static void first_paint(int width);
 
 static int frame_available(int x) {
     jframe *f=jf_get(x);
-    return f && f->tree;
+    return f && (f->tree || f->request || f->waiting || f->unavailable);
 }
 
 static void build_document(const char *html, int len, int width, int want_sheets,
@@ -4311,6 +4348,7 @@ static void build_document(const char *html, int len, int width, int want_sheets
     }
     lay_frame_available=frame_available;
     jf_player=lay_frame_player;
+    jf_fetch_start=frame_start;
     jf_ask_poll=frame_poll;
     jsdom_at(at);
     jsdom_referrer(page_referrer);
@@ -6226,12 +6264,11 @@ static void browser_status(surface *s, const ui_theme *theme, int w, int h, cons
               max,theme->modern ? theme->dim : theme->fg,1);
 }
 
-/* Reuse the normal CSS cascade and layout engine at the child viewport
-   size. Keep only pixels and visible hit boxes. In particular, no child item or
-   link index is ever interpreted as an index into the parent document. */
+/* Run the normal cascade and layout engine at the child viewport size.
+   Child nodes and link indices belong only to the child document. */
 typedef struct { u16 left,top,right,bottom,node; } frame_hit;
 typedef struct {
-    int w,h,revision,nhit;
+    int w,h,revision,nhit,scroll_y;
     frame_hit hit[512];
     u32 px[];
 } frame_raster;
@@ -6245,14 +6282,14 @@ typedef struct {
 /* Read final positions, after the child layout has moved items for
    alignment and wrapping. Use the union of text runs only for inline
    elements with no block box. Never clip a measurement to the viewport. */
-static void frame_measure(jframe *f,const ldoc *p,int w,int h) {
+static void frame_measure(jframe *f,const litem *items,int count,int w,int h) {
     const ddoc *d=f->tree;
     if (f->slot<0 || d->count<1 || d->count>8192) return;
     jf_box *boxes=malloc((u64)d->count*sizeof(*boxes));
     if (!boxes) return;
     memset(boxes,0,(u64)d->count*sizeof(*boxes));
-    for (int i=0;i<p->nitems;i++) {
-        const litem *it=p->items+i;
+    for (int i=0;i<count;i++) {
+        const litem *it=items+i;
         int n=it->node;
         if (n<0 || n>=d->count || it->w<0 || it->h<0) continue;
         jf_box *b=boxes+n;
@@ -6288,13 +6325,137 @@ static void frame_measure(jframe *f,const ldoc *p,int w,int h) {
     jf_measured(f,boxes,d->count,w,h);
 }
 
+/* Like the top-level page, child documents scroll their display lists.
+   Copy just the populated prefixes into one bounded allocation for a long
+   child. Short pages retain only their pixels and visible hit targets. */
+typedef struct {
+    litem *items;
+    lsticky *sticky;
+    lbg *bgs;
+    int *order;
+    const char *text;
+    int nitems,nsticky,nbgs,height;
+    u32 canvas;
+} frame_scene;
+
+static frame_scene *frame_keep_scene(frame_scene *v,int used) {
+    u64 items=sizeof(litem)*v->nitems, sticky=sizeof(lsticky)*v->nsticky;
+    u64 bg=sizeof(lbg)*v->nbgs, order=v->order ? sizeof(int)*v->nitems : 0;
+    u64 bytes=sizeof(*v)+items+sticky+bg+order+used;
+    if (bytes>1024*1024) return 0;
+    frame_scene *s=malloc(bytes);
+    if (!s) return 0;
+    *s=*v;
+    u8 *p=(u8 *)(s+1);
+    s->items=(litem *)p;
+    memcpy(p,v->items,items); p+=items;
+    s->sticky=(lsticky *)p;
+    memcpy(p,v->sticky,sticky); p+=sticky;
+    s->bgs=(lbg *)p;
+    memcpy(p,v->bgs,bg); p+=bg;
+    if (order) {
+        s->order=(int *)p;
+        memcpy(p,v->order,order); p+=order;
+    }
+    s->text=(char *)p;
+    memcpy(p,v->text,used);
+    return s;
+}
+
+static void web_border(surface *s, int x, int y, int w, int h, int r, int t, u32 color);
+
+/* Use the child's own gradient table. Image indices belong to other
+   resource pools and must never refer back into the embedding page. */
+static void frame_box(surface *s,const frame_scene *v,const litem *it,int y) {
+    int x=it->x,w=it->w,h=it->h;
+    const lbg *g=it->bgi>=0 && it->bgi<v->nbgs ? v->bgs+it->bgi : 0;
+    if (it->has_bg && !(g && g->mask)) {
+        if (it->bgt) see_through_rect(s,x,y,w,h,it->radius,it->bg,it->bgt);
+        else if (it->radius) round_rect(s,x,y,w,h,it->radius,it->bg);
+        else rect(s,x,y,w,h,it->bg);
+    }
+    if (g && g->nstops && !g->mask) draw_gradient(s,it,g,x,y,0,0,s->w,s->h);
+    if (it->radius && it->bt && it->bt==it->bb && it->bt==it->bl && it->bt==it->br) {
+        web_border(s,x,y,w,h,it->radius,it->bt,it->border);
+        return;
+    }
+    if (it->bt) rect(s,x,y,w,it->bt,it->border);
+    if (it->bb) rect(s,x,y+h-it->bb,w,it->bb,it->border);
+    if (it->bl) rect(s,x,y,it->bl,h,it->border);
+    if (it->br) rect(s,x+w-it->br,y,it->br,h,it->border);
+}
+
+static void frame_notice(surface *s,int x,int y,int w,int h,int status);
+
+/* Reserve the CSS box without looking up a child index in the parent
+   frame registry. No network requests are made at this depth. */
+static int frame_nested_available(int node) {
+    (void)node;
+    return 1;
+}
+
+static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
+    int w=cache->w,h=cache->h,pos=f->scroll_y;
+    cache->scroll_y=pos;
+    cache->nhit=0;
+    const ddoc *d=f->tree;
+    surface child={cache->px,w,h};
+    fill(&child,v->canvas);
+    if (v->nsticky) {
+        lay_scroll_sticky(v->items,v->nitems,v->sticky,v->nsticky,v->height,w,pos,h);
+        frame_measure(f,v->items,v->nitems,w,h);
+    }
+    for (int k=0;k<v->nitems;k++) {
+        const litem *it=v->items+(v->order ? v->order[k] : k);
+        int y=it->y-pos;
+        if (y>=h || y+it->h<=0 || it->x>=w || it->x+it->w<=0) continue;
+        if (it->kind==LK_BOX) frame_box(&child,v,it,y);
+        else if (it->kind==LK_IMAGE && it->node>=0 && it->node<d->count && d->nodes[it->node].tag==T_IFRAME) {
+            const char *src=dom_attr(d,it->node,"src");
+            if (dom_attr(d,it->node,"srcdoc") || (src && *src && !w_same_fold(src,"about:blank")))
+                frame_notice(&child,it->x,y,it->w,it->h,-3);
+        } else if (it->kind==LK_TEXT && it->at>=0 && (it->text_rgba>>24)) {
+            glyph_run(&child,it->x,y,v->text+it->at,it->text_rgba,it->face,it->ls,0,0,it->italic,0);
+            if (it->under) rect(&child,it->x,y+it->h-1,it->w,1,it->color);
+            if (it->strike) rect(&child,it->x,y+it->h/2,it->w,1,it->color);
+        }
+    }
+    /* Hit testing uses the identical viewport transform and z order. */
+    for (int k=v->nitems-1;k>=0 && cache->nhit<512;k--) {
+        const litem *it=v->items+(v->order ? v->order[k] : k);
+        int n=it->node,y=it->y-pos;
+        if (n<0 || n>=d->count || (it->kind!=LK_BOX && it->kind!=LK_TEXT && it->kind!=LK_EDGE)) continue;
+        if (d->nodes[n].kind==DN_TEXT) n=d->nodes[n].parent;
+        if (n<0 || it->w<=0 || it->h<=0 || it->x>=w || y>=h) continue;
+        int right=it->x+it->w, bottom=y+it->h;
+        if (right<=0 || bottom<=0) continue;
+        cache->hit[cache->nhit++]=(frame_hit){it->x<0?0:it->x,y<0?0:y,
+                                              right>w?w:right,bottom>h?h:bottom,n};
+    }
+    const char *mode=jd_attr(f->el,"scrolling");
+    if (f->content_h>h && w>=48 && h>=32 && !(mode && w_same_fold(mode,"no"))) {
+        int thumb=(int)((long long)h*h/f->content_h);
+        if (thumb<16) thumb=16;
+        int y=(int)((long long)(h-thumb)*pos/(f->content_h-h));
+        see_through_rect(&child,w-6,y,4,thumb,2,0x546980,62);
+    }
+}
+
 static frame_raster *frame_paint(jframe *f, int w, int h) {
     frame_raster *cache=f->paint;
-    if (cache && cache->w==w && cache->h==h && cache->revision==f->revision) return cache;
+    if (cache && cache->w==w && cache->h==h && cache->revision==f->revision) {
+        if (cache->scroll_y==f->scroll_y) return cache;
+        if (f->scene) {
+            frame_render(f,cache,f->scene);
+            return cache;
+        }
+    }
     if (w<1 || h<1 || w>4096 || h>4096 || w*h>1536*1024) return 0;
     frame_work *work=(frame_work *)map(sizeof(frame_work),PROT_READ|PROT_WRITE);
     if (!work) return 0;
     free(f->paint);
+    free(f->scene);
+    f->scene=0;
     f->paint=cache=(frame_raster *)malloc(sizeof(*cache)+4u*w*h);
     if (!cache) {unmap(work,sizeof(*work));return 0;}
     cache->w=w;cache->h=h;cache->revision=f->revision;cache->nhit=0;
@@ -6324,32 +6485,20 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     cmatch child_state={0};
     child_state.hover=-1;
     lay_hits_keep=0;
+    /* A node in a child document cannot index the parent's frame list. */
+    int (*available)(int)=lay_frame_available;
+    lay_frame_available=frame_nested_available;
     lay_run(p,d,rules,&work->idx,&child_state,work->inline_rules,0,0,w,16);
+    lay_frame_available=available;
     lay_hits_forget();
     lay_hits_keep=keep;
     css_view_w=oldw;css_view_h=oldh;
-    frame_measure(f,p,w,h);
-    surface child={cache->px,w,h};
-    fill(&child,p->has_canvas ? p->canvas : 0xffffff);
-    for (int k=0;k<p->nitems;k++) {
-        const litem *it=&p->items[p->zsorted ? p->zorder[k] : k];
-        if (it->kind==LK_BOX && it->has_bg)
-            rect(&child,it->x,it->y,it->w,it->h,it->bg);
-        else if (it->kind==LK_TEXT && it->at>=0 && (it->text_rgba>>24))
-            glyph_run(&child,it->x,it->y,p->text+it->at,it->text_rgba,it->face,it->ls,0,0,it->italic,0);
-    }
-    /* Save frontmost items first. Clip before narrowing coordinates. */
-    for (int k=p->nitems-1;k>=0 && cache->nhit<512;k--) {
-        const litem *it=&p->items[p->zsorted ? p->zorder[k] : k];
-        int n=it->node;
-        if (n<0 || n>=d->count || (it->kind!=LK_BOX && it->kind!=LK_TEXT)) continue;
-        if (d->nodes[n].kind==DN_TEXT) n=d->nodes[n].parent;
-        if (n<0 || it->w<=0 || it->h<=0 || it->x>=w || it->y>=h) continue;
-        int right=it->x+it->w, bottom=it->y+it->h;
-        if (right<=0 || bottom<=0) continue;
-        cache->hit[cache->nhit++]=(frame_hit){it->x<0?0:it->x,it->y<0?0:it->y,
-                                              right>w?w:right,bottom>h?h:bottom,n};
-    }
+    frame_measure(f,p->items,p->nitems,w,h);
+    jf_scroll_layout(f,h,p->height);
+    frame_scene v={p->items,p->sticky,p->bgs,p->zsorted ? p->zorder : 0,p->text,
+                   p->nitems,p->nsticky,p->nbgs,p->height,p->has_canvas ? p->canvas : 0xffffff};
+    if (p->height>h) f->scene=frame_keep_scene(&v,p->used);
+    frame_render(f,cache,f->scene ? (frame_scene *)f->scene : &v);
     unmap(work,sizeof(*work));
     return cache;
 }
@@ -6358,9 +6507,9 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
    against a stale raster instead of sending it to a replacement node. */
 static int frame_click(int node,int x,int y) {
     jframe *f=jf_get(node);
-    if (!f || !f->tree) return 0;
+    if (!f || !f->tree) return f && (f->request || f->waiting || f->unavailable);
     frame_raster *r=f->paint;
-    if (!r || r->revision!=f->revision) return 1;
+    if (!r || r->revision!=f->revision || r->scroll_y!=f->scroll_y) return 1;
     for (int k=0;k<page.nitems;k++) {
         const litem *it=&page.items[k];
         if (it->node!=node || it->kind!=LK_IMAGE) continue;
@@ -6380,9 +6529,67 @@ static int frame_click(int node,int x,int y) {
     return 1;
 }
 
+/* At either end the outer page gets the wheel or key, so an embedded
+   panel cannot trap a reader. The legacy scrolling attribute does not
+   affect programmatic scroll requests. */
+static int frame_move(int node,int delta) {
+    if (node<0 || node>=doc.count || doc.nodes[node].tag!=T_IFRAME) return 0;
+    jframe *f=jf_get(node);
+    const char *mode=dom_attr(&doc,node,"scrolling");
+    if (!f || !f->tree || f->content_h<=f->height || (mode && w_same_fold(mode,"no"))) return 0;
+    long long target=(long long)f->scroll_y+delta;
+    return jf_scroll_to(f,target<=0 ? 0 : target>f->content_h ? f->content_h : (int)target);
+}
+
+static int frame_key(u32 key,int shift) {
+    int x=jsdom_active();
+    jframe *f=x>=0 ? jf_get(x) : 0;
+    if (!f || !f->tree || KEY_CTRL(key)) return 0;
+    int pg=f->height>56 ? f->height-32 : f->height;
+    switch (KEY_CODE(key)) {
+        case KEY_DOWN: return frame_move(x,40);
+        case KEY_UP: return frame_move(x,-40);
+        case KEY_PAGE_DOWN: return frame_move(x,pg);
+        case KEY_PAGE_UP: return frame_move(x,-pg);
+        case KEY_HOME: return frame_move(x,-f->content_h);
+        case KEY_END: return frame_move(x,f->content_h);
+        case ' ': return frame_move(x,shift ? -pg : pg);
+    }
+    return 0;
+}
+
+/* Status is drawn by the browser, outside the DOM and the script realm.
+   A refused or missing embed is not a video and has no play button. */
+static void frame_notice(surface *s,int x,int y,int w,int h,int status) {
+    if (w<160 || h<56) return;
+    int label=face_pick(14,1,0), detail=face_pick(13,0,0);
+    char code[24]="HTTP ";
+    const char *title=status ? "Embedded page unavailable" : "Loading embedded page";
+    const char *why=status==-1 ? "The request failed." : "This content could not be displayed.";
+    if (status==-3) why="Nested pages are not supported.";
+    if (status>0) {
+        number_into(code+5,status);
+        why=code;
+    }
+    int a=tface_w(title,label),b=tface_w(why,detail);
+    if (a>w-16) {
+        title=status ? "Page unavailable" : "Loading...";
+        a=tface_w(title,label);
+    }
+    int two=status && b<=w-16;
+    int top=y+(h-tface_h(label)-(two ? tface_h(detail)+4 : 0))/2;
+    round_rect(s,x,y,w,h,8,0xf2f5f9);
+    if (a<=w-16) tface_draw(s,x+(w-a)/2,top,title,0x314761,label);
+    if (two) tface_draw(s,x+(w-b)/2,top+tface_h(label)+4,why,0x576b86,detail);
+}
+
 static void draw_frame_box(surface *s, const litem *it, int x, int sy, int vw) {
     int w = it->w > vw ? vw : it->w, h = it->h;
     jframe *f=jf_get(it->node);
+    if (f && !f->tree && (f->request || f->waiting || f->unavailable)) {
+        frame_notice(s,x,sy,w,h,f->unavailable);
+        return;
+    }
     if ((f && f->tree) || dom_attr(&doc,it->node,"srcdoc")) {
         frame_raster *frame=f && f->tree ? frame_paint(f,w,h) : 0;
         if (!frame) return;
@@ -9913,6 +10120,7 @@ int main(int argc, char **argv) {
             /* The page hears the key first and may keep it (jsdom.h,
                jsdom_key_down); a handler may give one of its fields the
                keyboard, which then takes the key, as in a browser. */
+            if (!reading && jsdom_live() && frame_key(raw,in.key_shift[ki])) { dirty=1; continue; }
             int kept = jsdom_live() && jsdom_key_down(raw);
             if (follow_page_focus()) dirty = 1;
             field_sync();
@@ -10184,6 +10392,12 @@ int main(int argc, char **argv) {
             relayout(view_w - UI_PAD * 2);
             dirty = 1;
         }
+        if (scrolled && !reading && !menu_open && !want_load && jsdom_live() &&
+            in.mx>=view_x && in.mx<view_x+view_w && in.my>=view_y && in.my<view_y+view_h) {
+            int x=in.mx-view_x-UI_PAD,y=in.my-view_y+scroll;
+            if (frame_move(page_node(lay_node_at(&page,x,y)),-scrolled*48)) scrolled=0;
+        }
+        if (jf_repaint) { dirty=1; jf_repaint=0; }
         scroll -= scrolled * 48;
 
         if (find_field.focused && find_reflow) find_word(0, 0);
@@ -10610,6 +10824,10 @@ int main(int argc, char **argv) {
         }
         if (in.released && !reading && node_under>=0 && doc.nodes[node_under].tag==T_IFRAME &&
             frame_click(node_under,dx,dy)) {
+            bar.focused=0;
+            focus_control(-1);
+            jsdom_focused(node_under);
+            page_active=jsdom_active();
             in.released=0;
             dirty=1;
         }
@@ -10744,7 +10962,8 @@ int main(int argc, char **argv) {
         /* Clicking anywhere else puts the field down, so that what is typed
            next scrolls the page rather than going into a box nobody is
            looking at. */
-        if (in.released && (focus_node >= 0 || (node_under < 0 && jd_edit_active() >= 0))
+        if (in.released && (focus_node >= 0 || (node_under < 0 && jd_edit_active() >= 0) ||
+            (page_active>=0 && jf_get(page_active)))
             && (node_under < 0
                 || lay_control_kind(&doc, node_under) == CTL_NONE))
             give_focus(-1);

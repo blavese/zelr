@@ -26,13 +26,18 @@ typedef struct {
     jobj *proxy;
     jval click, notify;
     char url[URL_TEXT], origin[URL_TEXT], parent[URL_TEXT];
-    void *paint;
+    void *paint, *scene;
+    int content_h, scroll_y, scroll_pending, scroll_event, scroll_node, scroll_align;
+    char refpol[128];
+    int waiting, inline_only;
+    int unavailable;  /* browser UI only, never returned to the embedding script */
     jf_box *boxes;
     int nboxes, width, height;
     int watching, size_due, resized;
 } jframe;
 static jframe jf_list[JF_MAX];
 static unsigned jf_seq;
+static int jf_repaint;
 static char jf_policy[4096];
 static int jf_restrict;
 
@@ -143,6 +148,7 @@ static int jf_permits(const char *address) {
     return permitted;
 }
 static jd_ask_poll_fn jf_ask_poll;
+static int (*jf_fetch_start)(jframe *f,const char *url,int kind,int node,int max);
 static int (*jf_player)(const ddoc *, int);
 static void jd_frame_ready(int x);
 
@@ -169,11 +175,13 @@ static void jf_drop(jframe *f) {
     else free(f->tree);
     for (int i=0;i<f->nsheets;i++) free(f->sheets[i]);
     free(f->paint);
+    free(f->scene);
     free(f->boxes);
     memset(f,0,sizeof(*f));
 }
 static void jf_close_all(void) {
     for (int i=0;i<JF_MAX;i++) jf_drop(&jf_list[i]);
+    jf_repaint=0;
 }
 static void jd_frame_sweep(void) {
     for (int i=0;i<JF_MAX;i++) {
@@ -311,6 +319,53 @@ static void jf_size_request(jframe *f) {
     f->size_due=jd_later_native(jf_size_due,js_num(f->serial),1);
 }
 
+/* Child offsets are local to that document. Only a changed position
+   queues a scroll event, delivered outside paint like resize. */
+static int jf_scroll_to(jframe *f,int y) {
+    f->scroll_node=0;
+    if (y<0) y=0;
+    if (!f->content_h) {
+        f->scroll_pending=y;
+        return 0;
+    }
+    int end=f->content_h>f->height ? f->content_h-f->height : 0;
+    if (y>end) y=end;
+    if (y==f->scroll_y) return 0;
+    f->scroll_y=y;
+    jf_repaint=1;
+    f->scroll_event=1;
+    jf_size_request(f);
+    return 1;
+}
+
+static void jf_reveal(jframe *f,int i,int align) {
+    if (!f->content_h) {
+        f->scroll_node=i+1;
+        f->scroll_align=align;
+        return;
+    }
+    if (i<0 || i>=f->nboxes || !f->boxes[i].kind) return;
+    const jf_box *b=f->boxes+i;
+    int y=b->y;
+    if (align==1) y+=b->h-f->height;
+    else if (align==2) y+=(b->h-f->height)/2;
+    else if (align==3) {
+        int bottom=b->y+b->h, view=f->scroll_y+f->height;
+        if ((y>=f->scroll_y && bottom<=view) || (y<=f->scroll_y && bottom>=view)) return;
+        if ((y>=f->scroll_y) == (b->h<f->height)) y=bottom-f->height;
+    }
+    jf_scroll_to(f,y);
+}
+
+static inline void jf_scroll_layout(jframe *f,int height,int extent) {
+    int first=!f->content_h;
+    f->height=height;
+    f->content_h=extent>height ? extent : height;
+    if (first && f->scroll_node) jf_reveal(f,f->scroll_node-1,f->scroll_align);
+    else jf_scroll_to(f,first ? f->scroll_pending : f->scroll_y);
+    f->scroll_pending=f->scroll_node=0;
+}
+
 static void jf_measured(jframe *f,jf_box *boxes,int count,int w,int h) {
     int changed=(f->boxes || f->width || f->height) && (w!=f->width || h!=f->height);
     free(f->boxes);
@@ -341,7 +396,7 @@ static jval jf_measure(jctx *J,jframe *f,int i) {
     const jf_box *b=i<f->nboxes && dom_contains(f->tree,f->tree->root,i) ? f->boxes+i : &empty;
     jobj *a=js_array(J);
     if (!a) return js_undef();
-    int v[]={b->x,b->y,b->w,b->h,b->bt+b->bb,b->bl+b->br,b->pt,b->pr,b->pb,b->pl};
+    int v[]={b->x,b->kind ? b->y-f->scroll_y : 0,b->w,b->h,b->bt+b->bb,b->bl+b->br,b->pt,b->pr,b->pb,b->pl};
     for (int k=0;k<10;k++) js_arr_push(J,a,js_num(v[k]));
     return js_from_obj(a);
 }
@@ -358,6 +413,17 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     const char *op=a[0].str->s;
     const char *key=n>=3 && a[2].t==JS_STR ? a[2].str->s : "";
     if (w_same(op,"phase")) return js_num(f->phase);
+    if (w_same(op,"scrollY")) return js_num(f->scroll_y);
+    if (w_same(op,"extent")) return js_num(f->content_h);
+    if (w_same(op,"scroll") && n>=3 && a[2].t==JS_NUM) {
+        double y=a[2].num;
+        jf_scroll_to(f,!(y>0) ? 0 : y>0x3fffffff ? 0x3fffffff : (int)y);
+        return js_undef();
+    }
+    if (w_same(op,"reveal") && n>=3 && a[2].t==JS_NUM && dom_contains(d,d->root,i)) {
+        jf_reveal(f,i,js_d_to_i32(a[2].num));
+        return js_undef();
+    }
     if (w_same(op,"measure")) return jf_measure(J,f,i);
     if (w_same(op,"vw") || w_same(op,"vh")) {
         if (!f->boxes && !f->width && !f->height) {
@@ -603,6 +669,14 @@ static const char JF_PRELUDE[] =
     "g.ResizeObserver=ResizeObserver;"
     "Object.defineProperty(g,'innerWidth',{get:function(){return dom('vw',0)}});"
     "Object.defineProperty(g,'innerHeight',{get:function(){return dom('vh',0)}});"
+    "function topY(){return dom('scrollY',0)}"
+    "function setY(y){dom('scroll',0,Number(y))}"
+    "Object.defineProperty(g,'scrollY',{get:topY});Object.defineProperty(g,'pageYOffset',{get:topY});"
+    "Object.defineProperty(g,'scrollX',{get:function(){return 0}});"
+    "Object.defineProperty(g,'pageXOffset',{get:function(){return 0}});"
+    "function position(arg,y){return arg&&typeof arg==='object'?arg.top:y}"
+    "g.scroll=g.scrollTo=function(x,y){var v=position(x,y);if(v!==undefined)setY(v)};"
+    "g.scrollBy=function(x,y){var v=position(x,y);if(v!==undefined)setY(topY()+Number(v))};"
     "function classTokens(i,e){"
     " function read(){return dom('classes',i)}"
     " function token(t){t=String(t);if(!t||/[\\t\\n\\f\\r ]/.test(t)){"
@@ -677,6 +751,11 @@ static const char JF_PRELUDE[] =
     " e.getClientRects=function(){var b=dimensions(i).box;return b.width||b.height?[b]:[]};"
     " getter('clientWidth',function(){return i===0?g.innerWidth:dimensions(i).cw});"
     " getter('clientHeight',function(){return i===0?g.innerHeight:dimensions(i).ch});"
+    " getter('scrollHeight',function(){return i===0?Math.max(g.innerHeight,dom('extent',0)):dimensions(i).ch});"
+    " getter('scrollWidth',function(){return e.clientWidth});"
+    " Object.defineProperty(e,'scrollTop',{get:function(){return i===0?topY():0},set:function(v){if(i===0)setY(v)}});"
+    " e.scrollIntoView=function(opts){var b=opts&&opts.block;"
+    "  dom('reveal',i,opts===false||b==='end'?1:b==='center'?2:b==='nearest'?3:0)};"
     " getter('offsetWidth',function(){return dimensions(i).box.width});"
     " getter('offsetHeight',function(){return dimensions(i).box.height});"
     " e.getAttributeNames=function(){return dom('names',i)};"
@@ -728,7 +807,7 @@ static const char JF_PRELUDE[] =
     "  return style}});"
     " return e}"
     "var d=g.document=new EventTarget();d.nodeType=9;d.defaultView=g;d.location=g.location;"
-    "d.URL=g.location.href;d.documentElement=wrap(0);"
+    "d.URL=g.location.href;d.documentElement=wrap(0);d.scrollingElement=d.documentElement;"
     "Object.defineProperty(d,'currentScript',{get:function(){return wrap(dom('script',0))}});"
     "Object.defineProperty(d,'readyState',{get:function(){return ['loading','interactive','complete'][dom('phase',0)]}});"
     "d.querySelector=function(k){return wrap(dom('find',0,String(k),1))};"
@@ -741,11 +820,12 @@ static const char JF_PRELUDE[] =
     "Object.defineProperty(d,'title',{get:function(){var e=d.querySelector('title');return e?e.textContent:''},"
     " set:function(v){var e=d.querySelector('title')||(d.head||d.documentElement).appendChild(d.createElement('title'));e.textContent=v}});"
     "function click(i,x,y){var e=new Event('click',{bubbles:true,cancelable:true}),path=[];"
-    " e.clientX=x;e.clientY=y;e.button=0;e.buttons=0;"
+    " e.clientX=e.pageX=x;e.clientY=y;e.pageY=y+topY();e.button=0;e.buttons=0;"
     " while(i!=null){path.push(wrap(i));i=dom('parent',i)}path.push(d,g);"
     " Object.defineProperty(e,'target',{get:function(){return path[0]},set:function(){}});"
     " for(var k=0;k<path.length&&!e.stopped;k++)path[k].dispatchEvent(e)}"
     "function notify(type,index){"
+    " if(type==='scroll'){d.dispatchEvent(new Event(type));g.dispatchEvent(new Event(type));return}"
     " if(type==='geometry'){if(index)g.dispatchEvent(new Event('resize'));deliver();return}"
     " var bubble=type==='DOMContentLoaded',e=new Event(type,{bubbles:bubble});"
     " if(index>=0){wrap(index).dispatchEvent(e);return}"
@@ -768,7 +848,7 @@ static int jf_resource_origin(jframe *f,const char *url) {
 }
 enum { JF_SCRIPT=1, JF_STYLE=2 };
 static int jf_resource_begin(jframe *f,const char *src,int kind,int node) {
-    if ((kind==JF_SCRIPT ? f->files>=6 : f->nsheets>=4) ||
+    if (f->inline_only || (kind==JF_SCRIPT ? f->files>=6 : f->nsheets>=4) ||
         f->bytes>=JF_BYTES || !jd_ask_start || !jd_ask_poll || !jd_ask_end) return 0;
     jurl *base_url=(jurl *)malloc(sizeof(jurl)), *url=(jurl *)malloc(sizeof(jurl));
     const char *base=jf_network_ok(f->url)?f->url:jd_base();
@@ -777,7 +857,8 @@ static int jf_resource_begin(jframe *f,const char *src,int kind,int node) {
     free(base_url);
     free(url);
     if (!full || full->len>=URL_TEXT || !jf_resource_origin(f,full->s)) return 0;
-    int id=jd_ask_start("GET",full->s,0,0,0,"",JF_BYTES-f->bytes);
+    int id=jf_fetch_start ? jf_fetch_start(f,full->s,kind,node,JF_BYTES-f->bytes) :
+        jd_ask_start("GET",full->s,0,0,0,"",JF_BYTES-f->bytes);
     if (id<0) return 0;
     if (!jd_later_native(jf_poll,js_num(f->serial),1)) {jd_ask_end(id);return 0;}
     if (kind==JF_SCRIPT) {
@@ -853,9 +934,10 @@ static void jf_size_due(jval arg) {
         if (!f->serial || f->serial!=(unsigned)arg.num) continue;
         f->size_due=0;
         if (f->stale || !jd_connected_deep(f->el)) return;
-        int resize=f->resized;
-        f->resized=0;
+        int resize=f->resized, scroll=f->scroll_event;
+        f->resized=f->scroll_event=0;
         if (f->watching || resize) jf_notify(f,"geometry",resize);
+        if (scroll && !f->stale) jf_notify(f,"scroll",-1);
         return;
     }
 }
@@ -949,13 +1031,82 @@ static int jf_network_ok(const char *url) {
         (w_starts_fold(url,"http://") && !w_starts_fold(jd_address,"https://")));
 }
 
+/* A narrow subset for self-contained documents. This realm has no
+   fetch, workers, nested browsing contexts or media loader. Disable even
+   the same-origin script and stylesheet loaders under this policy. Require
+   explicit permission for inline styles and scripts, including eval. Reject
+   nonces, hashes, duplicates and any unfamiliar directive or source. */
+static int jf_inline_policy(const char *p) {
+    enum { SCRIPT=0, STYLE=1, LAST_INLINE=4, INLINE_OK=1, EVAL_OK=2, NONE=1u<<8 };
+    static const char *const names[]={
+        "script-src","style-src","script-src-elem","style-src-elem","style-src-attr",
+        "default-src","connect-src","img-src","media-src","base-uri","worker-src",
+        "manifest-src","object-src","font-src","frame-src"
+    };
+    static const char *const sources[]={
+        "'unsafe-inline'","'unsafe-eval'","'wasm-unsafe-eval'","'self'","'report-sample'",
+        "https:","blob:","data:","'none'"
+    };
+    unsigned seen=0;
+    while (*p) {
+        while (*p==' ' || *p=='\t' || *p==';') p++;
+        if (!*p) break;
+        int dir=-1;
+        unsigned flags=0;
+        while (*p && *p!=';') {
+            const char *word=p;
+            while (*p && *p!=';' && *p!=' ' && *p!='\t') p++;
+            int len=p-word, i=0;
+            const char *const *words=dir<0 ? names : sources;
+            int count=dir<0 ? sizeof(names)/sizeof(names[0]) : sizeof(sources)/sizeof(sources[0]);
+            while (i<count && (w_len(words[i])!=len || !w_starts_fold(word,words[i]))) i++;
+            if (i==count) return 0;
+            if (dir<0) {
+                if (seen & (1u<<i)) return 0;
+                seen|=1u<<i;
+                dir=i;
+            } else flags|=1u<<i;
+            while (*p==' ' || *p=='\t') p++;
+        }
+        if (!flags || ((flags&NONE) && flags!=NONE)) return 0;
+        if (dir<=LAST_INLINE && !(flags&INLINE_OK)) return 0;
+        if (dir==SCRIPT && !(flags&EVAL_OK)) return 0;
+    }
+    return (seen&(1u<<SCRIPT)) && (seen&(1u<<STYLE));
+}
+
+static int jf_child_policy(jframe *f,const char *head,int len) {
+    char buf[1536],second[4];
+    const char *name="content-security-policy";
+    if (!head || !wh_header(head,len,name,buf,sizeof(buf))) return 1;
+    if (w_len(buf)==(int)sizeof(buf)-1 || wh_header_nth(head,len,name,second,sizeof(second),1)) return 0;
+    for (int i=0;i<len;i++) {
+        if (!head[i] || (head[i]=='\r' && (i+1==len || head[i+1]!='\n'))) return 0;
+        if (head[i]=='\n' && i+1<len && (head[i+1]==' ' || head[i+1]=='\t')) return 0;
+    }
+    /* Only one ancestor exists here. A sole wildcard directive permits
+       a network parent but never a file or opaque origin. */
+    if (w_starts_fold(buf,"frame-ancestors")) {
+        const char *p=buf+15;
+        if (*p!=' ' && *p!='\t') return 0;
+        while (*p==' ' || *p=='\t') p++;
+        if (*p!='*') return 0;
+        p++;
+        while (*p==' ' || *p=='\t' || *p==';') p++;
+        return !*p && (w_starts_fold(f->parent,"https://") || w_starts_fold(f->parent,"http://"));
+    }
+    if (!jf_inline_policy(buf)) return 0;
+    f->inline_only=1;
+    return 1;
+}
+
 /* A resource may have redirected. Use the final URL for message origins.
    Decline restrictive policies that the child renderer cannot enforce. */
 static void jf_accept(jframe *f, const jd_reply *r) {
     if (r->status!=200 || !r->body || !r->type || !w_starts_fold(r->type,"text/html") ||
         (r->type[9] && r->type[9]!=';' && r->type[9]!=' ') || !jf_network_ok(r->url) || !jf_permits(r->url)) return;
     char value[128],second[4];
-    if (r->head && wh_header(r->head,r->hlen,"content-security-policy",value,sizeof(value))) return;
+    if (!jf_child_policy(f,r->head,r->hlen)) return;
     int same=r->head && wh_header(r->head,r->hlen,"x-frame-options",value,sizeof(value));
     if (same && (!w_same_fold(value,"sameorigin") || f->opaque ||
         wh_header_nth(r->head,r->hlen,"x-frame-options",second,sizeof(second),1))) return;
@@ -967,6 +1118,7 @@ static void jf_accept(jframe *f, const jd_reply *r) {
     if (same && !js_str_is(origin,f->parent)) return;
     w_copy(f->url,sizeof(f->url),r->url,sizeof(f->url));
     w_copy(f->origin,sizeof(f->origin),f->opaque?"null":origin->s,sizeof(f->origin));
+    if (r->head) wh_header(r->head,r->hlen,"referrer-policy",f->refpol,sizeof(f->refpol));
     jf_parse(f,r->body,r->len);
     if (f->tree && !f->opaque && !w_same(f->origin,"null") && w_same(f->origin,f->parent)) {
         jval args[]={js_from_str(js_str_n(&jd_J,r->body,r->len)),jd_str("text/html")};
@@ -1017,12 +1169,52 @@ static void jf_poll(jval arg) {
                 }
             }
         }
+        if (!f->external && !f->tree) {
+            /* Keep the same reserved rectangle and load event for failed
+               subdocuments. No response text or status crosses into JS. */
+            f->unavailable=done<=0 ? -1 : r.status>=400 && r.status<600 ? r.status : -2;
+            jd_dirty=1;
+        }
         jd_ask_end(f->request-1);
         f->request=0;
         if (f->external==JF_SCRIPT) jf_notify(f,loaded?"load":"error",f->requested_script);
         f->external=0;
         if (f->parser_end) jf_run(f);
         if (!f->request) jd_frame_ready(f->el);
+        return;
+    }
+}
+
+/* The browser has fewer live connections than frame slots. A full queue
+   (-1) means no request was sent. Wait for capacity, never replay an HTTP
+   failure. Serial numbers protect against a navigation reusing this slot. */
+static void jf_retry(jval arg);
+static int jf_navigate(jframe *f) {
+    int id=jf_fetch_start ? jf_fetch_start(f,f->url,0,f->el,JF_BYTES) :
+        jd_ask_start("GET",f->url,0,0,0,"",JF_BYTES);
+    jd_dirty=1;
+    if (id==-1 && jf_fetch_start && f->waiting<150 &&
+        jd_later_native(jf_retry,js_num(f->serial),2)) {
+        f->waiting++;
+        return 1;
+    }
+    f->waiting=0;
+    if (id>=0) {
+        f->request=id+1;
+        if (jd_later_native(jf_poll,js_num(f->serial),1)) return 1;
+        jd_ask_end(id);
+        f->request=0;
+    }
+    f->unavailable=-1;
+    return 0;
+}
+
+static void jf_retry(jval arg) {
+    for (int i=0;i<JF_MAX;i++) {
+        jframe *f=&jf_list[i];
+        if (!f->waiting || f->serial!=(unsigned)arg.num || f->stale) continue;
+        if (!jd_connected_deep(f->el)) {jf_drop(f);return;}
+        if (!jf_navigate(f)) jd_frame_ready(f->el);
         return;
     }
 }
@@ -1054,11 +1246,5 @@ static int jf_start(int x, jobj *proxy) {
         if (f->parser_end) jf_run(f);
         return f->request!=0;
     }
-    int id=jd_ask_start("GET",f->url,0,0,0,"",JF_BYTES);
-    if (id>=0) {
-        f->request=id+1;
-        if (jd_later_native(jf_poll,js_num(f->serial),1)) return 1;
-    }
-    jf_drop(f);
-    return 0;
+    return jf_navigate(f);
 }

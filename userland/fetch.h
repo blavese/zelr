@@ -636,9 +636,8 @@ static inline int web_policy_of(const char *s) {
 }
 
 /* The Referer a request to u carries, into out: its length, 0 for none. */
-static inline int web_referrer_for(const url_t *u, char *out, int cap) {
+static inline int web_referrer_from_url(const url_t *u, char *out, int cap, const char *from, int policy) {
     out[0] = 0;
-    const char *from = web_referrer_from;
     int https = w_starts_fold(from, "https://");
     if (!https && !w_starts_fold(from, "http://")) return 0;    /* data:, about:, blob:, nothing */
     /* The address without a user name or a fragment, which are never sent;
@@ -660,7 +659,7 @@ static inline int web_referrer_for(const url_t *u, char *out, int cap) {
     int same = f.secure == u->secure && f.port == u->port && w_same_fold(f.host, u->host);
     int down = https && !u->secure;
     int whole;
-    switch (web_referrer_policy) {
+    switch (policy) {
         case REF_NONE: return 0;
         case REF_NO_DOWNGRADE: if (down) return 0; whole = 1; break;
         case REF_SAME_ORIGIN: if (!same) return 0; whole = 1; break;
@@ -675,6 +674,10 @@ static inline int web_referrer_for(const url_t *u, char *out, int cap) {
     for (int i = 0; i < len; i++) out[i] = clean[i];
     out[len] = 0;
     return len;
+}
+
+static inline int web_referrer_for(const url_t *u, char *out, int cap) {
+    return web_referrer_from_url(u,out,cap,web_referrer_from,web_referrer_policy);
 }
 
 /* Whether whole header lines hold one of a name, whatever its case. */
@@ -695,7 +698,8 @@ static inline int ka_matches(const url_t *u) {
 
 /* The request's head, from the settings above: its length, or -1 when it
    does not fit. A body means POST unless web_method says otherwise. */
-static inline int web_head_for(const url_t *u, const char *body, char *req, int cap) {
+static inline int web_head_from(const url_t *u, const char *body, char *req, int cap,
+                                const char *from, int policy) {
     const char *method = web_method ? web_method : body ? "POST" : "GET";
     int blen = body ? (web_body_len >= 0 ? web_body_len : w_len(body)) : 0;
     int n = 0;
@@ -731,7 +735,7 @@ static inline int web_head_for(const url_t *u, const char *body, char *req, int 
     }
     /* And who is asking, as far as the asking page's policy says. */
     char ref[URL_TEXT];
-    if (web_referrer_for(u, ref, sizeof(ref))) {
+    if (web_referrer_from_url(u,ref,sizeof(ref),from,policy)) {
         if (n >= 0) n = wh_add(req, cap, n, "Referer: ");
         if (n >= 0) n = wh_add(req, cap, n, ref);
         if (n >= 0) n = wh_add(req, cap, n, "\r\n");
@@ -756,6 +760,10 @@ static inline int web_head_for(const url_t *u, const char *body, char *req, int 
     }
     if (n >= 0) n = wh_add(req, cap, n, "\r\n");
     return n;
+}
+
+static inline int web_head_for(const url_t *u, const char *body, char *req, int cap) {
+    return web_head_from(u,body,req,cap,web_referrer_from,web_referrer_policy);
 }
 
 /* The head and the body after it, in the pieces the socket takes (1400
@@ -1367,6 +1375,10 @@ typedef struct {
     /* What to ask, kept for a retry or a redirect: the caller's strings,
        which must outlive the exchange. */
     const char *method, *body, *type, *extra, *accept;
+    /* A delayed connection or redirect still belongs to the original
+       document. Reapply its policy to each destination, not the old header. */
+    char source[URL_TEXT];
+    int policy;
     int   blen;
     response_t r;
 } web_job;
@@ -1400,7 +1412,7 @@ static inline int web_job_ask(web_job *j) {
     web_accept = j->accept;
     web_body_len = j->body ? j->blen : -1;
     char req[URL_PATH + URL_HOST + CK_VALUE + URL_TEXT + 4096];
-    int n = web_head_for(u, j->body, req, sizeof(req));
+    int n = web_head_from(u,j->body,req,sizeof(req),j->source,j->policy);
     web_method = m0;
     web_body_type = t0;
     web_extra = e0;
@@ -1455,8 +1467,11 @@ static inline int web_job_send_fresh(web_job *j) {
 static inline int web_job_room(web_job *j, int want);
 
 static inline int web_job_start(web_job *j, const url_t *u, const char *method, const char *body, int blen,
-                                const char *type, const char *extra, const char *accept, int max) {
+                                const char *type, const char *extra, const char *accept, int max,
+                                const char *source, int policy) {
     url_copy(&j->u, u);
+    w_copy(j->source,sizeof(j->source),source,sizeof(j->source));
+    j->policy=policy;
     j->method = method && !w_same_fold(method, "GET") ? method : 0;
     j->body = body;
     j->blen = blen;

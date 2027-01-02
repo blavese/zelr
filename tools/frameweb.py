@@ -14,12 +14,13 @@ PARENT = """<!doctype html><title>Embedded documents</title>
 <style>body{margin:18px;background:#f4f6fa;color:#25344e}
 iframe{display:block;width:540px;height:116px;margin-bottom:14px}
 #status{padding:14px;background:#b3465b;color:white}
-#blocked{height:2px}h2{font-size:24px}</style>
+#blocked{height:2px}#refused{height:70px}h2{font-size:24px}</style>
 <h2>Independent frames</h2>
-<iframe srcdoc="&lt;style>body{margin:0;background:#d4e9fc;color:#183860;padding:12px}&lt;/style>&lt;h2 id='label'>Pending&lt;/h2>&lt;script>document.querySelector('#label').textContent='Inline document';parent.postMessage('inline','*')&lt;/script>"></iframe>
-<iframe id=remote src="REMOTE/widget"></iframe>
+<iframe src="/inline"></iframe>
+<iframe id=remote referrerpolicy="no-referrer" src="REMOTE/widget"></iframe>
 <iframe id=blocked src="REMOTE/blocked"></iframe>
 <div id=status>Waiting for the child documents</div>
+<iframe id=refused src="REMOTE/refused"></iframe>
 <script>
 var remote=document.getElementById('remote'), a=false, b=false, bad=false, clicked=false;
 remote.onclick=function(){bad=true};
@@ -46,6 +47,14 @@ window.addEventListener('message',function(e){
     if(bad) panel.style.background='#ba2d44';
 });
 </script>"""
+
+INLINE = """<!doctype html>
+<style>body{margin:0;background:#d4e9fc;color:#183860;padding:12px}</style>
+<link rel="stylesheet" href="/never.css">
+<h2 id=label>Waiting</h2>
+<script src="/never.js"></script>
+<script>document.querySelector('#label').textContent='Inline document';
+parent.postMessage('inline','*')</script>"""
 
 WIDGET = """<!doctype html>
 <link rel="stylesheet" href="/child.css">
@@ -120,16 +129,20 @@ window.addEventListener('load',function(){
 def main():
     build_once()
     seen = []
+    headers = {}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             seen.append(self.path)
-            if self.path not in ("/", "/widget", "/blocked", "/child.js", "/child.css",
+            headers[self.path] = self.headers
+            if self.path not in ("/", "/inline", "/widget", "/blocked", "/refused", "/child.js", "/child.css",
                                   "/first.js", "/second.js"):
                 self.send_error(404)
                 return
             if self.path == "/":
                 html = PARENT.replace("REMOTE", remote)
+            elif self.path == "/inline":
+                html = INLINE
             elif self.path == "/child.css":
                 html = ("body{margin:0;background:#f2debc;padding:12px}h2{background:#000}"
                         "h2.engaged{background:#d3f1dd}")
@@ -145,7 +158,13 @@ def main():
             else:
                 html = "<script>parent.postMessage('bad','*')</script>"
             data = html.encode()
-            self.send_response(200)
+            self.send_response(403 if self.path == "/refused" else 200)
+            if self.path == "/inline":
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'self'; script-src 'unsafe-inline' 'unsafe-eval'; "
+                                 "style-src 'unsafe-inline'; object-src 'none'")
+            if self.path == "/widget":
+                self.send_header("Content-Security-Policy", "frame-ancestors *")
             if self.path == "/blocked":
                 self.send_header("X-Frame-Options", "DENY")
             mime = {"/child.css": "text/css", "/child.js": "text/javascript",
@@ -180,7 +199,11 @@ def main():
                 return (count_in(px, w, PAGE, (40, 115, 98)) > 9000 and
                         count_in(px, w, PAGE, (212, 233, 252)) > 26000 and
                         count_in(px, w, PAGE, (242, 222, 188)) > 26000 and
-                        "/blocked" in seen and seen.count("/child.js") == 1 and
+                        count_in(px, w, PAGE, (242, 245, 249)) > 11000 and
+                        count_in(px, w, PAGE, (87, 107, 134)) > 20 and
+                        seen.count("/inline") == 1 and "/never.css" not in seen and "/never.js" not in seen and
+                        seen.count("/blocked") == 1 and seen.count("/refused") == 1 and
+                        seen.count("/child.js") == 1 and
                         seen.count("/child.css") == 1 and "/foreign.css" not in seen and
                         "/foreign.js" not in seen and seen.count("/first.js") == 1 and
                         seen.count("/second.js") == 1 and
@@ -192,6 +215,15 @@ def main():
             if not ready or not check(w, h, px):
                 raise SystemExit("FAIL frame paint or messaging %s %s %s" %
                                  (seen, shot, vm.serial()[-480:]))
+            if (headers["/widget"].get("Referer") or headers["/widget"].get("Origin") or
+                    not headers["/widget"].get("Accept", "").startswith("text/html") or
+                    headers["/child.css"].get("Referer") != remote + "/widget" or
+                    headers["/child.js"].get("Referer") != remote + "/widget" or
+                    headers["/child.js"].get("Origin") or
+                    headers["/blocked"].get("Referer") != parent + "/"):
+                raise SystemExit("FAIL navigation or child resource request context")
+            print("PASS four network frames, isolated inline policy and blocked external files")
+            print("PASS navigation referrer policy, child resource context and HTTP failure panel")
             hit = box_of(w, h, px, (255, 235, 185))
             if not hit:
                 raise SystemExit("FAIL missing frame target")

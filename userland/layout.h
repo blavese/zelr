@@ -7288,16 +7288,17 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
 /* Update the same rectangles used by paint, links and DOM hit tests.
    Parents precede children so a nested block sees its parent's new position.
    Ignore discarded trial layouts and panels too tall for the viewport. */
-static inline void lay_scroll_boxes(ldoc *o, int scroll, int height) {
-    for (int n = 0; n < o->nsticky; n++) {
-        lsticky *p = o->sticky+n;
-        if (p->first >= p->end || p->end > o->nitems) continue;
-        litem *box = o->items+p->first;
+static inline void lay_scroll_sticky(litem *items,int nitems,lsticky *sticky,int nsticky,
+                                     int extent,int viewport_width,int scroll,int height) {
+    for (int n = 0; n < nsticky; n++) {
+        lsticky *p = sticky+n;
+        if (p->first >= p->end || p->end > nitems) continue;
+        litem *box = items+p->first;
         if (box->zc != p->context || (box->kind != LK_BOX && box->kind != LK_EDGE)) continue;
         int natural = box->y - p->applied, wanted = natural;
-        int start = 0, end = o->height;
-        if (p->parent >= 0) {
-            const litem *parent = o->items+p->parent;
+        int start = 0, end = extent;
+        if (p->parent >= 0 && p->parent < nitems) {
+            const litem *parent = items+p->parent;
             start = parent->y;
             end = start+parent->h;
         }
@@ -7305,8 +7306,8 @@ static inline void lay_scroll_boxes(ldoc *o, int scroll, int height) {
            links over the article below. If that unpainted box fills most
            of the viewport, let the whole panel scroll with the page.
            Narrow rails and header bars keep their normal constraints. */
-        int obscures = box->kind == LK_EDGE && o->viewport_width > 0 &&
-                       (long long)box->w * box->h > (long long)o->viewport_width * height / 2;
+        int obscures = box->kind == LK_EDGE && viewport_width > 0 &&
+                       (long long)box->w * box->h > (long long)viewport_width * height / 2;
         if (!obscures && box->h > 0 && box->h < height && end-start >= box->h) {
             if (p->bottom != CSS_AUTO_OFF && wanted+box->h > scroll+height-p->bottom)
                 wanted = scroll+height-p->bottom-box->h;
@@ -7317,9 +7318,13 @@ static inline void lay_scroll_boxes(ldoc *o, int scroll, int height) {
         }
         int delta = wanted-box->y;
         if (!delta) continue;
-        for (int i = p->first; i < p->end; i++) o->items[i].y += delta;
+        for (int i = p->first; i < p->end; i++) items[i].y += delta;
         p->applied += delta;
     }
+}
+
+static inline void lay_scroll_boxes(ldoc *o, int scroll, int height) {
+    lay_scroll_sticky(o->items,o->nitems,o->sticky,o->nsticky,o->height,o->viewport_width,scroll,height);
     /* A button at the right edge can leave its menu outside the
        viewport when CSS anchor placement is unavailable. Align to
        the opposite edge and flip above the button if needed. Move the

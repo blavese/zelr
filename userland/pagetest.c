@@ -267,6 +267,13 @@ static int fake_ask_start(const char *method, const char *url, const char *body,
     return ask_take(url, 1, "ok");
 }
 
+static int frame_attempts;
+static int fake_frame_capacity(jframe *f,const char *url,int kind,int node,int max) {
+    (void)f; (void)url; (void)kind; (void)node; (void)max;
+    /* Two passes with no free slot, then a permanent network error. */
+    return ++frame_attempts<3 ? -1 : -2;
+}
+
 static int fake_ask_poll(int id, jd_reply *out) {
     if (id < 0 || id >= 8 || !ask_slot[id].used) return -1;
     if (--ask_slot[id].left > 0) return 0;
@@ -891,6 +898,17 @@ int main(void) {
                "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,5,1,1,102,0,0,10,11,1,9,0,32,0,64,0,63,0,106,"
                "11]))).exports.f;document.title=[f(1),f(2)].join();</script>"),
         "3,1");
+    oks("WebAssembly reads memory grown while converting an argument",
+        titled("<script>var W=WebAssembly,m=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
+               "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,11,2,1,102,0,0,3,109,101,109,2,0,10,9,1,7,0,32,"
+               "0,40,2,0,11]))).exports;document.title=String(m.f({valueOf:function(){m.mem.grow(1);"
+               "new Uint8Array(m.mem.buffer)[65536]=42;return 65536}}))</script>"),"42");
+    oks("WebAssembly table growth respects a nested grow and the maximum",
+        titled("<script>var t=new WebAssembly.Table({element:'externref',initial:0,maximum:2}),a=[];"
+               "a.push(t.grow({valueOf:function(){t.grow(1,'first');return 0}}));"
+               "try{t.grow({valueOf:function(){t.grow(1,'second');return 1}})}catch(e){a.push(e.name)}"
+               "document.title=a.concat([t.length,t.get(0),t.get(1)]).join()</script>"),
+        "1,RangeError,2,first,second");
     oks("WebAssembly select and conditional branches preserve values",
         titled("<script>var W=WebAssembly;var f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
                "0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,16,1,14,0,2,127,65,7,32,0,13,0,26,65,8,11,"
@@ -2112,6 +2130,27 @@ int main(void) {
         guarded.slot=-1;
         guarded.el=jd_frame_index(0);
         w_copy(guarded.parent,sizeof(guarded.parent),"https://host.test",17);
+        const char *wild="HTTP/1.1 200 OK\r\nContent-Security-Policy: frame-ancestors *;\r\n\r\n";
+        const char *both="HTTP/1.1 200 OK\r\nContent-Security-Policy: frame-ancestors *\r\n"
+                         "Content-Security-Policy: frame-ancestors 'none'\r\n\r\n";
+        const char *compound="HTTP/1.1 200 OK\r\nContent-Security-Policy: frame-ancestors *; sandbox\r\n\r\n";
+        ok("an embedded document can allow network parents without hiding a second policy",
+            jf_child_policy(&guarded,wild,w_len(wild)) && !guarded.inline_only &&
+            !jf_child_policy(&guarded,both,w_len(both)) && !jf_child_policy(&guarded,compound,w_len(compound)));
+        char initial=guarded.parent[0];
+        guarded.parent[0]=0;
+        ok("an opaque parent cannot use a network ancestor wildcard",!jf_child_policy(&guarded,wild,w_len(wild)));
+        guarded.parent[0]=initial;
+        ok("self-contained frames require affirmative inline policies for scripts and styles",
+           jf_inline_policy("default-src 'self' https:; script-src 'unsafe-inline' 'unsafe-eval'; "
+                            "style-src 'self' 'unsafe-inline'; object-src 'none';") &&
+           !jf_inline_policy("script-src 'unsafe-inline' 'unsafe-eval'; style-src 'self'") &&
+           !jf_inline_policy("script-src 'unsafe-inline'; style-src 'unsafe-inline'"));
+        ok("unsupported, repeated or more restrictive child directives cannot silently grant access",
+           !jf_inline_policy("script-src 'unsafe-inline' 'unsafe-eval' 'nonce-x'; style-src 'unsafe-inline'") &&
+           !jf_inline_policy("script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; style-src 'none'") &&
+           !jf_inline_policy("script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; frame-ancestors 'none'") &&
+           !jf_inline_policy("script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; script-src-elem 'none'"));
         const char *same="HTTP/1.1 200 OK\r\nX-Frame-Options: SAMEORIGIN\r\n\r\n";
         jd_reply r={.status=200,.url="https://other.test/demo",.type="text/html",
                     .head=same,.hlen=w_len(same),.body="<b>hello</b>",.len=12};
@@ -2285,6 +2324,56 @@ int main(void) {
         pump_until(1000,180);
         oks("frame document selectors include the root and keep child nodes local",
             err[0]?err:page.title>=0?page.arena+page.title:"","true,true,true,true,true,313,1,EM,#text");
+        jsdom_asks_with(fake_ask_start,fake_ask_poll,fake_ask_end);
+        jf_fetch_start=fake_frame_capacity;
+        frame_attempts=0;
+        load("<body><script>var f=document.createElement('iframe'),loads=0;"
+             "f.id='busy';f.src='https://host.test/frame';f.onload=function(){document.title=String(++loads)};"
+             "document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        jframe *busy=jf_get(dom_by_id(&page,"busy"));
+        ok("a frame waits only for capacity and finishes a failed request exactly once",
+            busy && busy->unavailable && !busy->waiting && !busy->request && frame_attempts==3 &&
+            page.title>=0 && w_same(page.arena+page.title,"1"));
+        jf_fetch_start=0;
+        jsdom_asks_with(0,0,0);
+        load("<body><script>var f=document.createElement('iframe');f.id='viewport';"
+             "f.setAttribute('sandbox','allow-scripts');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<body><p id=t>hello</p><script>"
+             "var el=document.getElementById('t'),count=0;"
+             "el.scrollIntoView({block:'center'});"
+             "document.addEventListener('scroll',function(){count++});"
+             "addEventListener('scroll',function(){var d=document.scrollingElement;"
+             "parent.postMessage([count,scrollY,pageYOffset,d.scrollTop,d.scrollHeight,"
+             "el.getBoundingClientRect().top].join(),'*')});"
+             "onmessage=function(){scrollTo({top:401});scrollBy(0,15);"
+             "document.scrollingElement.scrollTop+=4;el.scrollIntoView({block:'nearest'})}"
+             "<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,70);
+        jframe *view=jf_get(dom_by_id(&page,"viewport"));
+        int target=view && view->tree ? dom_by_id(view->tree,"t") : -1;
+        ok("a frame remembers a scroll target until its first layout",target>=0 && view->scroll_node==target+1);
+        if (target>=0) {
+            int n=view->tree->count;
+            jf_box *boxes=malloc((u64)n*sizeof(*boxes));
+            if (boxes) {
+                memset(boxes,0,(u64)n*sizeof(*boxes));
+                boxes[target]=(jf_box){.x=7,.y=315,.w=110,.h=42,.kind=2};
+                jf_measured(view,boxes,n,320,120);
+                jf_scroll_layout(view,120,600);
+                pump_until(1000,90);
+                oks("frame scroll coordinates are relative to the child viewport",
+                    err[0]?err:page.title>=0?page.arena+page.title:"","1,276,276,276,600,39");
+                jf_scroll_to(view,5000);
+                jf_scroll_layout(view,120,140);
+                jf_scroll_to(view,40);
+                pump_until(1000,90);
+                oks("frame scroll events coalesce and a shorter document clamps the offset",
+                    err[0]?err:page.title>=0?page.arena+page.title:"","2,20,20,20,140,295");
+            }
+        }
         load("<body><script>var f=document.createElement('iframe');f.id='measure';"
              "onmessage=function(e){document.title=e.data};"
              "f.srcdoc=\"<section id=box></section><script>"
