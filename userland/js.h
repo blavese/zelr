@@ -298,7 +298,8 @@ struct jscope {
        over: set, on it and on every scope it sits in, when a function value
        is made inside it. One that is never set is given back at the end of
        its call. */
-    int     escaped;
+    u8      escaped;
+    u8      activation;       /* function variables stay in one table, unlike loop bindings */
 
     /* A with statement's: `vars` is the object itself, and a name is its
        when the object has it, inherited or through a proxy's has. */
@@ -443,6 +444,7 @@ typedef struct jctx {
     jobj  **weak;
     u32     nweak, capweak;
     u8      gc_on, gc_busy;
+    u8      appending;        /* the right operand may itself append to the same name */
     u8      ran_out;          /* told it had no more memory: it stays told, whatever is collected after */
 
     /* The global scope, whose variables are the global object's properties,
@@ -875,10 +877,15 @@ static void js_free_all(jctx *J) {
 
 /* --- strings ------------------------------------------------------------- */
 
-static u32 js_hash(const char *s, u32 n) {
-    u32 h = 2166136261u;
+/* Extending an existing string hash only needs the appended bytes.
+   The discarded symbol bit cannot affect the lower bits. */
+static inline u32 js_hash_more(u32 h, const char *s, u32 n) {
     for (u32 i = 0; i < n; i++) { h ^= (u8)s[i]; h *= 16777619u; }
     return h & ~JS_SYM_BIT;
+}
+
+static u32 js_hash(const char *s, u32 n) {
+    return js_hash_more(2166136261u, s, n);
 }
 
 static jstr *js_str_n(jctx *J, const char *s, u32 n) {

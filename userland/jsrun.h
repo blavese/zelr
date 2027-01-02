@@ -362,8 +362,8 @@ static jstr *js_concat(jctx *J, jstr *a, jstr *b) {
     u32 n = (a ? a->len : 0) + (b ? b->len : 0);
     jstr *out = (jstr *)js_alloc(J, (u32)sizeof(jstr) + n + 1);
     if (!out) return a;
-    u32 w = 0, skip = 0;
-    for (u32 i = 0; a && i < a->len; i++) out->s[w++] = a->s[i];
+    u32 w = a ? a->len : 0, skip = 0;
+    if (w) memcpy(out->s, a->s, w);
     if (w >= 3 && b && b->len >= 3 && (u8)out->s[w - 3] == 0xED && (u8)out->s[w - 2] >= 0xA0
         && (u8)out->s[w - 2] < 0xB0 && (u8)b->s[0] == 0xED && (u8)b->s[1] >= 0xB0) {
         u32 hi = 0xD000 | (((u32)(u8)out->s[w - 2] & 63) << 6) | ((u8)out->s[w - 1] & 63);
@@ -376,14 +376,20 @@ static jstr *js_concat(jctx *J, jstr *a, jstr *b) {
         out->s[w++] = (char)(0x80 | (cp & 63));
         skip = 3;
     }
-    for (u32 i = skip; b && i < b->len; i++) out->s[w++] = b->s[i];
+    if (b && b->len > skip) {
+        memcpy(out->s+w, b->s+skip, b->len-skip);
+        w += b->len-skip;
+    }
     out->s[w] = 0;
     out->len = w;
     /* Its length in units is theirs added (two halves joined are still two
        units), so a loop that adds to a string and asks its length does not
        count the whole string again each time round. */
     out->units = (js_units(a) + js_units(b) + 1) | ((!js_ubytes(a) || !js_ubytes(b)) ? JS_UWIDE : 0);
-    out->hash = js_hash(out->s, w);
+    /* Joining surrogate halves rewrites the tail of the prefix. In
+       that case the original hash does not describe the copied bytes. */
+    out->hash = a && !skip && !js_is_sym_key(a) ?
+        js_hash_more(a->hash, out->s+a->len, w-a->len) : js_hash(out->s, w);
     return out;
 }
 
@@ -576,8 +582,10 @@ static void js_assign_name(jctx *J, jscope *sc, jstr *name, jval v) {
 static jscope *js_scope_copy(jctx *J, jscope *from) {
     jscope *s = js_scope(J, from->parent);
     if (s == from->parent) return from;
-    for (jprop *p = from->vars->ofirst; p; p = p->onext)
+    for (jprop *p = from->vars->ofirst; p; p = p->onext) {
+        if (p->v.t == JS_STR && p->v.str == J->append_string) J->append_string = 0;
         js_declare_flags(J, s, p->key, p->v, p->flags);
+    }
     return s;
 }
 
@@ -1382,6 +1390,7 @@ static jval js_run_function(jctx *J, jobj *f, jval this_val, jval *argv, int arg
 
     jscope *sc = js_scope(J, f->closure);
     if (sc == f->closure) return js_undef();
+    sc->activation = 1;
 
     if (fl & FN_SIMPLE) {
         int i = 0;
@@ -2969,14 +2978,17 @@ static JS_NOINLINE jval js_eval_private_in(jctx *J, int node, jscope *sc, jval t
 }
 
 /* A local string built one small piece at a time must not allocate and
-   hash the entire prefix for every piece. Only a standalone assignment
-   can own spare room. Ordinary reads publish the immutable string, as do
-   eval and closure capture. Globals, properties and observed assignment
-   results always use the regular evaluator. */
+   hash the entire prefix for every piece. A closure shares the function's
+   binding. Reading that binding publishes the value (js_ident_in), just
+   as a read in the original function does. Escaped blocks and module
+   exports can copy or expose a binding without an identifier read.
+   Never reuse storage for those, globals or object properties. */
 static jprop *js_append_local(jctx *J, jscope *sc, jstr *name) {
-    for (; sc && !sc->escaped && !sc->with && sc != J->global && sc != J->global_lex; sc = sc->parent) {
+    for (; sc && !sc->with && sc != J->global && sc != J->global_lex; sc = sc->parent) {
         jprop *p = js_find(sc->vars, name);
-        if (p) return p->v.t == JS_STR && (p->flags & JP_WRITE) ? p : 0;
+        if (!p) continue;
+        if (sc->escaped && !sc->activation) return 0;
+        return p->v.t == JS_STR && (p->flags & JP_WRITE) ? p : 0;
     }
     return 0;
 }
@@ -3012,30 +3024,89 @@ static jstr *js_append_private(jctx *J, jstr *a, jstr *b) {
     return out;
 }
 
+static jval js_eval_statement(jctx *J, int node, jscope *sc, jval this_val);
+
+/* Only the selected side can supply the result. A comma always discards
+   its left operand. A condition or short circuit must still read it.
+   Capture the indices before user code can grow and move the node array. */
+static jval js_eval_choice(jctx *J, int node, jscope *sc, jval this_val, int discard) {
+    int kind = J->nodes[node].kind, op = J->nodes[node].op;
+    int a = J->nodes[node].a, b = J->nodes[node].b, c = J->nodes[node].c;
+    jval left = kind == N_SEQ && c >= 0 ? js_eval_statement(J, a, sc, this_val)
+                                         : js_eval(J, a, sc, this_val);
+    if (J->sig != JS_OK) return js_undef();
+    if (kind == N_SEQ) {
+        if (c < 0) return left;
+        b = c;
+    } else if (kind == N_COND) {
+        if (!js_to_bool(left)) b = c;
+    } else {
+        int take = op == OP_AND ? js_to_bool(left) : op == OP_OR ? !js_to_bool(left) :
+                   left.t == JS_NULL || left.t == JS_UNDEF;
+        if (!take) return left;
+    }
+    return discard ? js_eval_statement(J, b, sc, this_val) : js_eval(J, b, sc, this_val);
+}
+
 static jval js_eval_statement(jctx *J, int node, jscope *sc, jval this_val) {
-    if (node < 0 || J->nodes[node].kind != N_ASSIGN || !J->depth || J->eval_depth)
+    if (node < 0 || !J->depth || J->eval_depth || J->appending || J->co_current)
         return js_eval(J, node, sc, this_val);
+    int kind = J->nodes[node].kind;
+    if (kind == N_SEQ || kind == N_COND || kind == N_LOGICAL) {
+        if (!js_tick(J)) return js_undef();
+        if ((char *)&node < J->stack_limit)
+            return js_throw(J, JS_ERR_RANGE, "too many nested calls", J->error_line);
+        J->error_line = J->nodes[node].line;
+        return js_eval_choice(J, node, sc, this_val, 1);
+    }
+    if (kind != N_ASSIGN) return js_eval(J, node, sc, this_val);
     int target = J->nodes[node].a, value = J->nodes[node].b;
     int op = J->nodes[node].op, line = J->nodes[node].line;
     if (target < 0 || value < 0 || J->nodes[target].kind != N_IDENT)
         return js_eval(J, node, sc, this_val);
     jstr *name = J->nodes[target].str;
-    if (op == OP_ASSIGN && J->nodes[value].kind == N_BINARY && J->nodes[value].op == OP_ADD) {
-        int left = J->nodes[value].a;
-        if (left < 0 || J->nodes[left].kind != N_IDENT || !js_str_eq(J->nodes[left].str, name))
+    /* s = s + a + b + c. Only a left spine starting with the same
+       string binding is eligible. An expression like s += a + b still
+       evaluates its right operand as a unit, including numeric addition. */
+    int tail[8], count = 0;
+    if (op == OP_ASSIGN) {
+        while (count < 8 && value >= 0 && J->nodes[value].kind == N_BINARY && J->nodes[value].op == OP_ADD) {
+            tail[count++] = value;
+            value = J->nodes[value].a;
+        }
+        if (!count || value < 0 || J->nodes[value].kind != N_IDENT || !js_str_eq(J->nodes[value].str, name))
             return js_eval(J, node, sc, this_val);
-        value = J->nodes[value].b;
     } else if (op != OP_ADDEQ) return js_eval(J, node, sc, this_val);
     jprop *p = js_append_local(J, sc, name);
     if (!p) return js_eval(J, node, sc, this_val);
-    if (!js_tick(J) || (op == OP_ASSIGN && (!js_tick(J) || !js_tick(J)))) return js_undef();
+    if (!js_tick(J) || (count && !js_charge(J, count + 1))) return js_undef();
     if ((char *)&node < J->stack_limit)
         return js_throw(J, JS_ERR_RANGE, "too many nested calls", line);
     jval old = p->v;
-    jval v = js_eval(J, value, sc, this_val);
+    /* Preserve the left operand across a nested assignment. An ordinary
+       read on the right will also revoke ownership of the old storage. */
+    J->appending = old.str == J->append_string;
+    jval v;
+    if (count < 2) {
+        v = js_eval(J, count ? J->nodes[tail[0]].b : value, sc, this_val);
+    } else {
+        /* Each + already has a string on the left. Perform conversions
+           before the next operand runs, but copy the long prefix once. */
+        v = js_undef();
+        while (count && J->sig == JS_OK) {
+            int plus = tail[--count];
+            jval piece = js_eval(J, J->nodes[plus].b, sc, this_val);
+            if (J->sig != JS_OK) break;
+            if (v.t == JS_UNDEF && piece.t == JS_STR) v = piece;
+            else {
+                if (v.t == JS_UNDEF) v = js_from_str(js_str(J, ""));
+                v = js_binary(J, OP_ADD, v, piece, J->nodes[plus].line);
+            }
+        }
+    }
+    J->appending = 0;
     if (J->sig != JS_OK) return js_undef();
-    /* The right-hand side can read the value, change its binding or
-       create a closure. Check ownership again after running it. */
+    /* Recheck the binding after any getters and callbacks have run. */
     if (v.t == JS_STR && js_append_local(J, sc, name) == p && p->v.str == old.str) {
         jstr *out = js_append_private(J, old.str, v.str);
         if (J->sig == JS_OK) p->v = js_from_str(out);
@@ -3105,31 +3176,8 @@ static jval js_eval(jctx *J, int node, jscope *sc, jval this_val) {
             return js_binary(J, (jop)op, l, r, line);
         }
 
-        case N_LOGICAL: {
-            /* Short circuit, and the value of the side that decided it
-               rather than a boolean: `a || b` is b when a is falsy. */
-            int a = J->nodes[node].a, b = J->nodes[node].b, op = J->nodes[node].op;
-            jval l = js_eval(J, a, sc, this_val);
-            if (J->sig != JS_OK) return js_undef();
-            if (op == OP_AND) return js_to_bool(l) ? js_eval(J, b, sc, this_val) : l;
-            if (op == OP_OR) return js_to_bool(l) ? l : js_eval(J, b, sc, this_val);
-            return l.t == JS_NULL || l.t == JS_UNDEF ? js_eval(J, b, sc, this_val) : l;
-        }
-
-        case N_COND: {
-            int a = J->nodes[node].a, b = J->nodes[node].b, c = J->nodes[node].c;
-            jval t = js_eval(J, a, sc, this_val);
-            if (J->sig != JS_OK) return js_undef();
-            return js_eval(J, js_to_bool(t) ? b : c, sc, this_val);
-        }
-
-        case N_SEQ: {
-            int a = J->nodes[node].a, c = J->nodes[node].c;
-            jval v = js_eval(J, a, sc, this_val);
-            if (J->sig != JS_OK) return js_undef();
-            if (c >= 0) return js_eval(J, c, sc, this_val);
-            return v;
-        }
+        case N_LOGICAL: case N_COND: case N_SEQ:
+            return js_eval_choice(J, node, sc, this_val, 0);
 
         default:
             return js_eval_misc(J, node, sc, this_val);

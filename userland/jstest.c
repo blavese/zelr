@@ -330,7 +330,68 @@ int main(void) {
     expect("unary minus", "-(4 - 9)", "5");
 
     /* --- the one operator that is two ----------------------------------- */
+    expect("discarded comma expressions preserve order and keep earlier prefixes immutable",
+           "(function(){var s='abc'.repeat(16),save=[],n=0;"
+           "for(var i=0;i<180;i++) n++,s+='a',s=s+'b',save.push(s),s+='c';"
+           "return [n,save[0].length,save[0].slice(-3),save[120].length,s.length,s.slice(-3)].join()})()",
+           "180,50,cab,410,588,abc");
+    expect("a comma assignment used as a value publishes the resulting string",
+           "(function(){var s='a'.repeat(50),log=[];s+='b';"
+           "var value=(log.push(1),s+='c');s+='d';"
+           "try{log.push(2),s+='e',missing_seq_102(),s+='f'}catch(e){log.push(e.name)}"
+           "return [value.slice(-3),s.slice(-4),log.join('/')].join()})()",
+           "abc,bcde,1/2/ReferenceError");
+    expect("an inner append cannot mutate the left operand already read by a compound assignment",
+           "(function(){var s='x'.repeat(41),keep;s+='a';"
+           "s+=(s+='b',keep=s,'c');s+='d';"
+           "return [s.slice(-4),keep.slice(-4),s.length,keep.length].join()})()",
+           "xacd,xxab,44,43");
+    expect("a right operand can publish a string through a closure or eval",
+           "(function(){var s='z'.repeat(45),get,old;s+='1';"
+           "s+=(get=function(){return s},old=eval('s'),'2');"
+           "s+='3';return [old.slice(-3),get().slice(-3),eval('s+=4,s+=5')===s].join()})()",
+           "zz1,123,true");
+    expect("captured text stays immutable when callbacks save and extend the same name",
+           "(function(){var text='',seen=[],o={};"
+           "function next(t){text+=t}function read(){return text}"
+           "for(var i=0;i<1000;i++){next('y');if(i%200===0)seen.push(read())}"
+           "o[read()]=true;next('z');return [seen[2].length,seen[4].length,o['y'.repeat(1000)],read().length].join()})()",
+           "401,801,true,1001");
+    expect("a reentrant closure append leaves the previous string intact",
+           "(function(){var s='s'.repeat(60),saved;"
+           "function nested(){s+='b';saved=s;return 'c'}s+='a';s+=nested();s+='d';"
+           "return s.slice(-3)+':'+saved.slice(-3)})()","acd:sab");
+    expect("a captured loop binding is separate from the next copy",
+           "(function(){var read,i=0;for(let s='z'.repeat(40);i<2;i++){"
+           "s+='x';if(!i)read=()=>s}return read().length})()","41");
+    expect("a discarded branch short circuits without losing an observed assignment result",
+           "(function(){var s='x'.repeat(42),i=0;"
+           "true&&(s+='a');false&&(s+='X');false||(s+='b');true||(s+='X');"
+           "null?" "?(s+='c');0?" "?(s+='X');(i++?s+='X':s+='d');"
+           "var old=true&&(s+='e');s+='f';var t=false?0:(s+='g');s+='h';"
+           "return [s.slice(-8),old.slice(-5),t.slice(-7),i].join()})()",
+           "abcdefgh,abcde,abcdefg,1");
+    expect("string chains keep conversions in order, observe getters and retain numeric groups",
+           "(function(){var s='q'.repeat(40),order='',saved;"
+           "var obj={valueOf:function(){order+='B';saved=s;return 2}};"
+           "s+='x';s=s+(order+='A',1)+obj+(order+='C',3)+(4+5);s+=6+7;"
+           "return [s.slice(-7),saved.slice(-2),order].join()})()","x123913,qx,ABC");
+    expect("a failed conversion does not commit a partial chain or visit later operands",
+           "(function(){var s='m'.repeat(50),last=0;"
+           "try{s=s+'a'+{valueOf:function(){throw 1}}+(last=1)}catch(e){s+='z'}"
+           "return [s.length,s.slice(-2),last].join()})()","51,mz,0");
     expect("plus concatenates when a string is involved", "'5' + 2", "52");
+    expect("joined strings keep old prefixes and match independent property keys",
+           "(function(){var o={},start='prefix\\x00',key=start,old=[];"
+           "function join(a,b){return a+b}"
+           "for(var i=0;i<513;i++){if(!(i%128))old.push(key);key=join(key,'x')}"
+           "o[key]=27;var p='x'.repeat(513);"
+           "return [o['prefix\\x00'+p],old[0]===start,old[2]===start+p.slice(0,256),"
+           "old[4].length,key.length].join()})()","27,true,true,519,520");
+    expect("a joined surrogate pair has the hash of the combined character",
+           "(function(){var o={},p='a\\ud83d',q='\\ude07z',k=p+q;"
+           "o[k]=11;return [o['a\\ud83d\\ude07z'],k.length,p.length,q.length,k.charCodeAt(2)].join()})()",
+           "11,4,2,2,56839");
     expect("minus never does", "'5' - 2", "3");
     expect("and a number joins a string", "1 + '1'", "11");
 
@@ -2223,6 +2284,15 @@ int main(void) {
               " result = [keep.map(function (k) { return k === a ? (wm.get(a).next === b && wm.get(b).length)"
               "  : wm.get(k).slice(-2) + ws.has(k); }).join(), wm.has({}), ws.has(a)].join(' ');",
               "v0true,10true,20true,30true,100000 false false", 2, 3u * 1024 * 1024);
+    thrift("a captured comma loop grows 32768 letters within half a MiB",
+           "function word(){var s='',count=0;function finish(){return s}"
+           "for(var i=0;i<32768;i++)count++,i%2?s+='b':s+='a';"
+           "var o={};o[finish()]=count;return o['ab'.repeat(16384)]} var result;",
+           "result=word()", "32768", 512u*1024);
+    thrift("a short string chain copies its long prefix only once",
+           "function lines(){var s='';for(var i=0;i<4096;i++)s=s+'aa'+'bb'+'cc'+'dd';"
+           "return s==='aabbccdd'.repeat(4096)} var result;",
+           "result=lines()", "true", 1024u*1024);
     thrift("a growing local string uses bounded space and retains a working property hash",
            "function spell(){var s=''; for(var i=0;i<32768;i++)s+='a';"
            " var o={};o[s]=s.length;return o['a'.repeat(32768)]} var result;",
