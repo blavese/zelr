@@ -6237,6 +6237,52 @@ typedef struct {
     ldoc boxes;
 } frame_work;
 
+/* Read final positions, after the child layout has moved items for
+   alignment and wrapping. Use the union of text runs only for inline
+   elements with no block box. Never clip a measurement to the viewport. */
+static void frame_measure(jframe *f,const ldoc *p,int w,int h) {
+    const ddoc *d=f->tree;
+    if (f->slot<0 || d->count<1 || d->count>8192) return;
+    jf_box *boxes=malloc((u64)d->count*sizeof(*boxes));
+    if (!boxes) return;
+    memset(boxes,0,(u64)d->count*sizeof(*boxes));
+    for (int i=0;i<p->nitems;i++) {
+        const litem *it=p->items+i;
+        int n=it->node;
+        if (n<0 || n>=d->count || it->w<0 || it->h<0) continue;
+        jf_box *b=boxes+n;
+        if (it->kind==LK_BOX || it->kind==LK_EDGE || it->kind==LK_FIELD || it->kind==LK_IMAGE) {
+            if (b->kind==2) continue;
+            b->kind=2;
+            b->x=it->x; b->y=it->y; b->w=it->w; b->h=it->h;
+            if (it->kind==LK_BOX || it->kind==LK_EDGE) {
+                /* Inline backgrounds have no block padding record. */
+                if (it->at!=-1) {
+                    b->pt=it->pad_t; b->pr=it->pad_r; b->pb=it->pad_b; b->pl=it->pad_l;
+                }
+                b->bt=it->bt; b->br=it->br; b->bb=it->bb; b->bl=it->bl;
+            }
+        } else if (it->kind==LK_TEXT) {
+            if (d->nodes[n].kind==DN_TEXT) n=d->nodes[n].parent;
+            for (int depth=0;n>=0 && depth<32;n=d->nodes[n].parent,depth++) {
+                b=boxes+n;
+                if (b->kind==2) break;
+                if (!b->kind) {
+                    b->kind=1; b->x=it->x; b->y=it->y; b->w=it->w; b->h=it->h;
+                } else {
+                    int r=b->x+b->w, bot=b->y+b->h;
+                    if (it->x<b->x) b->x=it->x;
+                    if (it->y<b->y) b->y=it->y;
+                    if (it->x+it->w>r) r=it->x+it->w;
+                    if (it->y+it->h>bot) bot=it->y+it->h;
+                    b->w=r-b->x; b->h=bot-b->y;
+                }
+            }
+        }
+    }
+    jf_measured(f,boxes,d->count,w,h);
+}
+
 static frame_raster *frame_paint(jframe *f, int w, int h) {
     frame_raster *cache=f->paint;
     if (cache && cache->w==w && cache->h==h && cache->revision==f->revision) return cache;
@@ -6277,6 +6323,7 @@ static frame_raster *frame_paint(jframe *f, int w, int h) {
     lay_hits_forget();
     lay_hits_keep=keep;
     css_view_w=oldw;css_view_h=oldh;
+    frame_measure(f,p,w,h);
     surface child={cache->px,w,h};
     fill(&child,p->has_canvas ? p->canvas : 0xffffff);
     for (int k=0;k<p->nitems;k++) {

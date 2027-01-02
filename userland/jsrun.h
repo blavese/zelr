@@ -61,7 +61,7 @@ static jval js_iter_result(jctx *J, jval value, int done);
 static jobj *js_to_object(jctx *J, jval v);
 static int js_array_join_fast(jctx *J, jval v, jstr **out);
 static double js_pow(double a, double b);
-static int js_tick(jctx *J);
+static inline int js_tick(jctx *J);
 static jobj *js_regex_new(jctx *J, const char *pat, u32 len, int flags);
 
 /* --- saying what went wrong ----------------------------------------------
@@ -1822,10 +1822,10 @@ static void js_hoist_body(jctx *J, int block, jscope *var_sc, jscope *lex_sc) {
 
 /* --- the evaluator -------------------------------------------------------- */
 
-static int js_tick(jctx *J) {
+static JS_NOINLINE int js_check_clock(jctx *J) {
     /* The first step of a run starts its clock: every place a run begins
        sets steps to 0. */
-    if (++J->steps == 1) { J->run_since = ticks(); J->wasm_credit = 0; }
+    if (J->steps == 1) { J->run_since = ticks(); J->wasm_credit = 0; }
 #ifdef JS_PLAYBACK_POLL
     if ((J->steps & 4095) == 0) JS_PLAYBACK_POLL(J);
 #endif
@@ -1843,6 +1843,23 @@ static int js_tick(jctx *J) {
     }
     return J->sig == JS_OK;
 }
+
+/* Keep the common path small. Batched primitive expressions still visit
+   every playback poll, clock check and step limit in the original order. */
+static inline int js_tick(jctx *J) {
+    u32 steps=++J->steps;
+    if (steps>1 && (steps&4095u) && steps<JS_STEP_CAP) return J->sig==JS_OK;
+    return js_check_clock(J);
+}
+static inline int js_charge(jctx *J,u32 cost) {
+    if (J->steps && (J->steps&4095u)+cost<4096u && J->steps<JS_STEP_CAP-cost) {
+        J->steps+=cost;
+        return J->sig==JS_OK;
+    }
+    while (cost--) if (!js_tick(J)) return 0;
+    return 1;
+}
+
 
 /* Whether a break or continue that has arrived here was aimed at this
    loop. One with no name is for whichever loop catches it first; one with a
@@ -2189,6 +2206,8 @@ static jval js_not_function(jctx *J, int callee, int line) {
     return js_throw(J, JS_ERR_TYPE, "this is not a function", line);
 }
 
+static jval nat_str_charcode(jctx *J,jval t,jval *a,int n);
+
 static JS_NOINLINE jval js_eval_call(jctx *J, int node, jscope *sc, jval this_val) {
     int callee = J->nodes[node].a;
     int args = J->nodes[node].b;
@@ -2217,6 +2236,18 @@ static JS_NOINLINE jval js_eval_call(jctx *J, int node, jscope *sc, jval this_va
         J->error_line = line;
         if (self.t == JS_NULL || self.t == JS_UNDEF)
             return js_nothing_from(J, key, self, inner);
+        /* Text and binary decoders repeatedly read one code unit. Resolve
+           the method before the argument, as a call must, and specialize
+           only the original native on a primitive string. A getter, proxy,
+           replaced method or spread argument uses the normal call path. */
+        if (self.t==JS_STR && args>=0 && J->nodes[args].b<0 && J->nodes[args].a>=0 &&
+            J->nodes[J->nodes[args].a].kind!=N_SPREAD && js_str_is(key,"charCodeAt") &&
+            js_proto_value_is(J,J->p_string,key,nat_str_charcode) && J->depth<JS_DEPTH_CAP && !js_stack_low(J)) {
+            jval index=js_eval(J,J->nodes[args].a,sc,this_val);
+            if (J->sig!=JS_OK) return js_undef();
+            J->error_line=line;
+            return nat_str_charcode(J,self,&index,1);
+        }
         fn = js_getv(J, self, key, self);
     } else if (ck == N_SUPERMEMBER) {
         jplace p = js_place(J, callee, sc, this_val);
@@ -2635,6 +2666,25 @@ static jval co_yield(jctx *J, jval v);
 static jval co_yield_star(jctx *J, jval v);
 static jval co_await(jctx *J, jval v);
 
+/* Plain numeric bindings only. A skipped scope, a getter or a value
+   needing conversion could run user code, so leave those to js_eval. */
+static inline jprop *js_plain_number(jscope *sc,const jstr *name) {
+    for (;sc;sc=sc->parent) {
+        if (sc->with) return 0;
+        jprop *p=js_find(sc->vars,name);
+        if (p) return p->v.t==JS_NUM ? p : 0;
+    }
+    return 0;
+}
+static inline int js_number_leaf(jscope *sc,const jnode *x,double *out) {
+    if (x->kind==N_NUM) { *out=x->num; return 1; }
+    if (x->kind!=N_IDENT) return 0;
+    jprop *p=js_plain_number(sc,x->str);
+    if (!p) return 0;
+    *out=p->v.num;
+    return 1;
+}
+
 static JS_NOINLINE jval js_eval_assign(jctx *J, int node, jscope *sc, jval this_val) {
     int target = J->nodes[node].a;
     int value = J->nodes[node].b;
@@ -2642,6 +2692,18 @@ static JS_NOINLINE jval js_eval_assign(jctx *J, int node, jscope *sc, jval this_
     int line = J->nodes[node].line;
     int tk = J->nodes[target].kind;
 
+    if (tk==N_IDENT && value>=0 && (op==OP_ADDEQ || op==OP_SUBEQ || op==OP_MULEQ)) {
+        double rhs;
+        jprop *p=js_plain_number(sc,J->nodes[target].str);
+        if (p && (p->flags&JP_WRITE) && js_number_leaf(sc,J->nodes+value,&rhs)) {
+            if (!js_tick(J)) return js_undef();
+            J->error_line=J->nodes[value].line;
+            if (op==OP_ADDEQ) p->v.num+=rhs;
+            else if (op==OP_SUBEQ) p->v.num-=rhs;
+            else p->v.num*=rhs;
+            return p->v;
+        }
+    }
     if (tk == N_APAT || tk == N_OPAT) {
         jval r = js_eval(J, value, sc, this_val);
         if (J->sig != JS_OK) return js_undef();
@@ -2748,6 +2810,14 @@ static JS_NOINLINE jval js_eval_unaryish(jctx *J, int node, jscope *sc, jval thi
         return js_bool(1);
     }
     if (kind == N_PREINC || kind == N_POSTINC) {
+        if (a>=0 && J->nodes[a].kind==N_IDENT) {
+            jprop *binding=js_plain_number(sc,J->nodes[a].str);
+            if (binding && (binding->flags&JP_WRITE)) {
+                double cur=binding->v.num;
+                binding->v.num=op==OP_INC ? cur+1 : cur-1;
+                return js_num(kind==N_PREINC ? binding->v.num : cur);
+            }
+        }
         jplace p = js_place(J, a, sc, this_val);
         if (J->sig != JS_OK) return js_undef();
         if (p.kind == 2) return js_throw(J, JS_ERR_SYNTAX, "this cannot be incremented", J->nodes[node].line);
@@ -3526,6 +3596,32 @@ static JS_NOINLINE jsignal js_exec_scoped_block(jctx *J, int node, jscope *sc, j
     return s;
 }
 
+/* A comparison of two numeric leaves needs no temporary JS values.
+   Neither operand may call out or alter the other operand. */
+static JS_NOINLINE int js_branch(jctx *J,int node,jscope *sc,jval this_val) {
+    if (node>=0) {
+        const jnode *x=J->nodes+node;
+        double a,b;
+        if (x->kind==N_BINARY && x->a>=0 && x->b>=0 &&
+            js_number_leaf(sc,J->nodes+x->a,&a) && js_number_leaf(sc,J->nodes+x->b,&b)) {
+            int yes;
+            switch (x->op) {
+            case OP_LT: yes=a<b; break;
+            case OP_GT: yes=a>b; break;
+            case OP_LE: yes=a<=b; break;
+            case OP_GE: yes=a>=b; break;
+            case OP_EQ: case OP_SEQ: yes=a==b; break;
+            case OP_NE: case OP_SNE: yes=a!=b; break;
+            default: goto slow;
+            }
+            J->error_line=J->nodes[x->b].line;
+            return js_charge(J,3) && yes;
+        }
+    }
+slow:
+    return js_to_bool(js_eval(J,node,sc,this_val));
+}
+
 static jsignal js_exec(jctx *J, int node, jscope *sc, jval this_val) {
     if (node < 0) return J->sig;
     if (!js_tick(J)) return J->sig;
@@ -3558,9 +3654,9 @@ static jsignal js_exec(jctx *J, int node, jscope *sc, jval this_val) {
 
         case N_IF: {
             int b = J->nodes[node].b, c = J->nodes[node].c;
-            jval t = js_eval(J, J->nodes[node].a, sc, this_val);
+            int yes = js_branch(J, J->nodes[node].a, sc, this_val);
             if (J->sig != JS_OK) return J->sig;
-            if (js_to_bool(t)) return js_exec(J, b, sc, this_val);
+            if (yes) return js_exec(J, b, sc, this_val);
             if (c >= 0) return js_exec(J, c, sc, this_val);
             return J->sig;
         }

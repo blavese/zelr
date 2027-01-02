@@ -13,7 +13,7 @@ from opencheck import box_of
 
 CHILD = """<!doctype html><style>
 body{margin:0;padding:18px;background:#dfecfa;color:#124569}
-section{padding:12px;background:#a6e8dc;font-size:21px}
+section{padding:12px;background:#a6e8dc;font-size:21px;height:34px}
 </style><body><div id="answer">Loading module</div>
 <script>
 const data=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,
@@ -23,8 +23,23 @@ WebAssembly.instantiate(data).then(function(result){
     const out=document.getElementById('answer');
     out.innerHTML='<section><b>WebAssembly</b></section>';
     out.firstChild.insertAdjacentHTML('beforeend',' calculated 17 + 25 = '+sum);
-    if (out.querySelector('b').outerHTML==='<b>WebAssembly</b>' && sum===42)
-        parent.postMessage('ready','*');
+    if (out.querySelector('b').outerHTML!=='<b>WebAssembly</b>' || sum!==42) return;
+    const panel=out.firstChild;
+    let deliveries=0;
+    const observer=new ResizeObserver(function(entries,source){
+        const entry=entries[0], box=panel.getBoundingClientRect();
+        if (entries.length!==1 || source!==observer || entry.target!==panel ||
+            box.width<300 || box.width>innerWidth || innerHeight<90 ||
+            entry.contentRect.width+24!==panel.clientWidth ||
+            entry.contentRect.height+24!==box.height || box.height!==panel.offsetHeight) return;
+        deliveries++;
+        if (deliveries===1 && entry.contentRect.height===34) panel.style.height='42px';
+        else if (deliveries===2 && entry.contentRect.height===42) {
+            observer.disconnect();
+            parent.postMessage('ready','*');
+        }
+    });
+    observer.observe(panel);
 });
 </script>"""
 
@@ -54,7 +69,7 @@ child.srcdoc=CHILD_PAGE;
 addEventListener('message',function(e){
     if(e.source!==child.contentWindow || e.data!=='ready' || child.contentDocument!==null) return;
     const out=document.getElementById('state');
-    out.textContent='The embedded page sent its result. Its document remains private.';
+    out.textContent='Two size changes reported. The embedded document remains private.';
     out.style.backgroundColor='#caefd4';
 });
 root.appendChild(child);
@@ -98,7 +113,7 @@ def main():
                 count_in(p, w, PAGE, CHILD_RESULT) == 0 and count_in(p, w, PAGE, BAR) > 12000)
             if not ok or box_of(w, h, pixels, BAR) != bounds:
                 raise SystemExit("FAIL pinned header " + shot)
-            print("PASS shadow frame, isolated Wasm, markup edits, light and dark colors and scrolling")
+            print("PASS shadow frame, isolated Wasm, markup edits, two measured sizes, colors and scrolling")
         finally:
             vm.stop()
 

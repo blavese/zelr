@@ -71,8 +71,12 @@ static int lay_reading;
 typedef struct {
     int x, y, w, h;               /* y is down the document, not the window */
     union { cposition obj_pos; cshadow shadow; };
-    int at;                       /* LK_TEXT: the string */
-    u32 color;
+    union {
+        struct { int at; u32 color; };  /* text offset and foreground ink */
+        /* Block boxes have no text of their own. Preserve their padding
+           for client sizes without growing the display list. */
+        struct { short pad_t, pad_r, pad_b, pad_l; };
+    };
     union { struct { u32 bg, border; }; cshadow second_shadow; };
     short face;
     int  node;                    /* which element this came from */
@@ -6870,6 +6874,7 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
         bg->y = box_top;
         bg->w = shrunk >= 0 ? shrunk : box_w;
         bg->h = box_h;
+        bg->pad_t=st.pt; bg->pad_r=st.pr; bg->pad_b=st.pb; bg->pad_l=st.pl;
     }
     if (slot >= 0 && L->out->items[slot].kind == LK_BOX) {
         litem *bg = &L->out->items[slot];

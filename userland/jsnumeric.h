@@ -3,7 +3,6 @@
    bindings once, keep the usual interpreter for anything observable
    (getters, proxies, sparse slots, conversions or a replaced built-in).
    No JS can run between resolving the names and using the plan. */
-static jval nat_str_charcode(jctx *J,jval t,jval *a,int n);
 
 enum { JN_LITERAL, JN_LOCAL, JN_LOAD, JN_CODE, JN_STORE, JN_WRITE,
        JN_ADD, JN_SUB, JN_MUL, JN_REM, JN_DROP, JN_RESULT };
@@ -220,10 +219,7 @@ static JS_NOINLINE int js_counted_loop(jctx *J,jscope *scope,int test,int step,i
         J->ret=completion;
         counter->num++;
         /* Do not jump over the interpreter's clock and playback checks. */
-        u32 cost=p.cost;
-        if (!J->steps || (J->steps&4095u)+cost>=4096u || J->steps>=JS_STEP_CAP-cost) {
-            while (cost--) if (!js_tick(J)) return 1;
-        } else J->steps+=cost;
+        if (!js_charge(J,(u32)p.cost)) return 1;
         continue;
 resume:
         while (n>0) { --n; *undo[n].slot=undo[n].old; }

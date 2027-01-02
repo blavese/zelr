@@ -1032,6 +1032,26 @@ int main(void) {
                "11,0,32,0,65,0,65,2,252,10,0,0,32,0,47,1,0,11]))).exports.f,a=[f(1),f(65534)];"
                "try{f(65535)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
         "5397,5397,RuntimeError");
+    oks("WebAssembly names preserve a BOM, embedded zero, accented text and non-BMP characters",
+        titled("<script>var W=WebAssembly,a=[239,187,191,0,195,169,240,159,152,131],"
+               "b=new Uint8Array([0,97,115,109,1,0,0,0,0,12,10,...a,42,0,2,0,9]),m=new W.Module(b);"
+               "var key=String.fromCodePoint(65279,0,233,128515);"
+               "document.title=[new Uint8Array(W.Module.customSections(m,key)[0])[0],"
+               "new Uint8Array(W.Module.customSections(m,'')[0])[0],typeof __wasmName].join()</script>"),
+        "42,9,undefined");
+    oks("WebAssembly names reject invalid UTF-8 and cannot borrow a following section's bytes",
+        titled("<script>var W=WebAssembly;function name(a){return W.validate(new Uint8Array([0,97,115,109,1,0,0,0,"
+               "0,a.length+1,a.length,...a,0,1,0]))}document.title=[name([97]),name([128]),name([192,128]),"
+               "name([224,128,128]),name([237,160,128]),name([244,144,128,128]),name([240,159,152]),"
+               "name([244,143,191,191])].join()</script>"),
+        "true,false,false,false,false,false,false,true");
+    oks("WebAssembly objects identify their kinds through Object.prototype.toString",
+        titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0]));"
+               "document.title=[W,m,new W.Instance(m),new W.Memory({initial:0}),"
+               "new W.Table({element:'externref',initial:0}),new W.Global({value:'i32'},0)]"
+               ".map(function(x){return Object.prototype.toString.call(x)}).join()</script>"),
+        "[object WebAssembly],[object WebAssembly.Module],[object WebAssembly.Instance],"
+        "[object WebAssembly.Memory],[object WebAssembly.Table],[object WebAssembly.Global]");
     oks("WebAssembly validates the selected bytes and snapshots a module",
         titled("<script>var W=WebAssembly;var a=new Uint8Array([19,0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,"
                "127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,106,11,8]).subarray(1,40),v=W.validate(a),"
@@ -2256,6 +2276,61 @@ int main(void) {
         pump_until(1000,180);
         oks("frame document selectors include the root and keep child nodes local",
             err[0]?err:page.title>=0?page.arena+page.title:"","true,true,true,true,true,313,1,EM,#text");
+        load("<body><script>var f=document.createElement('iframe');f.id='measure';"
+             "onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<section id=box></section><script>"
+             "var el=document.getElementById('box'),hits=0,resizes=0;"
+             "addEventListener('resize',function(){resizes++});"
+             "var ro=new ResizeObserver(function(entries,self){var e=entries[0],r=el.getBoundingClientRect();"
+             " parent.postMessage([++hits,entries.length,self===ro,this===ro,e.target===el,"
+             " r.left,r.bottom,el.offsetWidth,el.clientWidth,el.clientHeight,e.contentRect.x,e.contentRect.y,"
+             " e.contentBoxSize[0].inlineSize,e.borderBoxSize[0].blockSize,innerWidth,innerHeight,resizes].join(),'*');"
+             " if(hits===2)ro.disconnect()});ro.observe(el);ro.observe(el);"
+             "var other=new ResizeObserver(function(){parent.postMessage('unexpected','*')});"
+             "other.observe(el);other.unobserve(el)<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,90);
+        jframe *measured=jf_get(dom_by_id(&page,"measure"));
+        ok("a frame can register an observer before layout",measured && measured->watching);
+        if (measured && measured->tree) {
+            int n=measured->tree->count, el=dom_by_id(measured->tree,"box");
+            for (int pass=0;pass<5 && el>=0;pass++) {
+                jf_box *boxes=malloc((u64)n*sizeof(*boxes));
+                if (!boxes) break;
+                memset(boxes,0,(u64)n*sizeof(*boxes));
+                boxes[el]=(jf_box){14,17,pass<2?140:140+pass,64,6,8,6,8,2,2,2,2,2};
+                jf_measured(measured,boxes,n,pass<2?300:320,120);
+                if (pass==2) continue; /* Another paint before delivery. */
+                pump_until(1000,90);
+                if (pass==0 || pass==1)
+                    oks(pass ? "a repeated frame layout with the same dimensions sends nothing" :
+                               "frame observer reports content and border sizes in local coordinates",
+                        err[0]?err:page.title>=0?page.arena+page.title:"",
+                        "1,1,true,true,true,14,81,140,136,60,8,6,120,64,300,120,0");
+                else
+                    oks(pass==3?"a frame coalesces paints and sends one viewport resize":
+                                "disconnecting in an observer callback stops later deliveries",
+                        err[0]?err:page.title>=0?page.arena+page.title:"",
+                        "2,1,true,true,true,14,81,143,139,60,8,6,123,64,320,120,1");
+            }
+        }
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<p>test</p><script>var a=[],r=new ResizeObserver(function(){});"
+             "for(var fn of [function(){new ResizeObserver(null)},function(){r.observe({})},"
+             "function(){r.observe(document.body,{box:'wrong'})}]){try{fn()}catch(e){a.push(e.name)}}"
+             "parent.postMessage(a.join(),'*')<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,150);
+        oks("frame size observers reject invalid callbacks, foreign targets and unknown boxes",
+            err[0]?err:page.title>=0?page.arena+page.title:"","TypeError,TypeError,TypeError");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.setAttribute('width','417');f.setAttribute('height','203');"
+             "f.srcdoc=\"<body><script>parent.postMessage([innerWidth,innerHeight].join(),'*')<\\/script>\";"
+             "document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,120);
+        oks("frame parser scripts see declared dimensions before the first paint",
+            err[0]?err:page.title>=0?page.arena+page.title:"","417,203");
         oks("iframe sandbox reflects a live token list without setting the attribute on read",
             titled("<script>var f=document.createElement('iframe'),s=f.sandbox,"
                    "a=[s instanceof DOMTokenList,s.toString(),f.hasAttribute('sandbox')];"

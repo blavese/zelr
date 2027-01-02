@@ -5,6 +5,15 @@
 #define JF_MAX 4
 #define JF_SCRIPTS 24
 #define JF_BYTES (512*1024)
+
+/* Local border box from the last completed child layout. No pointers
+   into the renderer or the parent document enter the child JS heap. */
+typedef struct {
+    int x,y,w,h;
+    short pt,pr,pb,pl;
+    u8 bt,br,bb,bl;
+    int kind;
+} jf_box;
 typedef struct {
     ddoc *tree;
     int mapped, el, slot, request, stale, opaque, revision, mirror;
@@ -18,6 +27,9 @@ typedef struct {
     jval click, notify;
     char url[URL_TEXT], origin[URL_TEXT], parent[URL_TEXT];
     void *paint;
+    jf_box *boxes;
+    int nboxes, width, height;
+    int watching, size_due, resized;
 } jframe;
 static jframe jf_list[JF_MAX];
 static unsigned jf_seq;
@@ -157,6 +169,7 @@ static void jf_drop(jframe *f) {
     else free(f->tree);
     for (int i=0;i<f->nsheets;i++) free(f->sheets[i]);
     free(f->paint);
+    free(f->boxes);
     memset(f,0,sizeof(*f));
 }
 static void jf_close_all(void) {
@@ -289,6 +302,50 @@ static jval jf_markup_edit(jctx *J, jframe *f, int el, const char *where, jstr *
     return js_undef();
 }
 
+static void jf_size_due(jval arg);
+
+/* Rendering never calls a child script. A single pending job delivers the
+   latest measurements, even if the parent repaints several times first. */
+static void jf_size_request(jframe *f) {
+    if (f->size_due || f->slot<0 || !f->boxes || f->stale || f->cpu>=50) return;
+    f->size_due=jd_later_native(jf_size_due,js_num(f->serial),1);
+}
+
+static void jf_measured(jframe *f,jf_box *boxes,int count,int w,int h) {
+    int changed=(f->boxes || f->width || f->height) && (w!=f->width || h!=f->height);
+    free(f->boxes);
+    f->boxes=boxes;
+    f->nboxes=count;
+    f->width=w;
+    f->height=h;
+    if (changed) f->resized=1;
+    if (f->watching || changed) jf_size_request(f);
+}
+
+/* A parser script can ask for its viewport before the first child
+   raster exists. Prefer the parent's measured iframe, then its HTML
+   dimensions. The first paint corrects estimates and queues resize. */
+static int jf_initial_size(const char *s,int fallback) {
+    if (!s || !*s) return fallback;
+    int size=0;
+    for (;*s;s++) {
+        if (*s<'0' || *s>'9') return fallback;
+        size=size*10+*s-'0';
+        if (size>4096) return fallback;
+    }
+    return size;
+}
+
+static jval jf_measure(jctx *J,jframe *f,int i) {
+    jf_box empty={0};
+    const jf_box *b=i<f->nboxes && dom_contains(f->tree,f->tree->root,i) ? f->boxes+i : &empty;
+    jobj *a=js_array(J);
+    if (!a) return js_undef();
+    int v[]={b->x,b->y,b->w,b->h,b->bt+b->bb,b->bl+b->br,b->pt,b->pr,b->pb,b->pl};
+    for (int k=0;k<10;k++) js_arr_push(J,a,js_num(v[k]));
+    return js_from_obj(a);
+}
+
 /* All child operations address only its own tree. Numeric handles are
    bounds checked even though the JS wrappers keep their indices private. */
 static jval jf_dom(jctx *J, jval t, jval *a, int n) {
@@ -301,6 +358,22 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     const char *op=a[0].str->s;
     const char *key=n>=3 && a[2].t==JS_STR ? a[2].str->s : "";
     if (w_same(op,"phase")) return js_num(f->phase);
+    if (w_same(op,"measure")) return jf_measure(J,f,i);
+    if (w_same(op,"vw") || w_same(op,"vh")) {
+        if (!f->boxes && !f->width && !f->height) {
+            int x,y;
+            if (!jd_box(f->el,&x,&y,&f->width,&f->height)) {
+                f->width=jf_initial_size(jd_attr(f->el,"width"),300);
+                f->height=jf_initial_size(jd_attr(f->el,"height"),150);
+            }
+        }
+        return js_num(w_same(op,"vw")?f->width:f->height);
+    }
+    if (w_same(op,"watch")) {
+        f->watching=n>=3 && a[2].t==JS_NUM && a[2].num>0;
+        if (f->watching) jf_size_request(f);
+        return js_undef();
+    }
     if (w_same(op,"script"))
         return f->active_script && !J->draining ? js_num(f->active_script-1) : js_null();
     if (w_same(op,"kind")) return js_num(d->nodes[i].kind==DN_ELEMENT ? 1 : d->nodes[i].kind==DN_TEXT ? 3 : 8);
@@ -495,6 +568,41 @@ static const char JF_PRELUDE[] =
     "g.window=g.self=g.frames=g;g.top=g.parent=parent;g.length=0;g.frameElement=null;g.origin=origin;"
     "g.requestAnimationFrame=function(fn){return setTimeout(function(){fn(performance.now())},16)};"
     "g.cancelAnimationFrame=clearTimeout;"
+    /* Each registration belongs to this document. The renderer posts a
+       measurement job, never an observer callback on the paint stack. */
+    "var watches=[],watchCount=0,roData=new WeakMap();"
+    "function rect(x,y,w,h){return {x:x,y:y,left:x,top:y,width:w,height:h,right:x+w,bottom:y+h}}"
+    "function dimensions(i){var a=dom('measure',i),w=Math.max(0,a[2]-a[5]),h=Math.max(0,a[3]-a[4]);"
+    " return {box:rect(a[0],a[1],a[2],a[3]),cw:w,ch:h,"
+    "   content:rect(a[9],a[6],Math.max(0,w-a[9]-a[7]),Math.max(0,h-a[6]-a[8]))}}"
+    "function ResizeObserver(cb){if(!new.target||typeof cb!=='function')throw new TypeError('Expected a callback');"
+    " roData.set(this,{observer:this,cb:cb,items:[]})}"
+    "function watched(o,e){var s=roData.get(o);"
+    " if(!s||!ids.has(e)||e.nodeType!==1)throw new TypeError('Expected an element');return s}"
+    "function forget(s,i){s.items.splice(i,1);watchCount--;"
+    " if(!s.items.length)watches.splice(watches.indexOf(s),1);if(!watchCount)dom('watch',0,0)}"
+    "ResizeObserver.prototype.observe=function(e,opts){var s=watched(this,e);"
+    " var b=opts&&opts.box!==undefined?String(opts.box):'content-box';"
+    " if(b!=='content-box'&&b!=='border-box'&&b!=='device-pixel-content-box')throw new TypeError('Invalid box');"
+    " for(var i=0;i<s.items.length;i++)if(s.items[i].target===e){if(s.items[i].box===b)return;forget(s,i);break}"
+    " if(watchCount>=256)throw new RangeError('Frame observation limit');"
+    " if(!s.items.length)watches.push(s);s.items.push({target:e,box:b,w:0,h:0});"
+    " watchCount++;dom('watch',0,watchCount)};"
+    "ResizeObserver.prototype.unobserve=function(e){var s=watched(this,e);"
+    " for(var i=0;i<s.items.length;i++)if(s.items[i].target===e){forget(s,i);break}};"
+    "ResizeObserver.prototype.disconnect=function(){var s=roData.get(this);if(!s)throw new TypeError();"
+    " if(s.items.length){watchCount-=s.items.length;s.items.length=0;watches.splice(watches.indexOf(s),1);"
+    " if(!watchCount)dom('watch',0,0)}};"
+    "function sizes(r){return [{inlineSize:r.width,blockSize:r.height}]}"
+    "function deliver(){watches.slice().forEach(function(s){var entries=[];"
+    " s.items.forEach(function(m){var a=dimensions(ids.get(m.target)),q=m.box==='border-box'?a.box:a.content;"
+    "  if(q.width===m.w&&q.height===m.h)return;m.w=q.width;m.h=q.height;"
+    "  entries.push({target:m.target,contentRect:a.content,contentBoxSize:sizes(a.content),"
+    "    borderBoxSize:sizes(a.box),devicePixelContentBoxSize:sizes(a.content)})});"
+    " if(entries.length)try{s.cb.call(s.observer,entries,s.observer)}catch(err){}})}"
+    "g.ResizeObserver=ResizeObserver;"
+    "Object.defineProperty(g,'innerWidth',{get:function(){return dom('vw',0)}});"
+    "Object.defineProperty(g,'innerHeight',{get:function(){return dom('vh',0)}});"
     "function classTokens(i,e){"
     " function read(){return dom('classes',i)}"
     " function token(t){t=String(t);if(!t||/[\\t\\n\\f\\r ]/.test(t)){"
@@ -565,6 +673,12 @@ static const char JF_PRELUDE[] =
     " getter('childElementCount',function(){return dom('children',i)});"
     " e.hasChildNodes=function(){return e.firstChild!==null};"
     " e.tagName=dom('tag',i).toUpperCase();e.nodeName=e.tagName;"
+    " e.getBoundingClientRect=function(){return dimensions(i).box};"
+    " e.getClientRects=function(){var b=dimensions(i).box;return b.width||b.height?[b]:[]};"
+    " getter('clientWidth',function(){return i===0?g.innerWidth:dimensions(i).cw});"
+    " getter('clientHeight',function(){return i===0?g.innerHeight:dimensions(i).ch});"
+    " getter('offsetWidth',function(){return dimensions(i).box.width});"
+    " getter('offsetHeight',function(){return dimensions(i).box.height});"
     " e.getAttributeNames=function(){return dom('names',i)};"
     " var data;getter('dataset',function(){return data||(data=dataMap(e))});"
     " e.getAttribute=function(k){return dom('get',i,String(k).toLowerCase())};"
@@ -632,6 +746,7 @@ static const char JF_PRELUDE[] =
     " Object.defineProperty(e,'target',{get:function(){return path[0]},set:function(){}});"
     " for(var k=0;k<path.length&&!e.stopped;k++)path[k].dispatchEvent(e)}"
     "function notify(type,index){"
+    " if(type==='geometry'){if(index)g.dispatchEvent(new Event('resize'));deliver();return}"
     " var bubble=type==='DOMContentLoaded',e=new Event(type,{bubbles:bubble});"
     " if(index>=0){wrap(index).dispatchEvent(e);return}"
     " if(bubble)Object.defineProperty(e,'target',{get:function(){return d},set:function(){}});"
@@ -678,6 +793,8 @@ static void jf_execute(jframe *f,int node,const char *code,int len) {
     if (f->slot<0) {
         f->slot=jw_new(f->url,jd_attr(f->el,"name"),1);
         if (f->slot<0) return;
+        /* An external script can start after the first raster was cached. */
+        if (f->paint) { f->revision++; jd_dirty=1; }
         jworker *w=&jw[f->slot];
         jctx *W=w->J;
         W->time_cap=40;
@@ -726,6 +843,21 @@ static void jf_notify(jframe *f,const char *name,int node) {
     js_call(W,f->notify,js_undef(),args,2);
     jw_after(f->slot);
     f->cpu+=ticks()-start;
+}
+
+/* A navigation or a removed shadow host invalidates a queued delivery.
+   A later document in the same slot has a different serial number. */
+static void jf_size_due(jval arg) {
+    for (int i=0;i<JF_MAX;i++) {
+        jframe *f=jf_list+i;
+        if (!f->serial || f->serial!=(unsigned)arg.num) continue;
+        f->size_due=0;
+        if (f->stale || !jd_connected_deep(f->el)) return;
+        int resize=f->resized;
+        f->resized=0;
+        if (f->watching || resize) jf_notify(f,"geometry",resize);
+        return;
+    }
 }
 
 static int jf_inert(ddoc *d,int node) {

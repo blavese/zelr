@@ -873,6 +873,29 @@ int main(void) {
     expect("and what is thrown through a return reaches the catch",
            "(function(){ function g(){ throw new Error('deep'); } function f(){ return g(); }"
            " try { f(); } catch (e) { return e.message; } })()", "deep");
+    expect("numeric branches keep IEEE equality and the sign of zero",
+           "(function(){let n=NaN,x=-0,y=0,a=[];if(n!==n)a.push(1);if(n==n)a.push(2);"
+           "if(x===y)a.push(3);if(x<y)a.push(4);if(x>=y)a.push(5);x*=3;a.push(1/x);return a.join()})()",
+           "1,3,5,-Infinity");
+    expect("local arithmetic preserves prefix, postfix, aliases and shadowed variables",
+           "(function(){let i=4,n=7;var a=[i++,++i,n--,--n];i+=i;n-=i;"
+           "{let i=2;i*=i;a.push(i)}a.push(i,n);return a.join()})()","4,6,7,5,4,12,-7");
+    expect("fast reads still honor with, accessors, constants and uninitialized bindings",
+           "(function(){let i=2;const c=3;var out=[],o={get i(){out.push('g');return 12},set i(x){out.push(x)}};"
+           "with(o){if(i>5)i+=1;i--}try{c*=4}catch(e){out.push(e.name)}"
+           "try{if(i===2)out.push('wrong');let i=0}catch(e){out.push(e.name)}"
+           "return out.concat(i,c).join()})()","g,g,13,g,11,TypeError,ReferenceError,2,3");
+    expect("character reads evaluate the argument exactly once and keep the original method",
+           "(function(){var old=String.prototype.charCodeAt,p=0,out=[];try{"
+           "function arg(){String.prototype.charCodeAt=function(){return 9};return p++}"
+           "out.push('ab'.charCodeAt(arg()),'ab'.charCodeAt(p++))}finally{String.prototype.charCodeAt=old}"
+           "out.push('ab'.charCodeAt(...[1]),'\\ud83d\\ude03'.charCodeAt(1),p);return out.join()})()",
+           "97,9,98,56835,2");
+    expect("a string decoder handles nested loops, decimal digits and array output",
+           "(function(){let input='12,3,48,'.repeat(1000),p=0,n=0,out=new Uint16Array(3000);"
+           "while(p<input.length){let sum=0;for(;;){let c=input.charCodeAt(p++);if(c===44)break;"
+           "if(c<48||c>57)throw Error();let digit=c-48;sum*=10;sum+=digit}out[n++]=sum}"
+           "return [n,p,out[0],out[1000],out[2999]].join()})()","3000,8000,12,3,48");
     expect("a call five thousand deep comes back, as a browser's does",
            "(function(){ function r(n){ return n ? r(n - 1) + 1 : 0; } return r(5000); })()", "5000");
     expect("a call too deep is a RangeError",

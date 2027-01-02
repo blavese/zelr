@@ -69,6 +69,31 @@ static u64 wc_leb(wc_decoder *r, int bits, int sign) {
     return 0;
 }
 static u32 wc_u(wc_decoder *r) { return (u32)wc_leb(r,32,0); }
+/* Validate a name in the supplied view, then copy it once into the
+   realm that is compiling the module. WebAssembly names permit NUL and
+   a leading BOM, but not lone surrogates or malformed UTF-8. */
+static jval wc_name(jctx *J, jval self, jval *a, int n) {
+    (void)self;
+    const u8 *src;
+    u32 size;
+    if (n!=3 || !tx_bytes_of(a[0],&src,&size) || size>2097152 ||
+        a[1].t!=JS_NUM || a[2].t!=JS_NUM) return js_undef();
+    double offset=a[1].num, length=a[2].num;
+    if (!(offset>=0 && offset<=size && length>=0 && length<=4096 && length<=size-offset) ||
+        offset!=(u32)offset || length!=(u32)length) return js_undef();
+    u32 len=(u32)length;
+    if (!len) return js_from_str(js_str(J,""));
+    if (!js_charge(J,(len+31)/32)) return js_undef();
+    const char *name=(const char *)src+(u32)offset;
+    for (u32 i=0;i<len;) {
+        if ((u8)name[i]<128) { i++; continue; }
+        u32 cp, width=js_uchar(name+i,len-i,&cp);
+        if (width==1 || (cp>=0xd800 && cp<=0xdfff)) return js_undef();
+        i+=width;
+    }
+    return js_from_str(js_str_n(J,name,len));
+}
+
 /* Read an entire vector at a section boundary. The output view can
    start after a prefix of imported functions. Table indices are stored
    one-based so that zero can still mean an empty or replaced slot. */
