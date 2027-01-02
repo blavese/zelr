@@ -7044,7 +7044,19 @@ static frame_raster *frame_preview(jframe *f,const litem *it,const char *html) {
     dom_use_arena(sub,0,0);
     dom_parse(sub,html,len);
     dom_html_parts(sub);
-    if (!sub->overflowed && sub->count<=1024 && !jf_meta_policy(sub)) {
+    int ix=jf_nested_index(f,node);
+    int ok=!sub->overflowed && sub->count<=1024 && !jf_meta_policy(sub);
+    if (ok && ix>=0 && f->nested[ix].html==html && f->nested[ix].block_embeds) {
+        for (int j=0;j<sub->count;j++) {
+            if (sub->nodes[j].kind!=DN_ELEMENT) continue;
+            const char *name=dom_tag_name(sub,j);
+            if (w_same_fold(name,"base") || w_same_fold(name,"object") || w_same_fold(name,"embed")) {
+                ok=0;
+                break;
+            }
+        }
+    }
+    if (ok) {
         jframe *nest=malloc(sizeof(*nest));
         if (nest) {
             memset(nest,0,sizeof(*nest));

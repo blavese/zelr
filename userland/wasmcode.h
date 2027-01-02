@@ -98,6 +98,18 @@ static jval wc_name(jctx *J, jval self, jval *a, int n) {
     return key ? js_from_str(key) : js_undef();
 }
 
+/* The decoder is limited to a single section. Never let a name use
+   bytes from the section that follows, even if its length is valid. */
+static jstr *wc_read_name(jctx *J,wc_decoder *r) {
+    u32 len=wc_u(r);
+    if (r->bad || len>4096 || len>(u32)(r->end-r->p)) return 0;
+    jstr *name=wc_name_text(J,(const char *)r->p,len);
+    r->p+=len;
+    return name;
+}
+
+static const char *const wc_kinds[]={"function","table","memory","global"};
+
 /* Decode the bounded export section in order. Compare full strings for
    duplicates, including embedded NULs, and use the actual index space for
    each kind. No property lookup on a page-supplied prototype is needed. */
@@ -106,7 +118,6 @@ static jval wc_exports(jctx *J,jval self,jval *a,int n) {
     const u8 *src;
     u32 size, bounds[5];
     static const u32 caps[]={1024,16384,1,1,1024};
-    static const char *const kinds[]={"function","table","memory","global"};
     if (n!=6 || !tx_bytes_of(a[0],&src,&size) || size>2097152) return js_undef();
     for (int i=0;i<5;i++) {
         if (a[i+1].t!=JS_NUM) return js_undef();
@@ -122,11 +133,8 @@ static jval wc_exports(jctx *J,jval self,jval *a,int n) {
     if (!r) { js_out_of_memory(J); return js_undef(); }
     r->p=src; r->end=src+size; r->bad=0;
     for (u32 i=0;i<count;i++) {
-        u32 len=wc_u(r);
-        if (r->bad || len>4096 || len>(u32)(r->end-r->p)) break;
-        jstr *name=wc_name_text(J,(const char *)r->p,len);
+        jstr *name=wc_read_name(J,r);
         if (!name || js_find(seen,name)) break;
-        r->p+=len;
         u8 kind=wc_byte(r);
         u32 id=wc_u(r);
         if (r->bad || kind>=4 || id>=bounds[1+kind]) break;
@@ -134,7 +142,7 @@ static jval wc_exports(jctx *J,jval self,jval *a,int n) {
         jobj *entry=js_object_with(J,JO_PLAIN,0);
         if (!entry) break;
         js_set(J,entry,"name",js_from_str(name));
-        js_set(J,entry,"kind",js_from_str(js_str(J,kinds[kind])));
+        js_set(J,entry,"kind",js_from_str(js_str(J,wc_kinds[kind])));
         js_set(J,entry,"id",js_num(id));
         if (J->sig!=JS_OK) break;
         js_arr_push(J,out,js_from_obj(entry));
@@ -242,6 +250,94 @@ static int wc_type(u32 t) { return t>=WC_V && t<=WC_I; }
 static int wc_signature_type(u8 t) {
     return (t>=WC_D && t<=WC_I) || wc_ref_type(t);
 }
+/* Imports describe existing objects. They do not have table initializers.
+   Remember the difference between a missing maximum and an explicit one. */
+static jobj *wc_limits(jctx *J,wc_decoder *r,int table) {
+    u8 type=table ? wc_byte(r) : 0;
+    if (table && !wc_ref_type(type)) return 0;
+    u8 flags=wc_byte(r);
+    if (flags>1) return 0;
+    u32 min=wc_u(r);
+    u32 max=flags ? wc_u(r) : (table ? 0xffffffffu : 65536);
+    if (r->bad || min>max || (table ? min>16384 : max>65536)) return 0;
+    jobj *spec=js_object_with(J,JO_PLAIN,0);
+    if (!spec) return 0;
+    js_set(J,spec,"initial",js_num(min));
+    if (flags) js_set(J,spec,"maximum",js_num(max));
+    if (table) js_set(J,spec,"element",js_from_str(js_str(J,type==WC_FUNC?"anyfunc":"externref")));
+    return spec;
+}
+
+/* Preserve declaration order and allow repeated names. Only parse the
+   descriptors here. Instance construction still performs each observable
+   namespace and field lookup, including repeated getters, in that order. */
+static jval wc_imports(jctx *J,jval self,jval *a,int n) {
+    (void)self;
+    const u8 *src;
+    u32 size;
+    if (n!=3 || !tx_bytes_of(a[0],&src,&size) || size>2097152) return js_undef();
+    for (int i=1;i<=2;i++)
+        if (a[i].t!=JS_NUM || !(a[i].num>=0 && a[i].num<=1024) ||
+            a[i].num!=(u32)a[i].num) return js_undef();
+    u32 count=(u32)a[1].num, types=(u32)a[2].num;
+    if (size<count*4 || !js_charge(J,12*count)) return js_undef();
+    jobj *out=js_object_with(J,JO_PLAIN,0), *list=js_array(J);
+    jobj *functions=js_array(J), *globals=js_array(J), *table=0, *memory=0;
+    if (!out || !list || !functions || !globals) return js_undef();
+    wc_decoder *r=malloc(sizeof(*r));
+    if (!r) { js_out_of_memory(J); return js_undef(); }
+    r->p=src; r->end=src+size; r->bad=0;
+    for (u32 i=0;i<count;i++) {
+        jstr *module=wc_read_name(J,r);
+        if (!module) break;
+        jstr *name=wc_read_name(J,r);
+        if (!name) break;
+        u8 kind=wc_byte(r);
+        if (kind>3 || r->bad) break;
+        u32 index=0;
+        if (!kind) {
+            u32 type=wc_u(r);
+            if (r->bad || type>=types) break;
+            index=functions->len;
+            js_arr_push(J,functions,js_num(type));
+        } else if (kind==1) {
+            if (table || !(table=wc_limits(J,r,1))) break;
+        } else if (kind==2) {
+            if (memory || !(memory=wc_limits(J,r,0))) break;
+        } else {
+            u8 type=wc_byte(r);
+            u8 mut=wc_byte(r);
+            if (r->bad || !wc_signature_type(type) || mut>1) break;
+            index=globals->len;
+            jobj *spec=js_object_with(J,JO_PLAIN,0);
+            if (!spec) break;
+            js_set(J,spec,"type",js_num(type));
+            js_set(J,spec,"mutable",js_num(mut));
+            js_set(J,spec,"imported",js_bool(1));
+            js_arr_push(J,globals,js_from_obj(spec));
+        }
+        if (J->sig!=JS_OK) break;
+        jobj *entry=js_object_with(J,JO_PLAIN,0);
+        if (!entry) break;
+        js_set(J,entry,"module",js_from_str(module));
+        js_set(J,entry,"name",js_from_str(name));
+        js_set(J,entry,"kind",js_from_str(js_str(J,wc_kinds[kind])));
+        js_set(J,entry,"id",js_num(index));
+        if (J->sig!=JS_OK) break;
+        js_arr_push(J,list,js_from_obj(entry));
+        if (J->sig!=JS_OK) break;
+    }
+    int ok=list->len==count && !r->bad && r->p==r->end && J->sig==JS_OK;
+    free(r);
+    if (!ok) return js_undef();
+    js_set(J,out,"list",js_from_obj(list));
+    js_set(J,out,"functions",js_from_obj(functions));
+    js_set(J,out,"globals",js_from_obj(globals));
+    js_set(J,out,"table",table ? js_from_obj(table) : js_null());
+    js_set(J,out,"memory",memory ? js_from_obj(memory) : js_null());
+    return J->sig==JS_OK ? js_from_obj(out) : js_undef();
+}
+
 static jval wc_types(jctx *J, jval self, jval *a, int n) {
     (void)self;
     const u8 *src;

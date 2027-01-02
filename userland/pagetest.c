@@ -1187,6 +1187,27 @@ int main(void) {
                "11,0,32,0,65,0,65,2,252,10,0,0,32,0,47,1,0,11]))).exports.f,a=[f(1),f(65534)];"
                "try{f(65535)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
         "5397,5397,RuntimeError");
+    oks("WebAssembly keeps mixed imports in order and repeats observable lookups",
+        titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,"
+               "2,37,5,1,109,1,120,0,0,1,109,1,116,1,112,1,1,3,1,109,1,103,3,127,0,1,109,1,109,2,1,1,2,1,109,1,120,0,0,"
+               "7,21,5,1,97,0,0,1,103,3,0,1,109,2,0,1,116,1,0,1,98,0,1]);"
+               "var mod=new W.Module(b),r='',k=0,mem=new W.Memory({initial:1,maximum:2}),"
+               "tab=new W.Table({element:'anyfunc',initial:1,maximum:2});"
+               "var env={get x(){r+='x';var v=++k;return function(){return v}},get g(){r+='g';return 19},"
+               "get t(){r+='t';return tab},get m(){r+='m';return mem}};"
+               "var desc=W.Module.imports(mod);desc[0].name='other';b.fill(0);"
+               "var e=new W.Instance(mod,{get m(){r+='.';return env}}).exports;"
+               "document.title=[r,e.a(),e.b(),e.g.value,e.t===tab,e.m===mem,W.Module.imports(mod).map(d=>d.name).join(''),"
+               "typeof __wasmImports].join()</script>"),
+        ".x.t.g.m.x,1,2,19,true,true,xtgmx,undefined");
+    oks("WebAssembly checks import names, limits, types and the entire section before linking",
+        titled("<script>function valid(a){return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,"
+               "2,a.length,...a,0,1,0]))}function one(a){return valid([1,0,0,...a])}"
+               "document.title=[valid([0]),one([0,0]),one([0,1]),one([0,128]),one([1,112,1,3,2]),one([1,111,0,2]),"
+               "one([3,127,2]),one([3,123,0]),one([2,0,128,128,4]),one([2,0,129,128,4]),"
+               "valid([2,0,0,2,0,1,0,0,2,0,1]),valid([1,1,128,0,0,0]),valid([1,0,3,97,98,99,0]),"
+               "one([0,0,0]),one([4,0,0])].join()</script>"),
+        "true,true,false,false,false,true,false,false,true,false,false,false,false,false,false");
     oks("WebAssembly exports preserve full names, aliases and order across repeated reads",
         titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,5,3,1,0,1,"
                "7,18,4,0,2,0,1,0,2,0,2,0,97,2,0,2,195,169,2,0]));"
@@ -2325,6 +2346,16 @@ int main(void) {
            !jf_ancestor_policy("frame-ancestors 'self', frame-ancestors *",1) &&
            !jf_ancestor_policy("frame-ancestors *; frame-ancestors 'none'",1) &&
            !jf_ancestor_policy("frame-ancestors *; sandbox",1));
+        const char *split="HTTP/1.1 200 OK\r\nContent-Security-Policy: object-src 'none'; base-uri 'self'\r\n"
+                          "Content-Security-Policy: frame-ancestors 'self'";
+        const char *empty="HTTP/1.1 200 OK\r\nContent-Security-Policy: frame-ancestors 'self'\r\n"
+                          "Content-Security-Policy:";
+        const char *missing="HTTP/1.1 200 OK\r\nContent-Security-Policy: object-src 'none'";
+        ok("passive preview restrictions apply together across response headers",
+           jf_preview_rules(split,w_len(split))==(JF_ANCESTORS|JF_NO_OBJECT|JF_SELF_BASE) &&
+           jf_preview_rules(empty,w_len(empty))<0 && jf_preview_rules(missing,w_len(missing))<0 &&
+           !jf_ancestor_policy("frame-ancestors *; object-src 'none' https:",1) &&
+           !jf_ancestor_policy("frame-ancestors *; base-uri 'self'",0));
         ok("unhandled inherited directives never grant inline script access",
            !jf_ancestor_policy("frame-ancestors *; script-src 'none'",0) &&
            !jf_ancestor_policy("default-src 'self'",0) &&

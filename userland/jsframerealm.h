@@ -54,7 +54,7 @@ typedef struct {
     void *paint, *scene;
     /* Keep a bounded history of nested navigations, including failures.
        Reflow may discard the rasters without fetching these pages again. */
-    struct { int node; char *html; } nested[JF_NESTED_LOADS];
+    struct { int node, block_embeds; char *html; } nested[JF_NESTED_LOADS];
     int nnested, nested_cursor;
     /* Passive rasters belong to one parent layout. */
     struct { int node; void *paint; } previews[JF_PREVIEWS];
@@ -116,6 +116,10 @@ static void jf_policy_from(const char *head, int len) {
    restrict scripts in the creator's written documents. On HTTPS the
    separate child resource checks already exclude all insecure loads.
    Leave compound policies and directives we cannot enforce closed. */
+enum {
+    JF_ANCESTORS=1, JF_UPGRADE=2, JF_NO_OBJECT=4, JF_SELF_BASE=8
+};
+
 static int jf_ancestor_policy(const char *p,int nested) {
     for (const char *a=p;*a;a++) if (*a==',') return 0;
     int seen=0;
@@ -127,8 +131,8 @@ static int jf_ancestor_policy(const char *p,int nested) {
         int n=p-name;
         while (*p && css_space(*p)) p++;
         if (n==15 && w_starts_fold(name,"frame-ancestors")) {
-            if ((seen&1) || !*p || *p==';') return 0;
-            seen|=1;
+            if ((seen&JF_ANCESTORS) || !*p || *p==';') return 0;
+            seen|=JF_ANCESTORS;
             /* For a passive nested response every ancestor and the final
                response have already matched the very same HTTP(S) origin.
                Require an explicit source covering that origin. */
@@ -142,12 +146,40 @@ static int jf_ancestor_policy(const char *p,int nested) {
                 while (*p && css_space(*p)) p++;
             }
             if (nested && !self) return 0;
+        } else if (nested && ((n==10 && w_starts_fold(name,"object-src")) ||
+                              (n==8 && w_starts_fold(name,"base-uri")))) {
+            /* Only passive responses. The renderer also rejects base,
+               embed and object elements before painting this subset. */
+            int flag=n==10 ? JF_NO_OBJECT : JF_SELF_BASE;
+            if ((seen&flag) || !w_starts_fold(p,flag==JF_NO_OBJECT ? "'none'" : "'self'")) return 0;
+            seen|=flag;
+            p+=6;
+            while (*p && css_space(*p)) p++;
+            if (*p && *p!=';') return 0;
         } else if (n==25 && w_starts_fold(name,"upgrade-insecure-requests")) {
-            if ((seen&2) || (*p && *p!=';') || !w_starts_fold(jd_address,"https://")) return 0;
-            seen|=2;
+            if ((seen&JF_UPGRADE) || (*p && *p!=';') || !w_starts_fold(jd_address,"https://")) return 0;
+            seen|=JF_UPGRADE;
         } else return 0;
     }
-    return seen!=0;
+    return seen;
+}
+
+/* Each policy on a passive response must independently allow embedding.
+   Accumulate the remaining obligations across headers. These previews
+   never start scripts or request resources. Require explicit ancestor
+   permission before handling restrictions on base URLs and objects. */
+static int jf_preview_rules(const char *head,int len) {
+    if (!head || !jf_clean_headers(head,len)) return -1;
+    char value[1536];
+    int rules=0;
+    for (int n=0;wh_header_nth(head,len,"content-security-policy",value,sizeof(value),n);n++) {
+        if (n>=4 || w_len(value)==(int)sizeof(value)-1) return -1;
+        int policy=jf_ancestor_policy(value,1);
+        if (!policy) return -1;
+        rules|=policy;
+    }
+    if ((rules&(JF_NO_OBJECT|JF_SELF_BASE)) && !(rules&JF_ANCESTORS)) return -1;
+    return rules;
 }
 
 static int jf_creator_allows_inline(void) {
@@ -1697,12 +1729,9 @@ static void jf_nested_reply(jframe *f,const jd_reply *r) {
         !w_starts_fold(r->type,"text/html") ||
         (r->type[9] && r->type[9]!=';' && r->type[9]!=' ') ||
         !jf_nested_src(f,f->nested[k].node) || !jf_nested_parent(f)) return;
-    char policy[1536],extra[4];
-    if (!jf_clean_headers(r->head,r->hlen) || !jf_resource_origin(f,r->url)) return;
-    if (wh_header(r->head,r->hlen,"content-security-policy",policy,sizeof(policy)) &&
-        (w_len(policy)==(int)sizeof(policy)-1 ||
-         wh_header_nth(r->head,r->hlen,"content-security-policy",extra,sizeof(extra),1) ||
-         !jf_ancestor_policy(policy,1))) return;
+    int rules=jf_preview_rules(r->head,r->hlen);
+    if (rules<0 || !jf_resource_origin(f,r->url)) return;
+    char policy[32],extra[4];
     if (wh_header(r->head,r->hlen,"content-disposition",policy,sizeof(policy)) ||
         wh_header_nth(r->head,r->hlen,"content-type",extra,sizeof(extra),1)) return;
     if (wh_header(r->head,r->hlen,"x-frame-options",policy,sizeof(policy)) &&
@@ -1712,6 +1741,7 @@ static void jf_nested_reply(jframe *f,const jd_reply *r) {
     if (!html) return;
     memcpy(html,r->body,r->len);
     html[r->len]=0;
+    f->nested[k].block_embeds=rules&(JF_NO_OBJECT|JF_SELF_BASE);
     f->nested[k].html=html;
 }
 

@@ -89,39 +89,15 @@ static inline int wh_add_num(char *buf, int cap, int n, int v) {
 
 /* The value of one header, or an empty string. Folded, because a server may
    send Content-Length or content-length and both mean the same thing. */
-static inline int wh_header(const char *head, int hlen, const char *name,
-                            char *out, int cap) {
-    out[0] = 0;
-    int nlen = w_len(name);
-    for (int i = 0; i + nlen + 1 < hlen; i++) {
-        if (i && head[i - 1] != '\n') continue;      /* only at a line start */
-        int ok = 1;
-        for (int j = 0; j < nlen; j++)
-            if (w_lower(head[i + j]) != w_lower(name[j])) { ok = 0; break; }
-        if (!ok || head[i + nlen] != ':') continue;
-
-        int at = i + nlen + 1;
-        while (at < hlen && (head[at] == ' ' || head[at] == '\t')) at++;
-        int n = 0;
-        while (at < hlen && head[at] != '\r' && head[at] != '\n') {
-            if (n < cap - 1) out[n++] = head[at];
-            at++;
-        }
-        out[n] = 0;
-        return 1;
-    }
-    return 0;
-}
-
-/* The nth header of a name, because Set-Cookie is the one header a server
-   sends several of and taking the first would lose every session that needs
-   two. */
+/* The last line ends at hlen, just before the separator. A final
+   field ending in a colon is present even when its value is empty.
+   Handle a single lookup and repeated fields with the same bounds. */
 static inline int wh_header_nth(const char *head, int hlen, const char *name,
                                 char *out, int cap, int nth) {
     out[0] = 0;
     int nlen = w_len(name);
     int seen = 0;
-    for (int i = 0; i + nlen + 1 < hlen; i++) {
+    for (int i = 0; i + nlen < hlen; i++) {
         if (i && head[i - 1] != '\n') continue;
         int ok = 1;
         for (int j = 0; j < nlen; j++)
@@ -140,6 +116,11 @@ static inline int wh_header_nth(const char *head, int hlen, const char *name,
         return 1;
     }
     return 0;
+}
+
+static inline int wh_header(const char *head, int hlen, const char *name,
+                            char *out, int cap) {
+    return wh_header_nth(head,hlen,name,out,cap,0);
 }
 
 /* --- gzip -----------------------------------------------------------------

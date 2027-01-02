@@ -4539,6 +4539,26 @@ int main(void) {
             lone ? lone->w : -1);
     }
     {
+        lay("<style>body{margin:0}.row{display:flex;width:128px;white-space:nowrap;overflow:hidden}"
+            ".row a{flex-shrink:0;min-width:80px;letter-spacing:2px}</style>"
+            "<div class=row><a>First</a><a>R&eacute;p&eacute;tition</a><a>Beyond</a></div>"
+            "<div style='display:flex;white-space:nowrap;width:40px'><a>Visible</a><a>Overflow</a></div>",800);
+        const litem *start = word("First"), *part = 0;
+        for (int i=0; i<page.nitems; i++) {
+            const litem *t=&page.items[i];
+            if (t->kind == LK_TEXT && t->at>=0 && page.text[t->at]=='R') part=t;
+        }
+        ok("a hidden flex row clips a label at its edge and visible overflow stays visible",
+           start && part && part->y==start->y && part->x>=80 && part->x+part->w<=128 &&
+           !word("Beyond") && word("Visible") && word("Overflow"));
+        int bytes=part ? w_len(page.text+part->at) : 0;
+        const char *label="R\xc3\xa9p\xc3\xa9tition";
+        ok("a clipped label ends between characters with the correct hit width",
+           bytes>=3 && bytes<w_len(label) && ((u8)label[bytes]&192)!=128 &&
+           w_starts_fold(label,page.text+part->at) &&
+           part->w==lay_word_w(label,bytes,part->face,part->ls));
+    }
+    {
         /* A row of boxes that may not break stays one row, and a box hiding
            its overflow drops what lies past its side; one that would scroll
            is wrapped, since nothing inside a page scrolls here. */

@@ -2153,6 +2153,7 @@ static const char JD_PRELUDE[] =
 /* Install separate constructors, WeakMaps and native entry points per
    realm. Only the immutable source is shared with workers and frames. */
 static void jd_setup_wasm(jctx *J) {
+    js_declare(J, J->global, js_str(J, "__wasmImports"), js_from_obj(js_native_n(J, "__wasmImports", wc_imports, 3)));
     js_declare(J, J->global, js_str(J, "__wasmExports"), js_from_obj(js_native_n(J, "__wasmExports", wc_exports, 6)));
     js_declare(J, J->global, js_str(J, "__wasmTypes"), js_from_obj(js_native_n(J, "__wasmTypes", wc_types, 2)));
     js_declare(J, J->global, js_str(J, "__wasmName"), js_from_obj(js_native_n(J, "__wasmName", wc_name, 3)));

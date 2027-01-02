@@ -4000,7 +4000,12 @@ static void lay_flex_line(lctx *L, const cstyle *st, const int *kid, const int *
     }
 
     int spare = cw - total;
-    if (spare < 0) spare = 0;
+    if (spare < 0) {
+        /* The children can each fit their own line but together extend
+           beyond a clipped flex row, e.g. breadcrumbs beside controls. */
+        if (!L->measuring) L->widened++;
+        spare = 0;
+    }
 
     /* Anything that asked to grow takes the spare room first, and then
        there is none left to justify with — which is what `flex: 1` is for
@@ -7006,8 +7011,8 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
     }
     /* And at its sides: what lies wholly to the left or the right of a box
        that hides its overflow is not drawn, as the slides of a carousel
-       waiting their turn are not. Something part in and part out is drawn
-       whole, as nothing here clips a piece of a word or a picture. Only a
+       waiting their turn are not. A hidden flex row also cuts a label
+       crossing its right edge, before the next control starts. Only a
        box holding something made wider than it is cut: anywhere else a box
        is placed after its children are, and cut where it was first laid
        out, Debian's page lost the words and picture of a column. */
@@ -7017,6 +7022,23 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
             litem *it = &L->out->items[i];
             if (it->kind == 0 || it->w <= 0) continue;
             if (it->x >= right || it->x + it->w <= left) { it->kind = 0; continue; }
+            if (it->kind == LK_TEXT && it->at >= 0 && it->x + it->w > right &&
+                !st.ellipsis && (st.display == D_FLEX || st.display == D_INLINE_FLEX)) {
+                /* Keep only whole UTF-8 characters. Bound the search for
+                   long unbreakable runs and use the same letter spacing
+                   for the painted prefix and its hit target. */
+                const char *t = L->out->text + it->at;
+                int lo = 0, hi = w_len(t);
+                while (lo < hi) {
+                    int mid = (lo + hi + 1) / 2, end = mid;
+                    while (end && ((u8)t[end] & 192) == 128) end--;
+                    if (lay_word_w(t, end, it->face, it->ls) <= right - it->x) lo = mid;
+                    else hi = end - 1;
+                }
+                while (lo && ((u8)t[lo] & 192) == 128) lo--;
+                if (!lo || (it->at = lay_put(L, t, lo)) < 0) it->kind = 0;
+                else it->w = lay_word_w(t, lo, it->face, it->ls);
+            }
             /* A box running out of it is cut at its edges: a carousel's row,
                six slides wide, drew its background over the column beside
                it. */

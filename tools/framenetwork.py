@@ -90,6 +90,19 @@ d.close();
 </script>"""
 
 
+POLICY = "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
+PANELS = {
+    "block": ("frame-ancestors 'none'; object-src 'none'", ""),
+    "other": ("frame-ancestors 'self'; object-src 'self'", ""),
+    "extra": (POLICY, ""),
+    "twice": (POLICY + "; base-uri 'self'", ""),
+    "base": (POLICY, "<base href='/different/'>"),
+    "embed": (POLICY, "<embed src='/never.htm'>"),
+    "obj": (POLICY, "<object data='/never.htm'></object>"),
+    "allow": (POLICY, ""),
+}
+
+
 def main():
     build_once()
     data = {"/": TOP, "/desk/index.htm": DESK, "/shelf/index.htm": SHELF,
@@ -121,6 +134,12 @@ def main():
                 self.send_header("Content-Disposition", "attachment")
             if self.path.endswith("/two.htm"):
                 self.send_header("X-Frame-Options", "SAMEORIGIN")
+            if self.path.startswith("/test/"):
+                self.send_header("Content-Security-Policy", PANELS[self.path[6:]][0])
+                if self.path == "/test/allow":
+                    self.send_header("Content-Security-Policy", "object-src 'none'; base-uri 'self'")
+                if self.path == "/test/extra":
+                    self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -200,6 +219,22 @@ def main():
             assert not headers["/local/note.htm"].get("Referer")
             assert not headers["/local/again.htm"].get("Referer")
             print("PASS written and srcdoc readers inherit a safe base without sending a referrer")
+            # Exercise both header and markup checks. Only the last
+            # response is both permitted and free of disabled elements.
+            data["/restricted.htm"] = ("<!doctype html><title>Policy</title><body>"
+                "<iframe width=680 height=438 srcdoc=\"<style>body{margin:0}"
+                "iframe{height:47px;width:480px;display:block;border:0}</style>"
+                + "".join("<iframe src='/test/" + k + "'></iframe>" for k in PANELS)
+                + "\"></iframe>")
+            for key, (_, tag) in PANELS.items():
+                data["/test/" + key] = NEXT if key == "allow" else LOCKED + tag
+            mon.send("sendkey ctrl-l", settle=.3)
+            vm.type(parent + "/restricted.htm\n")
+            w, h, p, path, ok = mon.wait_screen("policy-panels", lambda w,h,p:
+                "/test/allow" in seen and count_in(p, w, PAGE, sky) > 2000, timeout=16)
+            assert ok and sorted(seen) == sorted(data), (path, seen)
+            assert count_in(p, w, PAGE, red) == 0, path
+            print("PASS passive preview policy, blocked elements and no object requests")
         finally:
             vm.stop()
             server.shutdown()
