@@ -836,6 +836,18 @@ int main(void) {
         titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,109,1,102,0,0,3,2,1,0,7,5,1,1,102,0,1,10,10,1,8,0,65,7,32,0,18,0,11]));"
                "var f=new W.Instance(m,{m:{f:function(x){return x+10}}}).exports.f;"
                "document.title=[f(11),W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,11,2,96,1,127,1,127,96,1,127,1,126,2,7,1,1,109,1,102,0,1,3,2,1,0,7,5,1,1,102,0,1,10,8,1,6,0,32,0,18,0,11]))].join()</script>"),"21,false");
+    oks("WebAssembly externref arguments and results keep identity and primitive types",
+        titled("<script>var W=WebAssembly,f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,32,0,11]))).exports.f,o={valueOf:function(){throw Error('converted')}},k=Symbol('token');document.title=[f(o)===o,f(k)===k,f('Unreachable instruction'),f(null)===null,f()===undefined,f(7n)===7n].join()</script>"),"true,true,Unreachable instruction,true,true,true");
+    oks("WebAssembly funcref arguments accept only exported functions and null",
+        titled("<script>var W=WebAssembly,f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,112,1,112,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,32,0,11]))).exports.f,rejected=0;for(var x of [undefined,3,{},function(){}]){try{f(x)}catch(e){if(e instanceof TypeError)rejected++}}document.title=[f(f)===f,f(null)===null,rejected].join()</script>"),"true,true,4");
+    oks("WebAssembly imported references can reenter a module without converting objects",
+        titled("<script>var W=WebAssembly,o={},echo=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,32,0,11]))).exports.f, f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,2,7,1,1,109,1,103,0,0,3,2,1,0,7,5,1,1,102,0,1,10,8,1,6,0,32,0,16,0,11])),{m:{g:function(x){return echo(x)}}}).exports.f;document.title=[f(o)===o,f('ok'),f(undefined)===undefined].join()</script>"),"true,ok,true");
+    oks("WebAssembly table entries round trip through reference signatures",
+        titled("<script>var W=WebAssembly,p=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,3,2,1,0,4,4,1,111,0,1,7,9,2,1,102,0,0,1,116,1,0,10,14,1,12,0,65,0,32,0,38,0,65,0,37,0,11]))).exports,o={};document.title=[p.f(o)===o,p.t.get(0)===o,p.f(null)===null,p.f(undefined)===undefined,p.t.get(0)===undefined].join()</script>"),"true,true,true,true,true");
+    oks("WebAssembly reference traps and incompatible signatures are still rejected",
+        titled("<script>var W=WebAssembly,f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,3,2,1,0,7,5,1,1,102,0,0,10,5,1,3,0,0,11]))).exports.f, g=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,112,1,112,2,7,1,1,109,1,103,0,0,3,2,1,0,7,5,1,1,102,0,1,10,8,1,6,0,32,0,16,0,11])),{m:{g:function(){return 42}}}).exports.f,x=0;try{f('ok')}catch(e){if(e instanceof W.RuntimeError)x++}try{g(null)}catch(e){if(e instanceof TypeError)x++}document.title=[x,W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,112,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,32,0,11])),W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,112,1,111,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,32,0,11])),W.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,127,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,32,0,65,1,106,11]))].join()</script>"),"2,false,false,false");
+    oks("WebAssembly nested reference calls extend the active GC range",
+        titled("<script>var W=WebAssembly,f=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,3,3,2,0,0,7,5,1,1,102,0,0,10,22,2,6,0,32,0,16,1,11,13,1,128,1,111,32,0,33,128,1,32,128,1,11]))).exports.f,o={};document.title=[f(o)===o,f(undefined)===undefined,f(null)===null].join()</script>"),"true,true,true");
     oks("WebAssembly table.get and table.set retain function identity after clearing a cached entry",
         titled("<script>var W=WebAssembly,mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,3,2,0,0,4,5,1,112,1,2,4,7,9,2,1,102,0,1,1,116,1,0,9,7,1,0,65,0,11,1,0,10,34,2,4,0,65,42,11,27,1,1,112,65,0,37,0,33,0,65,0,208,112,38,0,65,1,32,0,38,0,65,1,17,0,0,11]));"
                "var pair=new W.Instance(mod).exports,t=pair.t,f=pair.f;var old=t.get(0);document.title=[f(),t.get(0)===null,old===t.get(1)].join()</script>"),"42,true,true");
@@ -2014,6 +2026,18 @@ int main(void) {
             dom_text_content(frame->tree,id,text,sizeof(text));
         }
         oks("a child click bubbles to its document with frame-local coordinates",text,"23,42");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<script id=early>var log=[document.currentScript.id,document.readyState];document.onreadystatechange=function(){log.push(document.readyState)};Promise.resolve().then(function(){log.push(document.currentScript===null)});document.addEventListener('DOMContentLoaded',function(){log.push('doc')});window.addEventListener('DOMContentLoaded',function(e){log.push(e.target===document)});window.addEventListener('load',function(){log.push(document.currentScript===null);parent.postMessage(log.join(), '*')});<\\/script><script defer id=inline>log.push(document.currentScript.id)<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame ready states and currentScript respect the microtask boundary",
+            err[0]?err:page.title>=0?page.arena+page.title:"","early,loading,true,inline,interactive,doc,true,complete,true");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<div id=label hidden class='a b a' title='test'></div><script>var el=document.getElementById('label'),t=el.classList,l=[el.hidden,t.length,t[1]];el.hidden=false;t.add('a','c');t.remove('b');l.push(t.toggle('d',true),t.replace('c','new'),el.className);el.className='clean';l.push(t.item(0),el.hasAttribute('HIDDEN'),el.getAttribute('title'),t===el.classList);try{t.add('oops','not allowed')}catch(e){l.push(e.name)}l.push(t.contains('oops'));parent.postMessage(l.join(),'*')<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("frame class and boolean attributes stay live and local",
+            err[0]?err:page.title>=0?page.arena+page.title:"","true,2,b,true,true,a new d,clean,false,test,true,InvalidCharacterError,false");
         load("<title>isolation</title><body><script>var count=0;onmessage=function(e){document.title=e.origin+':'+e.data};"
              "var a=document.createElement('iframe');a.setAttribute('sandbox','');"
              "a.srcdoc=\"<script>parent.postMessage('blocked','*')<\\/script>\";document.body.appendChild(a);"

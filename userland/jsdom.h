@@ -612,9 +612,7 @@ static int jd_attr_remove(int el, const char *name) {
         if (!w_same_fold(jd_doc->arena + a->name, name)) continue;
         const char *old = jd_doc->arena + a->value;
         jd_record_attr(el, name, old);
-        for (int k = i; k + 1 < x->attr_n; k++)
-            jd_doc->attrs[x->attr_at + k] = jd_doc->attrs[x->attr_at + k + 1];
-        x->attr_n--;
+        dom_attr_erase(jd_doc,x,i);
         if (w_same_fold(name, "popover")) dom_pop_set(jd_doc, el, 0);
         jd_touched();
         if (w_same_fold(name, "style")) jd_mark_restyle(el);

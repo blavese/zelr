@@ -329,6 +329,15 @@ static inline int dom_attr_set(ddoc *d, int el, const char *name,
     return 1;
 }
 
+/* Remove an attribute from this element's run, leaving adjacent elements
+   and the old value in the string arena untouched. */
+static inline void dom_attr_erase(ddoc *d,dnode *node,int index) {
+    if (index<0 || index>=node->attr_n) return;
+    for (int k=index;k+1<node->attr_n;k++)
+        d->attrs[node->attr_at+k]=d->attrs[node->attr_at+k+1];
+    node->attr_n--;
+}
+
 /* --- walking -------------------------------------------------------------
  *
  * Document order, which is the order a person reads in and the order in

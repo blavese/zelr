@@ -3,6 +3,7 @@
    heap, global object, event queue and prototypes. Neither DOM pointers nor
    JS objects cross the boundary. Reuse worker timers and structured clone. */
 #define JF_MAX 4
+#define JF_SCRIPTS 24
 #define JF_BYTES (512*1024)
 typedef struct {
     ddoc *tree;
@@ -10,9 +11,11 @@ typedef struct {
     unsigned serial;
     int parser_end, cursor, scripts, files, bytes, external, cpu;
     int scriptable, nsheets, sheet_at[4];
+    int phase, active_script, requested_script;
+    int deferred[JF_SCRIPTS], ndeferred, next_deferred;
     char *sheets[4];
     jobj *proxy;
-    jval click;
+    jval click, notify;
     char url[URL_TEXT], origin[URL_TEXT], parent[URL_TEXT];
     void *paint;
 } jframe;
@@ -190,6 +193,9 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
     int i=(int)a[1].num;
     const char *op=a[0].str->s;
     const char *key=n>=3 && a[2].t==JS_STR ? a[2].str->s : "";
+    if (w_same(op,"phase")) return js_num(f->phase);
+    if (w_same(op,"script"))
+        return f->active_script && !J->draining ? js_num(f->active_script-1) : js_null();
     if (w_same(op,"parent")) return d->nodes[i].parent>=0 ? js_num(d->nodes[i].parent) : js_null();
     if (w_same(op,"tag")) return js_from_str(js_str(J,dom_tag_name(d,i)));
     if (w_same(op,"byId")) {
@@ -243,6 +249,16 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         const char *v=dom_attr(d,i,key);
         return v ? js_from_str(js_str(J,v)) : js_null();
     }
+    if (w_same(op,"classes")) {
+        jobj *arr=js_array(J);
+        if (!arr) return js_undef();
+        jd_words words={.s=dom_attr(d,i,"class")};
+        const char *word;
+        int len;
+        while ((word=jd_word_next(&words,&len)) && js_tick(J))
+            js_arr_push(J,arr,js_from_str(js_str_n(J,word,len)));
+        return js_from_obj(arr);
+    }
     if (w_same(op,"style")) {
         char prop[64];
         jd_decl_name(key,w_len(key),prop,sizeof(prop));
@@ -274,6 +290,13 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
         int child=(int)a[2].num;
         for (int k=i;k>=0;k=d->nodes[k].parent) if (k==child) return js_null();
         dom_append(d,i,child);
+    } else if (w_same(op,"unset") && *key) {
+        dnode *node=&d->nodes[i];
+        int k=0;
+        for (;k<node->attr_n;k++)
+            if (w_same_fold(d->arena+d->attrs[node->attr_at+k].name,key)) break;
+        if (k==node->attr_n) return js_null();
+        dom_attr_erase(d,node,k);
     } else if (w_same(op,"detach") && i!=d->root && d->nodes[i].parent>=0) {
         dom_unlink(d,i);
     } else if (w_same(op,"write") && w_len(key)<65536) {
@@ -307,11 +330,38 @@ static const char JF_PRELUDE[] =
     "g.window=g.self=g.frames=g;g.top=g.parent=parent;g.length=0;g.frameElement=null;g.origin=origin;"
     "g.requestAnimationFrame=function(fn){return setTimeout(function(){fn(performance.now())},16)};"
     "g.cancelAnimationFrame=clearTimeout;"
+    "function classTokens(i,e){"
+    " function read(){return dom('classes',i)}"
+    " function token(t){t=String(t);if(!t||/[\\t\\n\\f\\r ]/.test(t)){"
+    "   var err=new Error('Invalid class token');err.name=t?'InvalidCharacterError':'SyntaxError';throw err}return t}"
+    " function edit(args,add){var keys=Array.prototype.map.call(args,token),a=read();"
+    "   keys.forEach(function(k){var n=a.indexOf(k);if(add&&n<0)a.push(k);if(!add&&n>=0)a.splice(n,1)});"
+    "   if(a.length||e.hasAttribute('class'))e.className=a.join(' ')}"
+    " var list={item:function(k){return read()[k>>>0]||null},contains:function(k){return read().indexOf(String(k))>=0},"
+    "   add:function(){edit(arguments,true)},remove:function(){edit(arguments,false)},"
+    "   toggle:function(t,force){t=token(t);var has=list.contains(t),on=arguments.length>1?!!force:!has;"
+    "     if(on!==has)edit([t],on);return on},"
+    "   replace:function(t,u){t=token(t);u=token(u);var a=read(),n=a.indexOf(t),m=a.indexOf(u);"
+    "     if(n<0)return false;if(m<0)a[n]=u;else if(m!==n){a[Math.min(n,m)]=u;a.splice(Math.max(n,m),1)}"
+    "     e.className=a.join(' ');return true},"
+    "   toString:function(){return e.className},values:function(){return read().values()},"
+    "   forEach:function(fn,that){var self=this;read().forEach(function(t,k){fn.call(that,t,k,self)})}};"
+    " list[Symbol.iterator]=list.values;"
+    " Object.defineProperty(list,'length',{get:function(){return read().length}});"
+    " Object.defineProperty(list,'value',{get:function(){return e.className},set:function(v){e.className=v}});"
+    " return new Proxy(list,{get:function(t,k){return typeof k==='string'&&String(k>>>0)===k?read()[k]:t[k]}})}"
     "function wrap(i){if(i==null)return null;if(cache[i])return cache[i];"
     " var e=new EventTarget();cache[i]=e;ids.set(e,i);e.nodeType=1;e.ownerDocument=d;"
     " e.tagName=dom('tag',i).toUpperCase();e.nodeName=e.tagName;"
-    " e.getAttribute=function(k){return dom('get',i,String(k))};"
-    " e.setAttribute=function(k,v){dom('set',i,String(k),String(v))};"
+    " e.getAttribute=function(k){return dom('get',i,String(k).toLowerCase())};"
+    " e.setAttribute=function(k,v){dom('set',i,String(k).toLowerCase(),String(v))};"
+    " e.removeAttribute=function(k){dom('unset',i,String(k).toLowerCase())};"
+    " e.toggleAttribute=function(k,force){var has=e.hasAttribute(k),on=arguments.length>1?!!force:!has;"
+    "  if(on&&!has)e.setAttribute(k,'');else if(!on&&has)e.removeAttribute(k);return on};"
+    " Object.defineProperty(e,'hidden',{get:function(){return e.hasAttribute('hidden')},"
+    "  set:function(v){e.toggleAttribute('hidden',!!v)}});"
+    " var tokens;Object.defineProperty(e,'classList',{get:function(){return tokens||(tokens=classTokens(i,e))},"
+    "  set:function(v){e.className=v}});"
     " e.querySelector=function(k){return wrap(dom('find',i,String(k)))};"
     " e.querySelectorAll=function(k){return dom('all',i,String(k)).map(wrap)};"
     " e.matches=function(k){return dom('matches',i,String(k))};"
@@ -322,6 +372,11 @@ static const char JF_PRELUDE[] =
     " Object.defineProperty(e,'textContent',txt);Object.defineProperty(e,'innerText',txt);"
     " function attr(k){return {get:function(){return e.getAttribute(k)||''},set:function(v){e.setAttribute(k,v)}}}"
     " Object.defineProperty(e,'id',attr('id'));Object.defineProperty(e,'className',attr('class'));"
+    " if(e.tagName==='SCRIPT'){"
+    "  Object.defineProperty(e,'src',{get:function(){var v=e.getAttribute('src');if(v===null)return '';"
+    "   try{return new URL(v,d.URL).href}catch(x){return v}},set:function(v){e.setAttribute('src',v)}});"
+    "  function flag(k){Object.defineProperty(e,k,{get:function(){return e.hasAttribute(k)},"
+    "   set:function(v){e.toggleAttribute(k,!!v)}})}flag('async');flag('defer')}"
     " e.remove=function(){dom('detach',i)};"
     " e.hasAttribute=function(k){return e.getAttribute(k)!==null};"
     " var style;Object.defineProperty(e,'style',{get:function(){"
@@ -335,7 +390,9 @@ static const char JF_PRELUDE[] =
     "  return style}});"
     " return e}"
     "var d=g.document=new EventTarget();d.nodeType=9;d.defaultView=g;d.location=g.location;"
-    "d.URL=g.location.href;d.readyState='loading';d.documentElement=wrap(0);"
+    "d.URL=g.location.href;d.documentElement=wrap(0);"
+    "Object.defineProperty(d,'currentScript',{get:function(){return wrap(dom('script',0))}});"
+    "Object.defineProperty(d,'readyState',{get:function(){return ['loading','interactive','complete'][dom('phase',0)]}});"
     "d.querySelector=function(k){return d.documentElement.querySelector(k)};"
     "d.querySelectorAll=function(k){return d.documentElement.querySelectorAll(k)};"
     "d.getElementById=function(k){return wrap(dom('byId',0,String(k)))};"
@@ -348,7 +405,13 @@ static const char JF_PRELUDE[] =
     " while(i!=null){path.push(wrap(i));i=dom('parent',i)}path.push(d,g);"
     " Object.defineProperty(e,'target',{get:function(){return path[0]},set:function(){}});"
     " for(var k=0;k<path.length&&!e.stopped;k++)path[k].dispatchEvent(e)}"
-    "return {parent:parent,click:click};})";
+    "function notify(type,index){"
+    " var bubble=type==='DOMContentLoaded',e=new Event(type,{bubbles:bubble});"
+    " if(index>=0){wrap(index).dispatchEvent(e);return}"
+    " if(bubble)Object.defineProperty(e,'target',{get:function(){return d},set:function(){}});"
+    " if(type!=='load')d.dispatchEvent(e);"
+    " if(type==='load'||(bubble&&!e.stopped))g.dispatchEvent(e)}"
+    "return {parent:parent,click:click,notify:notify};})";
 
 static int jf_network_ok(const char *url);
 static void jf_poll(jval arg);
@@ -363,7 +426,7 @@ static int jf_resource_origin(jframe *f,const char *url) {
     return ok;
 }
 enum { JF_SCRIPT=1, JF_STYLE=2 };
-static int jf_resource_begin(jframe *f,const char *src,int kind) {
+static int jf_resource_begin(jframe *f,const char *src,int kind,int node) {
     if ((kind==JF_SCRIPT ? f->files>=6 : f->nsheets>=4) ||
         f->bytes>=JF_BYTES || !jd_ask_start || !jd_ask_poll || !jd_ask_end) return 0;
     jurl *base_url=(jurl *)malloc(sizeof(jurl)), *url=(jurl *)malloc(sizeof(jurl));
@@ -376,13 +439,15 @@ static int jf_resource_begin(jframe *f,const char *src,int kind) {
     int id=jd_ask_start("GET",full->s,0,0,0,"",JF_BYTES-f->bytes);
     if (id<0) return 0;
     if (!jd_later_native(jf_poll,js_num(f->serial),1)) {jd_ask_end(id);return 0;}
-    if (kind==JF_SCRIPT) f->files++;
-    else f->sheet_at[f->nsheets++]=f->cursor-1;
+    if (kind==JF_SCRIPT) {
+        f->files++;
+        f->requested_script=node;
+    } else f->sheet_at[f->nsheets++]=node;
     f->request=id+1;
     f->external=kind;
     return 1;
 }
-static void jf_execute(jframe *f,const char *code,int len) {
+static void jf_execute(jframe *f,int node,const char *code,int len) {
     int started=ticks();
     if (f->slot<0) {
         f->slot=jw_new(f->url,jd_attr(f->el,"name"),1);
@@ -398,12 +463,15 @@ static void jf_execute(jframe *f,const char *code,int len) {
         if (!js_is_obj(api) || W->sig!=JS_OK) return;
         w->parent=js_get(W,api,js_str(W,"parent"));
         f->click=js_get(W,api,js_str(W,"click"));
+        f->notify=js_get(W,api,js_str(W,"notify"));
         w->parent_origin=js_from_str(js_str(W,f->parent));
         if (!js_is_obj(w->parent) || W->sig!=JS_OK) return;
     }
 
     jctx *W=jw[f->slot].J;
+    f->active_script=node+1;
     js_run(W,code,len);
+    f->active_script=0;
     jw_after(f->slot);
     f->cpu+=ticks()-started;
 }
@@ -418,45 +486,79 @@ static void jf_click(jframe *f,int node,int x,int y) {
     jw_after(f->slot);
 }
 
+/* Do not evaluate event dispatch as page source. The script can declare
+   its own document or window binding, and pending promise jobs must not
+   observe the previous currentScript. */
+static void jf_notify(jframe *f,const char *name,int node) {
+    if (f->slot<0 || !js_callable(f->notify) || f->cpu>=50) return;
+    jctx *W=jw[f->slot].J;
+    if (!W || W->ran_out) return;
+    int start=ticks();
+    W->steps=0;
+    W->sig=JS_OK;
+    jval args[]={js_from_str(js_str(W,name)),js_num(node)};
+    js_call(W,f->notify,js_undef(),args,2);
+    jw_after(f->slot);
+    f->cpu+=ticks()-start;
+}
+
+static int jf_inert(ddoc *d,int node) {
+    for (int k=d->nodes[node].parent;k>=0;k=d->nodes[k].parent)
+        if (w_same_fold(dom_tag_name(d,k),"template") || d->nodes[k].tag==T_IFRAME) return 1;
+    return !dom_contains(d,d->root,node);
+}
+
 static void jf_run(jframe *f) {
+    if (f->phase==2) return;
     ddoc *d=f->tree;
     while (f->cursor<f->parser_end) {
         int i=f->cursor++;
         const dnode *el=&d->nodes[i];
         if (el->kind!=DN_ELEMENT || (el->tag!=T_SCRIPT && el->tag!=T_LINK)) continue;
         const char *type=dom_attr(d,i,"type");
-        int inert=0;
-        for (int k=el->parent;k>=0;k=d->nodes[k].parent)
-            if (w_same_fold(dom_tag_name(d,k),"template") || d->nodes[k].tag==T_IFRAME) {inert=1;break;}
-        if (inert || !dom_contains(d,d->root,i)) continue;
+        if (jf_inert(d,i)) continue;
         if (el->tag==T_LINK) {
             const char *rel=dom_attr(d,i,"rel"), *href=dom_attr(d,i,"href"), *media=dom_attr(d,i,"media");
             if (href && *href && rel && w_same_fold(rel,"stylesheet") &&
                 (!type || !*type || w_same_fold(type,"text/css")) &&
                 (!media || !*media || w_same_fold(media,"screen") || w_same_fold(media,"all")) &&
                 !dom_attr(d,i,"integrity") && !dom_attr(d,i,"disabled") &&
-                jf_resource_begin(f,href,JF_STYLE)) return;
+                jf_resource_begin(f,href,JF_STYLE,i)) return;
             continue;
         }
-        if (!f->scriptable || f->scripts>=24 || f->cpu>=50 ||
+        if (!f->scriptable || f->scripts>=JF_SCRIPTS || f->cpu>=50 ||
             (type && *type && !w_same_fold(type,"text/javascript") &&
              !w_same_fold(type,"application/javascript"))) continue;
         f->scripts++;
         const char *src=dom_attr(d,i,"src");
         if (src) {
-            if (*src && !dom_attr(d,i,"integrity") && jf_resource_begin(f,src,JF_SCRIPT)) return;
+            if (!*src || dom_attr(d,i,"integrity")) continue;
+            if (dom_attr(d,i,"defer") && !dom_attr(d,i,"async")) {
+                f->deferred[f->ndeferred++]=i;
+            } else if (jf_resource_begin(f,src,JF_SCRIPT,i)) return;
             continue;
         }
         if (el->first<0 || d->nodes[el->first].kind!=DN_TEXT || d->nodes[el->first].text<0) continue;
         const char *code=d->arena+d->nodes[el->first].text;
-        jf_execute(f,code,w_len(code));
+        jf_execute(f,i,code,w_len(code));
     }
-    if (f->slot>=0) {
-        const char *ready="document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded'));"
-                          "document.readyState='complete';window.dispatchEvent(new Event('load'));";
-        js_run(jw[f->slot].J,ready,w_len(ready));
-        jw_after(f->slot);
+    /* Deferred classic scripts see the interactive document. The queue
+       survives asynchronous requests and runs once, in document order.
+       Recheck eligibility because earlier scripts can remove nodes. */
+    if (!f->phase) {
+        f->phase=1;
+        jf_notify(f,"readystatechange",-1);
     }
+    while (f->next_deferred<f->ndeferred && f->cpu<50) {
+        int i=f->deferred[f->next_deferred++];
+        const char *src=dom_attr(d,i,"src");
+        if (!src || !*src || jf_inert(d,i) || dom_attr(d,i,"integrity")) continue;
+        if (jf_resource_begin(f,src,JF_SCRIPT,i)) return;
+    }
+    jf_notify(f,"DOMContentLoaded",-1);
+    f->phase=2;
+    jf_notify(f,"readystatechange",-1);
+    jf_notify(f,"load",-1);
 }
 
 static void jf_parse(jframe *f, const char *text, int len) {
@@ -528,6 +630,7 @@ static void jf_poll(jval arg) {
         jd_reply r={0};
         int done=(jf_ask_poll?jf_ask_poll:jd_ask_poll)(f->request-1,&r);
         if (!done && jd_later_native(jf_poll,arg,1)) return;
+        int loaded=0;
         if (done>0 && !f->external) jf_accept(f,&r);
         else if (done>0 && r.status==200 && r.body && r.len>0 && r.len<=JF_BYTES-f->bytes &&
                  r.type && jf_resource_origin(f,r.url)) {
@@ -549,7 +652,8 @@ static void jf_poll(jval arg) {
                     char end=r.type[w_len(mime[k])];
                     if (!end || end==';' || end==' ') {
                         f->bytes+=r.len;
-                        jf_execute(f,r.body,r.len);
+                        jf_execute(f,f->requested_script,r.body,r.len);
+                        loaded=1;
                     }
                     break;
                 }
@@ -557,6 +661,7 @@ static void jf_poll(jval arg) {
         }
         jd_ask_end(f->request-1);
         f->request=0;
+        if (f->external==JF_SCRIPT) jf_notify(f,loaded?"load":"error",f->requested_script);
         f->external=0;
         if (f->parser_end) jf_run(f);
         if (!f->request) jd_frame_ready(f->el);

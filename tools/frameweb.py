@@ -53,9 +53,20 @@ WIDGET = """<!doctype html>
 <style>
 body{color:#4a2d14}
 h2{margin:0;padding:12px;background:#ffebb9}</style><h2 id=reply>Waiting</h2>
-<script src='/child.js'></script>
-<script>
+<script id=first defer src="/first.js"></script>
+<script defer src="PARENT/foreign.js"></script>
+<script id=second defer src="/second.js"></script>
+<script id=blocking src='/child.js'></script>
+<script id=setup>
 var fromChild=increment(0);
+var sequence=[document.readyState,document.currentScript.id];
+var first=document.getElementById('first');
+first.addEventListener('load',function(e){
+    if(e.target===first && first.defer && !first.async && first.src==='REMOTE/first.js' &&
+       document.currentScript===null) sequence.push('loaded');
+});
+document.addEventListener('readystatechange',function(){sequence.push(document.readyState)});
+document.addEventListener('DOMContentLoaded',function(){sequence.push('dom')});
 var reply=document.querySelectorAll('body > h2[id=reply], .no-such-child')[0];
 if (!reply || !reply.matches('h2#reply') || reply.matches('aside') ||
     reply.closest('body')!==document.body || reply.closest('#status')!==null ||
@@ -63,11 +74,14 @@ if (!reply || !reply.matches('h2#reply') || reply.matches('aside') ||
 if (reply.parentElement!==document.body) throw new Error('missing parent');
 reply.addEventListener('click',function(e){
     if(e.target===reply && e.clientX>0 && e.clientY>0){
-        reply.style.backgroundColor='#d3f1dd';
+        reply.classList.add('ready','engaged');
+        reply.classList.toggle('ready',false);
+        if(!reply.classList.contains('engaged') || reply.className!=='engaged') return;
         reply.style.setProperty('color','#144133');
         reply.style.setProperty('padding','3px');
         if(reply.style.removeProperty('padding')!=='3px' ||
-           reply.style.getPropertyValue('background-color')!=='#d3f1dd') return;
+           reply.style.getPropertyValue('color')!=='#144133' ||
+           reply.style.getPropertyValue('background-color')!=='') return;
         reply.textContent='Remote document clicked';
         parent.postMessage('clicked','PARENT');
     }
@@ -79,7 +93,12 @@ addEventListener('message',function(e){
         parent.postMessage({answer:increment(e.data.number)},e.origin);
     }
 });
-parent.postMessage('ready','PARENT');
+window.addEventListener('load',function(){
+    var expected='loading,setup,interactive,first,interactive,loaded,second,dom,complete';
+    if(document.currentScript!==null || sequence.join()!==expected || !blockOK)
+        parent.postMessage('bad','PARENT');
+    else parent.postMessage('ready','PARENT');
+});
 </script>"""
 
 
@@ -90,24 +109,32 @@ def main():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             seen.append(self.path)
-            if self.path not in ("/", "/widget", "/blocked", "/child.js", "/child.css"):
+            if self.path not in ("/", "/widget", "/blocked", "/child.js", "/child.css",
+                                  "/first.js", "/second.js"):
                 self.send_error(404)
                 return
             if self.path == "/":
                 html = PARENT.replace("REMOTE", remote)
             elif self.path == "/child.css":
-                html = "body{margin:0;background:#f2debc;padding:12px}h2{background:#000}"
+                html = ("body{margin:0;background:#f2debc;padding:12px}h2{background:#000}"
+                        "h2.engaged{background:#d3f1dd}")
             elif self.path == "/child.js":
-                html = "function increment(n){return n+1}"
+                html = ("var blockOK=document.readyState==='loading' && document.currentScript.id==='blocking';"
+                        "function increment(n){return n+1}")
+            elif self.path == "/first.js":
+                html = "sequence.push(document.currentScript.id,document.readyState)"
+            elif self.path == "/second.js":
+                html = "sequence.push(document.currentScript.id)"
             elif self.path == "/widget":
-                html = WIDGET.replace("PARENT", parent)
+                html = WIDGET.replace("PARENT", parent).replace("REMOTE", remote)
             else:
                 html = "<script>parent.postMessage('bad','*')</script>"
             data = html.encode()
             self.send_response(200)
             if self.path == "/blocked":
                 self.send_header("X-Frame-Options", "DENY")
-            mime = {"/child.css": "text/css", "/child.js": "text/javascript"}
+            mime = {"/child.css": "text/css", "/child.js": "text/javascript",
+                    "/first.js": "text/javascript", "/second.js": "text/javascript"}
             self.send_header("Content-Type", mime.get(self.path, "text/html"))
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -140,6 +167,8 @@ def main():
                         count_in(px, w, PAGE, (242, 222, 188)) > 26000 and
                         "/blocked" in seen and seen.count("/child.js") == 1 and
                         seen.count("/child.css") == 1 and "/foreign.css" not in seen and
+                        "/foreign.js" not in seen and seen.count("/first.js") == 1 and
+                        seen.count("/second.js") == 1 and
                         seen.index("/child.css") < seen.index("/child.js"))
 
             *_, shot, ready = mon.wait_screen("frame-documents", check, timeout=20)
@@ -157,7 +186,7 @@ def main():
                 count_in(p, w, PAGE, (211, 241, 221)) > 9000, timeout=6)
             if not ready:
                 raise SystemExit("FAIL child click %s" % shot)
-            print("PASS separate frames, origin checks, stylesheet order, blocked resources and child click")
+            print("PASS iframe isolation, deferred scripts, ready events, stylesheet order and class changes on click")
         finally:
             vm.stop()
             server.shutdown()

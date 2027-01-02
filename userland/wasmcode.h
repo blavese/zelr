@@ -503,8 +503,14 @@ static jval wc_decode(jctx *J, jval self, jval *a, int n) {
     memcpy(m->sig,types,nt);
     for (u32 j=0;j<m->types;j++) {
         wc_sig *s=m->sig+j;
-        if (s->n>WC_PARAMS || (s->ret && !wc_type(s->ret))) return js_undef();
-        for (int k=0;k<s->n;k++) if (!wc_type(s->arg[k])) return js_undef();
+        if (s->n>WC_PARAMS) return js_undef();
+        /* A reference can now enter through a parameter or import result,
+           even when this module never reads a table. */
+        for (int k=-1;k<s->n;k++) {
+            u8 t=k<0?s->ret:s->arg[k];
+            if (wc_ref_type(t)) m->references=1;
+            else if (!wc_type(t) && (k>=0 || t)) return js_undef();
+        }
     }
     for (u32 j=0;j<m->count;j++) {
         u32 type=ids[j*2]|(ids[j*2+1]<<8);
@@ -864,7 +870,17 @@ static void wc_vector(wc_ins *ins, wc_value *v, u32 *sp, wc_ins **pc) {
     }
 }
 
+/* Locals are zero-initialised. Interchange the two nullish tags at
+   the JS boundary so a zero slot means ref.null while an externref
+   containing JavaScript undefined stays distinct. */
+static jval wc_ref_swap(jval value) {
+    if (value.t==JS_NULL) return js_undef();
+    if (value.t==JS_UNDEF) return js_null();
+    return value;
+}
+
 static jval wc_to_js(jctx *J, wc_value x, u8 type) {
+    if (wc_ref_type(type)) return wc_ref_swap(x.ref);
     if (type==WC_L) {
         jbint *b=jsb_from_u64(J,x.l<0?0-x.q:x.q,x.l<0);
         return b?js_from_big(b):js_undef();
@@ -873,6 +889,11 @@ static jval wc_to_js(jctx *J, wc_value x, u8 type) {
 }
 
 static int wc_from_js(jval v, wc_value *x, u8 type) {
+    if (wc_ref_type(type)) {
+        if (type==WC_FUNC && v.t!=JS_NULL && !js_callable(v)) return 0;
+        x->ref=wc_ref_swap(v);
+        return 1;
+    }
     if (type==WC_L) {
         if (v.t!=JS_BIG || !v.big) return 0;
         jbint *b=v.big;
@@ -889,14 +910,24 @@ static int wc_from_js(jval v, wc_value *x, u8 type) {
     return 1;
 }
 
-/* Each call frame shares its arguments with its caller. Nothing on this
-   stack is a pointer to a JS value. JS callbacks can trigger GC and grow
-   memory, so refresh the buffer after returning from the host. */
+/* Calls share argument slots with their caller. A callback can collect
+   garbage and grow memory. Keep references visible to the collector and
+   refresh the linear memory buffer when the callback returns. */
 typedef struct { wc_ins *pc; wc_fn *fn; u32 base, sp; } wc_frame;
 typedef struct {
     wc_frame frames[WC_DEPTH];
     wc_value slots[WC_STACK];
 } wc_workspace;
+
+/* Cover the largest live activation so far. A small reference function
+   should not clear and scan all 16,384 slots on every JS call. The decoder
+   bounds each function's peak. Nested calls check the combined size. */
+static void wc_cover(jwasm_roots *roots, wc_value *end) {
+    const wc_value *prev=roots->hi;
+    if (end<=prev) return;
+    memset((void *)prev,0,(end-prev)*sizeof(*end));
+    roots->hi=end;
+}
 
 static int wc_memory(jval buffer, u8 **data, u32 *size) {
     if (buffer.t==JS_UNDEF) { *data=0; *size=0; return 1; }
@@ -908,15 +939,6 @@ static int wc_equal_sig(wc_sig *a, wc_sig *b) {
     if (a->ret!=b->ret || a->n!=b->n) return 0;
     for (int j=0;j<a->n;j++) if (a->arg[j]!=b->arg[j]) return 0;
     return 1;
-}
-
-/* Locals are zero-initialised. Interchange the two nullish tags at
-   the JS boundary so a zero slot means ref.null while an externref
-   containing JavaScript undefined stays distinct. */
-static jval wc_ref_swap(jval value) {
-    if (value.t==JS_NULL) return js_undef();
-    if (value.t==JS_UNDEF) return js_null();
-    return value;
 }
 
 static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
@@ -998,6 +1020,7 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
                 }
                 if (sp+next->locals+next->peak>WC_STACK) return "Call depth limit";
                 base=sp; fn=next; pc=m->code+fn->pc;
+                if (m->references) wc_cover(J->wasm_roots,v+sp+fn->locals+fn->peak);
                 memset(v+sp+s->n,0,(fn->locals-s->n)*sizeof(*v));
                 sp+=fn->locals;
                 continue;
@@ -1199,9 +1222,10 @@ static jval wc_run(jctx *J, jval self, jval *a, int n) {
         return js_from_str(js_str(J,"Invalid call or reentry limit"));
     wc_workspace *ws=malloc(sizeof(*ws));
     if (!ws) return js_from_str(js_str(J,"WebAssembly stack allocation failed"));
-    jwasm_roots roots={J->wasm_roots,ws->slots,ws->slots+WC_STACK};
+    jwasm_roots roots={J->wasm_roots,ws->slots,ws->slots};
     if (m->references) {
-        memset(ws->slots,0,sizeof(ws->slots));
+        wc_fn *entry=&m->fn[id];
+        wc_cover(&roots,ws->slots+entry->locals+entry->peak);
         J->wasm_roots=&roots;
     }
     const char *err=0;
@@ -1233,5 +1257,14 @@ static jval wc_run(jctx *J, jval self, jval *a, int n) {
     J->wasm_depth--;
     J->wasm_roots=roots.prev;
     free(ws);
-    return err?js_from_str(js_str(J,err)):result;
+    if (err) return js_from_str(js_str(J,err));
+    /* The private invoke API reports traps as strings. An externref can
+       itself be a string or any other JS value, so wrap only these results
+       and let the bridge extract the value without inspecting it. */
+    if (s->ret==WC_EXTERN && J->sig==JS_OK) {
+        jobj *wrapped=js_array(J);
+        if (!wrapped || !js_arr_set(J,wrapped,0,result)) return js_undef();
+        return js_from_obj(wrapped);
+    }
+    return result;
 }
