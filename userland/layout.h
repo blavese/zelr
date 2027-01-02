@@ -178,6 +178,7 @@ typedef struct {
        drawn as they were laid out. */
     int   zorder[LAY_ITEMS];
     int   zsorted;
+    int   viewport_width;
     int   nsticky;
     lsticky sticky[LAY_STICKY];
     int npopup;
@@ -4836,15 +4837,15 @@ typedef struct { char name[32]; short line; } lgline;
 
 /* One track, from `p`: its kind and amount, and the smallest it may be
    (for minmax); where it ended. */
-static const char *lay_grid_component(const char *p, const cstyle *st, int root_px, int cw, int nested,
+static const char *lay_grid_component(const char *p, const cstyle *st, int root_px, int cw, int rows, int nested,
                                   int *kind, int *v, int *min) {
     while (*p == ' ' || *p == ',') p++;
     *min = 0;
     if (!nested && w_starts_fold(p, "minmax(")) {
         int k2, v2, m2;
-        p = lay_grid_component(p + 7, st, root_px, cw, 1, &k2, &v2, &m2);
+        p = lay_grid_component(p + 7, st, root_px, cw, rows, 1, &k2, &v2, &m2);
         *min = k2 == GT_PX ? v2 : k2 == GT_PCT ? v2 * cw / 100 : 0;
-        p = lay_grid_component(p, st, root_px, cw, 1, kind, v, &m2);
+        p = lay_grid_component(p, st, root_px, cw, rows, 1, kind, v, &m2);
         /* A length for the most it may be is a cap, not a size: the column
            of a page built as minmax(0, 1200px) between two 1fr margins is
            as wide as the window allows, up to 1200. */
@@ -4852,7 +4853,12 @@ static const char *lay_grid_component(const char *p, const cstyle *st, int root_
            Do not turn an oversized descendant into its new minimum. */
         if (*kind == GT_FR && (k2 == GT_PX || k2 == GT_PCT)) *kind = GT_MIN_FR;
         else if (*kind == GT_PX) *kind = GT_CAP;
-        else if (*kind == GT_PCT) { *kind = GT_CAP; *v = *v * cw / 100; }
+        else if (*kind == GT_PCT) {
+            /* An indefinite grid height cannot resolve a percentage cap.
+               Keep the intrinsic height and the explicit minimum. */
+            if (rows && !cw && *v > 0) *kind = GT_AUTO;
+            else { *kind = GT_CAP; *v = *v * cw / 100; }
+        }
         while (*p && *p != ')') p++;
         if (*p) p++;
         return p;
@@ -4888,7 +4894,7 @@ static const char *lay_grid_component(const char *p, const cstyle *st, int root_
     }
     if (lay_same_fold(tok, "auto") || lay_same_fold(tok, "min-content")
         || lay_same_fold(tok, "max-content")) {
-        *kind = nested ? GT_FR : GT_AUTO;
+        *kind = nested && !rows ? GT_FR : GT_AUTO;
         *v = 100;
         return p;
     }
@@ -4903,23 +4909,20 @@ static const char *lay_grid_component(const char *p, const cstyle *st, int root_
     return p;
 }
 
-static const char *lay_grid_track(const char *p, const cstyle *st, int root_px, int cw,
+static const char *lay_grid_track(const char *p, const cstyle *st, int root_px, int cw, int rows,
                                   int *kind, int *v, int *min) {
-    return lay_grid_component(p, st, root_px, cw, 0, kind, v, min);
+    return lay_grid_component(p, st, root_px, cw, rows, 0, kind, v, min);
 }
 
 /* A grid's tracks, from grid-template-columns: each one's kind, amount and
    least width; how many there are. With grid-auto-flow: column, `items`
    items make a column each past the ones written, at grid-auto-columns. */
-/* The template lay_grid_tracks reads in place of the columns', when it is
-   reading a grid's rows (lay_grid_rows). */
-static const char *lay_tracks_text;
-
-static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items,
+static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items, int rows,
                            int *kind, int *val, int *mins, lgline *names, int *nnames, u32 *fit) {
     int n = 0;
     if (nnames) *nnames = 0;
-    const char *p = lay_tracks_text ? lay_tracks_text : st->grid_cols ? st->grid_cols : "";
+    const char *p = rows ? st->grid_rows : st->grid_cols;
+    if (!p) p = "";
     while (*p && n < LAY_GRID_COLS) {
         while (*p == ' ') p++;
         if (!*p) break;
@@ -4963,7 +4966,7 @@ static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items
                 while (*p == ' ') p++;
                 if (*p == ')') break;
                 if (*p == '[') { while (*p && *p != ']') p++; if (*p) p++; continue; }
-                p = lay_grid_track(p, st, L->root_px, cw, &rk[rn], &rv[rn], &rm[rn]);
+                p = lay_grid_track(p, st, L->root_px, cw, rows, &rk[rn], &rv[rn], &rm[rn]);
                 rn++;
             }
             if (*p == ')') p++;
@@ -4990,18 +4993,20 @@ static int lay_grid_tracks(lctx *L, const cstyle *st, int cw, int gap, int items
             continue;
         }
         const char *was = p;
-        p = lay_grid_track(p, st, L->root_px, cw, &kind[n], &val[n], &mins[n]);
+        p = lay_grid_track(p, st, L->root_px, cw, rows, &kind[n], &val[n], &mins[n]);
         n++;
         if (p == was) p++;
     }
     if (st->gflow_col && items > n) {
         int ak = GT_FR, av = 100, am = 0;
-        if (st->grid_auto) lay_grid_track(st->grid_auto, st, L->root_px, cw, &ak, &av, &am);
+        if (st->grid_auto) lay_grid_track(st->grid_auto, st, L->root_px, cw, 0, &ak, &av, &am);
         while (n < items && n < LAY_GRID_COLS) { kind[n] = ak; val[n] = av; mins[n] = am; n++; }
     }
-    /* Row and named-area callers do not measure auto columns. */
+    /* Auto rows use their measured heights. Treating them as 1fr takes
+       space away from the rows that actually requested a fraction. */
     if (!names || n < 2) {
-        for (int j = 0; j < n; j++) if (kind[j] == GT_AUTO || kind[j] == GT_MIN_FR) kind[j] = GT_FR;
+        for (int j = 0; j < n; j++)
+            if ((!rows && kind[j] == GT_AUTO) || kind[j] == GT_MIN_FR) kind[j] = GT_FR;
     }
     return n;
 }
@@ -5089,7 +5094,7 @@ static void lay_grid_share(int cw, int gap, int n, const int *kind, const int *v
    many there are. */
 static int lay_grid_columns(lctx *L, const cstyle *st, int cw, int gap, int *width) {
     int kind[LAY_GRID_COLS], val[LAY_GRID_COLS], mins[LAY_GRID_COLS];
-    int n = lay_grid_tracks(L, st, cw, gap, 0, kind, val, mins, 0, 0, 0);
+    int n = lay_grid_tracks(L, st, cw, gap, 0, 0, kind, val, mins, 0, 0, 0);
     if (n == 0) { width[0] = cw; return 1; }
     lay_grid_share(cw, gap, n, kind, val, mins, width);
     return n;
@@ -5412,12 +5417,10 @@ static int lay_grid_rows(lctx *L, const cstyle *st, int gap, int *rowh, int nrow
         /* The column reader, handed the rows: the same lengths, repeat()
            and minmax(), with the grid's height for its width. (Not by a
            copy of the style: a ring 3 program has no memcpy to copy it.) */
-        lay_tracks_text = st->grid_rows;
-        nt = lay_grid_tracks(L, st, H > 0 ? H : 0, gap, 0, kind, val, mins, 0, 0, 0);
-        lay_tracks_text = 0;
+        nt = lay_grid_tracks(L, st, H > 0 ? H : 0, gap, 0, 1, kind, val, mins, 0, 0, 0);
     }
-    int ak = GT_FR, av = 1, am = 0;
-    if (st->grid_auto_rows) lay_grid_track(st->grid_auto_rows, st, L->root_px, H > 0 ? H : 0, &ak, &av, &am);
+    int ak = GT_AUTO, av = 0, am = 0;
+    if (st->grid_auto_rows) lay_grid_track(st->grid_auto_rows, st, L->root_px, H > 0 ? H : 0, 1, &ak, &av, &am);
     if (ak == GT_MIN_FR) ak = GT_FR;
     if (nt > nrows) {
         for (int i = nrows; i < nt && i < LAY_GRID_ROWS; i++) rowh[i] = 0;
@@ -5429,7 +5432,7 @@ static int lay_grid_rows(lctx *L, const cstyle *st, int gap, int *rowh, int nrow
         if (k == GT_PX) rowh[i] = v;
         else if (k == GT_PCT) { if (H > 0) rowh[i] = v * H / 100; }
         else if (k == GT_CAP) { if (rowh[i] > v) rowh[i] = v; if (rowh[i] < m) rowh[i] = m; }
-        else { if (rowh[i] < m) rowh[i] = m; shares += v; }
+        else { if (rowh[i] < m) rowh[i] = m; if (k == GT_FR) shares += v; }
         if (k != GT_FR) fixed += rowh[i];
     }
     if (H > 0 && shares > 0) {
@@ -5451,9 +5454,7 @@ static int lay_grid_rows(lctx *L, const cstyle *st, int gap, int *rowh, int nrow
 static int lay_grid_explicit_rows(lctx *L, const cstyle *st, int gap) {
     if (!st->grid_rows) return 0;
     int kind[LAY_GRID_COLS], val[LAY_GRID_COLS], mins[LAY_GRID_COLS];
-    lay_tracks_text = st->grid_rows;
-    int nt = lay_grid_tracks(L, st, st->height > 0 ? st->height : 0, gap, 0, kind, val, mins, 0, 0, 0);
-    lay_tracks_text = 0;
+    int nt = lay_grid_tracks(L, st, st->height > 0 ? st->height : 0, gap, 0, 1, kind, val, mins, 0, 0, 0);
     return nt;
 }
 
@@ -5627,7 +5628,7 @@ static void lay_grid(lctx *L, int node, const cstyle *st, int cx, int cw, int *y
     lgline names[LAY_GRID_NAMES];
     int nnames = 0;
     u32 empty = 0;
-    int ncols = lay_grid_tracks(L, st, cw, gap, nitems, kind, val, base, names, &nnames, &empty);
+    int ncols = lay_grid_tracks(L, st, cw, gap, nitems, 0, kind, val, base, names, &nnames, &empty);
     if (ncols == 0) { ncols = 1; kind[0] = GT_PX; val[0] = cw; base[0] = 0; }
     if (ncols > 1) {
         int preferred[LAY_GRID_COLS];
@@ -7161,6 +7162,7 @@ static inline void lay_run(ldoc *out, const ddoc *d, const csheet *s,
     L.floating = -1;
     L.z_ctx = L.z_real = 0;
     L.z_layer = ZL_FLOW;
+    out->viewport_width = width;
     out->nsticky = out->npopup = 0;
     out->nzctx = 1;
     out->zctx[0].parent = -1;
@@ -7254,7 +7256,13 @@ static inline void lay_scroll_boxes(ldoc *o, int scroll, int height) {
             start = parent->y;
             end = start+parent->h;
         }
-        if (box->h > 0 && box->h < height && end-start >= box->h) {
+        /* A transparent sidebar that collapsed onto a row can pin its
+           links over the article below. If that unpainted box fills most
+           of the viewport, let the whole panel scroll with the page.
+           Narrow rails and header bars keep their normal constraints. */
+        int obscures = box->kind == LK_EDGE && o->viewport_width > 0 &&
+                       (long long)box->w * box->h > (long long)o->viewport_width * height / 2;
+        if (!obscures && box->h > 0 && box->h < height && end-start >= box->h) {
             if (p->bottom != CSS_AUTO_OFF && wanted+box->h > scroll+height-p->bottom)
                 wanted = scroll+height-p->bottom-box->h;
             if (p->top != CSS_AUTO_OFF && wanted < scroll+p->top)

@@ -2229,6 +2229,18 @@ int main(void) {
         ok("documents with omitted head and body keep their body styles",
            doc.head!=doc.body && doc.body!=doc.root && implicit && implicit->x==23 &&
            page.has_canvas && page.canvas==0xd4e9fc);
+        lay("<section style='display:grid;grid-template-columns:1fr;grid-template-rows:auto 1fr 30px;row-gap:5px;height:300px'>"
+            "<div id=title style='height:40px;background:blue'></div>"
+            "<div id=panel style='background:red'></div><div id=bottom style='background:blue'></div></section>",600);
+        const litem *heading=box_of(by_id("title")), *middle=box_of(by_id("panel")), *footer_box=box_of(by_id("bottom"));
+        okn("auto grid row keeps its height before a fractional row",
+            heading && middle && footer_box && middle->y==heading->y+45 && footer_box->y==heading->y+270,
+            heading && middle ? middle->y-heading->y : -1);
+        lay("<section style='display:grid;grid-template-columns:1fr;grid-template-rows:minmax(0,100%) auto;row-gap:12px'>"
+            "<div id=picture style='height:174px;background:red'></div><div id=caption style='height:39px;background:blue'></div></section>",600);
+        const litem *grid_picture=box_of(by_id("picture")), *grid_caption=box_of(by_id("caption"));
+        okn("indefinite percentage cap preserves the grid item height",
+            grid_picture && grid_caption && grid_caption->y==grid_picture->y+186,grid_picture && grid_caption ? grid_caption->y-grid_picture->y : -1);
         lay("<header id=bar style='height:54px;position:relative'>Menu"
             "<aside style='position:absolute;top:0;height:560px'>Drawer</aside></header>"
             "<main id=below>First item</main>",600);
@@ -2447,6 +2459,23 @@ int main(void) {
         okn("bottom sticky actions stay above the viewport edge",bar && bar->y==250,bar?bar->y:-1);
         lay_scroll_boxes(&page,475,300);
         ok("bottom sticky actions return to flow",bar && bar->y==700);
+        lay("<style>body{margin:0}aside{position:sticky;top:12px;height:240px}section{height:900px}</style>"
+            "<aside id=wide>Contents</aside><section>Reading</section>",600);
+        const litem *contents=word("Contents"), *reading_word=word("Reading");
+        int original=contents ? contents->y : -1;
+        lay_scroll_boxes(&page,170,300);
+        ok("a large transparent sticky panel scrolls away before it obscures the article",
+           contents && reading_word && contents->y==original && reading_word->y>=240);
+        lay_scroll_boxes(&page,170,740);
+        ok("a taller viewport restores the panel's sticky inset",contents && contents->y==original+182);
+        lay_scroll_boxes(&page,170,300);
+        ok("shrinking the viewport clears the previous sticky offset",contents && contents->y==original);
+        lay("<style>body{margin:0}aside{position:sticky;top:12px;height:240px;width:110px}section{height:900px}</style>"
+            "<aside>Sidebar</aside><section>Article</section>",600);
+        const litem *rail=word("Sidebar");
+        original=rail ? rail->y : -1;
+        lay_scroll_boxes(&page,170,300);
+        ok("a tall narrow sidebar stays pinned beside the article",rail && rail->y==original+182);
     }
     {
         lay("<style>body{margin:0}aside{overflow:hidden;mask-image:linear-gradient(transparent,black,transparent);"
