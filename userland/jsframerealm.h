@@ -91,6 +91,14 @@ static const jf_picture *jf_picture_of(const jframe *f,int node) {
 static char jf_policy[4096];
 static int jf_restrict;
 
+static int jf_clean_headers(const char *head,int len) {
+    for (int i=0;i<len;i++) {
+        if (!head[i] || (head[i]=='\r' && (i+1==len || head[i+1]!='\n'))) return 0;
+        if (head[i]=='\n' && i+1<len && (head[i+1]==' ' || head[i+1]=='\t')) return 0;
+    }
+    return 1;
+}
+
 static void jf_policy_from(const char *head, int len) {
     char second[4];
     jf_policy[0]=0;
@@ -98,10 +106,61 @@ static void jf_policy_from(const char *head, int len) {
     if (!jf_restrict) return;
     /* Multiple independent policies require intersection. A truncated
        or compound source list must never be interpreted as a grant. */
-    if (w_len(jf_policy)==(int)sizeof(jf_policy)-1 ||
+    if (!jf_clean_headers(head,len) || w_len(jf_policy)==(int)sizeof(jf_policy)-1 ||
         wh_header_nth(head,len,"content-security-policy",second,sizeof(second),1))
         jf_restrict=2;
     for (const char *p=jf_policy;*p;p++) if (*p==',') jf_restrict=2;
+}
+
+/* frame-ancestors concerns who can embed the creator. It does not
+   restrict scripts in the creator's written documents. On HTTPS the
+   separate child resource checks already exclude all insecure loads.
+   Leave compound policies and directives we cannot enforce closed. */
+static int jf_ancestor_policy(const char *p,int nested) {
+    for (const char *a=p;*a;a++) if (*a==',') return 0;
+    int seen=0;
+    while (*p) {
+        while (*p && (css_space(*p) || *p==';')) p++;
+        if (!*p) break;
+        const char *name=p;
+        while (*p && !css_space(*p) && *p!=';') p++;
+        int n=p-name;
+        while (*p && css_space(*p)) p++;
+        if (n==15 && w_starts_fold(name,"frame-ancestors")) {
+            if ((seen&1) || !*p || *p==';') return 0;
+            seen|=1;
+            /* For a passive nested response every ancestor and the final
+               response have already matched the very same HTTP(S) origin.
+               Require an explicit source covering that origin. */
+            int self=0;
+            while (*p && *p!=';') {
+                const char *start=p;
+                while (*p && !css_space(*p) && *p!=';') p++;
+                if ((p-start==6 && w_starts_fold(start,"'self'")) ||
+                    (p-start==1 && *start=='*')) self=1;
+                else if (nested && *start=='\'') return 0;
+                while (*p && css_space(*p)) p++;
+            }
+            if (nested && !self) return 0;
+        } else if (n==25 && w_starts_fold(name,"upgrade-insecure-requests")) {
+            if ((seen&2) || (*p && *p!=';') || !w_starts_fold(jd_address,"https://")) return 0;
+            seen|=2;
+        } else return 0;
+    }
+    return seen!=0;
+}
+
+static int jf_creator_allows_inline(void) {
+    return !jf_restrict || (jf_restrict==1 && jf_ancestor_policy(jf_policy,0));
+}
+
+static int jf_meta_policy(const ddoc *d) {
+    if (!d) return 0;
+    for (int i=0;i<d->count;i++) if (d->nodes[i].tag==T_META) {
+        const char *v=dom_attr(d,i,"http-equiv");
+        if (v && w_same_fold(v,"content-security-policy")) return 1;
+    }
+    return 0;
 }
 
 /* Match the DNS host form of a frame source. A bare name uses the
@@ -335,7 +394,7 @@ static void jf_resource_due(jval arg);
 static void jf_resources_changed(jframe *f) {
     if (!f->dom_ready || f->inline_only) return;
     if ((!jf_picture_take || f->nimages>=JF_PICTURES) &&
-        (f->nnested>=JF_NESTED_LOADS || f->opaque || jf_restrict ||
+        (f->nnested>=JF_NESTED_LOADS || f->opaque || !jf_creator_allows_inline() ||
          !w_same(f->origin,f->parent) || !jf_nested_base(f))) return;
     /* Coalesce edits. The in-flight response or the initial parser loop
        will resume the scan if either is still running. */
@@ -1022,7 +1081,8 @@ static jval jf_dom(jctx *J, jval t, jval *a, int n) {
 /* Keep the page-facing proxy separate from this realm's actual Window.
    The dispatch function is held by the embedding code, not by child JS. */
 static const char JF_PRELUDE[] =
-    "(function(g,dom,send,origin){"
+    "(function(g,dom,send,origin,handlers){"
+    "var makeHandler=Function,attempts=0;"
     "var parent={postMessage:send}, cache=Object.create(null), ids=new WeakMap();"
     "g.window=g.self=g.frames=g;g.top=g.parent=parent;g.length=0;g.frameElement=null;g.origin=origin;"
     "g.requestAnimationFrame=function(fn){return setTimeout(function(){fn(performance.now())},16)};"
@@ -1156,12 +1216,21 @@ static const char JF_PRELUDE[] =
     " e.getAttributeNames=function(){return dom('names',i)};"
     " var data;getter('dataset',function(){return data||(data=dataMap(e))});"
     " e.getAttribute=function(k){return dom('get',i,String(k).toLowerCase())};"
-    " e.setAttribute=function(k,v){dom('set',i,String(k).toLowerCase(),String(v))};"
-    " e.removeAttribute=function(k){dom('unset',i,String(k).toLowerCase())};"
+    " e.setAttribute=function(k,v){k=String(k).toLowerCase();dom('set',i,k,String(v));if(k==='onclick')raw=undefined};"
+    " e.removeAttribute=function(k){k=String(k).toLowerCase();dom('unset',i,k);if(k==='onclick')raw=undefined};"
     " e.toggleAttribute=function(k,force){var has=e.hasAttribute(k),on=arguments.length>1?!!force:!has;"
     "  if(on&&!has)e.setAttribute(k,'');else if(!on&&has)e.removeAttribute(k);return on};"
     " Object.defineProperty(e,'hidden',{get:function(){return e.hasAttribute('hidden')},"
     "  set:function(v){e.toggleAttribute('hidden',!!v)}});"
+    /* A property assignment takes precedence until the attribute changes.
+       Cache failed parses too, and cap re-compilations across the realm. */
+    " if(handlers){var raw,callback=null;"
+    " Object.defineProperty(e,'onclick',{configurable:true,get:function(){"
+    " var v=dom('get',i,'onclick');"
+    " if(v!==raw){raw=v;callback=null;"
+    " if(v&&v.length<=4096&&attempts<64){attempts++;"
+    " try{callback=makeHandler('event',v)}catch(err){}}}return callback},"
+    " set:function(v){raw=dom('get',i,'onclick');callback=typeof v==='function'?v:null}})}"
     " e.click=function(){click(i,0,0,false)};"
     " if(e.tagName==='LABEL'){Object.defineProperty(e,'htmlFor',attr('for'));"
     "  getter('control',function(){return wrap(dom('for',i))})}"
@@ -1376,9 +1445,10 @@ static void jf_execute(jframe *f,int node,const char *code,int len) {
         W->time_cap=40;
         jval init=js_eval_source(W,js_str(W,JF_PRELUDE),W->global,W->global_lex,js_undef());
         jval args[]={js_from_obj(W->global_obj),js_from_obj(js_native(W,"dom",jf_dom)),
-                     js_from_obj(js_native(W,"postMessage",jf_to_parent)),js_from_str(js_str(W,f->origin))};
+                     js_from_obj(js_native(W,"postMessage",jf_to_parent)),js_from_str(js_str(W,f->origin)),
+                     js_bool(f->scriptable && !f->inline_only)};
         if (!js_callable(init) || W->sig!=JS_OK) return;
-        jval api=js_call(W,init,js_undef(),args,4);
+        jval api=js_call(W,init,js_undef(),args,5);
         if (!js_is_obj(api) || W->sig!=JS_OK) return;
         w->parent=js_get(W,api,js_str(W,"parent"));
         f->click=js_get(W,api,js_str(W,"click"));
@@ -1396,6 +1466,21 @@ static void jf_execute(jframe *f,int node,const char *code,int len) {
 }
 static int jf_click(jframe *f,int node,int x,int y) {
     if (!f->tree || node<0 || node>=f->tree->count) return 0;
+    /* A document with only a click handler needs a child realm on
+       activation. Never evaluate an attribute in the containing page. */
+    if (f->slot<0 && f->scriptable && !f->inline_only &&
+        f->cpu<50 && f->scripts<JF_SCRIPTS && f->phase==2) {
+        int steps=0;
+        for (int p=node;p>0 && steps++<128;p=f->tree->nodes[p].parent) {
+            if (f->tree->nodes[p].kind!=DN_ELEMENT) continue;
+            const char *action=dom_attr(f->tree,p,"onclick");
+            if (action && *action && w_len(action)<=4096) {
+                f->scripts++;
+                jf_execute(f,-1,"",0);
+                break;
+            }
+        }
+    }
     if (f->slot<0 || !js_callable(f->click)) {
         int el=jf_control(f->tree,node);
         if (!el && jf_fragment(f,node)) { jf_focus(f,0); return 0; }
@@ -1538,16 +1623,10 @@ static int jf_pictures(jframe *f) {
 /* Only one passive level under a same-origin document. Check both
    ends of the fetch and decline ambiguous bases or embedding policies. */
 static int jf_nested_parent(jframe *f) {
-    if (!f->tree || f->el<0 || f->opaque || f->inline_only || jf_restrict ||
+    if (!f->tree || f->el<0 || f->opaque || f->inline_only || !jf_creator_allows_inline() ||
         !jf_nested_base(f) || !w_same(f->origin,f->parent) || w_same(f->origin,"null") ||
         jd_attr(f->el,"sandbox") || jd_attr(f->el,"credentialless") || jd_attr(f->el,"csp")) return 0;
-    if (!jf_network_ok(f->url)) {
-        for (int i=0;i<jd_doc->count;i++) {
-            if (jd_doc->nodes[i].tag!=T_META) continue;
-            const char *v=dom_attr(jd_doc,i,"http-equiv");
-            if (v && w_same_fold(v,"content-security-policy")) return 0;
-        }
-    }
+    if (!jf_network_ok(f->url) && jf_meta_policy(jd_doc)) return 0;
     ddoc *d=f->tree;
     for (int i=0;i<d->count;i++) {
         if (d->nodes[i].kind!=DN_ELEMENT) continue;
@@ -1618,9 +1697,13 @@ static void jf_nested_reply(jframe *f,const jd_reply *r) {
         !w_starts_fold(r->type,"text/html") ||
         (r->type[9] && r->type[9]!=';' && r->type[9]!=' ') ||
         !jf_nested_src(f,f->nested[k].node) || !jf_nested_parent(f)) return;
-    char policy[32],extra[4];
-    if (wh_header(r->head,r->hlen,"content-security-policy",policy,sizeof(policy)) ||
-        wh_header(r->head,r->hlen,"content-disposition",policy,sizeof(policy)) ||
+    char policy[1536],extra[4];
+    if (!jf_clean_headers(r->head,r->hlen) || !jf_resource_origin(f,r->url)) return;
+    if (wh_header(r->head,r->hlen,"content-security-policy",policy,sizeof(policy)) &&
+        (w_len(policy)==(int)sizeof(policy)-1 ||
+         wh_header_nth(r->head,r->hlen,"content-security-policy",extra,sizeof(extra),1) ||
+         !jf_ancestor_policy(policy,1))) return;
+    if (wh_header(r->head,r->hlen,"content-disposition",policy,sizeof(policy)) ||
         wh_header_nth(r->head,r->hlen,"content-type",extra,sizeof(extra),1)) return;
     if (wh_header(r->head,r->hlen,"x-frame-options",policy,sizeof(policy)) &&
         (!w_same_fold(policy,"sameorigin") ||
@@ -1721,9 +1804,9 @@ static void jf_parse(jframe *f, const char *text, int len) {
     f->tree=d;
     f->revision++;
     jd_touched();
-    if (!jf_restrict || jf_network_ok(f->url)) {
-        for (int i=0;i<d->count;i++) if (d->nodes[i].tag==T_META && dom_attr(d,i,"http-equiv")
-             && w_same_fold(dom_attr(d,i,"http-equiv"),"content-security-policy")) return;
+    if (jf_network_ok(f->url) || (jf_creator_allows_inline() && !jf_meta_policy(jd_doc) &&
+                                  !jd_attr(f->el,"csp"))) {
+        if (jf_meta_policy(d)) return;
         f->scriptable=jf_allows(f->el,"allow-scripts");
         f->parser_end=d->count;
     }
@@ -1783,10 +1866,7 @@ static int jf_child_policy(jframe *f,const char *head,int len) {
     const char *name="content-security-policy";
     if (!head || !wh_header(head,len,name,buf,sizeof(buf))) return 1;
     if (w_len(buf)==(int)sizeof(buf)-1 || wh_header_nth(head,len,name,second,sizeof(second),1)) return 0;
-    for (int i=0;i<len;i++) {
-        if (!head[i] || (head[i]=='\r' && (i+1==len || head[i+1]!='\n'))) return 0;
-        if (head[i]=='\n' && i+1<len && (head[i+1]==' ' || head[i+1]=='\t')) return 0;
-    }
+    if (!jf_clean_headers(head,len)) return 0;
     /* Only one ancestor exists here. A sole wildcard directive permits
        a network parent but never a file or opaque origin. */
     if (w_starts_fold(buf,"frame-ancestors")) {
@@ -1831,6 +1911,7 @@ static void jf_accept(jframe *f, const jd_reply *r) {
             f->mirror=jd_node_of(mirror);
             jd_keep(jd_wrap[f->el],jd_k_fdoc,mirror);
             jd_keep(f->proxy,js_str(&jd_J,"document"),mirror);
+            jd_attach_frame_view(f->proxy,jd_wrap[f->el],mirror.obj);
         }
     }
 }

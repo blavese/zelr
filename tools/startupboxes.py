@@ -20,7 +20,7 @@ h1{font-size:24px}
 #sub{display:block;width:50%;height:76px;border:none;margin-top:10px}
 </style>
 <body><h1>Measuring an editor before its first paint</h1>
-<section id=dock><iframe id=sub sandbox srcdoc="<style>body{color:#165065;background:#dbf2ff;font-size:16px}</style><body>Preview below the editor"></iframe></section>
+<section id=dock><iframe id=sub sandbox="allow-same-origin" srcdoc="<style>body{color:#165065;background:#dbf2ff;font-size:16px}</style><body>Preview below the editor"></iframe></section>
 <div id=notice>Waiting for layout</div>
 <script>
 var dock=document.getElementById('dock'),sub=document.getElementById('sub');
@@ -40,8 +40,18 @@ for(var i=0;i<rows;i++){
 var correct=first==='280,90,280,76' && next==='240,240' && hidden===0 && rows===3;
 var report=document.getElementById('notice');
 report.textContent='Initial sizes '+first+'. After resize '+next+'. Hidden boxes '+hidden+'. Visible rows '+rows+'.';
-if(correct)report.style.backgroundColor='#b0e3cc';
-document.title='Measured '+first+' '+next+' '+hidden+' '+rows;
+var view=sub.contentWindow,child=sub.contentDocument;
+var current=view.innerWidth===240 && view.innerHeight===76 && child.defaultView===view && view.document===child;
+window.addEventListener('load',function(){
+  dock.style.width='520px';sub.style.height='82px';
+  var live=view.innerWidth===260 && view.innerHeight===82 && getComputedStyle(sub).height==='82px';
+  sub.srcdoc='<body>Replacement preview';
+  var stale=child.defaultView===null && typeof view.innerWidth==='undefined';
+  var fresh=sub.contentDocument.defaultView===sub.contentWindow;
+  report.textContent+=' Live view '+[current,live,stale,fresh].join()+'.';
+  if(correct && current && live && stale && fresh)report.style.backgroundColor='#b0e3cc';
+  document.title='Measured '+first+' '+next+' '+hidden+' '+rows;
+});
 </script>"""
 
 SUCCESS = (176, 227, 204)
@@ -72,6 +82,7 @@ def main():
                 raise SystemExit("FAIL editor layout or iframe dimensions " + shot)
             print("PASS editor and iframe measure their resized parent during loading")
             print("PASS display changes remove and restore boxes before first paint")
+            print("PASS the embedded view follows load-time edits and stops at navigation")
         finally:
             vm.stop()
 

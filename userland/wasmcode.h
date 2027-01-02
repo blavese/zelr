@@ -73,6 +73,18 @@ static u32 wc_u(wc_decoder *r) { return (u32)wc_leb(r,32,0); }
 /* Validate a name in the supplied view, then copy it once into the
    realm that is compiling the module. WebAssembly names permit NUL and
    a leading BOM, but not lone surrogates or malformed UTF-8. */
+static jstr *wc_name_text(jctx *J,const char *name,u32 len) {
+    if (!len) return js_str(J,"");
+    if (!js_charge(J,(len+31)/32)) return 0;
+    for (u32 i=0;i<len;) {
+        if ((u8)name[i]<128) { i++; continue; }
+        u32 cp, width=js_uchar(name+i,len-i,&cp);
+        if (width==1 || (cp>=0xd800 && cp<=0xdfff)) return 0;
+        i+=width;
+    }
+    return js_str_n(J,name,len);
+}
+
 static jval wc_name(jctx *J, jval self, jval *a, int n) {
     (void)self;
     const u8 *src;
@@ -82,17 +94,55 @@ static jval wc_name(jctx *J, jval self, jval *a, int n) {
     double offset=a[1].num, length=a[2].num;
     if (!(offset>=0 && offset<=size && length>=0 && length<=4096 && length<=size-offset) ||
         offset!=(u32)offset || length!=(u32)length) return js_undef();
-    u32 len=(u32)length;
-    if (!len) return js_from_str(js_str(J,""));
-    if (!js_charge(J,(len+31)/32)) return js_undef();
-    const char *name=(const char *)src+(u32)offset;
-    for (u32 i=0;i<len;) {
-        if ((u8)name[i]<128) { i++; continue; }
-        u32 cp, width=js_uchar(name+i,len-i,&cp);
-        if (width==1 || (cp>=0xd800 && cp<=0xdfff)) return js_undef();
-        i+=width;
+    jstr *key=wc_name_text(J,(const char *)src+(u32)offset,(u32)length);
+    return key ? js_from_str(key) : js_undef();
+}
+
+/* Decode the bounded export section in order. Compare full strings for
+   duplicates, including embedded NULs, and use the actual index space for
+   each kind. No property lookup on a page-supplied prototype is needed. */
+static jval wc_exports(jctx *J,jval self,jval *a,int n) {
+    (void)self;
+    const u8 *src;
+    u32 size, bounds[5];
+    static const u32 caps[]={1024,16384,1,1,1024};
+    static const char *const kinds[]={"function","table","memory","global"};
+    if (n!=6 || !tx_bytes_of(a[0],&src,&size) || size>2097152) return js_undef();
+    for (int i=0;i<5;i++) {
+        if (a[i+1].t!=JS_NUM) return js_undef();
+        double v=a[i+1].num;
+        if (!(v>=0 && v<=caps[i]) || v!=(u32)v) return js_undef();
+        bounds[i]=(u32)v;
     }
-    return js_from_str(js_str_n(J,name,len));
+    u32 count=bounds[0];
+    if (size<count*3 || !js_charge(J,8*count)) return js_undef();
+    jobj *out=js_array(J), *seen=js_object_with(J,JO_PLAIN,0);
+    if (!out || !seen) return js_undef();
+    wc_decoder *r=malloc(sizeof(*r));
+    if (!r) { js_out_of_memory(J); return js_undef(); }
+    r->p=src; r->end=src+size; r->bad=0;
+    for (u32 i=0;i<count;i++) {
+        u32 len=wc_u(r);
+        if (r->bad || len>4096 || len>(u32)(r->end-r->p)) break;
+        jstr *name=wc_name_text(J,(const char *)r->p,len);
+        if (!name || js_find(seen,name)) break;
+        r->p+=len;
+        u8 kind=wc_byte(r);
+        u32 id=wc_u(r);
+        if (r->bad || kind>=4 || id>=bounds[1+kind]) break;
+        if (!js_put_prop(J,seen,name,js_bool(1))) break;
+        jobj *entry=js_object_with(J,JO_PLAIN,0);
+        if (!entry) break;
+        js_set(J,entry,"name",js_from_str(name));
+        js_set(J,entry,"kind",js_from_str(js_str(J,kinds[kind])));
+        js_set(J,entry,"id",js_num(id));
+        if (J->sig!=JS_OK) break;
+        js_arr_push(J,out,js_from_obj(entry));
+        if (J->sig!=JS_OK) break;
+    }
+    int ok=out->len==count && !r->bad && r->p==r->end && J->sig==JS_OK;
+    free(r);
+    return ok ? js_from_obj(out) : js_undef();
 }
 
 /* Decode type indices, or one-based function slots in element segments.

@@ -1187,6 +1187,20 @@ int main(void) {
                "11,0,32,0,65,0,65,2,252,10,0,0,32,0,47,1,0,11]))).exports.f,a=[f(1),f(65534)];"
                "try{f(65535)}catch(e){a.push(e.name)}document.title=a.join();</script>"),
         "5397,5397,RuntimeError");
+    oks("WebAssembly exports preserve full names, aliases and order across repeated reads",
+        titled("<script>var W=WebAssembly,m=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,5,3,1,0,1,"
+               "7,18,4,0,2,0,1,0,2,0,2,0,97,2,0,2,195,169,2,0]));"
+               "var x=W.Module.exports(m),e=new W.Instance(m).exports;x[0].name='changed';"
+               "document.title=[W.Module.exports(m).map(a=>a.name.length).join(''),x[3].kind,"
+               "e['']===e[String.fromCharCode(0)],e['']===e[x[3].name],typeof __wasmExports].join()</script>"),
+        "0121,memory,true,true,undefined");
+    oks("WebAssembly exports reject duplicate, truncated and out of range entries",
+        titled("<script>function check(a){return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,"
+               "5,3,1,0,1,7,a.length,...a,0,1,0]))}"
+               "document.title=[check([0]),check([1,0,2,0]),check([2,0,2,0,0,2,0]),check([1,0,2,1]),"
+               "check([1,0,3,0]),check([1,0,4,0]),check([1,1,255,2,0]),check([1,0,2,128]),"
+               "check([1,0,2,0,0]),check([1,0,2,128,128,128,128,16])].join()</script>"),
+        "true,true,false,false,false,false,false,false,false,false");
     oks("WebAssembly reads packed parameters and results even on import-only modules",
         titled("<script>var W=WebAssembly,b=new Uint8Array([0,97,115,109,1,0,0,0,"
                "1,11,2,96,0,0,96,3,127,124,111,1,127,2,7,1,1,109,1,102,0,1,7,5,1,1,102,0,0]);"
@@ -2300,6 +2314,21 @@ int main(void) {
                "Content-Security-Policy: frame-src 'none'\r\n\r\n";
         jf_policy_from(policy,w_len(policy));
         ok("a second policy never widens frame permissions",!jf_permits("https://cdn.media.test/"));
+        ok("a second policy also prevents inherited script activation",!jf_creator_allows_inline());
+        policy="HTTP/1.1 200 OK\r\nContent-Security-Policy: frame-ancestors 'none'; upgrade-insecure-requests\r\n\r\n";
+        jf_policy_from(policy,w_len(policy));
+        ok("an HTTPS creator's embedding restrictions do not disable its own inline documents",
+           jf_creator_allows_inline() && !jf_ancestor_policy(jf_policy,1));
+        ok("passive same-origin panels require permission for their ancestors",
+           jf_ancestor_policy("frame-ancestors 'self' https://docs.test; upgrade-insecure-requests",1) &&
+           !jf_ancestor_policy("frame-ancestors https://docs.test",1) &&
+           !jf_ancestor_policy("frame-ancestors 'self', frame-ancestors *",1) &&
+           !jf_ancestor_policy("frame-ancestors *; frame-ancestors 'none'",1) &&
+           !jf_ancestor_policy("frame-ancestors *; sandbox",1));
+        ok("unhandled inherited directives never grant inline script access",
+           !jf_ancestor_policy("frame-ancestors *; script-src 'none'",0) &&
+           !jf_ancestor_policy("default-src 'self'",0) &&
+           !jf_ancestor_policy("upgrade-insecure-requests enabled",0));
         jf_policy_from(0,0);
         static jframe guarded;
         guarded.slot=-1;
@@ -2357,6 +2386,19 @@ int main(void) {
             dom_text_content(frame->tree,id,text,sizeof(text));
         }
         oks("a child click bubbles to its document with frame-local coordinates",text,"23,42");
+        load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
+             "f.srcdoc=\"<body><input id=c type=checkbox onclick='hit(this,event);return false'>"
+             "<script>var c=document.getElementById('c'),r=[],hit=function(t,e){r.push(t===c,e.target===c)};"
+             "var code=c.getAttribute('onclick');c.click();r.push(c.checked);"
+             "c.onclick=function(){r.push('override')};c.click();r.push(c.checked);"
+             "c.setAttribute('onClick',code);c.click();r.push(c.checked);"
+             "c.removeAttribute('onclick');r.push(c.onclick===null);"
+             "c.setAttribute('onclick','for(');c.click();r.push(c.checked);"
+             "parent.postMessage(r.join(),'*')<\\/script>\";document.body.appendChild(f)</script>");
+        run_scripts(&page,err,sizeof(err),0);
+        pump_until(1000,180);
+        oks("child click attributes cancel default actions and follow replacement or removal",
+            err[0]?err:page.title>=0?page.arena+page.title:"","true,true,false,override,true,true,true,true,true,false");
         load("<body><script>var f=document.createElement('iframe');onmessage=function(e){document.title=e.data};"
              "f.srcdoc=\"<body><label id=l for=c>Enable</label><input type=checkbox id=c>"
              "<button id=b type=button disabled>Send</button><script>"
@@ -2754,6 +2796,12 @@ int main(void) {
             err[0] ? err : page.title >= 0 ? page.arena + page.title : "",
             " true true true true true true true function true  function hi win,el,late");
     }
+    oks("a frame view belongs only to its live document and is revoked on sandbox changes",
+        titled("<body><iframe id=x></iframe><script>var f=document.getElementById('x'),w=f.contentWindow,"
+               "d=f.contentDocument,r=[d.defaultView===w,w.scrollY,w.pageYOffset];"
+               "f.setAttribute('sandbox','allow-scripts');r.push(d.defaultView===null,typeof w.innerHeight,"
+               "f.contentDocument===null,typeof f.contentWindow.innerWidth);document.title=r.join()</script>"),
+        "true,0,0,true,undefined,true,undefined");
     oks("FileList is there to be tested against, and a file field holds an empty one",
         titled("<body><input id=f type=file><input id=t><script>var f = document.getElementById('f').files;"
                "document.title = [typeof FileList, f instanceof FileList, f.length, f.item(0), [...f].length,"

@@ -4528,13 +4528,16 @@ static int frame_available(int x) {
    Bound write/read loops independently of the script time limit. */
 static struct {
     unsigned dom, css;
-    int width, passes, nodes;
+    int width, passes, nodes, dispatching;
     u64 spent;
 } startup_layout;
 
 static int startup_box(int node,int *x,int *y,int *w,int *h) {
     if (node<0 || node>=doc.count) return 0;
-    if (startup_layout.passes>=12 || doc.count>4096 ||
+    /* Leave room in the same budget for load handlers and for the
+       preview pane inserted after an editor measures its text. */
+    int limit=doc.nodes[node].tag==T_IFRAME ? 12 : startup_layout.dispatching ? 11 : 10;
+    if (startup_layout.passes>=limit || doc.count>4096 ||
         startup_layout.nodes+doc.count>16000 || startup_layout.spent>=20)
         return laid && box_of(node,x,y,w,h);
     unsigned dom=jsdom_dom_version(), css=jsdom_css_version();
@@ -4694,9 +4697,10 @@ static void build_document(const char *html, int len, int width, int want_sheets
         startup_layout.width=width;
         jsdom_boxes_with(startup_box);
         scripts_ran = jsdom_scripts(script_err, (int)sizeof(script_err));
-        jsdom_boxes_with(box_of);
         ahead_drop();
+        startup_layout.dispatching=1;
         jsdom_loaded();
+        jsdom_boxes_with(box_of);
         if (watch_styles && !shell_since) shell_since = ticks();
         scripts_changed = jsdom_changed();
     }
@@ -7019,21 +7023,14 @@ static void frame_copy(surface *s,const frame_raster *frame,int x,int sy) {
     }
 }
 
-static int frame_meta_policy(const ddoc *d) {
-    for (int i=0;i<d->count;i++) if (d->nodes[i].tag==T_META) {
-        const char *v=dom_attr(d,i,"http-equiv");
-        if (v && w_same_fold(v,"content-security-policy")) return 1;
-    }
-    return 0;
-}
-
 /* A tutorial can put a self-contained example inside its embedded editor.
    Parse markup only, with no VM, requests, frame registration or event
    delivery. Never descend again or relax a document's policy. Cache both
    successes and failures so a scroll does not repeatedly parse markup. */
 static frame_raster *frame_preview(jframe *f,const litem *it,const char *html) {
     int node=it->node,w=it->w,h=it->h;
-    if (f->el<0 || jf_restrict || f->inline_only || w<=0 || h<=0 || w>4096 || h>4096) return 0;
+    if (f->el<0 || f->inline_only || !jf_creator_allows_inline() ||
+        w<=0 || h<=0 || w>4096 || h>4096) return 0;
     for (int i=0;i<f->npreviews;i++)
         if (f->previews[i].node==node) return f->previews[i].paint;
     if (f->npreviews>=JF_PREVIEWS || w*h>512*1024-f->preview_pixels) return 0;
@@ -7041,13 +7038,13 @@ static frame_raster *frame_preview(jframe *f,const litem *it,const char *html) {
     f->previews[slot].node=node;
     f->previews[slot].paint=0;
     int len=w_len(html);
-    if (len>JF_NESTED_BYTES || frame_meta_policy(f->tree) || dom_attr(f->tree,node,"csp")) return 0;
+    if (len>JF_NESTED_BYTES || jf_meta_policy(f->tree) || dom_attr(f->tree,node,"csp")) return 0;
     ddoc *sub=(ddoc *)map(sizeof(ddoc),PROT_READ|PROT_WRITE);
     if (!sub) return 0;
     dom_use_arena(sub,0,0);
     dom_parse(sub,html,len);
     dom_html_parts(sub);
-    if (!sub->overflowed && sub->count<=1024 && !frame_meta_policy(sub)) {
+    if (!sub->overflowed && sub->count<=1024 && !jf_meta_policy(sub)) {
         jframe *nest=malloc(sizeof(*nest));
         if (nest) {
             memset(nest,0,sizeof(*nest));

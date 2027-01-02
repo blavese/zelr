@@ -6168,9 +6168,11 @@ static jval nat_doc_hidden(jctx *J, jval t, jval *a, int n) {
     return js_bool(jd_inert_of(t) >= 0);
 }
 
+static jval jd_inert_view(jval doc);
+
 static jval nat_doc_view(jctx *J, jval t, jval *a, int n) {
     (void)a; (void)n;
-    if (jd_inert_of(t) >= 0) return js_null();
+    if (jd_inert_of(t) >= 0) return jd_inert_view(t);
     return js_from_obj(J->global_obj);
 }
 

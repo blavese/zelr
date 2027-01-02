@@ -113,6 +113,10 @@ def main():
                 self.send_header("X-Frame-Options", "DENY")
             if self.path.endswith("/policy.htm"):
                 self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            if self.path == "/local/index.htm":
+                self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            if self.path == "/local/again.htm":
+                self.send_header("Content-Security-Policy", "frame-ancestors 'self'")
             if self.path.endswith("/file.htm"):
                 self.send_header("Content-Disposition", "attachment")
             if self.path.endswith("/two.htm"):
