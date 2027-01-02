@@ -1197,6 +1197,11 @@ int main(void) {
                "11]))).exports.f;document.title=[a.exports.f(),a.exports.f(),c.exports.f(),mul(1.5,3)].join();"
                "</script>"),
         "1,2,1,4.5");
+    oks("WebAssembly locals and operands fit on both sides of the small stack boundary",
+        titled("<script>var W=WebAssembly;function run(n){var f=new W.Instance(new W.Module(new Uint8Array(["
+               "0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,"
+               "10,11,1,9,1,n,127,32,n-1,65,29,106,11]))).exports.f;return f()+f()}"
+               "document.title=[run(1),run(62),run(63),run(100)].join()</script>"),"58,58,58,58");
     oks("WebAssembly short exports read memory after converting arguments",
         titled("<script>var W=WebAssembly,e=new W.Instance(new W.Module(new Uint8Array([0,97,115,109,1,0,"
                "0,0,1,6,1,96,1,127,1,127,3,2,1,0,5,4,1,1,1,2,7,11,2,1,102,0,0,3,109,101,109,2,0,10,9,1,7,0,32,"
@@ -2854,6 +2859,20 @@ int main(void) {
                "s.removeAttribute('multiple'); types.push(s.type); document.title=types.join(' ');"
                "</script></body>"),
         "select-multiple select-one select-multiple select-one");
+    oks("input selection clamps to the value and keeps its direction across focus changes",
+        titled("<input id=q value=hello><textarea id=t>book</textarea><script>"
+               "var q=document.getElementById('q'),t=document.getElementById('t');q.focus();"
+               "q.setSelectionRange(1,4,'backward');t.select();var a=[document.activeElement===t,"
+               "q.selectionStart,q.selectionEnd,q.selectionDirection,t.selectionStart,t.selectionEnd];"
+               "q.selectionStart=12;a.push(q.selectionStart,q.selectionEnd);q.selectionEnd=2;"
+               "a.push(q.selectionStart,q.selectionEnd);q.value='new';a.push(q.selectionStart,q.selectionDirection);"
+               "document.title=a.join()</script>"),"true,1,4,backward,0,4,5,5,2,2,3,none");
+    oks("textarea selection counts UTF-16 units and input conversion can resize the field",
+        titled("<textarea id=q></textarea><input id=c type=checkbox><script>var q=document.getElementById('q'),"
+               "c=document.getElementById('c');q.value='a\\uD83D\\uDE42\\nz';q.setSelectionRange(1,3);"
+               "var a=[q.textLength,q.selectionStart,q.selectionEnd];q.setSelectionRange(2,{valueOf(){q.value='x';return 7}});"
+               "a.push(q.selectionStart,q.selectionEnd,c.selectionStart===null);try{c.setSelectionRange(0,0)}"
+               "catch(e){a.push(e.name)}document.title=a.join()</script>"),"5,1,3,1,1,true,InvalidStateError");
     oks("textarea edits keep the default and markup separate until form reset",
         titled("<form id=f><textarea id=t value=unused>\r\none\rtwo</textarea></form><script>"
                "let t=document.getElementById('t'),f=document.getElementById('f'),a=[t.value==='one\\ntwo'];"

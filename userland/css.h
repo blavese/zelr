@@ -72,7 +72,7 @@ enum {
     P_GRID_COL_START, P_GRID_COL_END, P_GRID_ROW, P_GRID_ROW_START, P_GRID_ROW_END, P_GRID_ROWS, P_GRID_AUTO_ROWS,
     P_TEXT_TRANSFORM, P_ORDER, P_ALIGN_SELF, P_FLEX, P_FLEX_BASIS, P_FLEX_SHRINK, P_ASPECT,
     P_MASK,
-    P_BG_IMAGE, P_BG_LAYER, P_BG_SIZE, P_BG_POS, P_BG_REPEAT, P_MASK_LAYER, P_FILTER, P_OBJECT_FIT,
+    P_BG_IMAGE, P_BG_LAYER, P_BG_SIZE, P_BG_POS, P_BG_REPEAT, P_MASK_LAYER, P_FILTER, P_BACKDROP, P_OBJECT_FIT,
     P_CONTENT,       /* what a ::before or ::after says, read by the layout (lay_generated) */
     P_CUSTOM,        /* --name: value, kept as the text "--name:value" */
     P_DEFER,         /* a shorthand whose value has var() in it: "name:value" */
@@ -253,7 +253,7 @@ typedef struct {
     /* Painted through a mask this cannot draw: an icon is often a square of
        the text colour with the icon's shape as its mask, and drawn without
        the mask it is a black square. Its background is left out, unless the
-       mask is a picture (bg_mask). */
+       mask is a picture (bg_mask) or a supported gradient. */
     unsigned char masked;
 
     /* A background picture: the url(...) as written, or null. With bg_mask
@@ -266,12 +266,12 @@ typedef struct {
        the drawing is the browser's (browser.c, draw_background). */
     /* How a picture fills its box when their shapes differ (object-fit): 0
        stretched to it, 1 contain, 2 cover, 3 its own size, 4 scale-down. */
-    unsigned char obj_fit, image_blur;
+    unsigned char obj_fit, image_blur, backdrop;
 
     const char *bg_img;
     /* And a linear or radial gradient among the layers: its text, or null, and
        whether it is under the picture (written after it) or over it. */
-    const char *bg_grad, *text_gradient;
+    const char *bg_grad, *text_gradient, *mask_grad;
     unsigned char bg_clip_text;
     unsigned char bg_mask, bg_fit, bg_rep, bg_swp, bg_shp, bg_ppx, bg_ppy;
     short bg_sw, bg_sh, bg_px, bg_py, bg_dx, bg_dy;
@@ -1129,6 +1129,8 @@ static const cprop CSS_PROPS[] = {
     { "background-image", P_BG_IMAGE },
     { "background-clip", P_BG_CLIP }, { "-webkit-background-clip", P_BG_CLIP },
     { "filter", P_FILTER },
+    { "backdrop-filter", P_BACKDROP },
+    { "-webkit-backdrop-filter", P_BACKDROP },
     { "object-fit", P_OBJECT_FIT }, { "object-position", P_OBJECT_POS },
     { "text-shadow", P_TEXT_SHADOW },
     { "box-shadow", P_BOX_SHADOW }, { "-webkit-box-shadow", P_BOX_SHADOW },
@@ -3787,11 +3789,11 @@ static inline void css_default_style(cstyle *st, int root_px) {
     st->clip = st->gone = 0;
     st->floated = st->clear = st->flow_root = st->cv_hidden = 0;
     st->masked = 0;
-    st->obj_fit = st->image_blur = 0;
+    st->obj_fit = st->image_blur = st->backdrop = 0;
     st->obj_pos = (cposition){50, 50, 1, 1};
     st->shadow = (cshadow){0};
     st->bg_img = 0;
-    st->bg_grad = st->text_gradient = 0;
+    st->bg_grad = st->text_gradient = st->mask_grad = 0;
     st->bg_clip_text = 0;
     st->bg_mask = st->bg_fit = st->bg_rep = st->bg_swp = st->bg_shp = 0;
     st->bg_dx = st->bg_dy = 0;
@@ -4077,6 +4079,25 @@ static inline int css_bg_tokens(const char *v, char tok[][48], int max) {
     return n;
 }
 
+/* A single gradient supplies alpha independently of the background
+   image. Never mistake one layer of a composite mask for the whole. */
+static inline void css_mask_image(cstyle *st,const char *v,const char *url) {
+    st->masked=url || !w_starts_fold(v,"none");
+    st->mask_grad=0;
+    if (url) { st->bg_img=url; st->bg_mask=1; return; }
+    if (st->bg_mask) { st->bg_img=0; st->bg_mask=0; }
+    if (!st->masked) return;
+    const char *g=css_grad_in(v);
+    if (!g) return;
+    int depth=0;
+    for (const char *p=v;*p;p++) {
+        if (*p=='(') depth++;
+        else if (*p==')') depth--;
+        else if (!depth && (*p==',' || w_starts_fold(p,"luminance"))) return;
+    }
+    if (!depth) st->mask_grad=g;
+}
+
 /* A whole layer: background (the picture part of it) or mask. Its size,
    place and repeat are read from the layer the picture is in, which under a
    gradient laid over it is not the first. */
@@ -4116,9 +4137,7 @@ static inline void css_bg_layer(const char *v, cstyle *st, int mask, int root_px
     }
     const char *u = css_url_in(v);
     if (mask) {
-        st->masked = u || !w_starts_fold(v, "none");
-        if (u) { st->bg_img = u; st->bg_mask = 1; }
-        else if (st->bg_mask) { st->bg_img = 0; st->bg_mask = 0; }
+        css_mask_image(st,v,u);
     } else {
         if (!st->bg_mask) st->bg_img = u;
         st->bg_grad = css_grad_in(v);
@@ -4861,13 +4880,7 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             else if (w_starts_fold(v, "right") || w_starts_fold(v, "inline-end")) st->clear = 2;
             else st->clear = 0;
             break;
-        case P_MASK: {
-            const char *u = css_url_in(v);
-            st->masked = u || !w_starts_fold(v, "none");
-            if (u) { st->bg_img = u; st->bg_mask = 1; }
-            else if (st->bg_mask) { st->bg_img = 0; st->bg_mask = 0; }
-            break;
-        }
+        case P_MASK: css_mask_image(st,v,css_url_in(v)); break;
         case P_MASK_LAYER: css_bg_layer(v, st, 1, root_px); break;
         case P_BG_LAYER: css_bg_layer(v, st, 0, root_px); break;
         case P_BG_IMAGE: {
@@ -4949,13 +4962,16 @@ static inline void css_apply_v(int prop, const char *v, cstyle *st, int root_px,
             break;
         }
         case P_FILTER:
-            if (w_same_fold(v, "none")) st->image_blur = 0;
+        case P_BACKDROP: {
+            unsigned char *blur=prop==P_FILTER ? &st->image_blur : &st->backdrop;
+            if (w_same_fold(v, "none")) *blur = 0;
             else if (w_starts_fold(v, "blur(")) {
                 int px, pct;
                 const char *end = css_tlen(v+5, st->font_px, root_px, &px, &pct);
-                if (!pct && *end == ')' && !end[1] && px >= 0) st->image_blur = px > 64 ? 64 : px;
+                if (!pct && *end == ')' && !end[1] && px >= 0) *blur = px > 64 ? 64 : px;
             }
             break;
+        }
         case P_OBJECT_FIT:
             st->obj_fit = w_starts_fold(v, "contain") ? 1 : w_starts_fold(v, "cover") ? 2
                         : w_starts_fold(v, "none") ? 3 : w_starts_fold(v, "scale-down") ? 4 : 0;

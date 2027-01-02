@@ -5,6 +5,7 @@
 #include "jsparse.h"
 #include "jsrun.h"
 #include "web.h"
+#include "tface.h"
 
 /* The document, as a script sees it.
  *
@@ -582,6 +583,32 @@ static void jd_details_changed(int el, int opening);
 static void jd_frame_changed(int el, const char *name);
 static void jd_frame_sweep(void);
 
+/* Selection state belongs to the element, not only to the editor
+   that currently has focus. Keep UTF-16 offsets in the page's arena.
+   The native editor translates them to complete UTF-8 characters. */
+typedef struct jd_caret {
+    struct jd_caret *next;
+    int node,start,end,direction;
+} jd_caret;
+static jd_caret *jd_carets[128];
+static int jd_caret_dirty;
+
+static jd_caret *jd_caret_for(int node,int create) {
+    if (!jd_open || node<0) return 0;
+    jd_caret **bucket=jd_carets+(node&127);
+    for (jd_caret *p=*bucket;p;p=p->next)
+        if (p->node==node) return p;
+    if (!create) return 0;
+    jd_caret *p=js_alloc(&jd_J,sizeof(*p));
+    if (p) { *p=(jd_caret){*bucket,node,-1,-1,0}; *bucket=p; }
+    return p;
+}
+
+static void jd_caret_reset(int node) {
+    jd_caret *p=jd_caret_for(node,0);
+    if (p) { p->start=p->end=-1; p->direction=0; }
+}
+
 static void jd_attr_set(int el, const char *name, const char *value) {
     const char *old = jd_attr(el, name);
     if (old && w_same(old, value)) return;
@@ -596,6 +623,7 @@ static void jd_attr_set(int el, const char *name, const char *value) {
     }
     int had = old != 0;
     if (!dom_attr_set(jd_doc, el, name, value)) { if (was) free(was); return; }
+    if (jd_doc->nodes[el].tag==T_INPUT && w_same_fold(name,"value")) jd_caret_reset(el);
     jd_touched();
     if (w_same(name, "style")) jd_mark_restyle(el);
     if (jd_ncustom && jd_is_upgraded(el)) jd_custom_attr(el, name, had ? (was ? was : "") : 0, value);
@@ -3898,7 +3926,11 @@ static jval nat_set_value(jctx *J, jval t, jval *a, int n) {
         return js_undef();
     }
     if (jd_doc->nodes[x].tag==T_TEXTAREA) {
-        if (dom_area_set(jd_doc,x,s->s)) jd_touched();
+        int same=w_same(dom_area_value(jd_doc,x),s->s);
+        if (dom_area_set(jd_doc,x,s->s)) {
+            if (!same) jd_caret_reset(x);
+            jd_touched();
+        }
     } else jd_attr_set(x, "value", s->s);
     return js_undef();
 }
@@ -4124,6 +4156,7 @@ static jval nat_form_reset(jctx *J, jval t, jval *a, int n) {
             dnode *node=&jd_doc->nodes[i];
             if (node->tag==T_TEXTAREA && node->text>=0 && jd_form_owner(i)==x) {
                 node->text=-1;
+                jd_caret_reset(i);
                 changed=1;
             }
         }
@@ -4150,15 +4183,96 @@ static jval nat_label_control(jctx *J, jval t, jval *a, int n) {
     return target>=0 ? jd_el_value(J,target) : js_null();
 }
 
-static jval nat_select_text(jctx *J, jval t, jval *a, int n) {
-    (void)J; (void)t; (void)a; (void)n;
+static const char *jd_field_type(int x);   /* jsform.h */
+
+static int jd_selectable(int x) {
+    if (x<0) return 0;
+    if (jd_doc->nodes[x].tag==T_TEXTAREA) return 1;
+    if (jd_doc->nodes[x].tag!=T_INPUT) return 0;
+    const char *t=jd_field_type(x);
+    return w_same(t,"text") || w_same(t,"search") || w_same(t,"url") ||
+           w_same(t,"tel") || w_same(t,"password");
+}
+
+static int jd_field_units(int x) {
+    const char *s=jd_doc->nodes[x].tag==T_TEXTAREA ? dom_area_value(jd_doc,x) : jd_attr(x,"value");
+    return s ? wt_offset(s,w_len(s),0) : 0;
+}
+
+static jval nat_text_length(jctx *J,jval t,jval *a,int n) {
+    (void)a; (void)n;
+    int x=jd_el_of(t);
+    return x<0 ? jd_illegal(J) : js_num(jd_field_units(x));
+}
+
+static jval jd_caret_get(jctx *J,jval t,int which) {
+    int x=jd_el_of(t);
+    if (x<0) return jd_illegal(J);
+    if (!jd_selectable(x)) return js_null();
+    jd_caret *p=jd_caret_for(x,0);
+    if (which==2) return jd_str(!p || !p->direction ? "none" : p->direction<0 ? "backward" : "forward");
+    int len=jd_field_units(x);
+    int pos=p ? (which ? p->end : p->start) : -1;
+    return js_num(pos<0 || pos>len ? len : pos);
+}
+
+enum { JD_START,JD_END,JD_DIRECTION,JD_RANGE,JD_ALL };
+static jval jd_caret_set(jctx *J,jval t,jval *a,int n,int which) {
+    int x=jd_el_of(t);
+    if (x<0) return jd_illegal(J);
+    if (which==JD_RANGE && n<2)
+        return js_throw(J,JS_ERR_TYPE,"Expected a selection start and end",J->error_line);
+    u32 first=0,last=0;
+    int dir=0;
+    /* Conversion hooks can change the field and its value. Read both
+       only after converting all of the caller's arguments in order. */
+    if (which==JD_START || which==JD_END || which==JD_RANGE)
+        first=(u32)js_d_to_i32(js_to_num(J,js_arg(a,n,0)));
+    if (J->sig==JS_OK && which==JD_RANGE) last=(u32)js_d_to_i32(js_to_num(J,a[1]));
+    if (J->sig==JS_OK && (which==JD_DIRECTION || (which==JD_RANGE && n>2))) {
+        jstr *d=js_to_str(J,js_arg(a,n,which==JD_RANGE ? 2 : 0));
+        if (d) dir=w_same(d->s,"backward") ? -1 : w_same(d->s,"forward") ? 1 : 0;
+    }
+    if (J->sig!=JS_OK) return js_undef();
+    if (!jd_selectable(x)) {
+        if (which==JD_ALL) return js_undef();
+        return js_throw_dom(J,"InvalidStateError","This control does not support text selection");
+    }
+    jd_caret *p=jd_caret_for(x,1);
+    if (!p) return js_undef();
+    int len=jd_field_units(x);
+    int start=p->start<0 || p->start>len ? len : p->start;
+    int end=p->end<0 || p->end>len ? len : p->end;
+    int at=first>(u32)len ? len : (int)first;
+    if (which==JD_START) { start=at; if (end<start) end=start; dir=p->direction; }
+    if (which==JD_END) { end=at; dir=p->direction; }
+    if (which==JD_RANGE) { start=at; end=last>(u32)len ? len : (int)last; }
+    if (which==JD_ALL) { start=0; end=len; }
+    p->start=start>end ? end : start;
+    p->end=end;
+    p->direction=dir;
+    jd_caret_dirty=1;
+    if (which==JD_ALL && !jd_attr(x,"disabled")) return nat_focus(J,t,a,n);
     return js_undef();
 }
 
-static jval nat_selection_end(jctx *J, jval t, jval *a, int n) {
-    jval v = nat_value(J, t, a, n);
-    return v.t == JS_STR ? js_num((double)js_units(v.str)) : js_num(0);
+static jval nat_selection_start(jctx *J,jval t,jval *a,int n) {
+    (void)a; (void)n;
+    return jd_caret_get(J,t,JD_START);
 }
+static jval nat_selection_end(jctx *J,jval t,jval *a,int n) {
+    (void)a; (void)n;
+    return jd_caret_get(J,t,JD_END);
+}
+static jval nat_direction(jctx *J,jval t,jval *a,int n) {
+    (void)a; (void)n;
+    return jd_caret_get(J,t,JD_DIRECTION);
+}
+static jval nat_set_start(jctx *J,jval t,jval *a,int n) { return jd_caret_set(J,t,a,n,JD_START); }
+static jval nat_set_end(jctx *J,jval t,jval *a,int n) { return jd_caret_set(J,t,a,n,JD_END); }
+static jval nat_set_direction(jctx *J,jval t,jval *a,int n) { return jd_caret_set(J,t,a,n,JD_DIRECTION); }
+static jval nat_select_text(jctx *J,jval t,jval *a,int n) { return jd_caret_set(J,t,a,n,JD_ALL); }
+static jval nat_set_selection_range(jctx *J,jval t,jval *a,int n) { return jd_caret_set(J,t,a,n,JD_RANGE); }
 
 /* --- pictures and the rest ------------------------------------------------------------------ */
 
@@ -7697,10 +7811,12 @@ static void jd_setup_html(jctx *J) {
         jd_accessor(J, p, "files", nat_input_files, 0);
         jd_accessor(J, p, "list", nat_null_getter, 0);
         jd_accessor(J, p, "labels", nat_labels, 0);
-        jd_accessor(J, p, "selectionStart", nat_selection_end, nat_nothing_js);
-        jd_accessor(J, p, "selectionEnd", nat_selection_end, nat_nothing_js);
+        jd_accessor(J, p, "textLength", nat_text_length, 0);
+        jd_accessor(J, p, "selectionStart", nat_selection_start, nat_set_start);
+        jd_accessor(J, p, "selectionEnd", nat_selection_end, nat_set_end);
+        jd_accessor(J, p, "selectionDirection", nat_direction, nat_set_direction);
         jd_method(J, p, "select", nat_select_text, 0);
-        jd_method(J, p, "setSelectionRange", nat_nothing_js, 2);
+        jd_method(J, p, "setSelectionRange", nat_set_selection_range, 2);
         jd_method(J, p, "checkValidity", nat_true_fn, 0);
         jd_method(J, p, "reportValidity", nat_true_fn, 0);
         jd_method(J, p, "setCustomValidity", nat_nothing_js, 1);
@@ -7836,11 +7952,12 @@ static void jd_setup_html(jctx *J) {
         jd_accessor(J, p, "form", nat_form_of, 0);
         jd_accessor(J, p, "labels", nat_labels, 0);
         jd_accessor(J, p, "type", nat_textarea_type, 0);
-        jd_accessor(J, p, "textLength", nat_selection_end, 0);
-        jd_accessor(J, p, "selectionStart", nat_selection_end, nat_nothing_js);
-        jd_accessor(J, p, "selectionEnd", nat_selection_end, nat_nothing_js);
+        jd_accessor(J, p, "textLength", nat_text_length, 0);
+        jd_accessor(J, p, "selectionStart", nat_selection_start, nat_set_start);
+        jd_accessor(J, p, "selectionEnd", nat_selection_end, nat_set_end);
+        jd_accessor(J, p, "selectionDirection", nat_direction, nat_set_direction);
         jd_method(J, p, "select", nat_select_text, 0);
-        jd_method(J, p, "setSelectionRange", nat_nothing_js, 2);
+        jd_method(J, p, "setSelectionRange", nat_set_selection_range, 2);
         jd_method(J, p, "checkValidity", nat_true_fn, 0);
         jd_method(J, p, "reportValidity", nat_true_fn, 0);
     }
@@ -8120,6 +8237,8 @@ static void jsdom_close(void) {
     jd_nreq = 0;
     jd_scripts_drop();
     if (!jd_open) return;
+    jd_zero(jd_carets,sizeof(jd_carets));
+    jd_caret_dirty=0;
     jd_zero(jd_recent_lists, sizeof(jd_recent_lists));
     jd_list_next = 0;
     jd_mo_none = js_undef();

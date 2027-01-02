@@ -79,14 +79,17 @@ typedef struct {
         struct { short pad_t, pad_r, pad_b, pad_l; };
     };
     union { struct { u32 bg, border; }; cshadow second_shadow; };
-    int source;                   /* LK_TEXT: first byte in the DOM arena, -1 for generated text */
+    union {
+        int source;               /* LK_TEXT: first byte in the DOM arena, -1 for generated text */
+        int mask_layer;           /* LK_BOX: one plus the index of its alpha gradient */
+    };
     short face;
     int  node;                    /* which element this came from */
     int  link;                    /* into links, or -1 */
     unsigned char kind, under, strike, radius;
     union { struct { unsigned char bt, br, bb, bl; }; u32 text_rgba; };
     unsigned char has_bg;
-    union { unsigned char ofit, field_left, leading; }; /* image fit, select inset or text offset in line */
+    union { unsigned char ofit, field_left, leading, backdrop; }; /* image fit, select inset or text offset in line */
     short bgi;                    /* Box background or text gradient in bgs, or -1 */
     unsigned short zc;            /* its stacking context, in zctx (lay_z_enter) */
     unsigned char zl;             /* and its layer there: ZL_BG, ZL_FLOW or ZL_POS */
@@ -2794,6 +2797,22 @@ static inline int lay_bg(lctx *L, const cstyle *st) {
     return first;
 }
 
+/* Keep a box's alpha mask separate from its colour layers, including
+   when a gradient is both the background and the mask. */
+static inline void lay_box_layers(lctx *L,litem *bg,const cstyle *st) {
+    bg->bgi=(short)lay_bg(L,st);
+    bg->backdrop=st->masked ? 0 : st->backdrop;
+    bg->mask_layer=0;
+    if (!st->mask_grad || L->out->nbgs>=LAY_BGS) return;
+    lbg *g=&L->out->bgs[L->out->nbgs];
+    memset(g,0,sizeof(*g));
+    g->url=-1;
+    lay_gradient(g,st->mask_grad,st,L->root_px);
+    if (!g->nstops) return;
+    bg->mask_layer=++L->out->nbgs;
+    bg->backdrop=st->backdrop;
+}
+
 /* A link: its address kept, and everything laid out inside it until it is
    left carries it. */
 static inline void lay_link_open(lctx *L, int at) {
@@ -2811,7 +2830,7 @@ static inline void lay_inline_open(lctx *L, int node, const cstyle *st,
     *top = L->line_top;
     *slot = -1;
 
-    if (st->has_bg || st->bg_img || st->bg_grad || (st->shadow.rgba >> 24) || st->bt || st->br || st->bb || st->bl) {
+    if (st->backdrop || st->has_bg || st->bg_img || st->bg_grad || (st->shadow.rgba >> 24) || st->bt || st->br || st->bb || st->bl) {
         litem *bg = lay_item(L);
         if (bg) {
             *slot = L->out->nitems - 1;
@@ -2839,9 +2858,9 @@ static inline void lay_inline_close(lctx *L, const cstyle *st, int x0,
     bg->w = L->pen - bg->x - (st->mr > 0 ? st->mr : 0);
     bg->h = L->line_h > 0 ? L->line_h : st->font_px;
     if (bg->w < 0) bg->w = 0;
-    bg->bgi = (short)lay_bg(L, st);
+    lay_box_layers(L,bg,st);
     bg->bg = st->background;
-    bg->has_bg = st->has_bg;
+    bg->has_bg = st->has_bg && (!st->masked || st->bg_mask || bg->mask_layer);
     bg->shadow = st->shadow;
     if (st->has_bg && st->bg_a < 255) {
         bg->bg = st->bg_raw;
@@ -6494,17 +6513,16 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
     if (d->nodes[node].tag == T_A) lay_link_open(L, node);
 
     int slot = -1;
-    /* A mask that is a picture keeps the colour to paint through it; any
-       other mask leaves the box's colour out (css.h, masked). */
-    if (st.masked && !(st.bg_img && st.bg_mask)) st.has_bg = 0;
-    if (st.has_bg || (st.shadow.rgba >> 24) || st.bt || st.br || st.bb || st.bl || st.bg_img || st.bg_grad) {
+    /* Unsupported masks must not turn an icon into a solid square. */
+    if (st.masked && !st.mask_grad && !(st.bg_img && st.bg_mask)) st.has_bg = 0;
+    if (st.backdrop || st.has_bg || (st.shadow.rgba >> 24) || st.bt || st.br || st.bb || st.bl || st.bg_img || st.bg_grad) {
         litem *bg = lay_item(L);
         if (bg) {
             slot = L->out->nitems - 1;
             bg->kind = LK_BOX;
             bg->node = node;
             bg->link = L->cur_link;
-            bg->bgi = (short)lay_bg(L, &st);
+            lay_box_layers(L,bg,&st);
         }
     }
     if (slot < 0) {
@@ -7053,12 +7071,12 @@ static void lay_block_placed(lctx *L, int node, const cstyle *parent, int x,
     if (slot >= 0 && L->out->items[slot].kind == LK_BOX) {
         litem *bg = &L->out->items[slot];
         bg->bg = st.background;
-        bg->has_bg = st.has_bg;
+        bg->has_bg = st.has_bg && (!st.mask_grad || bg->mask_layer);
         /* Partly see-through, it is drawn in its own colour over what is
            drawn under it: laid over its parent's colour instead, AdThrive's
            footer bar, 80% white, hid Engadget's headline under it, and a
            caption's dark band hid the picture it was over. */
-        if (st.has_bg && st.bg_a < 255 && !st.masked) {
+        if (st.has_bg && st.bg_a < 255 && !st.bg_mask) {
             bg->bg = st.bg_raw;
             bg->bgt = (unsigned char)(255 - st.bg_a);
         }

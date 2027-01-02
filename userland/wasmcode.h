@@ -19,7 +19,7 @@ typedef union {
     double d, doubles[2];
 } wc_value;
 typedef struct { u8 n, ret, arg[WC_PARAMS]; } wc_sig;
-typedef struct { u32 pc, end; u16 type, locals, peak; } wc_fn;
+typedef struct { u32 pc, end; u16 type, locals, peak; u8 calls; } wc_fn;
 typedef struct { u16 op, base; u32 x; } wc_ins;
 typedef struct {
     u32 count, imports, types, len, cap;
@@ -306,7 +306,7 @@ static int wc_simd(wc_decoder *r, wc_ins *i) {
 static int wc_body(wc_decoder *r, wc_fn *fn) {
     wc_mod *m=r->m;
     wc_sig *sig=&m->sig[fn->type];
-    fn->pc=m->len; fn->locals=sig->n;
+    fn->pc=m->len; fn->locals=sig->n; fn->peak=0; fn->calls=0;
     memcpy(r->locals,sig->arg,sig->n);
     u32 groups=wc_u(r);
     if (groups>256) return 0;
@@ -367,6 +367,7 @@ static int wc_body(wc_decoder *r, wc_fn *fn) {
             if (t) { wc_pop(r,t); if (op==13) wc_push(r,t); }
             if (op!=13) wc_dead(r);
         } else if (op>=16 && op<=19) {
+            fn->calls=1;
             i->x=wc_u(r);
             if (op&1) {
                 if (r->table!=1 || wc_u(r)!=0 || i->x>=m->types) return 0;
@@ -973,7 +974,7 @@ static int wc_equal_sig(wc_sig *a, wc_sig *b) {
     return 1;
 }
 
-static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
+static const char *wc_eval(jctx *J, wc_frame *frames, wc_value *v, wc_mod *m, u32 id,
                            jval hook, jval buffer, u8 *fast, const u8 *targets,
                            u32 target_count, jval *result) {
     u8 *mem;
@@ -982,7 +983,6 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
     wc_ins *pc=m->code+fn->pc;
     jval args[WC_PARAMS+3];
     if (!wc_memory(buffer,&mem,&bytes)) return "Invalid linear memory";
-    wc_value *v=ws->slots;
     u32 params=m->sig[fn->type].n;
     memset(v+params,0,(fn->locals-params)*sizeof(*v));
     sp=fn->locals;
@@ -999,7 +999,7 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
                 return 0;
             }
             if (ret) v[base]=v[sp-1];
-            wc_frame frame=ws->frames[--depth];
+            wc_frame frame=frames[--depth];
             pc=frame.pc; fn=frame.fn; base=frame.base; sp=frame.sp;
             continue;
         }
@@ -1018,6 +1018,7 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
             continue;
         }
         if (op>=16 && op<=19) {
+            if (!frames) return "Invalid leaf call";
             int external=0, tail=op>=18;
             u32 index=0;
             wc_sig *s=&m->sig[(op&1)?x:m->fn[x].type];
@@ -1048,7 +1049,7 @@ static const char *wc_eval(jctx *J, wc_workspace *ws, wc_mod *m, u32 id,
                     sp=base;
                 } else {
                     if (depth>=WC_DEPTH) return "Call depth limit";
-                    ws->frames[depth++]=(wc_frame){pc,fn,base,sp+(s->ret!=0)};
+                    frames[depth++]=(wc_frame){pc,fn,base,sp+(s->ret!=0)};
                 }
                 if (sp+next->locals+next->peak>WC_STACK) return "Call depth limit";
                 base=sp; fn=next; pc=m->code+fn->pc;
@@ -1252,18 +1253,28 @@ static jval wc_run(jctx *J, jval self, jval *a, int n) {
     wc_sig *s=&m->sig[m->fn[id].type];
     if (n!=6+s->n || s->ret==WC_V || J->wasm_depth>=24)
         return js_from_str(js_str(J,"Invalid call or reentry limit"));
-    wc_workspace *ws=malloc(sizeof(*ws));
-    if (!ws) return js_from_str(js_str(J,"WebAssembly stack allocation failed"));
-    jwasm_roots roots={J->wasm_roots,ws->slots,ws->slots};
+    /* Most calls from JS into a small module need just a few slots.
+       The validator counted all locals, peak operands and call opcodes,
+       including indirect and tail calls. A reentrant call gets its own
+       storage. Keep reference values on the normal rooted path. */
+    wc_value local[64];
+    wc_fn *entry=&m->fn[id];
+    wc_workspace *ws=0;
+    wc_value *slots=local;
+    if (m->references || entry->calls || (unsigned)(entry->locals+entry->peak)>sizeof(local)/sizeof(*local)) {
+        ws=malloc(sizeof(*ws));
+        if (!ws) return js_from_str(js_str(J,"WebAssembly stack allocation failed"));
+        slots=ws->slots;
+    }
+    jwasm_roots roots={J->wasm_roots,slots,slots};
     if (m->references) {
-        wc_fn *entry=&m->fn[id];
-        wc_cover(&roots,ws->slots+entry->locals+entry->peak);
+        wc_cover(&roots,slots+entry->locals+entry->peak);
         J->wasm_roots=&roots;
     }
     const char *err=0;
     jval result=js_undef();
     for (int j=0;j<s->n;j++)
-        if (!wc_from_js(a[j+6],&ws->slots[j],s->arg[j])) err="Invalid argument";
+        if (!wc_from_js(a[j+6],&slots[j],s->arg[j])) err="Invalid argument";
     u8 *fast=0;
     if (js_is_obj(a[4]) && a[4].obj->kind==JO_TYPED && a[4].obj->internal) {
         jtyped *t=a[4].obj->internal;
@@ -1280,7 +1291,7 @@ static jval wc_run(jctx *J, jval self, jval *a, int n) {
     int extra=J==&jd_J && ordinary>0 && !J->wasm_depth && m->len>=65536 ? 1500-J->wasm_credit : 0;
     if (extra>0) { begin=ticks(); J->time_cap+=extra; }
     if (!J->wasm_depth++) J->wasm_fuel=m->len>=65536?64000000:4000000;
-    if (!err) err=wc_eval(J,ws,m,id,a[2],a[3],fast,targets,target_count,&result);
+    if (!err) err=wc_eval(J,ws ? ws->frames : 0,slots,m,id,a[2],a[3],fast,targets,target_count,&result);
     if (extra>0) {
         int elapsed=ticks()-begin;
         if (elapsed>extra) elapsed=extra;
@@ -1289,7 +1300,7 @@ static jval wc_run(jctx *J, jval self, jval *a, int n) {
     }
     J->wasm_depth--;
     J->wasm_roots=roots.prev;
-    free(ws);
+    if (ws) free(ws);
     if (err) return js_from_str(js_str(J,err));
     /* The private invoke API reports traps as strings. An externref can
        itself be a string or any other JS value, so wrap only these results

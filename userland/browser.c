@@ -742,7 +742,7 @@ static gradient_box gradient_geometry(const lbg *g, int bw, int bh) {
     return (gradient_box){bw, bh, sn, cs, len, r};
 }
 
-static inline u32 gradient_pixel(const gradient_box *box, const lbg *g, int col, int row, u32 under) {
+static inline u32 gradient_sample(const gradient_box *box,const lbg *g,int col,int row,u32 under,int alpha_only) {
     int n = g->nstops, bw = box->w, bh = box->h, sn = box->sn, cs = box->cs;
     long long len = box->len, yy = 2LL * row + 1 - bh;
     radial_box r = box->radial;
@@ -769,6 +769,7 @@ static inline u32 gradient_pixel(const gradient_box *box, const lbg *g, int col,
     u32 c0 = g->stop_c[k], c1 = g->stop_c[k1];
     int a0 = g->stop_a[k], a1 = g->stop_a[k1];
     int al = (a0 * (256 - f) + a1 * f) >> 8;
+    if (alpha_only) return (u32)al;
     if (!al) return under;
     /* premultiplied, so a stop that is clear adds no colour of its own */
     int pr = ((int)((c0 >> 16) & 255) * a0 * (256 - f) + (int)((c1 >> 16) & 255) * a1 * f) >> 8;
@@ -780,6 +781,126 @@ static inline u32 gradient_pixel(const gradient_box *box, const lbg *g, int col,
     int b2 = (pb + (int)(under & 255) * back) / 255;
     return ((u32)(r2 > 255 ? 255 : r2) << 16) | ((u32)(g2 > 255 ? 255 : g2) << 8)
        | (u32)(b2 > 255 ? 255 : b2);
+}
+
+static inline u32 gradient_pixel(const gradient_box *box,const lbg *g,int col,int row,u32 under) {
+    return gradient_sample(box,g,col,row,under,0);
+}
+
+/* Sums for red, green and blue occupy separate 16-bit lanes.
+   A window of 129 pixels at full brightness fits each lane. */
+static u64 web_channels(u32 c) {
+    return (c&255) | ((u64)(c&0xff00)<<8) | ((u64)(c&0xff0000)<<16);
+}
+
+static u32 web_average(u64 c,u32 count) {
+    return ((u32)c&65535)/count | ((((u32)(c>>16)&65535)/count)<<8)
+           | (((u32)(c>>32)/count)<<16);
+}
+
+/* Each row enters the horizontal filter before the vertical pass
+   overwrites it. Keep just one window of rows for the outgoing sums. */
+static void web_backdrop(surface *s,const litem *it,int left,int top,int w,int h,int x,int y) {
+    int r=it->backdrop,rows=h<2*r+1 ? h : 2*r+1;
+    u64 *cols=malloc((u64)w*(sizeof(u64)+rows*sizeof(u32)));
+    if (!cols) return;
+    u32 *tmp=(u32 *)(cols+w);
+    memset(cols,0,w*sizeof(*cols));
+    int a=0,b=0;
+    for (int j=0;j<h;j++) {
+        if (a<j-r) {
+            const u32 *out=tmp+(a%rows)*w;
+            for (int i=0;i<w;i++) cols[i]-=web_channels(out[i]);
+            a++;
+        }
+        while (b<h && b<=j+r) {
+            const u32 *src=s->px+(u64)(top+b)*s->w+left;
+            u32 *in=tmp+(b%rows)*w;
+            u64 sum=0;
+            int lo=0,hi=0;
+            for (int i=0;i<w;i++) {
+                if (lo<i-r) sum-=web_channels(src[lo++]);
+                while (hi<w && hi<=i+r) sum+=web_channels(src[hi++]);
+                in[i]=web_average(sum,hi-lo);
+                cols[i]+=web_channels(in[i]);
+            }
+            b++;
+        }
+        int inset=web_inset(top+j-y,it->w,it->h,it->radius);
+        int start=x+inset-left,end=it->w+x-inset-left;
+        if (start<0) start=0;
+        if (end>w) end=w;
+        u32 *row=s->px+(u64)(top+j)*s->w+left;
+        for (int i=start;i<end;i++) row[i]=web_average(cols[i],b-a);
+    }
+}
+
+typedef struct {
+    int left,top,w,h;
+    u32 *saved;
+    const lbg *mask;
+} web_layer;
+
+/* Clip before sampling. An iframe can only sample its own surface,
+   and a scrolled or oversized box pays only for its visible pixels.
+   Save the original backdrop when the box has an alpha gradient. */
+static int web_layer_begin(web_layer *layer,surface *s,const litem *it,const lbg *bgs,
+                           int count,int x,int y,int ox,int oy,int vw,int vh,int *budget) {
+    int mask=it->mask_layer>0;
+    if (mask && it->mask_layer>count) return 0;
+    int blur=it->backdrop && (!it->has_bg || it->bgt);
+    if (!mask && !blur) return 1;
+    int l=x<ox ? ox : x,t=y<oy ? oy : y;
+    long long right=(long long)x+it->w,bottom=(long long)y+it->h;
+    if (right>(long long)ox+vw) right=(long long)ox+vw;
+    if (bottom>(long long)oy+vh) bottom=(long long)oy+vh;
+    if (l<0) l=0;
+    if (t<0) t=0;
+    if (right>s->w) right=s->w;
+    if (bottom>s->h) bottom=s->h;
+    if (right<=l || bottom<=t) return !mask;
+    int w=(int)right-l,h=(int)bottom-t;
+    if ((long long)w*h>*budget) return !mask;
+    *budget-=w*h;
+    if (mask) {
+        u32 *saved=malloc((u64)w*h*sizeof(*saved));
+        if (!saved) return 0;
+        for (int j=0;j<h;j++)
+            memcpy(saved+j*w,s->px+(u64)(t+j)*s->w+l,w*sizeof(*saved));
+        *layer=(web_layer){l,t,w,h,saved,bgs+it->mask_layer-1};
+    }
+    if (blur) web_backdrop(s,it,l,t,w,h,x,y);
+    return 1;
+}
+
+static u32 web_composite(u32 src,u32 dst,unsigned a) {
+    if (!a) return dst;
+    if (a==255) return src;
+    unsigned b=255-a;
+    return ((((src>>16)&255)*a+((dst>>16)&255)*b)/255<<16)
+         | ((((src>>8)&255)*a+((dst>>8)&255)*b)/255<<8)
+         | (((src&255)*a+(dst&255)*b)/255);
+}
+
+/* A mask applies once to the complete box decoration. Descendants
+   still paint separately. A vertical fade needs only one sample per row. */
+static void web_layer_finish(const web_layer *layer,surface *s,const litem *it,int x,int y) {
+    const lbg *g=layer->mask;
+    gradient_box geo=gradient_geometry(g,it->w,it->h);
+    int across=g->radial || geo.sn;
+    for (int j=0;j<layer->h;j++) {
+        int v=layer->top+j-y;
+        unsigned a=across ? 0 : gradient_sample(&geo,g,0,v,0,1);
+        if (!across && a==255) continue;
+        u32 *row=s->px+(u64)(layer->top+j)*s->w+layer->left;
+        const u32 *old=layer->saved+j*layer->w;
+        if (!across && !a) { memcpy(row,old,layer->w*sizeof(*old)); continue; }
+        for (int i=0;i<layer->w;i++) {
+            if (across) a=gradient_sample(&geo,g,layer->left+i-x,v,0,1);
+            row[i]=web_composite(row[i],old[i],a);
+        }
+    }
+    free(layer->saved);
 }
 
 static int bg_offset(int space, int amount, int unit) {
@@ -1377,6 +1498,28 @@ static int field_edit(const ddoc *d,int node,ui_field *f,int *anchor,u32 raw,int
     return changed;
 }
 
+/* Publish native selection changes before firing input. Scripted
+   changes are read after keydown and again before the next paint. */
+static void field_publish(void) {
+    if (!focus_field.focused || !jsdom_live() || jd_doc!=&doc) return;
+    jd_caret *p=jd_caret_for(focus_node,1);
+    if (!p) return;
+    int a=field_anchor<0 ? focus_field.cursor : field_anchor;
+    int b=focus_field.cursor;
+    p->start=wt_offset(focus_buf,a<b?a:b,0);
+    p->end=wt_offset(focus_buf,a<b?b:a,0);
+    p->direction=a==b ? 0 : a>b ? -1 : 1;
+}
+
+static void field_restore(void) {
+    if (!focus_field.focused || !jsdom_live() || jd_doc!=&doc) return;
+    const jd_caret *p=jd_caret_for(focus_node,0);
+    if (!p || p->start<0) return;
+    int start=wt_offset(focus_buf,p->start,1),end=wt_offset(focus_buf,p->end,1);
+    focus_field.cursor=p->direction<0 ? start : end;
+    field_anchor=start==end ? -1 : p->direction<0 ? end : start;
+}
+
 static void field_click(int el, int x, int y, int shift) {
     for (int i = 0; i < page.nitems; i++) {
         const litem *it = &page.items[i];
@@ -1387,6 +1530,7 @@ static void field_click(int el, int x, int y, int shift) {
         if (!shift) field_anchor = -1;
         else if (field_anchor < 0) field_anchor = focus_field.cursor;
         focus_field.cursor = j;
+        field_publish();
         return;
     }
 }
@@ -1412,6 +1556,7 @@ static void focus_control(int el) {
     focus_field.cursor = focus_field.len;
     focus_field.focused = 1;
     focus_field.secret = ck == CTL_PASSWORD;
+    field_restore();
 }
 
 /* Page handlers can rewrite the value (for example, formatting a phone
@@ -1425,7 +1570,7 @@ static void field_sync(void) {
     }
     if (!w_same(field_value(focus_node, ck), focus_buf)) {
         focus_control(focus_node);
-    }
+    } else field_restore();
     focus_field.secret = ck == CTL_PASSWORD;
 }
 
@@ -1449,6 +1594,7 @@ static void field_word(int all) {
     }
     field_anchor = start;
     focus_field.cursor = end;
+    field_publish();
 }
 
 /* --- being searchable ------------------------------------------------------
@@ -6874,7 +7020,7 @@ static frame_raster *frame_preview(jframe *f,const litem *it,const char *html) {
 
 static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
     int w=cache->w,h=cache->h,pos=f->scroll_y;
-    int blur=512*1024,vectors=12;
+    int blur=512*1024,vectors=12,back_pixels=512*1024;
     f->refresh=0;
     cache->scroll_y=pos;
     cache->nhit=0;
@@ -6889,7 +7035,13 @@ static void frame_render(jframe *f,frame_raster *cache,frame_scene *v) {
         const litem *it=v->items+(v->order ? v->order[k] : k);
         int y=it->y-pos;
         if (y>=h || y+it->h<=0 || it->x>=w || it->x+it->w<=0) continue;
-        if (it->kind==LK_BOX) frame_box(&child,v,it,y);
+        if (it->kind==LK_BOX) {
+            web_layer layer;
+            if ((it->backdrop || it->mask_layer>0) &&
+                !web_layer_begin(&layer,&child,it,v->bgs,v->nbgs,it->x,y,0,0,w,h,&back_pixels)) continue;
+            frame_box(&child,v,it,y);
+            if (it->mask_layer>0) web_layer_finish(&layer,&child,it,it->x,y);
+        }
         else if (it->kind==LK_FIELD) frame_control(&child,f,it,y);
         else if (it->kind==LK_IMAGE && it->node>=0 && it->node<d->count && d->nodes[it->node].tag==T_IFRAME) {
             const char *src=dom_attr(d,it->node,"src");
@@ -7808,7 +7960,7 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
     if (!jd_edit_range(host,&edit)) host = -1;
     int caret = host >= 0 && edit.sn == edit.en && edit.so == edit.eo;
     int cx = 0, cy = 0, ch = 0;
-    int blur_budget = 4 * 1024 * 1024;
+    int blur_budget = 4 * 1024 * 1024, back_pixels=1024*1024;
     /* In the order the layout worked out from z-indexes (lay_z_order). */
     for (int k = 0; k < page.nitems; k++) {
         int i = page.zsorted ? page.zorder[k] : k;
@@ -7830,6 +7982,10 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
         if (it->kind == LK_BOX || (it->kind == LK_IMAGE && (it->has_bg || it->bgi>=0))) {
             int w = it->w, h = it->h;
             if (w > vw) w = vw;
+            web_layer layer;
+            int box=it->kind==LK_BOX;
+            if (box && (it->backdrop || it->mask_layer>0) &&
+                !web_layer_begin(&layer,s,it,page.bgs,page.nbgs,x,sy,ox,oy,vw,vh,&back_pixels)) continue;
             if (it->shadow.rgba >> 24) web_shadow(s, it, x, sy, w, oy, oy+vh);
             /* A mask's colour is painted only through its picture. */
             int masked = it->bgi >= 0 && page.bgs[it->bgi].mask;
@@ -7841,13 +7997,15 @@ static void draw_page(surface *s, int ox, int oy, int vw, int vh) {
             if (it->bgi >= 0) draw_background(s, it, x, sy, ox, oy, vw, vh);
             if (it->radius && it->bt && it->bt == it->bb && it->bt == it->bl && it->bt == it->br) {
                 web_border(s, x, sy, w, h, it->radius, it->bt, it->border);
-                continue;
+                if (!box) continue;
+            } else {
+                if (it->bt) rect(s, x, sy, w, it->bt, it->border);
+                if (it->bb) rect(s, x, sy + h - it->bb, w, it->bb, it->border);
+                if (it->bl) rect(s, x, sy, it->bl, h, it->border);
+                if (it->br) rect(s, x + w - it->br, sy, it->br, h, it->border);
             }
-            if (it->bt) rect(s, x, sy, w, it->bt, it->border);
-            if (it->bb) rect(s, x, sy + h - it->bb, w, it->bb, it->border);
-            if (it->bl) rect(s, x, sy, it->bl, h, it->border);
-            if (it->br) rect(s, x + w - it->br, sy, it->br, h, it->border);
-            if (it->kind==LK_BOX) continue;
+            if (box && it->mask_layer>0) web_layer_finish(&layer,s,it,x,sy);
+            if (box) continue;
         }
 
         if (it->kind == LK_IMAGE && it->node >= 0 && it->node < doc.count && doc.nodes[it->node].tag == T_IFRAME) {
@@ -8282,7 +8440,12 @@ static int tab_next(int backwards) {
 static int follow_page_focus(void) {
     if (bar.focused || !jsdom_live()) return 0;
     int a = jsdom_active();
-    if (a == page_active) return 0;
+    if (a == page_active) {
+        if (!jd_caret_dirty) return 0;
+        jd_caret_dirty=0;
+        field_sync();
+        return 1;
+    }
     int was = page_active;
     page_active = a;
     int ck = a >= 0 && a < doc.count ? lay_control_kind(&doc, a) : CTL_NONE;
@@ -8725,6 +8888,19 @@ static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, in
     int drawn = 0;
     int ix0 = view_x + 2, ix1 = view_x + view_w + UI_SCROLL_W - 2;
     int iy0 = view_y + 2, iy1 = view_y + view_h - 2;
+    /* A filter can sample beyond a partial video repaint. Collect
+       the affected viewport bounds once for all moving images. */
+    int l=ix1,r=ix0,t=iy1,b=iy0;
+    for (int i=0;i<page.nitems;i++) {
+        const litem *it=page.items+i;
+        if (it->kind!=LK_BOX || !it->backdrop || (it->has_bg && !it->bgt)) continue;
+        int x=view_x+UI_PAD+it->x,y=iy0+it->y-scroll;
+        if (x>=ix1 || y>=iy1 || x+it->w<=ix0 || y+it->h<=iy0) continue;
+        if (x<l) l=x;
+        if (y<t) t=y;
+        if (x+it->w>r) r=x+it->w;
+        if (y+it->h>b) b=y+it->h;
+    }
     for (int i = 0; i < page.nitems; i++) {
         const litem *it = &page.items[i];
         if (it->kind != LK_IMAGE || it->node < 0 || it->node >= doc.count || !lay_painted(doc.nodes[it->node].tag)
@@ -8735,6 +8911,7 @@ static int draw_video_frames(surface *win_s, int win, int view_x, int view_y, in
         if (rx + rw > ix1) rw = ix1 - rx;
         if (ry + rh > iy1) rh = iy1 - ry;
         if (rw <= 0 || rh <= 0) continue;                  /* scrolled out of sight */
+        if (l<rx+rw && t<ry+rh && r>rx && b>ry) return -1;
         /* Not where the well's corners are rounded. */
         if ((ry < iy0 + 8 || ry + rh > iy1 - 8) && (rx < ix0 + 8 || rx + rw > ix1 - 8)) return -1;
         if (rw * rh > frame_cap) {
@@ -10780,9 +10957,11 @@ int main(int argc, char **argv) {
                         jsdom_toggled(focus_node);
                         relayout(view_w - UI_PAD * 2);    /* as a click does */
                     }
-                } else if (field_edit(&doc,focus_node,&focus_field,&field_anchor,raw,in.key_shift[ki],0,0)) {
-                    field_set_value(focus_node, focus_buf);
-                    jsdom_typed(focus_node);
+                } else if (focus_field.focused) {
+                    int changed=field_edit(&doc,focus_node,&focus_field,&field_anchor,raw,in.key_shift[ki],0,0);
+                    if (changed) field_set_value(focus_node,focus_buf);
+                    field_publish();
+                    if (changed) jsdom_typed(focus_node);
                 }
                 dirty = 1;
             } else if (KEY_CTRL(raw) && key_ctrl_letter(raw) == 'c') {

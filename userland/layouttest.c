@@ -1900,10 +1900,34 @@ int main(void) {
             "#k{mask-image:linear-gradient(#000,#0000);background:#000000;width:20px;height:20px}"
             "#j{background:#000000;width:20px;height:20px}</style><div id=i></div><div id=k></div><div id=j></div>", 600);
         const litem *ib = box_of(by_id("i")), *jb = box_of(by_id("j")), *kb = box_of(by_id("k"));
-        ok("a box painted through a mask it cannot draw does not draw its background",
-           !(kb && kb->has_bg) && jb && jb->has_bg);
+        ok("a box colour and its gradient mask are distinct layers",
+           kb && kb->has_bg && kb->mask_layer>0 && kb->mask_layer<=page.nbgs &&
+           page.bgs[kb->mask_layer-1].nstops==2 && page.bgs[kb->mask_layer-1].stop_a[1]==0 &&
+           jb && jb->has_bg && !jb->mask_layer);
         ok("and one painted through a picture keeps its colour for the picture's shape",
            ib && ib->has_bg && ib->bgi >= 0 && page.bgs[ib->bgi].mask);
+
+        lay("<style>div{height:30px;width:60px;--radius:8px;backdrop-filter:blur(var(--radius))}"
+            "#a{background:linear-gradient(red,blue);mask-image:linear-gradient(#000 0% 50%,#0000 50% 100%)}"
+            "#b{-webkit-backdrop-filter:blur(120px);-webkit-mask-image:radial-gradient(black,transparent)}"
+            "#c{backdrop-filter:none;background:#123456}#d{mask-image:conic-gradient(red,blue);background:#000}"
+            "#e{backdrop-filter:blur(10px) unknown(1)}#f{mask-image:linear-gradient(red,blue);mask:none}"
+            "</style><div id=a></div><div id=b></div><div id=c></div><div id=d></div>"
+            "<div id=e></div><div id=f></div>",600);
+        const litem *ma=box_of(by_id("a")),*mb=box_of(by_id("b")),*mc=box_of(by_id("c")),
+                    *md=box_of(by_id("d")),*me=box_of(by_id("e")),*mf=box_of(by_id("f"));
+        ok("a backdrop keeps a separate hard-stop mask and a colour gradient",
+            ma && ma->backdrop==8 && ma->bgi>=0 && ma->mask_layer>0 && ma->mask_layer<=page.nbgs &&
+            ma->bgi!=ma->mask_layer-1 && page.bgs[ma->mask_layer-1].nstops==4 &&
+            page.bgs[ma->mask_layer-1].stop_a[1]==255 && page.bgs[ma->mask_layer-1].stop_a[2]==0);
+        ok("prefixed backdrop blur respects the radius limit and radial mask",
+            mb && mb->backdrop==64 && mb->mask_layer>0 && mb->mask_layer<=page.nbgs &&
+            page.bgs[mb->mask_layer-1].radial);
+        ok("clearing a backdrop or mask leaves the other properties alone",
+            mc && mc->has_bg && !mc->backdrop && mf && mf->backdrop==8 && !mf->mask_layer);
+        ok("unsupported masks do not leave a solid icon or unbounded blur",
+            !md || (!md->has_bg && !md->backdrop));
+        ok("unsupported filter chains preserve an earlier valid backdrop",me && me->backdrop==8);
 
         const char *imp = "@charset \"utf-8\"; /* a note */ @import url(\"base.css\");"
                           "@import 'print.css' print; @import url(wide.css) (min-width: 900px); p{color:red}";
@@ -2640,7 +2664,7 @@ int main(void) {
             "margin-block:-24px;height:50px;background:blue}</style>"
             "<div>Before</div><aside>Strip</aside><div>After</div>",600);
         const litem *before=word("Before"), *strip=word("Strip"), *after=word("After");
-        ok("a strip with a missing gradient mask keeps clear of text on both sides",
+        ok("a strip with a gradient mask keeps its contents clear of nearby text",
             before && strip && after && before->y+before->h<=strip->y && strip->y+strip->h<=after->y);
         lay("<select id=choose style='padding-inline:21px 26px;width:104px'><option>Day</option></select>",600);
         int found=0;
